@@ -146,6 +146,7 @@ static void fixture_open(runtime_fixture *fixture)
     send_allowance = REX_SIZE_MAX;
     send_chunk = 16384U;
     send_calls = recv_calls = wait_calls = net_wait_calls = writable_calls = 0U;
+    kill_calls = retired_calls = interrupt_calls = 0U;
     recv_eof = REX_FALSE;
     wait_fixture = NULL;
     rex_config_defaults(&config);

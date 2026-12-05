@@ -1,6 +1,5 @@
 #define _POSIX_C_SOURCE 200112L
 
-#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -44,13 +43,14 @@ static void close_runtime(rex_loop *loop, rex_spawner *spawner)
 
 typedef struct {
     rex_source *source;
+    pthread_barrier_t barrier;
 } post_context;
 
 static void *poster(void *argument)
 {
     post_context *context = (post_context *)argument;
 
-    poll(NULL, 0, 10);
+    pthread_barrier_wait(&context->barrier);
     rex_source_finish(context->source, REX_ERR_IO, REX_SOURCE_ERROR_READ, 42UL);
     rex_source_exited(context->source, 19, 0, REX_OK, 0UL);
     return NULL;
@@ -71,12 +71,11 @@ static void test_capture_close_and_exit(void)
     char retained[16];
 
     rex_error_clear(&error);
-    if (rex_block_pool_init(&pool, 4096U, 8U, &error) != REX_OK) {
-        CHECK(0);
+    CHECK(rex_block_pool_init(&pool, 4096U, 8U, &error) == REX_OK);
+    if (pool.memory == NULL)
         return;
-    }
-    if (!open_runtime(&loop, &spawner, &error)) {
-        CHECK(0);
+    CHECK(open_runtime(&loop, &spawner, &error) == 1);
+    if (loop == NULL) {
         rex_block_pool_free(&pool);
         return;
     }
@@ -84,15 +83,13 @@ static void test_capture_close_and_exit(void)
     request.shell = "/bin/sh";
     request.command = "printf retained; exit 17";
     request.workdir = "/tmp";
-    if (rex_source_open(&source, loop, 1U, 4096U, &error) != REX_OK) {
-        CHECK(0);
+    CHECK(rex_source_open(&source, loop, 1U, 4096U, &error) == REX_OK);
+    if (source == NULL)
         goto done;
-    }
     request.source = source;
-    if (rex_spawn(spawner, &pool, &request, 1U, &proc, &error) != REX_OK) {
-        CHECK(0);
+    CHECK(rex_spawn(spawner, &pool, &request, 1U, &proc, &error) == REX_OK);
+    if (proc == NULL)
         goto done;
-    }
     deadline = rex_time_add(rex_time_now(), rex_duration_ms(5000U));
     for (;;) {
         (void)rex_source_read(source, 0U, NULL, 0U, &view);
@@ -120,11 +117,6 @@ done:
     rex_source_release(source);
     close_runtime(loop, spawner);
     rex_block_pool_free(&pool);
-}
-
-static void sleep_ms(long ms)
-{
-    poll(NULL, 0, (int)ms);
 }
 
 static void test_capture_utf8_stream(void)
@@ -218,15 +210,15 @@ static void test_source_failure_notice(void)
     rex_size written;
     char prefix[16];
     int started;
+    int barrier_ready;
     int got = 0;
     rex_time deadline;
 
-    if (rex_loop_open(&loop, &error) != REX_OK) {
-        CHECK(0);
+    CHECK(rex_loop_open(&loop, &error) == REX_OK);
+    if (loop == NULL)
         return;
-    }
-    if (rex_source_open(&source, loop, 42U, sizeof(prefix), &error) != REX_OK) {
-        CHECK(0);
+    CHECK(rex_source_open(&source, loop, 42U, sizeof(prefix), &error) == REX_OK);
+    if (source == NULL) {
         rex_loop_close(loop);
         return;
     }
@@ -234,18 +226,27 @@ static void test_source_failure_notice(void)
     CHECK(written == 15U);
     CHECK(rex_loop_poll_event(loop, &event) == 1);
     context.source = source;
+    barrier_ready = pthread_barrier_init(&context.barrier, NULL, 2) == 0;
+    CHECK(barrier_ready);
+    if (!barrier_ready) {
+        rex_source_release(source);
+        rex_loop_close(loop);
+        return;
+    }
     started = pthread_create(&thread, NULL, poster, &context) == 0;
     CHECK(started);
     if (started) {
         /* An earlier polled notice can leave a wake byte behind. A wake
            without ready work is allowed; the new completion must still
            become observable within the deadline. */
+        pthread_barrier_wait(&context.barrier);
         deadline = rex_time_add(rex_time_now(), rex_duration_ms(1000U));
         while (!got && rex_time_before(rex_time_now(), deadline))
             got = rex_loop_wait_event(loop, &event, 20U);
         CHECK(got == 1);
         CHECK(event.source == source && event.token == 42U);
-        pthread_join(thread, NULL);
+        CHECK(pthread_join(thread, NULL) == 0);
+        CHECK(pthread_barrier_destroy(&context.barrier) == 0);
         CHECK(rex_source_read(source, 0U, prefix, sizeof(prefix), &view) == 15U);
         CHECK(memcmp(prefix, "accepted-prefix", 15U) == 0);
         CHECK(view.capture == REX_CAPTURE_FAILED && view.result == REX_ERR_IO);
@@ -255,6 +256,8 @@ static void test_source_failure_notice(void)
         CHECK(rex_source_read(source, 0U, prefix, sizeof(prefix), &view) == 15U);
         CHECK(memcmp(prefix, "accepted-prefix", 15U) == 0);
         CHECK(view.capture == REX_CAPTURE_FAILED && view.exit_code == 19);
+    } else {
+        CHECK(pthread_barrier_destroy(&context.barrier) == 0);
     }
     rex_source_release(source);
     rex_loop_close(loop);
@@ -264,18 +267,21 @@ typedef struct {
     rex_source *source;
     rex_result result;
     rex_size available;
+    pthread_barrier_t barrier;
 } space_wait;
 
 typedef struct {
     rex_source *source;
     rex_result result;
     rex_size written;
+    pthread_barrier_t barrier;
 } text_wait;
 
 static void *wait_for_space(void *argument)
 {
     space_wait *wait = (space_wait *)argument;
 
+    pthread_barrier_wait(&wait->barrier);
     wait->result = rex_source_writable(wait->source, 16U, &wait->available, 5000U);
     return NULL;
 }
@@ -285,6 +291,7 @@ static void *wait_for_text_space(void *argument)
     static const unsigned char euro[] = {0xE2U, 0x82U, 0xACU};
     text_wait *wait = (text_wait *)argument;
 
+    pthread_barrier_wait(&wait->barrier);
     wait->result = rex_source_write_text(wait->source, euro, sizeof(euro), &wait->written, 5000U);
     return NULL;
 }
@@ -300,6 +307,7 @@ static void test_text_write_waits_for_character_space(void)
     text_wait wait;
     pthread_t thread;
     int started;
+    int barrier_ready;
 
     CHECK(rex_loop_open(&loop, &error) == REX_OK);
     CHECK(rex_source_open(&source, loop, 1U, sizeof(output), &error) == REX_OK);
@@ -310,18 +318,27 @@ static void test_text_write_waits_for_character_space(void)
     CHECK(rex_source_write(source, "1234567", 7U, &written) == REX_OK && written == 7U);
     memset(&wait, 0, sizeof(wait));
     wait.source = source;
+    barrier_ready = pthread_barrier_init(&wait.barrier, NULL, 2) == 0;
+    CHECK(barrier_ready);
+    if (!barrier_ready) {
+        rex_source_release(source);
+        rex_loop_close(loop);
+        return;
+    }
     started = pthread_create(&thread, NULL, wait_for_text_space, &wait) == 0;
     CHECK(started);
     if (started) {
-        sleep_ms(10);
+        pthread_barrier_wait(&wait.barrier);
         CHECK(rex_source_submit(source, 1U) == REX_OK);
-        sleep_ms(10);
         CHECK(rex_source_submit(source, 2U) == REX_OK);
-        pthread_join(thread, NULL);
+        CHECK(pthread_join(thread, NULL) == 0);
+        CHECK(pthread_barrier_destroy(&wait.barrier) == 0);
         CHECK(wait.result == REX_OK && wait.written == 3U);
         CHECK(rex_source_read(source, 2U, output, sizeof(output), &view) == sizeof(output));
         CHECK(memcmp(output, "34567\xe2\x82\xac", sizeof(output)) == 0);
         CHECK(view.earliest_offset == 2U && view.next_offset == 10U);
+    } else {
+        CHECK(pthread_barrier_destroy(&wait.barrier) == 0);
     }
     rex_source_release(source);
     rex_loop_close(loop);
@@ -340,6 +357,7 @@ static void test_capture_space_wakeup(void)
         space_wait wait;
         pthread_t thread;
         int started;
+        int barrier_ready;
 
         CHECK(rex_loop_open(&loop, &error) == REX_OK);
         CHECK(rex_source_open(&source, loop, 1U, 16U, &error) == REX_OK);
@@ -350,19 +368,29 @@ static void test_capture_space_wakeup(void)
         CHECK(rex_source_write(source, "0123456789abcdef", 16U, &written) == REX_OK);
         memset(&wait, 0, sizeof(wait));
         wait.source = source;
+        barrier_ready = pthread_barrier_init(&wait.barrier, NULL, 2) == 0;
+        CHECK(barrier_ready);
+        if (!barrier_ready) {
+            rex_source_release(source);
+            rex_loop_close(loop);
+            return;
+        }
         started = pthread_create(&thread, NULL, wait_for_space, &wait) == 0;
         CHECK(started);
         if (started) {
-            sleep_ms(10);
+            pthread_barrier_wait(&wait.barrier);
             start = rex_time_now();
             if (cancel)
                 rex_source_cancel(source);
             else
                 CHECK(rex_source_submit(source, 4U) == REX_OK);
-            pthread_join(thread, NULL);
+            CHECK(pthread_join(thread, NULL) == 0);
+            CHECK(pthread_barrier_destroy(&wait.barrier) == 0);
             CHECK(rex_duration_value(rex_time_since(start, rex_time_now())) < 1000U);
             CHECK(wait.result == (cancel ? REX_ERR_CLOSED : REX_OK));
             CHECK(wait.available == (cancel ? 0U : 4U));
+        } else {
+            CHECK(pthread_barrier_destroy(&wait.barrier) == 0);
         }
         rex_source_release(source);
         rex_loop_close(loop);
@@ -383,15 +411,16 @@ static void test_detached_stdin_release(void)
     rex_time start;
     rex_u64 elapsed;
 
-    if (access("/usr/bin/setsid", X_OK) != 0 && access("/bin/setsid", X_OK) != 0)
-        return;
-    rex_error_clear(&error);
-    if (rex_block_pool_init(&pool, 4096U, 8U, &error) != REX_OK) {
-        CHECK(0);
+    if (access("/usr/bin/setsid", X_OK) != 0 && access("/bin/setsid", X_OK) != 0) {
+        printf("SKIP detached stdin release (setsid not found)\n");
         return;
     }
-    if (!open_runtime(&loop, &spawner, &error)) {
-        CHECK(0);
+    rex_error_clear(&error);
+    CHECK(rex_block_pool_init(&pool, 4096U, 8U, &error) == REX_OK);
+    if (pool.memory == NULL)
+        return;
+    CHECK(open_runtime(&loop, &spawner, &error) == 1);
+    if (loop == NULL) {
         rex_block_pool_free(&pool);
         return;
     }
@@ -399,16 +428,16 @@ static void test_detached_stdin_release(void)
     request.shell = "/bin/sh";
     request.command = "setsid sh -c 'sleep 2'";
     request.workdir = "/tmp";
-    if (rex_source_open(&source, loop, 1U, 4096U, &error) == REX_OK)
-        request.source = source;
-    if (source == NULL || rex_spawn(spawner, &pool, &request, 1U, &proc, &error) != REX_OK) {
-        CHECK(0);
+    CHECK(rex_source_open(&source, loop, 1U, 4096U, &error) == REX_OK);
+    request.source = source;
+    if (source != NULL)
+        CHECK(rex_spawn(spawner, &pool, &request, 1U, &proc, &error) == REX_OK);
+    if (source == NULL || proc == NULL) {
         rex_source_release(source);
         close_runtime(loop, spawner);
         rex_block_pool_free(&pool);
         return;
     }
-    sleep_ms(200);
     memset(chunk, 'x', sizeof(chunk));
     offset = 0U;
     while (offset < 1048576U) {

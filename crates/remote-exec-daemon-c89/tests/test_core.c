@@ -163,14 +163,13 @@ static void test_sources(void)
     char bytes[16];
     unsigned index;
 
-    if (rex_loop_open(&loop, &err) != REX_OK) {
-        CHECK(0);
+    CHECK(rex_loop_open(&loop, &err) == REX_OK);
+    if (loop == NULL)
         return;
-    }
-    if (rex_source_open(&source, loop, 7U, 8U, &err) != REX_OK
-        || rex_source_open(&other, loop, 9U, 8U, &err) != REX_OK
-        || rex_source_open(&queued, loop, 11U, 8U, &err) != REX_OK) {
-        CHECK(0);
+    CHECK(rex_source_open(&source, loop, 7U, 8U, &err) == REX_OK);
+    CHECK(rex_source_open(&other, loop, 9U, 8U, &err) == REX_OK);
+    CHECK(rex_source_open(&queued, loop, 11U, 8U, &err) == REX_OK);
+    if (source == NULL || other == NULL || queued == NULL) {
         rex_source_release(source);
         rex_source_release(other);
         rex_source_release(queued);

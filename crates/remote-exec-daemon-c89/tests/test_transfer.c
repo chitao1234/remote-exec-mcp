@@ -31,6 +31,39 @@ static const char *fail_open_path;
 static unsigned mkdir_calls;
 static int fail_chmod;
 static unsigned error_encodes;
+
+static void reset_fault_state(void)
+{
+    fail_error_encoding = 0;
+    fail_complete_encoding = 0;
+    forbid_allocations = 0;
+    forbidden_allocations = 0U;
+    fail_malloc_size = 0U;
+    fail_malloc_count = 0U;
+    fail_entry_decode = 0;
+    fail_peer_decode = 0;
+    close_calls = 0U;
+    fail_close = 0;
+    read_calls = 0U;
+    fail_read_call = 0U;
+    injected_write_calls = 0U;
+    fail_after_write_prefix = 0;
+    fail_growth_read = 0;
+    unlink_calls = 0U;
+    fail_unlink_call = 0U;
+    fail_mkdir_path = NULL;
+    fail_open_path = NULL;
+    mkdir_calls = 0U;
+    fail_chmod = 0;
+    error_encodes = 0U;
+}
+
+#define RUN_TEST(test) \
+    do { \
+        reset_fault_state(); \
+        test(); \
+    } while (0)
+
 static int bytes_contain(rex_extensions, const char *);
 static rex_result test_write_error(rex_buf *, const rex_wire_ErrorReply *, rex_u16, rex_error *);
 static rex_result
@@ -1971,32 +2004,32 @@ static void test_entry_size_is_an_initial_hint(void)
 
 int main(void)
 {
-    test_error_delivery();
-    test_conversion_error_classification();
-    test_decode_error_classification();
-    test_source_read_failures();
-    test_export_entry_size_change_warns();
-    test_export_entry_limit();
-    test_import_entry_limit();
-    test_close_failure_backpressure();
-    test_short_write_and_cleanup_error();
-    test_parent_creation_failure();
-    test_destination_path_normalization();
-    test_replace_partial_removal();
-    test_entry_size_is_an_initial_hint();
-    test_committed_and_warnings_without_allocations();
-    test_completion_snapshot_without_allocations();
-    test_peer_error_preserved_during_cleanup();
-    test_import_terminal_encoding_fallback();
-    test_root_and_terminal_input_order();
-    test_unsendable_error();
-    test_import_peer_error_encoding_failure();
-    test_completion_delivery();
-    test_peer_failure_during_completion();
-    test_completion_timeout();
-    test_destination_symlink_policy();
-    test_resolve_destination_entry();
-    test_import_does_not_traverse_inner_symlink();
+    RUN_TEST(test_error_delivery);
+    RUN_TEST(test_conversion_error_classification);
+    RUN_TEST(test_decode_error_classification);
+    RUN_TEST(test_source_read_failures);
+    RUN_TEST(test_export_entry_size_change_warns);
+    RUN_TEST(test_export_entry_limit);
+    RUN_TEST(test_import_entry_limit);
+    RUN_TEST(test_close_failure_backpressure);
+    RUN_TEST(test_short_write_and_cleanup_error);
+    RUN_TEST(test_parent_creation_failure);
+    RUN_TEST(test_destination_path_normalization);
+    RUN_TEST(test_replace_partial_removal);
+    RUN_TEST(test_entry_size_is_an_initial_hint);
+    RUN_TEST(test_committed_and_warnings_without_allocations);
+    RUN_TEST(test_completion_snapshot_without_allocations);
+    RUN_TEST(test_peer_error_preserved_during_cleanup);
+    RUN_TEST(test_import_terminal_encoding_fallback);
+    RUN_TEST(test_root_and_terminal_input_order);
+    RUN_TEST(test_unsendable_error);
+    RUN_TEST(test_import_peer_error_encoding_failure);
+    RUN_TEST(test_completion_delivery);
+    RUN_TEST(test_peer_failure_during_completion);
+    RUN_TEST(test_completion_timeout);
+    RUN_TEST(test_destination_symlink_policy);
+    RUN_TEST(test_resolve_destination_entry);
+    RUN_TEST(test_import_does_not_traverse_inner_symlink);
     puts("transfer tests passed");
     return 0;
 }

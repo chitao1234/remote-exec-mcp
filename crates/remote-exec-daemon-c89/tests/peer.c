@@ -63,6 +63,7 @@
 #define PEER_HANDSHAKE_TIMEOUT_MS 15000U
 #define PEER_EXEC_TIMEOUT_MS 20000U
 #define PEER_SPAWN_TIMEOUT_MS 15000U
+#define PEER_TTL_SECONDS 5U
 /* Keep completed stream history across all cases, including Transfer relays. */
 #define PEER_MAX_STREAMS 256U
 #define PEER_READ_BYTES 16384U
@@ -699,6 +700,37 @@ static int peer_pump(peer *self, rex_u32 timeout_ms)
     if (!peer_flush(self))
         return -1;
     return 1;
+}
+
+static int buffer_has(const rex_buf *buffer, const char *needle)
+{
+    rex_size length = strlen(needle);
+    rex_size index;
+
+    if (buffer == NULL || length == 0U || buffer->len < length)
+        return 0;
+    for (index = 0U; index + length <= buffer->len; ++index) {
+        if (memcmp(buffer->data + index, needle, length) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* Wait until a stream has buffered a marker instead of sleeping a fixed time. */
+static int wait_output(peer *self, rex_u32 stream_id, const char *needle, rex_u32 timeout_ms)
+{
+    rex_time deadline = after_ms(now_time(self), timeout_ms);
+
+    for (;;) {
+        peer_stream *stream = stream_slot(self, stream_id, 0);
+
+        if (stream != NULL && buffer_has(&stream->input, needle))
+            return 1;
+        if (rex_time_reached(now_time(self), deadline))
+            return 0;
+        if (peer_pump(self, 50U) < 0)
+            return 0;
+    }
 }
 
 static int peer_open_stream(peer *self, rex_u32 *stream_id)
@@ -2434,7 +2466,10 @@ static void test_output_reset_detaches_session(peer *self)
         return;
     if (!send_takeover(self, first_stream))
         return;
-    peer_sleep(self, 1000U);
+    if (!wait_output(self, first_stream, "c89-reset-before", PEER_EXEC_TIMEOUT_MS)) {
+        CHECK_INT(self, "reset detach saw initial output", 1, 0);
+        return;
+    }
     if (!peer_reset(self, first_stream))
         return;
     peer_pump(self, 100U);
@@ -2570,7 +2605,10 @@ static void test_resume_preserves_output_drain(peer *self)
         return;
     if (!send_takeover(self, first_stream))
         return;
-    peer_sleep(self, 500U);
+    if (!wait_output(self, first_stream, "c89-resume-early", PEER_EXEC_TIMEOUT_MS)) {
+        CHECK_INT(self, "resume drain saw early output", 1, 0);
+        return;
+    }
     if (!resume_exec(self, session_id, 0U, &stream, opened_id, sizeof(opened_id)))
         return;
     CHECK_TEXT(self, "resume drain session id", session_id, opened_id);
@@ -2981,7 +3019,7 @@ static int write_config(peer *self, const char *path, rex_u16 port)
     fprintf(file, "default_shell = %s\n", self->config_shell);
     fprintf(file, "workdir = %s\n", self->config_workdir);
     fprintf(file, "max_open_sessions = 8\n");
-    fprintf(file, "broker_disconnect_ttl_seconds = 5\n");
+    fprintf(file, "broker_disconnect_ttl_seconds = %u\n", (unsigned)PEER_TTL_SECONDS);
     fprintf(file, "request_timeout_ms = %u\n", PEER_REQUEST_TIMEOUT_MS);
     fprintf(file, "max_envelope_bytes = 1048576\n");
     fprintf(file, "log_level = info\n");
@@ -3545,6 +3583,10 @@ static int reconnect_daemon(peer *self, char *connection_id, rex_size connection
         rex_yamux_destroy(self->mux);
         self->mux = NULL;
     }
+    if (self->net != NULL) {
+        rex_net_close(self->net);
+        self->net = NULL;
+    }
     reset_peer_streams(self);
     if (self->direct) {
         if (!connect_daemon(self))
@@ -3566,6 +3608,12 @@ static int reconnect_daemon(peer *self, char *connection_id, rex_size connection
         return 0;
     snprintf(self->connection_id, sizeof(self->connection_id), "%s", connection_id);
     return 1;
+}
+
+static void reset_case_state(peer *self)
+{
+    reset_peer_streams(self);
+    rex_buf_clear(&self->tx);
 }
 
 static void close_peer(peer *self, const char *config_path)
@@ -3767,7 +3815,8 @@ static void test_direct_retention(peer *self)
 
     rex_net_close(self->net);
     self->net = NULL;
-    peer_sleep(self, 6000U);
+    /* Retention expiry is a real daemon timer; wait past TTL with a margin. */
+    peer_sleep(self, (PEER_TTL_SECONDS + 1U) * 1000U);
     if (!reconnect_daemon(self, connection_id, sizeof(connection_id)))
         return;
     resume_exec_expect_error(self, session_id, "unknown_session");
@@ -3890,7 +3939,10 @@ static void test_direct_output_disconnect(peer *self)
         return;
     if (!send_takeover(self, stream))
         return;
-    peer_sleep(self, 1000U);
+    if (!wait_output(self, stream, "direct-sigpipe", PEER_EXEC_TIMEOUT_MS)) {
+        CHECK_INT(self, "direct disconnect saw output", 1, 0);
+        return;
+    }
     if (self->mux != NULL) {
         rex_yamux_destroy(self->mux);
         self->mux = NULL;
@@ -3900,7 +3952,6 @@ static void test_direct_output_disconnect(peer *self)
         self->net = NULL;
     }
     reset_peer_streams(self);
-    peer_sleep(self, 1000U);
     if (!reconnect_daemon(self, connection_id, sizeof(connection_id)))
         return;
     (void)exec_release(self, session_id);
@@ -7388,8 +7439,19 @@ static int program_main(int argc, char **argv)
             printf("CASE %s\n", self.case_name);
             fflush(stdout);
             peer_cases[case_index].run(&self);
-            if (self.failures != before)
+            if (self.failures != before) {
                 fprintf(stderr, "CASE %s: FAILED\n", self.case_name);
+                /* Keep going, but do not carry the failed transport state
+                   into the next case. */
+                if (reconnect_daemon(&self, self.connection_id, sizeof(self.connection_id))) {
+                    reset_case_state(&self);
+                } else {
+                    self.transport_failed = 1;
+                    fprintf(stderr, "CASE %s: transport reset failed\n", self.case_name);
+                }
+            } else {
+                reset_case_state(&self);
+            }
         }
     }
     close_peer(&self, config_path);
