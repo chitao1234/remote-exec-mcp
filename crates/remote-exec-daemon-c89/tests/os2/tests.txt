@@ -5,5 +5,6 @@ yamux c89-test-yamux.exe
 peer  c89-peer.exe
 direct c89-peer.exe --direct
 stop  c89-peer.exe --stop-self
+fault c89-peer.exe --fault-self
 doserror c89-test-doserror.exe
 net c89-test-net.exe

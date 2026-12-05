@@ -3,6 +3,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(REX_PORT_TEST)
+static int buf_test_fail_alloc;
+
+void rex_buf_test_fail_alloc(int enabled)
+{
+    buf_test_fail_alloc = enabled;
+}
+#endif
+
 static rex_size buf_offset(const rex_buf *buf)
 {
     if (buf->base == NULL || buf->data == NULL)
@@ -49,6 +58,12 @@ rex_result rex_buf_reserve(rex_buf *buf, rex_size cap, rex_error *err)
     }
     if (cap <= buf->cap)
         return REX_OK;
+#if defined(REX_PORT_TEST)
+    if (buf_test_fail_alloc) {
+        rex_error_set(err, REX_ERR_NOMEM, "buffer allocation failed");
+        return REX_ERR_NOMEM;
+    }
+#endif
     next = (rex_u8 *)realloc(buf->base, cap);
     if (next == NULL) {
         rex_error_set(err, REX_ERR_NOMEM, "buffer allocation failed");

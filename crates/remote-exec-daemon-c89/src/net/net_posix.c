@@ -115,6 +115,7 @@ static rex_result wait_fd(int fd, int writable, rex_u32 timeout_ms, rex_bool *re
 #if defined(REX_NET_TEST)
 static int net_test_force_pending;
 static int net_test_force_timeout;
+static int net_test_force_send_eintr;
 
 void rex_net_test_force_pending(int enabled)
 {
@@ -124,6 +125,11 @@ void rex_net_test_force_pending(int enabled)
 void rex_net_test_force_timeout(int enabled)
 {
     net_test_force_timeout = enabled;
+}
+
+void rex_net_test_force_send_eintr(int enabled)
+{
+    net_test_force_send_eintr = enabled;
 }
 
 int rex_net_test_wait_timeout(rex_u32 timeout_ms)
@@ -413,7 +419,13 @@ rex_net_send_partial(rex_net *net, const void *data, rex_size len, rex_size *sen
     if (len == 0U)
         return REX_OK;
     for (;;) {
-        written = send(net->fd, data, len, 0);
+#if defined(REX_NET_TEST)
+        if (net_test_force_send_eintr) {
+            errno = EINTR;
+            written = -1;
+        } else
+#endif
+            written = send(net->fd, data, len, 0);
         if (written >= 0)
             break;
         if (errno != EINTR)
@@ -449,7 +461,14 @@ rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_er
         return REX_ERR_INVALID;
     }
     while (offset < len) {
-        ssize_t written = send(net->fd, bytes + offset, len - offset, 0);
+        ssize_t written;
+#if defined(REX_NET_TEST)
+        if (net_test_force_send_eintr) {
+            errno = EINTR;
+            written = -1;
+        } else
+#endif
+            written = send(net->fd, bytes + offset, len - offset, 0);
         if (written < 0) {
             if (errno == EINTR) {
                 if (rex_stop_requested()) {

@@ -645,6 +645,40 @@ static void test_stop_interrupts_wait(int signal_number)
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void test_spawn_timeout(void)
+{
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
+    rex_block_pool pool;
+    rex_source *source = NULL;
+    rex_proc *proc = NULL;
+    rex_spawn_req request;
+    rex_error err;
+
+    rex_error_clear(&err);
+    CHECK(rex_block_pool_init(&pool, 64U, 2U, &err) == REX_OK);
+    CHECK(open_runtime(&loop, &spawner, &err) == 1);
+    CHECK(rex_source_open(&source, loop, 1U, 64U, &err) == REX_OK);
+    if (source == NULL) {
+        close_runtime(loop, spawner);
+        rex_block_pool_free(&pool);
+        return;
+    }
+    memset(&request, 0, sizeof(request));
+    request.shell = "/bin/sh";
+    request.command = "echo delayed";
+    request.workdir = "/tmp";
+    request.spawn_timeout_ms = 50U;
+    request.source = source;
+    rex_spawn_test_delay_ms(500U);
+    CHECK(rex_spawn(spawner, &pool, &request, 1U, &proc, &err) == REX_ERR_TIMEOUT);
+    rex_spawn_test_delay_ms(0U);
+    CHECK(proc == NULL);
+    rex_source_release(source);
+    close_runtime(loop, spawner);
+    rex_block_pool_free(&pool);
+}
+
 int main(void)
 {
     rex_loop *loop = NULL;
@@ -680,6 +714,7 @@ int main(void)
     CHECK(rex_stop_install(&err) == REX_OK);
     test_stop_interrupts_wait(SIGTERM);
     test_stop_interrupts_wait(SIGINT);
+    test_spawn_timeout();
     test_capture_close_and_exit();
     test_capture_utf8_stream();
     test_source_failure_notice();

@@ -21,6 +21,15 @@
 
 extern char **environ;
 
+#if defined(REX_PORT_TEST)
+static unsigned spawn_test_delay_ms;
+
+void rex_spawn_test_delay_ms(unsigned ms)
+{
+    spawn_test_delay_ms = ms;
+}
+#endif
+
 static volatile sig_atomic_t rex_stop_flag;
 
 static void stop_handler(int signal_number)
@@ -1212,6 +1221,10 @@ rex_result rex_spawn(
             CHILD_NOTE("peer: signal(SIGPIPE) failed\n");
         if (setpgid(0, 0) != 0)
             CHILD_NOTE("peer: setpgid(0, 0) failed\n");
+#if defined(REX_PORT_TEST)
+        if (spawn_test_delay_ms != 0U)
+            usleep(spawn_test_delay_ms * 1000U);
+#endif
         if (dup2(stdin_pipe[0], STDIN_FILENO) < 0 || dup2(output_pipe[1], STDOUT_FILENO) < 0
             || dup2(output_pipe[1], STDERR_FILENO) < 0) {
             child_fail(error_pipe[1], 126);

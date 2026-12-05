@@ -332,8 +332,20 @@ rex_result rex_fs_mkdir(const char *path, rex_u32 mode, rex_fs_error *err)
         return REX_ERR_INVALID;
     }
     rc = DosCreateDir((PSZ)path, NULL);
-    if (rc != NO_ERROR)
+    if (rc != NO_ERROR) {
+        /* OS/2 reports an existing directory as ACCESS_DENIED. */
+        if (rc == ERROR_ACCESS_DENIED) {
+            rex_fs_meta meta;
+            rex_fs_error probe;
+
+            rex_fs_error_clear(&probe);
+            if (rex_fs_stat(path, &meta, &probe) == REX_OK) {
+                fs_error_set(err, REX_FS_REASON_EXISTS, REX_FS_NATIVE_OS2, (int)rc);
+                return REX_ERR_IO;
+            }
+        }
         return fail_os2(err, rc);
+    }
     return REX_OK;
 }
 
@@ -347,8 +359,20 @@ rex_result rex_fs_rmdir(const char *path, rex_fs_error *err)
         return REX_ERR_INVALID;
     }
     rc = DosDeleteDir((PSZ)path);
-    if (rc != NO_ERROR)
+    if (rc != NO_ERROR) {
+        /* OS/2 reports a non-empty (or in-use) directory as ACCESS_DENIED. */
+        if (rc == ERROR_ACCESS_DENIED) {
+            rex_fs_meta meta;
+            rex_fs_error probe;
+
+            rex_fs_error_clear(&probe);
+            if (rex_fs_stat(path, &meta, &probe) == REX_OK && meta.kind == REX_FS_KIND_DIRECTORY) {
+                fs_error_set(err, REX_FS_REASON_OTHER, REX_FS_NATIVE_OS2, (int)rc);
+                return REX_ERR_IO;
+            }
+        }
         return fail_os2(err, rc);
+    }
     return REX_OK;
 }
 

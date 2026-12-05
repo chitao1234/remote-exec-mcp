@@ -52,6 +52,12 @@ int rex_spawn_helper(int argc, char **argv);
 
 #if defined(REX_OS2_TEST)
 void rex_spawn_test_fail_watchdog(int enabled);
+void rex_os2_test_fail_loop_event(int enabled);
+void rex_os2_test_fail_spawner_mutex(int enabled);
+#endif
+
+#if defined(REX_PORT_TEST)
+void rex_spawn_test_delay_ms(unsigned ms);
 #endif
 
 #endif

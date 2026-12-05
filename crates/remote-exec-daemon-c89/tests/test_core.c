@@ -6,9 +6,14 @@
 #include "rex/rex_config.h"
 #include "rex/rex_core.h"
 #include "rex/rex_fs.h"
+#include "rex/rex_platform.h"
 #include "rex/rex_runtime.h"
 #include "rex/rex_time_raw.h"
 #include "rex/rex_wire.h"
+
+#if defined(REX_PLATFORM_POSIX)
+#include <unistd.h>
+#endif
 
 static int failures;
 
@@ -43,6 +48,46 @@ static void test_block_pool(void)
     for (index = 0U; index < 4U; ++index)
         rex_block_release(&pool, blocks[index]);
     rex_block_pool_free(&pool);
+}
+
+static void test_fault_allocation(void)
+{
+    rex_buf buf;
+    rex_block_pool pool;
+    rex_loop *loop = NULL;
+    rex_source *source = NULL;
+    rex_error err;
+    int stage;
+
+    rex_error_clear(&err);
+    rex_buf_init(&buf);
+    rex_buf_test_fail_alloc(1);
+    CHECK(rex_buf_append(&buf, "x", 1U, &err) == REX_ERR_NOMEM);
+    CHECK(buf.base == NULL && buf.len == 0U);
+    rex_buf_test_fail_alloc(0);
+    CHECK(rex_buf_append(&buf, "x", 1U, &err) == REX_OK);
+    CHECK(buf.len == 1U);
+    rex_buf_free(&buf);
+
+    rex_block_pool_test_fail_alloc(1);
+    CHECK(rex_block_pool_init(&pool, 64U, 2U, &err) == REX_ERR_NOMEM);
+    CHECK(pool.memory == NULL && pool.mutex == NULL);
+    rex_block_pool_test_fail_alloc(0);
+    CHECK(rex_block_pool_init(&pool, 64U, 2U, &err) == REX_OK);
+    rex_block_pool_free(&pool);
+
+    CHECK(rex_loop_open(&loop, &err) == REX_OK);
+    for (stage = 1; stage <= 4; ++stage) {
+        source = (rex_source *)1;
+        rex_source_test_fail_alloc(stage);
+        CHECK(rex_source_open(&source, loop, 1U, 4U, &err) == REX_ERR_NOMEM);
+        CHECK(source == NULL);
+    }
+    rex_source_test_fail_alloc(0);
+    CHECK(rex_source_open(&source, loop, 1U, 4U, &err) == REX_OK);
+    CHECK(source != NULL);
+    rex_source_release(source);
+    rex_loop_close(loop);
 }
 
 static void test_arena(void)
@@ -556,9 +601,77 @@ static void test_workdir_error_bounds(void)
     remove(path);
 }
 
+static void test_fs_errors(void)
+{
+    rex_fs_error fs_err;
+    rex_fs_meta meta;
+    rex_fs_file *file = NULL;
+    rex_size written = 0U;
+#if defined(REX_PLATFORM_POSIX)
+    char buffer[64];
+#endif
+
+    rex_fs_error_clear(&fs_err);
+    (void)rex_fs_unlink("rex-fs-test-core/file", &fs_err);
+    (void)rex_fs_unlink("rex-fs-test-core/link", &fs_err);
+    (void)rex_fs_rmdir("rex-fs-test-core", &fs_err);
+
+    CHECK(rex_fs_mkdir("rex-fs-test-core", 0755U, &fs_err) == REX_OK);
+    CHECK(rex_fs_mkdir("rex-fs-test-core", 0755U, &fs_err) == REX_ERR_IO);
+    CHECK(fs_err.reason == REX_FS_REASON_EXISTS);
+    CHECK(rex_fs_open_write("rex-fs-test-core/file", &file, &fs_err) == REX_OK);
+    CHECK(file != NULL);
+    CHECK(rex_fs_write(file, "x", 1U, &written, &fs_err) == REX_OK);
+    CHECK(written == 1U);
+    CHECK(rex_fs_close_file(file, &fs_err) == REX_OK);
+
+    CHECK(rex_fs_stat("rex-fs-test-core/missing", &meta, &fs_err) == REX_ERR_IO);
+    CHECK(fs_err.reason == REX_FS_REASON_NOT_FOUND);
+    CHECK(rex_fs_unlink("rex-fs-test-core/missing", &fs_err) == REX_ERR_IO);
+    CHECK(fs_err.reason == REX_FS_REASON_NOT_FOUND);
+    CHECK(rex_fs_rmdir("rex-fs-test-core", &fs_err) == REX_ERR_IO);
+    CHECK(fs_err.reason == REX_FS_REASON_OTHER);
+
+    CHECK(rex_fs_stat("rex-fs-test-core/file", &meta, &fs_err) == REX_OK);
+    CHECK(meta.kind == REX_FS_KIND_FILE);
+    CHECK(rex_fs_stat("rex-fs-test-core", &meta, &fs_err) == REX_OK);
+    CHECK(meta.kind == REX_FS_KIND_DIRECTORY);
+
+#if defined(REX_PLATFORM_POSIX)
+    CHECK(rex_fs_symlink("file", "rex-fs-test-core/link", &fs_err) == REX_OK);
+    CHECK(rex_fs_lstat("rex-fs-test-core/link", &meta, &fs_err) == REX_OK);
+    CHECK(meta.kind == REX_FS_KIND_SYMLINK);
+    CHECK(rex_fs_readlink("rex-fs-test-core/link", buffer, sizeof(buffer), &fs_err) == REX_OK);
+    CHECK(strcmp(buffer, "file") == 0);
+    CHECK(
+        rex_fs_readlink("rex-fs-test-core/file", buffer, sizeof(buffer), &fs_err) == REX_ERR_INVALID
+    );
+    CHECK(fs_err.reason == REX_FS_REASON_INVALID);
+    CHECK(rex_fs_unlink("rex-fs-test-core/link", &fs_err) == REX_OK);
+    {
+        rex_fs_dir *dir = NULL;
+
+        CHECK(rex_fs_opendir("rex-fs-test-core/file", &dir, &fs_err) == REX_ERR_IO);
+        CHECK(fs_err.reason == REX_FS_REASON_NOT_DIRECTORY);
+        if (dir != NULL)
+            rex_fs_close_dir(dir);
+    }
+    if (geteuid() != 0) {
+        CHECK(rex_fs_chmod("rex-fs-test-core/file", 0U, &fs_err) == REX_OK);
+        CHECK(rex_fs_open_read("rex-fs-test-core/file", &file, &fs_err) == REX_ERR_IO);
+        CHECK(fs_err.reason == REX_FS_REASON_DENIED);
+        CHECK(rex_fs_chmod("rex-fs-test-core/file", 0644U, &fs_err) == REX_OK);
+    }
+#endif
+
+    CHECK(rex_fs_unlink("rex-fs-test-core/file", &fs_err) == REX_OK);
+    CHECK(rex_fs_rmdir("rex-fs-test-core", &fs_err) == REX_OK);
+}
+
 int main(void)
 {
     test_block_pool();
+    test_fault_allocation();
     test_arena();
     test_buf_reuse();
     test_buf_consume();
@@ -570,6 +683,7 @@ int main(void)
     test_source_error_paths();
     test_config();
     test_workdir_error_bounds();
+    test_fs_errors();
     if (failures != 0) {
         fprintf(stderr, "%d core test failure(s)\n", failures);
         return 1;

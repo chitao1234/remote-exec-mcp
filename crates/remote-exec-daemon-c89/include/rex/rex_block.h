@@ -28,4 +28,8 @@ rex_block *rex_block_acquire(rex_block_pool *pool);
 void rex_block_release(rex_block_pool *pool, rex_block *block);
 rex_u8 *rex_block_data(rex_block *block);
 
+#if defined(REX_PORT_TEST)
+void rex_block_pool_test_fail_alloc(int enabled);
+#endif
+
 #endif

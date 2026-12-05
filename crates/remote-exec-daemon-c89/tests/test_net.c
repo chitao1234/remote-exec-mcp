@@ -205,6 +205,28 @@ static long elapsed_ms(const struct timeval *start, const struct timeval *end)
            + (long)(end->tv_usec - start->tv_usec) / 1000L;
 }
 
+static void test_send_eintr_stop(void)
+{
+    rex_net *client = NULL;
+    rex_net *server = NULL;
+    rex_error err;
+    rex_result result;
+    rex_size sent = 0U;
+
+    if (!make_pair(&client, &server))
+        return;
+    request_stop();
+    rex_net_test_force_send_eintr(1);
+    result = rex_net_send_partial(client, "x", 1U, &sent, &err);
+    check(result == REX_ERR_INTERRUPTED, "send_partial EINTR stop");
+    result = rex_net_send_all(client, "x", 1U, &err);
+    check(result == REX_ERR_INTERRUPTED, "send_all EINTR stop");
+    rex_net_test_force_send_eintr(0);
+    reset_stop();
+    rex_net_close(client);
+    rex_net_close(server);
+}
+
 static void test_eintr_stop(void)
 {
     struct sigaction action;
@@ -264,6 +286,7 @@ int main(void)
     test_connect_success();
 #if defined(REX_PLATFORM_POSIX)
     test_stop_before_calls();
+    test_send_eintr_stop();
     test_eintr_stop();
 #endif
     if (failures != 0U) {

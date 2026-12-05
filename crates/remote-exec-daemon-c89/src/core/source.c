@@ -5,6 +5,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(REX_PORT_TEST)
+static int source_test_fail_alloc;
+
+void rex_source_test_fail_alloc(int stage)
+{
+    source_test_fail_alloc = stage;
+}
+#endif
+
 struct rex_source {
     rex_mutex *mutex;
     rex_condition *space_changed;
@@ -113,24 +122,53 @@ rex_source_open(rex_source **out, rex_loop *loop, rex_u64 token, rex_size capaci
         return REX_ERR_INVALID;
     }
     *out = NULL;
+#if defined(REX_PORT_TEST)
+    if (source_test_fail_alloc == 1) {
+        rex_error_set(err, REX_ERR_NOMEM, "execution source allocation failed");
+        return REX_ERR_NOMEM;
+    }
+#endif
     source = (rex_source *)calloc(1U, sizeof(*source));
     if (source == NULL) {
         rex_error_set(err, REX_ERR_NOMEM, "execution source allocation failed");
         return REX_ERR_NOMEM;
     }
+#if defined(REX_PORT_TEST)
+    if (source_test_fail_alloc == 2) {
+        free(source);
+        rex_error_set(err, REX_ERR_NOMEM, "execution replay allocation failed");
+        return REX_ERR_NOMEM;
+    }
+#endif
     source->data = (rex_u8 *)malloc(capacity);
     if (source->data == NULL) {
         free(source);
         rex_error_set(err, REX_ERR_NOMEM, "execution replay allocation failed");
         return REX_ERR_NOMEM;
     }
+#if defined(REX_PORT_TEST)
+    if (source_test_fail_alloc == 3) {
+        result = REX_ERR_NOMEM;
+    } else {
+        result = rex_mutex_init(&source->mutex, err);
+    }
+#else
     result = rex_mutex_init(&source->mutex, err);
+#endif
     if (result != REX_OK) {
         free(source->data);
         free(source);
         return result;
     }
+#if defined(REX_PORT_TEST)
+    if (source_test_fail_alloc == 4) {
+        result = REX_ERR_NOMEM;
+    } else {
+        result = rex_condition_init(&source->space_changed, err);
+    }
+#else
     result = rex_condition_init(&source->space_changed, err);
+#endif
     if (result != REX_OK) {
         rex_mutex_destroy(source->mutex);
         free(source->data);

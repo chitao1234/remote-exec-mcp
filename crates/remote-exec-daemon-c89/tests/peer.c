@@ -7313,6 +7313,31 @@ static int run_stop_self(void)
     return 0;
 }
 
+static int run_fault_self(void)
+{
+#if defined(REX_OS2_TEST)
+    rex_error err;
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
+
+    rex_error_clear(&err);
+    rex_os2_test_fail_loop_event(1);
+    if (rex_loop_open(&loop, &err) != REX_ERR_IO) {
+        rex_os2_test_fail_loop_event(0);
+        return 1;
+    }
+    rex_os2_test_fail_loop_event(0);
+    rex_os2_test_fail_spawner_mutex(1);
+    if (rex_spawner_open(&spawner, &err) != REX_ERR_IO) {
+        rex_os2_test_fail_spawner_mutex(0);
+        return 1;
+    }
+    rex_os2_test_fail_spawner_mutex(0);
+#endif
+    printf("fault self-test passed\n");
+    return 0;
+}
+
 static int program_main(int argc, char **argv)
 {
     peer self;
@@ -7332,6 +7357,8 @@ static int program_main(int argc, char **argv)
         return rex_spawn_helper(argc, argv);
     if (argc == 2 && strcmp(argv[1], "--stop-self") == 0)
         return run_stop_self();
+    if (argc == 2 && strcmp(argv[1], "--fault-self") == 0)
+        return run_fault_self();
     if (argc == 3 && strcmp(argv[1], "--exit") == 0)
         return atoi(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--bytes") == 0)

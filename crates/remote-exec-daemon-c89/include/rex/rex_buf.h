@@ -20,6 +20,10 @@ void rex_buf_clear(rex_buf *buf);
 
 rex_size rex_strlcpy(char *dst, const char *src, rex_size cap);
 
+#if defined(REX_PORT_TEST)
+void rex_buf_test_fail_alloc(int enabled);
+#endif
+
 rex_u16 rex_read_be16(const rex_u8 *p);
 rex_u32 rex_read_be32(const rex_u8 *p);
 rex_u64 rex_read_be64(const rex_u8 *p);

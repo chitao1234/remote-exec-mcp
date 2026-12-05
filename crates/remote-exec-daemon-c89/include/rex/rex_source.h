@@ -115,4 +115,8 @@ void rex_source_cancel(rex_source *source);
    stays alive until its session and native process release their refs. */
 void rex_source_discard(rex_source *source);
 
+#if defined(REX_PORT_TEST)
+void rex_source_test_fail_alloc(int stage);
+#endif
+
 #endif

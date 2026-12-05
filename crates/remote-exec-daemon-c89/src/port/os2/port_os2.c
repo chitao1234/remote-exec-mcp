@@ -59,6 +59,19 @@ void rex_spawn_test_fail_watchdog(int enabled)
 {
     test_fail_watchdog = enabled;
 }
+
+static int test_fail_loop_event;
+static int test_fail_spawner_mutex;
+
+void rex_os2_test_fail_loop_event(int enabled)
+{
+    test_fail_loop_event = enabled;
+}
+
+void rex_os2_test_fail_spawner_mutex(int enabled)
+{
+    test_fail_spawner_mutex = enabled;
+}
 #endif
 
 static void kill_process_tree(PID pid);
@@ -1422,6 +1435,10 @@ rex_result rex_loop_open(rex_loop **out, rex_error *err)
         return result;
     }
     rc = DosCreateEventSem(NULL, &loop->wake, 0UL, FALSE);
+#if defined(REX_OS2_TEST)
+    if (test_fail_loop_event)
+        rc = ERROR_NOT_ENOUGH_MEMORY;
+#endif
     if (rc != NO_ERROR) {
         rex_source_queue_free(&loop->sources);
         free(loop);
@@ -1473,6 +1490,10 @@ rex_result rex_spawner_open(rex_spawner **out, rex_error *err)
         return REX_ERR_NOMEM;
     }
     rc = DosCreateMutexSem(NULL, &spawner->spawn_mutex, 0UL, FALSE);
+#if defined(REX_OS2_TEST)
+    if (test_fail_spawner_mutex)
+        rc = ERROR_NOT_ENOUGH_MEMORY;
+#endif
     if (rc != NO_ERROR) {
         free(spawner);
         snprintf(

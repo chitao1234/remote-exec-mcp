@@ -4,6 +4,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(REX_PORT_TEST)
+static int block_test_fail_alloc;
+
+void rex_block_pool_test_fail_alloc(int enabled)
+{
+    block_test_fail_alloc = enabled;
+}
+#endif
+
 static void block_log_failure(const char *operation)
 {
     rex_log_line log;
@@ -57,6 +66,14 @@ rex_block_pool_init(rex_block_pool *pool, rex_size block_size, rex_u32 count, re
             return result;
         }
     }
+#if defined(REX_PORT_TEST)
+    if (block_test_fail_alloc) {
+        rex_mutex_destroy(pool->mutex);
+        memset(pool, 0, sizeof(*pool));
+        rex_error_set(err, REX_ERR_NOMEM, "block pool allocation failed");
+        return REX_ERR_NOMEM;
+    }
+#endif
     pool->memory = (rex_u8 *)malloc(total + (align - 1U));
     if (pool->memory == NULL) {
         rex_mutex_destroy(pool->mutex);
