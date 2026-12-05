@@ -2249,9 +2249,13 @@ mod tests {
         SessionStore,
     ) {
         let root = tempfile::tempdir().unwrap();
-        let sessions = SessionStore::load(root.path().join("sessions.tlv"), "broker-test", 64)
-            .await
-            .unwrap();
+        let sessions = SessionStore::load_unlocked_for_test(
+            root.path().join("sessions.tlv"),
+            "broker-test",
+            64,
+        )
+        .await
+        .unwrap();
         let record = sessions
             .insert_new(
                 "builder-a".into(),
@@ -2501,9 +2505,13 @@ mod tests {
     async fn disabled_output_uses_only_the_bounded_memory_preview_and_restores_a_gap() {
         let root = tempfile::tempdir().unwrap();
         let output_dir = root.path().join("must-not-exist");
-        let sessions = SessionStore::load(root.path().join("sessions.tlv"), "broker-test", 64)
-            .await
-            .unwrap();
+        let sessions = SessionStore::load_unlocked_for_test(
+            root.path().join("sessions.tlv"),
+            "broker-test",
+            64,
+        )
+        .await
+        .unwrap();
         let record = sessions
             .insert_new(
                 "builder-a".into(),
@@ -3192,10 +3200,13 @@ mod tests {
             assert!(!path.exists());
             assert!(!path.with_extension("tlv").exists());
 
-            let restored_sessions =
-                SessionStore::load(root.path().join("sessions.tlv"), "broker-test", 64)
-                    .await
-                    .unwrap();
+            let restored_sessions = SessionStore::load_unlocked_for_test(
+                root.path().join("sessions.tlv"),
+                "broker-test",
+                64,
+            )
+            .await
+            .unwrap();
             let record = restored_sessions.snapshot(&view.public_session_id).unwrap();
             assert_eq!(record.completion, Some(completion.clone()));
             let restored = transcripts
@@ -3727,9 +3738,13 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let sessions = SessionStore::load(root.path().join("sessions.tlv"), "broker-test", 64)
-                .await
-                .unwrap();
+            let sessions = SessionStore::load_unlocked_for_test(
+                root.path().join("sessions.tlv"),
+                "broker-test",
+                64,
+            )
+            .await
+            .unwrap();
             let record = sessions.snapshot(&session_id).unwrap();
             assert_eq!(record.captured_through, 5);
             assert_eq!(record.delivery, SessionDelivery::Pending(5));

@@ -112,16 +112,8 @@ enum DaemonEndpoint<'a> {
 }
 
 pub(crate) struct ExecMappingReservation {
-    slot: Option<SessionReservation>,
+    slot: SessionReservation,
     pub(crate) evicted_session_ids: Vec<String>,
-}
-
-impl ExecMappingReservation {
-    pub(crate) fn commit_slot(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            slot.commit();
-        }
-    }
 }
 
 impl BrokerState {
@@ -227,10 +219,9 @@ impl BrokerState {
             notified.as_mut().enable();
             let admission = tokio::select! { biased; _ = cancel.cancelled() => anyhow::bail!("exec creation was cancelled"), admission = self.exec_admission.lock() => admission };
             anyhow::ensure!(!cancel.is_cancelled(), "exec creation was cancelled");
-            if self.sessions.len().await + self.sessions.pending_count() < self.sessions.capacity()
-            {
+            if self.sessions.occupied_slots() < self.sessions.capacity() {
                 return Ok(ExecMappingReservation {
-                    slot: Some(self.sessions.reserve_slot()),
+                    slot: self.sessions.reserve_slot(),
                     evicted_session_ids: evicted,
                 });
             }
@@ -890,7 +881,7 @@ impl BrokerState {
             !startup_cancel.is_cancelled(),
             "exec creation was cancelled"
         );
-        let mut admission = self.reserve_exec_mapping(&startup_cancel).await?;
+        let admission = self.reserve_exec_mapping(&startup_cancel).await?;
         let backend = target.backend();
         let starting = tokio::select! {
             biased;
@@ -906,8 +897,11 @@ impl BrokerState {
         );
         record.daemon_session_id = response.daemon_session_id.clone();
         record.daemon_instance_id = response.daemon_instance_id;
-        let record = self.sessions.insert_allocated(record).await?;
-        admission.commit_slot();
+        let record = tokio::select! {
+            biased;
+            _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
+            result = self.sessions.insert_allocated(record, admission.slot, target.deadline()) => result?,
+        };
         if startup_cancel.is_cancelled() {
             drop(pending);
             self.abandon_exec_start(&record, view, backend).await;

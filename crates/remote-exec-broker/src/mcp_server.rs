@@ -490,7 +490,7 @@ mod tool_router_contract_tests {
     #[tokio::test]
     async fn default_server_hides_hidden_file_tools() {
         let root = tempfile::tempdir().unwrap();
-        let sessions = crate::session_store::SessionStore::load(
+        let sessions = crate::session_store::SessionStore::load_unlocked_for_test(
             root.path().join(crate::session_store::STORE_FILE_NAME),
             "broker-test",
             64,
@@ -532,7 +532,7 @@ mod tool_router_contract_tests {
     #[tokio::test]
     async fn broker_servers_share_the_prebuilt_tool_router() {
         let root = tempfile::tempdir().unwrap();
-        let sessions = crate::session_store::SessionStore::load(
+        let sessions = crate::session_store::SessionStore::load_unlocked_for_test(
             root.path().join(crate::session_store::STORE_FILE_NAME),
             "broker-test",
             64,

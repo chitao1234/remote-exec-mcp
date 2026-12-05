@@ -77,6 +77,7 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
             .join(crate::session_store::STORE_FILE_NAME),
         &identity.broker_id,
         config.max_exec_sessions,
+        state_lock.clone(),
     )
     .await
     .context("failed to load broker session state")?;

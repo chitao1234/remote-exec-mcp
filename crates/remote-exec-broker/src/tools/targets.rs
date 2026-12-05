@@ -124,7 +124,7 @@ mod tests {
     #[tokio::test]
     async fn list_targets_returns_empty_text_and_array_for_empty_state() {
         let root = tempfile::tempdir().unwrap();
-        let sessions = SessionStore::load(
+        let sessions = SessionStore::load_unlocked_for_test(
             root.path().join(crate::session_store::STORE_FILE_NAME),
             "broker-test",
             64,

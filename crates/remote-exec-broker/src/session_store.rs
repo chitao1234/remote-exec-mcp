@@ -13,12 +13,16 @@ use remote_exec_proto::wire_contract::{
     BrokerCompletion, ExecCloseCause, ExecReleaseMode, SourceOutcome, SourceTerminal,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Included, Unbounded};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use tokio::sync::{Mutex, Notify, watch};
+use tokio::sync::{Notify, watch};
+
+mod checkpoint;
+#[cfg(test)]
+mod checkpoint_tests;
 
 // Private session metadata has its own schema; it does not negotiate wire versions.
 #[cfg(test)]
@@ -105,6 +109,9 @@ impl SessionRecord {
 }
 #[derive(Debug, Clone)]
 struct StoreFile {
+    // Runtime checkpoint state shares the authority lock; it is never encoded.
+    checkpoint: checkpoint::Checkpoint,
+    inserting: BTreeSet<String>,
     schema_minor: u16,
     persistent_fields: Record,
     broker_id: String,
@@ -145,31 +152,13 @@ impl StoreFile {
 #[derive(Clone)]
 pub struct SessionStore {
     inner: Arc<StdMutex<StoreFile>>,
+    #[cfg(test)]
     path: Arc<PathBuf>,
     capacity: usize,
     pending: Arc<AtomicUsize>,
     capacity_changed: Arc<Notify>,
     changed: Arc<watch::Sender<u64>>,
-    persistence: Arc<Mutex<()>>,
-    delivery: Arc<DeliveryUpdates>,
-}
-#[derive(Default)]
-struct DeliveryUpdates {
-    notify: Arc<Notify>,
-    task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
-    cancel: tokio_util::sync::CancellationToken,
-}
-impl Drop for DeliveryUpdates {
-    fn drop(&mut self) {
-        if let Some(task) = self
-            .task
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            task.abort();
-        }
-    }
+    writer: Arc<checkpoint::Writer>,
 }
 pub(crate) struct SessionReservation {
     pending: Option<Arc<AtomicUsize>>,
@@ -200,19 +189,54 @@ impl Drop for SessionReservation {
     }
 }
 impl SessionStore {
-    fn from_file(path: PathBuf, file: StoreFile, capacity: usize) -> Self {
+    fn from_file(
+        path: PathBuf,
+        file: StoreFile,
+        capacity: usize,
+        state_lock: Option<Arc<remote_exec_host::state_lock::StateLock>>,
+    ) -> Self {
+        let inner = Arc::new(StdMutex::new(file));
+        let path = Arc::new(path);
+        let writer = Arc::new(checkpoint::Writer::start(
+            inner.clone(),
+            path.clone(),
+            state_lock,
+        ));
         Self {
-            inner: Arc::new(StdMutex::new(file)),
-            path: Arc::new(path),
+            inner,
+            #[cfg(test)]
+            path,
             capacity,
             pending: Arc::new(AtomicUsize::new(0)),
             capacity_changed: Arc::new(Notify::new()),
             changed: Arc::new(watch::channel(0).0),
-            persistence: Arc::new(Mutex::new(())),
-            delivery: Arc::new(DeliveryUpdates::default()),
+            writer,
         }
     }
-    pub async fn load(path: PathBuf, broker_id: &str, capacity: usize) -> anyhow::Result<Self> {
+    pub async fn load(
+        path: PathBuf,
+        broker_id: &str,
+        capacity: usize,
+        state_lock: Arc<remote_exec_host::state_lock::StateLock>,
+    ) -> anyhow::Result<Self> {
+        Self::load_inner(path, broker_id, capacity, Some(state_lock)).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn load_unlocked_for_test(
+        path: PathBuf,
+        broker_id: &str,
+        capacity: usize,
+    ) -> anyhow::Result<Self> {
+        Self::load_inner(path, broker_id, capacity, None).await
+    }
+
+    async fn load_inner(
+        path: PathBuf,
+        broker_id: &str,
+        capacity: usize,
+        state_lock: Option<Arc<remote_exec_host::state_lock::StateLock>>,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             capacity > 0,
             "session mapping capacity must be greater than zero"
@@ -248,6 +272,8 @@ impl SessionStore {
                     legacy.display()
                 );
                 StoreFile {
+                    checkpoint: checkpoint::Checkpoint::default(),
+                    inserting: BTreeSet::new(),
                     schema_minor: layout::CURRENT_MINOR,
                     persistent_fields: Record::default(),
                     broker_id: broker_id.into(),
@@ -258,7 +284,7 @@ impl SessionStore {
             }
             Err(error) => return Err(error.into()),
         };
-        Ok(Self::from_file(path, file, capacity))
+        Ok(Self::from_file(path, file, capacity, state_lock))
     }
     fn notify(&self) {
         self.changed
@@ -298,6 +324,7 @@ impl SessionStore {
             .get_mut(&record.session_id)
             .expect("checked session")
             .last_used_order = order;
+        file.checkpoint.changed(None);
         Ok(record)
     }
 
@@ -418,6 +445,11 @@ impl SessionStore {
     pub fn pending_count(&self) -> usize {
         self.pending.load(Ordering::Acquire)
     }
+    pub(crate) fn occupied_slots(&self) -> usize {
+        // Insertion transfers a reservation into a row under this same lock.
+        let file = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        file.sessions.len() + self.pending_count()
+    }
     pub(crate) fn capacity_changes(&self) -> Arc<Notify> {
         self.capacity_changed.clone()
     }
@@ -428,68 +460,58 @@ impl SessionStore {
             capacity_changed: self.capacity_changed.clone(),
         }
     }
-    // Durable mutations are serialized, but never hold the memory authority lock
-    // across disk I/O. Concurrent caller delivery is merged, not overwritten.
-    async fn update<T>(
+    // Mutate authority once. Checkpoint completion never writes a snapshot back
+    // into memory, so concurrent capture/delivery needs no field merge list.
+    fn mutate<T>(
         &self,
-        mutate: impl Fn(&mut StoreFile) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        self.update_if_changed(|file| mutate(file).map(|result| (result, true)))
-            .await
+        mutate: impl FnOnce(&mut StoreFile) -> anyhow::Result<(T, bool)>,
+    ) -> anyhow::Result<(T, Option<u64>)> {
+        let (result, generation) = {
+            let mut file = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            anyhow::ensure!(
+                !file.checkpoint.is_closing(),
+                "exec session store is shutting down"
+            );
+            let (result, changed) = mutate(&mut file)?;
+            let generation =
+                changed.then(|| file.checkpoint.changed(Some(std::time::Duration::ZERO)));
+            (result, generation)
+        };
+        if generation.is_some() {
+            self.notify();
+            self.writer.wake();
+        }
+        Ok((result, generation))
     }
+
     async fn update_if_changed<T>(
         &self,
-        mutate: impl Fn(&mut StoreFile) -> anyhow::Result<(T, bool)>,
+        mutate: impl FnOnce(&mut StoreFile) -> anyhow::Result<(T, bool)>,
     ) -> anyhow::Result<T> {
-        let _writer = self.persistence.lock().await;
-        let mut candidate = self.inner.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let (result, changed) = mutate(&mut candidate)?;
-        if !changed {
-            return Ok(result);
+        let (result, generation) = self.mutate(mutate)?;
+        if let Some(generation) = generation {
+            self.writer
+                .wait_for(generation, checkpoint_deadline())
+                .await
+                .context("session update applied in memory but its checkpoint was not confirmed")?;
         }
-        let path = self.path.clone();
-        let mut candidate = tokio::task::spawn_blocking(move || {
-            persist_file(&path, &candidate)?;
-            Ok::<_, anyhow::Error>(candidate)
-        })
-        .await??;
-        let mut authority = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        candidate.next_use_order = candidate.next_use_order.max(authority.next_use_order);
-        for (id, record) in &mut candidate.sessions {
-            if let Some(current) = authority.sessions.get(id) {
-                record.last_used_order = record.last_used_order.max(current.last_used_order);
-                if current.delivery.through_offset() > record.delivery.through_offset()
-                    || current.delivery.terminal_delivered()
-                {
-                    record.delivery = current.delivery.clone();
-                }
-                record.captured_through = record.captured_through.max(current.captured_through);
-            }
-        }
-        *authority = candidate;
-        drop(authority);
-        self.notify();
         Ok(result)
     }
-    /// Cleanup remains authoritative when its single checkpoint fails.
-    async fn update_cleanup<T>(&self, mutate: impl FnOnce(&mut StoreFile) -> (T, bool)) -> T {
-        let _writer = self.persistence.lock().await;
-        let (result, snapshot) = {
-            let mut authority = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let (result, changed) = mutate(&mut authority);
-            if !changed {
-                return result;
+
+    // Cleanup must remain authoritative and continue even when storage is slow
+    // or unavailable. The same writer owns its retry independently of callers.
+    fn update_cleanup<T>(&self, mutate: impl FnOnce(&mut StoreFile) -> (T, bool)) -> T {
+        let (result, changed) = {
+            let mut file = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let (result, changed) = mutate(&mut file);
+            if changed {
+                file.checkpoint.changed(Some(std::time::Duration::ZERO));
             }
-            (result, authority.clone())
+            (result, changed)
         };
-        self.notify();
-        let path = self.path.clone();
-        if let Err(error) = tokio::task::spawn_blocking(move || persist_file(&path, &snapshot))
-            .await
-            .context("exec cleanup checkpoint worker failed")
-            .and_then(|result| result)
-        {
-            tracing::warn!(%error, "could not checkpoint exec cleanup");
+        if changed {
+            self.notify();
+            self.writer.wake();
         }
         result
     }
@@ -504,8 +526,7 @@ impl SessionStore {
             }
             record.completion = Some(completion);
             ((), true)
-        })
-        .await;
+        });
     }
 
     pub(crate) async fn abandon_start(&self, id: &str) {
@@ -521,8 +542,7 @@ impl SessionStore {
                 .entry(id.to_owned())
                 .or_insert_with(crate::exec_transcripts::cleanup_deadline);
             ((), true)
-        })
-        .await;
+        });
     }
 
     pub(crate) async fn remove_after_cleanup(&self, id: &str) {
@@ -533,27 +553,50 @@ impl SessionStore {
             }
             self.capacity_changed.notify_waiters();
             ((), true)
-        })
-        .await;
+        });
     }
 
     pub(crate) async fn insert_allocated(
         &self,
         record: SessionRecord,
+        reservation: SessionReservation,
+        deadline: tokio::time::Instant,
     ) -> anyhow::Result<SessionRecord> {
-        self.update(|file| {
+        let (record, generation) = self.mutate(|file| {
             anyhow::ensure!(
                 !file.sessions.contains_key(&record.session_id),
                 "public session id already exists"
             );
-            let mut record = record.clone();
+            let mut record = record;
             file.next_use_order = file.next_use_order.saturating_add(1);
             record.last_used_order = file.next_use_order;
+            file.inserting.insert(record.session_id.clone());
             file.sessions
                 .insert(record.session_id.clone(), record.clone());
-            Ok(record)
-        })
-        .await
+            // The memory row now owns this slot, including while its checkpoint
+            // is pending. Admission must not count both row and reservation.
+            reservation.commit();
+            Ok((record, true))
+        })?;
+        let mut insertion = checkpoint::Insertion {
+            store: self,
+            id: &record.session_id,
+            saved: false,
+        };
+        self.writer
+            .wait_for(generation.expect("new mapping"), deadline)
+            .await
+            .context("saving new exec session mapping before takeover")?;
+        insertion.saved = true;
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .inserting
+            .remove(&record.session_id);
+        // Admission may be waiting because every occupied row was provisional.
+        self.capacity_changed.notify_waiters();
+        drop(insertion);
+        Ok(record)
     }
     pub(crate) fn capture(&self, id: &str, through: u64) {
         let changed = {
@@ -561,6 +604,7 @@ impl SessionStore {
             if let Some(record) = file.sessions.get_mut(id) {
                 if through > record.captured_through {
                     record.captured_through = through;
+                    file.checkpoint.changed(None);
                     true
                 } else {
                     false
@@ -661,6 +705,8 @@ impl SessionStore {
                     false
                 } else {
                     record.delivery = delivery;
+                    file.checkpoint
+                        .changed(Some(std::time::Duration::from_secs(1)));
                     true
                 }
             } else {
@@ -669,97 +715,11 @@ impl SessionStore {
         };
         if changed {
             self.notify();
-            self.schedule_persist();
+            self.writer.wake();
         }
     }
-    fn schedule_persist(&self) {
-        let mut task = self.delivery.task.lock().unwrap_or_else(|p| p.into_inner());
-        if self.delivery.cancel.is_cancelled() {
-            return;
-        }
-        if task.is_none() {
-            let delivery = Arc::downgrade(&self.delivery);
-            let inner = self.inner.clone();
-            let path = self.path.clone();
-            let persistence = self.persistence.clone();
-            let notify = self.delivery.notify.clone();
-            let cancel = self.delivery.cancel.clone();
-            *task = Some(tokio::spawn(async move {
-                let mut diagnostics = remote_exec_util::reconnect_log::ReconnectLog::new(1);
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return,
-                        _ = notify.notified() => {},
-                    }
-                    if delivery.upgrade().is_none() {
-                        return;
-                    }
-                    // Recoverable cursors are checkpointed together. This wait
-                    // never delays transcript writes, output delivery or ACKs.
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return,
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
-                    }
-                    let mut retry_delay = std::time::Duration::from_millis(250);
-                    loop {
-                        let _writer = persistence.lock().await;
-                        let candidate = inner.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                        let file = path.clone();
-                        let result =
-                            tokio::task::spawn_blocking(move || persist_file(&file, &candidate))
-                                .await
-                                .map_err(|error| {
-                                    anyhow::Error::new(error)
-                                        .context("exec checkpoint worker failed")
-                                })
-                                .and_then(|result| result);
-                        match result {
-                            Ok(()) => {
-                                let recovered = diagnostics.connected(0);
-                                if recovered.recovered {
-                                    tracing::info!(path = %path.display(), suppressed = recovered.suppressed_attempts,
-                                        "exec session checkpoint recovered");
-                                }
-                                break;
-                            }
-                            Err(error) => {
-                                let reason = format!("{error:#}");
-                                let report = diagnostics.failed(0, reason.clone(), false);
-                                if report.visible {
-                                    tracing::warn!(path = %path.display(), cause = %reason, suppressed = report.suppressed_attempts,
-                                        "exec session checkpoint failed; retrying");
-                                }
-                            }
-                        }
-                        drop(_writer);
-                        tokio::select! {
-                            _ = cancel.cancelled() => return,
-                            _ = tokio::time::sleep(retry_delay) => {},
-                        }
-                        retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(5));
-                    }
-                }
-            }));
-        }
-        self.delivery.notify.notify_one();
-    }
-
     pub(crate) async fn shutdown(&self) -> anyhow::Result<()> {
-        let task = {
-            let mut task = self.delivery.task.lock().unwrap_or_else(|p| p.into_inner());
-            self.delivery.cancel.cancel();
-            task.take()
-        };
-        if let Some(task) = task {
-            task.await?;
-        }
-        let _writer = self.persistence.lock().await;
-        let candidate = self.inner.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || persist_file(&path, &candidate)).await??;
-        Ok(())
+        self.writer.shutdown(&self.inner).await
     }
     #[cfg(test)]
     pub fn record_use(&self, id: &str) {
@@ -773,6 +733,7 @@ impl SessionStore {
             if let Some(record) = file.sessions.get_mut(id) {
                 record.last_used_order = order;
             }
+            file.checkpoint.changed(None);
         }
     }
     #[cfg(test)]
@@ -800,7 +761,9 @@ impl SessionStore {
             let victim = file
                 .sessions
                 .values()
-                .filter(|record| record.intent.is_none())
+                .filter(|record| {
+                    record.intent.is_none() && !file.inserting.contains(&record.session_id)
+                })
                 .min_by_key(|record| {
                     (
                         u8::from(record.completion.is_none()),
@@ -819,7 +782,6 @@ impl SessionStore {
             let changed = victim.is_some();
             (Ok(victim), changed)
         })
-        .await
     }
     pub(crate) async fn evicting_records(&self) -> Vec<SessionRecord> {
         self.inner
@@ -860,9 +822,7 @@ impl SessionStore {
     #[cfg(test)]
     pub async fn set_delivered_offset(&self, id: &str, offset: u64) -> anyhow::Result<()> {
         self.publish_delivered(id, offset, false);
-        let _writer = self.persistence.lock().await;
-        let candidate = self.inner.lock().unwrap().clone();
-        persist_file(&self.path, &candidate)
+        self.flush_checkpoint().await
     }
     #[cfg(test)]
     pub async fn insert_new(
@@ -873,22 +833,44 @@ impl SessionStore {
         daemon_instance_id: String,
         transcript_endpoint: TranscriptEndpoint,
     ) -> anyhow::Result<SessionRecord> {
-        self.insert_allocated(SessionRecord {
-            session_id: remote_exec_host::ids::new_public_session_id(),
-            target,
-            daemon_id,
-            daemon_session_id,
-            daemon_instance_id,
-            captured_through: 0,
-            completion: None,
-            delivery: SessionDelivery::Pending(0),
-            intent: None,
-            last_used_order: 0,
-            transcript_endpoint,
-            persistent_fields: Record::default(),
-        })
+        self.insert_allocated(
+            SessionRecord {
+                session_id: remote_exec_host::ids::new_public_session_id(),
+                target,
+                daemon_id,
+                daemon_session_id,
+                daemon_instance_id,
+                captured_through: 0,
+                completion: None,
+                delivery: SessionDelivery::Pending(0),
+                intent: None,
+                last_used_order: 0,
+                transcript_endpoint,
+                persistent_fields: Record::default(),
+            },
+            self.reserve_slot(),
+            checkpoint_deadline(),
+        )
         .await
     }
+
+    #[cfg(test)]
+    async fn flush_checkpoint(&self) -> anyhow::Result<()> {
+        let generation = {
+            let mut file = self.inner.lock().unwrap();
+            file.checkpoint.request(std::time::Duration::ZERO);
+            file.checkpoint.generation
+        };
+        self.writer.wake();
+        self.writer
+            .wait_for(generation, checkpoint_deadline())
+            .await
+    }
+}
+
+fn checkpoint_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now()
+        + std::time::Duration::from_millis(remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS)
 }
 // These adapters own the runtime semantics; the generated layout owns field
 // assignments, presence, enum encoding and unknown/raw preservation.
@@ -1002,6 +984,8 @@ fn decode_store(bytes: &[u8]) -> std::io::Result<StoreFile> {
         })
         .collect();
     Ok(StoreFile {
+        checkpoint: checkpoint::Checkpoint::default(),
+        inserting: BTreeSet::new(),
         cleanup_deadlines,
         schema_minor,
         broker_id: root.broker_id,
@@ -1023,11 +1007,12 @@ fn persist_file(path: &std::path::Path, file: &StoreFile) -> anyhow::Result<()> 
 mod tests {
     use super::*;
     use remote_exec_proto::wire_contract::{ProcessExit, SourceOutcome, SourceTerminal};
-    async fn store() -> (tempfile::TempDir, SessionStore, SessionRecord) {
+    pub(super) async fn store() -> (tempfile::TempDir, SessionStore, SessionRecord) {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::load(dir.path().join(STORE_FILE_NAME), "broker-a", 64)
-            .await
-            .unwrap();
+        let store =
+            SessionStore::load_unlocked_for_test(dir.path().join(STORE_FILE_NAME), "broker-a", 64)
+                .await
+                .unwrap();
         let record = store
             .insert_new(
                 "target".into(),
@@ -1040,12 +1025,66 @@ mod tests {
             .unwrap();
         (dir, store, record)
     }
-    fn completion() -> BrokerCompletion {
+    pub(super) fn completion() -> BrokerCompletion {
         BrokerCompletion::Captured(SourceTerminal {
             final_offset: 0,
             outcome: SourceOutcome::Exited(ProcessExit::Code(23)),
             wall_time_ms: 12,
         })
+    }
+
+    pub(super) struct WritePause {
+        entered: tokio::sync::oneshot::Receiver<()>,
+        release: std::sync::mpsc::SyncSender<()>,
+    }
+
+    impl WritePause {
+        pub(super) async fn entered(&mut self) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut self.entered)
+                .await
+                .expect("writer must reach accepted I/O")
+                .unwrap();
+        }
+    }
+
+    impl Drop for WritePause {
+        fn drop(&mut self) {
+            let _ = self.release.try_send(());
+        }
+    }
+
+    pub(super) fn pause_next_write(store: &SessionStore) -> WritePause {
+        let (entered, received) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::sync_channel(1);
+        let mut hook = store.writer.before_write.lock().unwrap();
+        assert!(hook.is_none());
+        *hook = Some(Box::new(move || {
+            let _ = entered.send(());
+            let _ = wait.recv();
+        }));
+        WritePause {
+            entered: received,
+            release,
+        }
+    }
+
+    pub(super) async fn wait_saved(store: &SessionStore) {
+        let generation = store.inner.lock().unwrap().checkpoint.generation;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if store
+                    .writer
+                    .wait_for(generation, checkpoint_deadline())
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("writer must retry latest state without another update");
     }
 
     #[tokio::test]
@@ -1057,10 +1096,14 @@ mod tests {
         let longer = "sess_aabbccdd00000000";
         for id in [first, second, longer] {
             store
-                .insert_allocated(SessionRecord {
-                    session_id: id.into(),
-                    ..template.clone()
-                })
+                .insert_allocated(
+                    SessionRecord {
+                        session_id: id.into(),
+                        ..template.clone()
+                    },
+                    store.reserve_slot(),
+                    checkpoint_deadline(),
+                )
                 .await
                 .unwrap();
         }
@@ -1143,9 +1186,7 @@ mod tests {
     }
 
     async fn flush(store: &SessionStore) {
-        let _writer = store.persistence.lock().await;
-        let snapshot = store.inner.lock().unwrap().clone();
-        persist_file(&store.path, &snapshot).unwrap();
+        store.flush_checkpoint().await.unwrap();
     }
     #[tokio::test]
     async fn load_rejects_semantically_invalid_records_without_rewriting_the_file() {
@@ -1162,7 +1203,7 @@ mod tests {
             persist_file(&path, &file).unwrap();
             let before = std::fs::read(&path).unwrap();
             assert!(
-                SessionStore::load(path.clone(), "broker-a", 64)
+                SessionStore::load_unlocked_for_test(path.clone(), "broker-a", 64)
                     .await
                     .is_err(),
                 "{invalid}"
@@ -1180,9 +1221,10 @@ mod tests {
             .unwrap();
         store.publish_delivered(&record.session_id, 0, true);
         flush(&store).await;
-        let loaded = SessionStore::load(dir.path().join(STORE_FILE_NAME), "broker-a", 64)
-            .await
-            .unwrap();
+        let loaded =
+            SessionStore::load_unlocked_for_test(dir.path().join(STORE_FILE_NAME), "broker-a", 64)
+                .await
+                .unwrap();
         let restored = loaded.snapshot(&record.session_id).unwrap();
         assert_eq!(restored.delivery, SessionDelivery::TerminalDelivered(0));
         assert_eq!(restored.completion, Some(completion()));
@@ -1213,16 +1255,17 @@ mod tests {
             store.publish_delivered(&record.session_id, through / 2, false);
         }
         store.shutdown().await.unwrap();
-        let loaded = SessionStore::load(dir.path().join(STORE_FILE_NAME), "broker-a", 64)
-            .await
-            .unwrap();
+        let loaded =
+            SessionStore::load_unlocked_for_test(dir.path().join(STORE_FILE_NAME), "broker-a", 64)
+                .await
+                .unwrap();
         let restored = loaded.snapshot(&record.session_id).unwrap();
         assert_eq!(restored.captured_through, 1000);
         assert_eq!(restored.delivery, SessionDelivery::Pending(500));
     }
 
     #[tokio::test]
-    async fn cleanup_remains_authoritative_after_a_failed_checkpoint() {
+    async fn cleanup_remains_authoritative_and_retries_without_another_mutation() {
         let (dir, store, record) = store().await;
         let path = dir.path().join(STORE_FILE_NAME);
         let saved = dir.path().join("saved-state");
@@ -1240,29 +1283,16 @@ mod tests {
         assert_eq!(store.completion(&record.session_id), Some(completion()));
         store.remove_after_cleanup(&record.session_id).await;
         assert!(store.snapshot(&record.session_id).is_none());
-
+        // Wait for an actual failed attempt, not a guessed scheduling delay.
+        assert!(store.flush_checkpoint().await.is_err());
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(&saved, &path).unwrap();
-        assert!(
-            SessionStore::load(path.clone(), "broker-a", 64)
-                .await
-                .unwrap()
-                .snapshot(&record.session_id)
-                .is_some()
-        );
-        let other = store
-            .insert_new(
-                "target".into(),
-                "daemon".into(),
-                "other".into(),
-                "instance".into(),
-                TranscriptEndpoint::EmbeddedLocal,
-            )
+        wait_saved(&store).await;
+        let reloaded = SessionStore::load_unlocked_for_test(path, "broker-a", 64)
             .await
             .unwrap();
-        let reloaded = SessionStore::load(path, "broker-a", 64).await.unwrap();
         assert!(reloaded.snapshot(&record.session_id).is_none());
-        assert!(reloaded.snapshot(&other.session_id).is_some());
+        store.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -1274,7 +1304,7 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         store.capture(&record.session_id, 40);
         store.publish_delivered(&record.session_id, 20, false);
-        tokio::time::sleep(std::time::Duration::from_millis(1350)).await;
+        assert!(store.flush_checkpoint().await.is_err());
         // The background writer has an ordinary path/rename failure. That
         // cannot roll back results already captured and delivered in memory.
         assert!(path.is_dir());
@@ -1313,16 +1343,16 @@ mod tests {
         let (dir, store, record) = store().await;
         let path = dir.path().join(STORE_FILE_NAME);
         let before = std::fs::read(&path).unwrap();
-        let writer = store.persistence.lock().await;
         for _ in 0..100 {
             store.record_use(&record.session_id);
         }
         let order = store.snapshot(&record.session_id).unwrap().last_used_order;
         assert!(order > record.last_used_order);
         assert_eq!(std::fs::read(&path).unwrap(), before);
-        drop(writer);
         store.shutdown().await.unwrap();
-        let loaded = SessionStore::load(path, "broker-a", 64).await.unwrap();
+        let loaded = SessionStore::load_unlocked_for_test(path, "broker-a", 64)
+            .await
+            .unwrap();
         assert_eq!(
             loaded.snapshot(&record.session_id).unwrap().last_used_order,
             order
@@ -1343,18 +1373,19 @@ mod tests {
         for _ in 0..10 {
             store.record_use(&record.session_id);
         }
-        assert!(store.delivery.task.lock().unwrap().is_none());
+        assert!(!store.inner.lock().unwrap().checkpoint.is_scheduled());
         assert_eq!(std::fs::read(store.path.as_ref()).unwrap(), before);
         let order = store.snapshot(&record.session_id).unwrap().last_used_order;
         store.publish_delivered(&record.session_id, 0, false);
         store.publish_delivered("unknown", 1, false);
-        assert!(store.delivery.task.lock().unwrap().is_none());
+        assert!(!store.inner.lock().unwrap().checkpoint.is_scheduled());
         store.publish_delivered(&record.session_id, 21, false);
-        assert!(store.delivery.task.lock().unwrap().is_some());
+        assert!(store.inner.lock().unwrap().checkpoint.is_scheduled());
         store.shutdown().await.unwrap();
-        let restored = SessionStore::load(store.path.as_ref().clone(), "broker-a", 64)
-            .await
-            .unwrap();
+        let restored =
+            SessionStore::load_unlocked_for_test(store.path.as_ref().clone(), "broker-a", 64)
+                .await
+                .unwrap();
         let record = restored.snapshot(&record.session_id).unwrap();
         assert_eq!(record.captured_through, 42);
         assert_eq!(record.delivery, SessionDelivery::Pending(21));
@@ -1413,7 +1444,7 @@ mod tests {
             store::encode_file(STORE_MAGIC, STORE_MAJOR, 0, &root.encode().unwrap()).unwrap(),
         )
         .unwrap();
-        let restored = SessionStore::load(path.clone(), "broker-a", 64)
+        let restored = SessionStore::load_unlocked_for_test(path.clone(), "broker-a", 64)
             .await
             .unwrap();
         assert_eq!(
@@ -1459,21 +1490,37 @@ mod tests {
         assert_eq!(record.intent, Some(ExecCloseCause::Abandoned));
     }
     #[tokio::test]
-    async fn delivery_and_capture_concurrent_with_disk_mutation_are_merged() {
+    async fn write_completion_never_overwrites_concurrent_authority_updates() {
         let (_dir, store, record) = store().await;
+        let mut gate = pause_next_write(&store);
         let persisting = store.set_intent(&record.session_id, ExecCloseCause::Abandoned);
         tokio::pin!(persisting);
         assert!(futures_util::FutureExt::now_or_never(persisting.as_mut()).is_none());
+        gate.entered().await;
         store.record_use(&record.session_id);
         let order = store.snapshot(&record.session_id).unwrap().last_used_order;
         store.capture(&record.session_id, 42);
         store.publish_delivered(&record.session_id, 21, false);
+        // Include a different structural field, not a progress-field whitelist.
+        let rebind = store.rebind_target(&record.session_id, "renamed-target");
+        tokio::pin!(rebind);
+        assert!(futures_util::FutureExt::now_or_never(rebind.as_mut()).is_none());
+        drop(gate);
         persisting.await.unwrap();
+        rebind.await.unwrap();
         let snapshot = store.snapshot(&record.session_id).unwrap();
         assert_eq!(snapshot.last_used_order, order);
         assert_eq!(store.inner.lock().unwrap().next_use_order, order);
         assert_eq!(snapshot.captured_through, 42);
         assert_eq!(snapshot.delivery, SessionDelivery::Pending(21));
+        assert_eq!(snapshot.target, "renamed-target");
+        store.shutdown().await.unwrap();
+        let file = decode_store(&std::fs::read(store.path.as_ref()).unwrap()).unwrap();
+        assert_eq!(file.sessions[&record.session_id].target, "renamed-target");
+        assert_eq!(
+            file.sessions[&record.session_id].delivery,
+            SessionDelivery::Pending(21)
+        );
     }
     #[tokio::test]
     async fn candidate_claim_is_single_and_prefers_completed_history() {
@@ -1530,7 +1577,7 @@ mod tests {
     async fn wrong_principal_and_corrupt_store_fail_closed() {
         let (dir, store, _record) = store().await;
         assert!(
-            SessionStore::load(store.path.as_ref().clone(), "other-broker", 64)
+            SessionStore::load_unlocked_for_test(store.path.as_ref().clone(), "other-broker", 64)
                 .await
                 .is_err()
         );
@@ -1538,7 +1585,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            SessionStore::load(dir.path().join("bad"), "broker-a", 64)
+            SessionStore::load_unlocked_for_test(dir.path().join("bad"), "broker-a", 64)
                 .await
                 .is_err()
         );
@@ -1549,7 +1596,7 @@ mod tests {
         let path = dir.path().join(STORE_FILE_NAME);
         let legacy = br#"{"version":1,"broker_id":"broker-a","sessions":{"old":{"finished":true,"terminal_exit":0,"delivered_offset":0}},"next_use_order":1}"#;
         tokio::fs::write(&path, legacy).await.unwrap();
-        let error = match SessionStore::load(path.clone(), "broker-a", 64).await {
+        let error = match SessionStore::load_unlocked_for_test(path.clone(), "broker-a", 64).await {
             Ok(_) => panic!("legacy metadata must require explicit migration"),
             Err(error) => error,
         };
@@ -1601,7 +1648,7 @@ mod tests {
             store::encode_file(STORE_MAGIC, STORE_MAJOR, 7, &root.encode().unwrap()).unwrap(),
         )
         .unwrap();
-        let restored = SessionStore::load(path.clone(), "broker-a", 64)
+        let restored = SessionStore::load_unlocked_for_test(path.clone(), "broker-a", 64)
             .await
             .unwrap();
         let snapshot = restored.snapshot(&record.session_id).unwrap();
@@ -1639,7 +1686,9 @@ mod tests {
         assert!(saved.optional::<Binary>(6).unwrap().is_none());
         assert_eq!(saved.required::<Binary>(902).unwrap().0, future);
         assert_eq!(saved.required::<Binary>(8).unwrap().0, result_bytes);
-        let reloaded = SessionStore::load(path, "broker-a", 64).await.unwrap();
+        let reloaded = SessionStore::load_unlocked_for_test(path, "broker-a", 64)
+            .await
+            .unwrap();
         let snapshot = reloaded.snapshot(&record.session_id).unwrap();
         assert_eq!(snapshot.target, record.target);
         assert_eq!(snapshot.daemon_id, record.daemon_id);
@@ -1659,7 +1708,7 @@ mod tests {
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
-        let error = SessionStore::load(path.clone(), "broker-a", 64)
+        let error = SessionStore::load_unlocked_for_test(path.clone(), "broker-a", 64)
             .await
             .err()
             .unwrap();
@@ -1668,7 +1717,7 @@ mod tests {
         let path = dir.path().join("legacy.tlv");
         std::fs::write(path.with_extension("json"), b"{}").unwrap();
         assert!(
-            SessionStore::load(path.clone(), "broker-a", 64)
+            SessionStore::load_unlocked_for_test(path.clone(), "broker-a", 64)
                 .await
                 .is_err()
         );
