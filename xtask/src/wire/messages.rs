@@ -536,7 +536,7 @@ mod tests {
                 .as_deref()
         };
         assert_eq!(payload("ExecOpened"), payload("ExecWriteResponse"));
-        assert_eq!(contract.rpc.len(), 3);
+        assert_eq!(contract.rpc.len(), 4);
         assert!(!contract.rpc.iter().any(|rpc| matches!(
             rpc.name.as_str(),
             "ExecOpen" | "ExecRelease" | "ExecWrite" | "FileRead" | "FileWrite" | "ImageRead"

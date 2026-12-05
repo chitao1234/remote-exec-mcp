@@ -191,6 +191,18 @@ inline std::vector<std::uint8_t> encode_typed_body_json(
             fixture,
             minor
         );
+    case MessageKind::ExecInterruptRequest:
+        return encode_value<
+            remote_exec::contract::MessageTraits<MessageKind::ExecInterruptRequest>::Payload>(
+            fixture,
+            minor
+        );
+    case MessageKind::ExecInterruptResponse:
+        return encode_value<
+            remote_exec::contract::MessageTraits<MessageKind::ExecInterruptResponse>::Payload>(
+            fixture,
+            minor
+        );
     case MessageKind::PatchApplyRequest:
         return encode_value<
             remote_exec::contract::MessageTraits<MessageKind::PatchApplyRequest>::Payload>(
@@ -489,6 +501,18 @@ inline Json decode_typed_body_json(
     case MessageKind::ExecWriteResponse:
         return json_value<
             remote_exec::contract::MessageTraits<MessageKind::ExecWriteResponse>::Payload>(
+            body,
+            minor
+        );
+    case MessageKind::ExecInterruptRequest:
+        return json_value<
+            remote_exec::contract::MessageTraits<MessageKind::ExecInterruptRequest>::Payload>(
+            body,
+            minor
+        );
+    case MessageKind::ExecInterruptResponse:
+        return json_value<
+            remote_exec::contract::MessageTraits<MessageKind::ExecInterruptResponse>::Payload>(
             body,
             minor
         );

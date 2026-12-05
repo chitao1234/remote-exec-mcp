@@ -129,6 +129,11 @@ pub(crate) async fn serve_stream(
             let hello = read_hello(&mut control).await?;
             let protocol_minor = remote_exec_proto::handshake::negotiate_minor(&hello)
                 .map_err(|error| remote_exec_mux::MuxError::Protocol(error.to_string()))?;
+            handle.bind_protocol_minor(protocol_minor).map_err(|previous| {
+                remote_exec_mux::MuxError::Protocol(format!(
+                    "mux link was already bound to protocol minor {previous}"
+                ))
+            })?;
             if !remote_exec_proto::identity::is_canonical_uuid(&hello.broker_id)
                 || !registry.broker_expected(&hello.broker_id)
                 || !registry.broker_allowed(&hello.broker_id)
@@ -140,8 +145,7 @@ pub(crate) async fn serve_stream(
                     "invalid protocol or broker identity".into(),
                 ));
             }
-            let mut control = control.with_protocol_minor(protocol_minor);
-            let minor = protocol_minor;
+            let mut control = control;
             // A candidate neither fences an incumbent nor renews its retained owner.
             let observed = registry.current_connection(&hello.broker_id);
             let connection_id = uuid::Uuid::new_v4().to_string();
@@ -158,19 +162,20 @@ pub(crate) async fn serve_stream(
                     "candidate requires Activate before business access".into(),
                 ));
             }
-            let activate: Activate = message_codec::decode::<msg::Activate>(&body, minor)?;
+            let activate: Activate =
+                message_codec::decode::<msg::Activate>(&body, control.protocol_minor())?;
             if activate.connection_id != connection_id {
                 return Err(remote_exec_mux::MuxError::Protocol(
                     "activation belongs to another candidate".into(),
                 ));
             }
-            Ok::<_, remote_exec_mux::MuxError>((control, guard, hello, connection_id, observed, protocol_minor))
+            Ok::<_, remote_exec_mux::MuxError>((control, guard, hello, connection_id, observed))
         };
         let result = tokio::select! {
             _ = shutdown.cancelled() => return Ok(()),
             result = tokio::time::timeout_at(deadline, handshake) => result,
         };
-        let (mut control, mut control_guard, hello, connection_id, observed, protocol_minor) = match result {
+        let (mut control, mut control_guard, hello, connection_id, observed) = match result {
             Ok(Ok(value)) => value,
             Ok(Err(error)) => {
                 return Err(error.into());
@@ -239,7 +244,6 @@ pub(crate) async fn serve_stream(
         let handle = Arc::new(handle);
         let forwards = Arc::new(ForwardManager::new(
             handle.clone(),
-            protocol_minor,
             connection_cancel.clone(),
             connection_id.clone(),
             ownership
@@ -280,8 +284,7 @@ pub(crate) async fn serve_stream(
                 }
                 stream = inbound.recv() => match stream {
                     Some(stream) => {
-                        let mut stream = stream.with_protocol_minor(protocol_minor);
-                        let minor = protocol_minor;
+                        let mut stream = stream;
                         let state = state.clone();
                         let cancel = connection_cancel.clone();
                         let forwards = forwards.clone();
@@ -312,7 +315,7 @@ pub(crate) async fn serve_stream(
                                     }).await;
                                 }
                                 Ok((MessageKind::ForwardDial, body)) => {
-                                    match message_codec::decode::<msg::ForwardDial>(&body, minor) {
+                                    match message_codec::decode::<msg::ForwardDial>(&body, stream.protocol_minor()) {
                                         Ok(dial) => { guard.disarm(); forwards.handle_dial(stream, dial).await; },
                                         Err(error) => {
                                             tracing::debug!(%error, "invalid ForwardDial preface");
@@ -321,7 +324,7 @@ pub(crate) async fn serve_stream(
                                 }
                                 #[cfg(feature = "transcript-sink")]
                                 Ok((MessageKind::TranscriptOpen, body)) => {
-                                    match message_codec::decode::<msg::TranscriptOpen>(&body, minor) {
+                                    match message_codec::decode::<msg::TranscriptOpen>(&body, stream.protocol_minor()) {
                                         Ok(open) => { registry.start_transcript_maintenance(&state).await; guard.disarm(); transcript::serve(stream, open, state, cancel, ownership, broker_id).await; },
                                         Err(error) => {
                                             reply::reject(&mut guard, &mut stream,
@@ -337,7 +340,7 @@ pub(crate) async fn serve_stream(
                                             "transcript sink was not compiled into this daemon"), &cancel).await;
                                 }
                                 Ok((MessageKind::ExecOpen, body)) => {
-                                    let decoded = message_codec::decode::<msg::ExecOpen>(&body, minor);
+                                    let decoded = message_codec::decode::<msg::ExecOpen>(&body, stream.protocol_minor());
                                     drop(body);
                                     match decoded {
                                         Ok(open) => {
@@ -354,7 +357,7 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::ExecRelease, body)) => {
-                                    match message_codec::decode::<msg::ExecRelease>(&body, minor) {
+                                    match message_codec::decode::<msg::ExecRelease>(&body, stream.protocol_minor()) {
                                         Ok(release) => {
                                             let worker_state = state.clone();
                                             state.spawn_background_task("exec-release-stream", async move {
@@ -369,7 +372,7 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::ExecWriteStart, body)) => {
-                                    match message_codec::decode::<msg::ExecWriteStart>(&body, minor) {
+                                    match message_codec::decode::<msg::ExecWriteStart>(&body, stream.protocol_minor()) {
                                         Ok(start) => {
                                             let worker_state = state.clone();
                                             state.spawn_background_task("exec-stdin-stream", async move {
@@ -384,7 +387,7 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::ExportOpen, body)) => {
-                                    match message_codec::decode::<msg::ExportOpen>(&body, minor) {
+                                    match message_codec::decode::<msg::ExportOpen>(&body, stream.protocol_minor()) {
                                         Ok(open) => { guard.disarm(); transfer::serve_export(stream, open, state, cancel).await; },
                                         Err(error) => {
                                             reply::reject(&mut guard, &mut stream,
@@ -394,7 +397,7 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::ImportOpen, body)) => {
-                                    match message_codec::decode::<msg::ImportOpen>(&body, minor) {
+                                    match message_codec::decode::<msg::ImportOpen>(&body, stream.protocol_minor()) {
                                         Ok(open) => { guard.disarm(); transfer::serve_import(stream, open, state, cancel).await; },
                                         Err(error) => {
                                             reply::reject(&mut guard, &mut stream,
@@ -404,19 +407,19 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::FileReadRequest, body)) => {
-                                    match message_codec::decode::<msg::FileReadRequest>(&body, minor) {
+                                    match message_codec::decode::<msg::FileReadRequest>(&body, stream.protocol_minor()) {
                                         Ok(request) => { guard.disarm(); file::serve_read(stream, request, state, cancel, request_timeout).await; }
                                         Err(error) => { let _ = reply::send_error(&mut guard, &mut stream, &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest, error.to_string())).await; }
                                     }
                                 }
                                 Ok((MessageKind::ImageReadRequest, body)) => {
-                                    match message_codec::decode::<msg::ImageReadRequest>(&body, minor) {
+                                    match message_codec::decode::<msg::ImageReadRequest>(&body, stream.protocol_minor()) {
                                         Ok(request) => { guard.disarm(); image::serve_read(stream, request, state, cancel, request_timeout).await; }
                                         Err(error) => { let _ = reply::send_error(&mut guard, &mut stream, &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest, error.to_string())).await; }
                                     }
                                 }
                                 Ok((MessageKind::FileWriteStart, body)) => {
-                                    match message_codec::decode::<msg::FileWriteStart>(&body, minor) {
+                                    match message_codec::decode::<msg::FileWriteStart>(&body, stream.protocol_minor()) {
                                         Ok(request) => { guard.disarm(); file::serve_write(stream, request, state, cancel, request_timeout).await; }
                                         Err(error) => { let _ = reply::send_error(&mut guard, &mut stream, &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest, error.to_string())).await; }
                                     }
@@ -486,7 +489,7 @@ async fn serve_forward(
         biased;
         _ = cancel.cancelled() => return,
         _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
-        result = tokio::time::timeout_at(deadline, prepare_forward(kind, body, forwards, stream.protocol_minor())) => result,
+        result = tokio::time::timeout_at(deadline, prepare_forward(kind, body, forwards)) => result,
     };
     match result {
         Ok(Ok(message)) => {
@@ -537,9 +540,9 @@ async fn prepare_forward(
     kind: remote_exec_proto::generated::contract::MessageKind,
     body: &[u8],
     forwards: &Arc<ForwardManager>,
-    minor: u16,
 ) -> Result<message_codec::EncodedMessage, remote_exec_mux::MuxError> {
     use remote_exec_proto::generated::contract::MessageKind;
+    let minor = forwards.protocol_minor();
     match kind {
         MessageKind::ForwardRegister => {
             let registration: ForwardRegister =
@@ -666,7 +669,6 @@ mod management_tests {
         });
         let forwards = Arc::new(ForwardManager::new(
             Arc::new(server),
-            0,
             CancellationToken::new(),
             "connection".into(),
             "broker".into(),

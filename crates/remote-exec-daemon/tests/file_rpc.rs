@@ -19,6 +19,8 @@ async fn read_file_formats_line_numbers_and_reminders() {
             path: "sample.txt".to_string(),
             offset: Some(0),
             limit: 2,
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -33,6 +35,89 @@ async fn read_file_formats_line_numbers_and_reminders() {
 }
 
 #[tokio::test]
+async fn explicit_encoding_is_independent_of_autodetection_and_unsupported_labels_are_rejected() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let write = fixture
+        .file_write(&FileWriteRequest {
+            path: "explicit.txt".into(),
+            content: "日本語\n".into(),
+            encoding: Some("Shift_JIS".into()),
+        })
+        .await
+        .unwrap();
+    assert!(write.created);
+    assert_eq!(
+        tokio::fs::read(fixture.workdir.join("explicit.txt"))
+            .await
+            .unwrap(),
+        encoded_bytes(SHIFT_JIS, "日本語\n")
+    );
+    let read = fixture
+        .file_read(&FileReadRequest {
+            path: "explicit.txt".into(),
+            offset: None,
+            limit: 10,
+            encoding: Some("Shift_JIS".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(read.output, "1: 日本語\n\n(EOF reached, file has 1 lines)");
+    let edit = fixture
+        .rpc::<remote_exec_proto::generated::messages::rpc::FileEdit>(&FileEditRequest {
+            path: "explicit.txt".into(),
+            old_string: "日本語".into(),
+            new_string: "漢字".into(),
+            replace_all: false,
+            encoding: Some("Shift_JIS".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(edit.replacements, 1);
+    assert_eq!(
+        tokio::fs::read(fixture.workdir.join("explicit.txt"))
+            .await
+            .unwrap(),
+        encoded_bytes(SHIFT_JIS, "漢字\n")
+    );
+
+    let disabled = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    tokio::fs::write(
+        disabled.workdir.join("explicit.txt"),
+        encoded_bytes(SHIFT_JIS, "日本語\n"),
+    )
+    .await
+    .unwrap();
+    let explicit_read = disabled
+        .file_read(&FileReadRequest {
+            path: "explicit.txt".into(),
+            offset: None,
+            limit: 10,
+            encoding: Some("Shift_JIS".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        explicit_read.output,
+        "1: 日本語\n\n(EOF reached, file has 1 lines)"
+    );
+    let error = crate::support::rpc_codec::remote_error(
+        disabled
+            .file_read(&FileReadRequest {
+                path: "explicit.txt".into(),
+                offset: None,
+                limit: 1,
+                encoding: Some("UTF-32".into()),
+            })
+            .await,
+    );
+    assert_eq!(error.wire_code(), "bad_request");
+    assert_eq!(
+        error.details.get("reason").and_then(|v| v.as_str()),
+        Some("unsupported_text_encoding")
+    );
+}
+
+#[tokio::test]
 async fn write_and_edit_file_update_default_workdir_paths() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
@@ -40,6 +125,8 @@ async fn write_and_edit_file_update_default_workdir_paths() {
         .file_write(&FileWriteRequest {
             path: "demo.txt".to_string(),
             content: "red blue red\n".to_string(),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -53,6 +140,8 @@ async fn write_and_edit_file_update_default_workdir_paths() {
                 old_string: "red".to_string(),
                 new_string: "green".to_string(),
                 replace_all: false,
+
+                encoding: None,
             })
             .await,
     );
@@ -64,6 +153,8 @@ async fn write_and_edit_file_update_default_workdir_paths() {
             old_string: "red".to_string(),
             new_string: "green".to_string(),
             replace_all: true,
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -89,6 +180,8 @@ async fn write_and_edit_enforce_the_local_source_limit_while_read_selects_lines(
             .file_write(&FileWriteRequest {
                 path: "large.txt".to_string(),
                 content: "small\n".to_string(),
+
+                encoding: None,
             })
             .await,
     );
@@ -101,6 +194,8 @@ async fn write_and_edit_enforce_the_local_source_limit_while_read_selects_lines(
                 old_string: "0".to_string(),
                 new_string: "x".to_string(),
                 replace_all: false,
+
+                encoding: None,
             })
             .await,
     );
@@ -111,6 +206,8 @@ async fn write_and_edit_enforce_the_local_source_limit_while_read_selects_lines(
             path: "large.txt".to_string(),
             offset: None,
             limit: 1,
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -153,6 +250,8 @@ allow = {write_allow}
                 path: "blocked-read.txt".to_string(),
                 offset: None,
                 limit: 10,
+
+                encoding: None,
             })
             .await,
     );
@@ -164,6 +263,8 @@ allow = {write_allow}
             .file_write(&FileWriteRequest {
                 path: "blocked-write.txt".to_string(),
                 content: "updated\n".to_string(),
+
+                encoding: None,
             })
             .await,
     );
@@ -177,6 +278,8 @@ allow = {write_allow}
                 old_string: "blocked".to_string(),
                 new_string: "updated".to_string(),
                 replace_all: false,
+
+                encoding: None,
             })
             .await,
     );
@@ -198,6 +301,8 @@ async fn edit_rejects_empty_old_string() {
                 old_string: String::new(),
                 new_string: "updated".to_string(),
                 replace_all: false,
+
+                encoding: None,
             })
             .await,
     );
@@ -224,6 +329,8 @@ async fn file_tools_reject_invalid_requests_without_mutation() {
                     path: path.into(),
                     offset: None,
                     limit,
+
+                    encoding: None,
                 })
                 .await,
         );
@@ -238,6 +345,8 @@ async fn file_tools_reject_invalid_requests_without_mutation() {
                 .file_write(&FileWriteRequest {
                     path: path.into(),
                     content: "replacement".into(),
+
+                    encoding: None,
                 })
                 .await,
         );
@@ -254,6 +363,8 @@ async fn file_tools_reject_invalid_requests_without_mutation() {
                     old_string: "absent".into(),
                     new_string: "replacement".into(),
                     replace_all: false,
+
+                    encoding: None,
                 })
                 .await,
         );
@@ -274,6 +385,8 @@ async fn malformed_utf16_is_rejected_in_both_byte_orders() {
         path: "malformed.txt".into(),
         offset: None,
         limit: 1,
+
+        encoding: None,
     };
     for little_endian in [false, true] {
         let bom = if little_endian {
@@ -332,6 +445,8 @@ async fn read_write_and_edit_preserve_autodetected_utf16le_encoding() {
             path: "utf16.txt".to_string(),
             offset: None,
             limit: 10,
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -346,6 +461,8 @@ async fn read_write_and_edit_preserve_autodetected_utf16le_encoding() {
             old_string: "world".to_string(),
             new_string: "there".to_string(),
             replace_all: false,
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -358,6 +475,8 @@ async fn read_write_and_edit_preserve_autodetected_utf16le_encoding() {
         .file_write(&FileWriteRequest {
             path: "utf16.txt".to_string(),
             content: "done\n".to_string(),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -384,6 +503,8 @@ async fn write_and_edit_report_write_failure_for_unencodable_detected_text() {
             .file_write(&FileWriteRequest {
                 path: "shift-jis.txt".to_string(),
                 content: "価格 😀\n".to_string(),
+
+                encoding: None,
             })
             .await,
     );
@@ -403,6 +524,8 @@ async fn write_and_edit_report_write_failure_for_unencodable_detected_text() {
                 old_string: "価格".to_string(),
                 new_string: "価格 😀".to_string(),
                 replace_all: false,
+
+                encoding: None,
             })
             .await,
     );
@@ -426,6 +549,8 @@ async fn edit_expands_from_borrowed_pieces_without_applying_the_read_limit_to_th
             old_string: "a".into(),
             new_string: replacement.clone(),
             replace_all: true,
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -458,6 +583,8 @@ async fn range_read_skips_large_lines_and_stops_before_unselected_invalid_bytes(
             path: "large.txt".into(),
             offset: Some(2),
             limit: 1,
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -491,6 +618,8 @@ async fn range_read_counts_only_when_it_reaches_real_eof() {
                 path: "range.txt".into(),
                 offset: Some(offset),
                 limit: 1,
+
+                encoding: None,
             })
             .await
             .unwrap();
@@ -516,6 +645,8 @@ async fn range_read_streams_bom_utf16_across_native_read_boundaries() {
             path: "range.txt".into(),
             offset: Some(2),
             limit: 1,
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -549,6 +680,8 @@ async fn legacy_range_read_uses_the_returned_budget_without_buffering_the_source
             path: "legacy.txt".into(),
             offset: Some(2),
             limit: 1,
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -574,6 +707,8 @@ async fn write_probes_large_old_encoding_and_rejects_invalid_sources_before_trun
         .file_write(&FileWriteRequest {
             path: "old.txt".into(),
             content: "更新した価格\n".into(),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -588,6 +723,8 @@ async fn write_probes_large_old_encoding_and_rejects_invalid_sources_before_trun
                 .file_write(&FileWriteRequest {
                     path: "old.txt".into(),
                     content: "must not replace invalid input".into(),
+
+                    encoding: None,
                 })
                 .await,
         );
@@ -614,6 +751,8 @@ async fn autodetected_read_and_overwrite_do_not_validate_the_unsampled_tail() {
             path: "sampled.txt".into(),
             offset: None,
             limit: 1,
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -624,6 +763,8 @@ async fn autodetected_read_and_overwrite_do_not_validate_the_unsampled_tail() {
                 path: "sampled.txt".into(),
                 offset: Some(3),
                 limit: 1,
+
+                encoding: None,
             })
             .await,
     );
@@ -635,6 +776,8 @@ async fn autodetected_read_and_overwrite_do_not_validate_the_unsampled_tail() {
                 old_string: "first".into(),
                 new_string: "changed".into(),
                 replace_all: false,
+
+                encoding: None,
             })
             .await,
     );
@@ -645,6 +788,8 @@ async fn autodetected_read_and_overwrite_do_not_validate_the_unsampled_tail() {
                 &remote_exec_proto::rpc::PatchApplyRequest {
                     patch: "*** Begin Patch\n*** Update File: sampled.txt\n@@\n-first café\n+changed\n*** End Patch\n".into(),
                     workdir: None,
+
+                    encoding: None,
                 },
             ).await,
     );
@@ -663,6 +808,8 @@ async fn autodetected_read_and_overwrite_do_not_validate_the_unsampled_tail() {
         .file_write(&FileWriteRequest {
             path: "sampled.txt".into(),
             content: "replacement\n".into(),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -684,6 +831,8 @@ async fn write_without_autodetection_rejects_old_non_utf8_before_truncating() {
                 path: "legacy.txt".into(),
                 offset: None,
                 limit: 8,
+
+                encoding: None,
             })
             .await,
     );
@@ -693,6 +842,8 @@ async fn write_without_autodetection_rejects_old_non_utf8_before_truncating() {
             .file_write(&FileWriteRequest {
                 path: "legacy.txt".into(),
                 content: "must not replace encoded input".into(),
+
+                encoding: None,
             })
             .await,
     );
@@ -716,6 +867,8 @@ async fn write_budget_counts_the_encoded_utf16_output() {
             .file_write(&FileWriteRequest {
                 path: "utf16.txt".into(),
                 content: "a".repeat(2 * 1024 * 1024),
+
+                encoding: None,
             })
             .await,
     );

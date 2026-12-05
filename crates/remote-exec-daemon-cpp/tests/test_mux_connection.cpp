@@ -3869,11 +3869,10 @@ void test_exec_session_can_run_on_a_different_loop_than_its_mux_connection() {
         platform::sleep_ms(1UL);
     TEST_ASSERT_EQ((output->earliest_offset()), (through_offset));
 
-    ExecInputRequest interrupt;
+    remote_exec::wire::ExecInterruptRequest interrupt;
     interrupt.daemon_session_id = response.daemon_session_id;
-    interrupt.chars = "Ctrl+C";
     const auto input_response =
-        exec_control(client, client_fd, MessageKind::ExecWriteStart, interrupt);
+        exec_control(client, client_fd, MessageKind::ExecInterruptRequest, interrupt);
     TEST_ASSERT_EQ((input_response.daemon_session_id), (response.daemon_session_id));
     const std::uint64_t exit_deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
     while (!output->terminal() && platform::monotonic_ms() < exit_deadline)

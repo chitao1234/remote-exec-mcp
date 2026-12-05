@@ -355,6 +355,9 @@ struct ApplyPatchArgs {
         help = "Read patch text from a file, or use `-` to read from stdin."
     )]
     input_file: Option<PathBuf>,
+
+    #[arg(long, help = "Explicit encoding for files modified by this patch.")]
+    encoding: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -404,6 +407,9 @@ struct ReadArgs {
 
     #[arg(short = 'l', long, help = "Maximum number of lines to return.")]
     limit: Option<u64>,
+
+    #[arg(long, help = "Explicit source text encoding.")]
+    encoding: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -426,6 +432,9 @@ struct WriteArgs {
         help = "Read content from a file, or use `-` to read from stdin."
     )]
     content_file: Option<PathBuf>,
+
+    #[arg(long, help = "Explicit output text encoding.")]
+    encoding: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -472,6 +481,9 @@ struct EditArgs {
         help = "Replace every match instead of requiring a unique match."
     )]
     replace_all: bool,
+
+    #[arg(long, help = "Explicit source and output text encoding.")]
+    encoding: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -855,9 +867,15 @@ async fn run_apply_patch(
     args: ApplyPatchArgs,
     json: bool,
 ) -> CliResult<u8> {
-    let input = build_apply_patch_input(args.target, args.input, args.input_file, args.workdir)
-        .await
-        .map_err(CliError::usage)?;
+    let input = build_apply_patch_input(
+        args.target,
+        args.input,
+        args.input_file,
+        args.workdir,
+        args.encoding,
+    )
+    .await
+    .map_err(CliError::usage)?;
     call_and_emit(client, "apply_patch", &input, json).await
 }
 
@@ -887,14 +905,26 @@ async fn run_view_image(
 }
 
 async fn run_read(client: &RemoteExecClient, args: ReadArgs, json: bool) -> CliResult<u8> {
-    let input = build_read_input(args.target, args.path, args.offset, args.limit);
+    let input = build_read_input(
+        args.target,
+        args.path,
+        args.offset,
+        args.limit,
+        args.encoding,
+    );
     call_and_emit(client, "read", &input, json).await
 }
 
 async fn run_write(client: &RemoteExecClient, args: WriteArgs, json: bool) -> CliResult<u8> {
-    let input = build_write_input(args.target, args.path, args.content, args.content_file)
-        .await
-        .map_err(CliError::usage)?;
+    let input = build_write_input(
+        args.target,
+        args.path,
+        args.content,
+        args.content_file,
+        args.encoding,
+    )
+    .await
+    .map_err(CliError::usage)?;
     call_and_emit(client, "write", &input, json).await
 }
 
@@ -907,6 +937,7 @@ async fn run_edit(client: &RemoteExecClient, args: EditArgs, json: bool) -> CliR
         args.new_string,
         args.new_string_file,
         args.replace_all,
+        args.encoding,
     )
     .await
     .map_err(CliError::usage)?;

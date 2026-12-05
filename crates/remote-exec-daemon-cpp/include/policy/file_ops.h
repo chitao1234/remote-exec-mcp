@@ -4,6 +4,8 @@
 #include <memory>
 #include <string>
 
+#include "core/text_file.h"
+
 struct FileReadRequestSpec;
 struct FileWriteRequestSpec;
 struct FileEditRequestSpec;
@@ -34,6 +36,8 @@ struct TextDecodeSettings {
 
     bool allow_encoding_autodetect;
 };
+
+DetectedTextEncoding request_text_encoding(const std::string& label);
 
 struct FileReadSummary {
     std::uint64_t lines_returned = 0U;
@@ -82,7 +86,8 @@ private:
         const TextDecodeSettings&,
         const std::string&,
         std::uint64_t,
-        std::uint64_t
+        std::uint64_t,
+        const std::string&
     );
 };
 
@@ -91,7 +96,8 @@ std::unique_ptr<FileWriteStream> open_file_write(
     const TextDecodeSettings& settings,
     const std::string& path,
     std::uint64_t max_bytes,
-    std::uint64_t content_bytes
+    std::uint64_t content_bytes,
+    const std::string& encoding = std::string()
 );
 
 FileReadOutcome read_file_text(

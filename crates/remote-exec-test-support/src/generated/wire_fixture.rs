@@ -101,6 +101,12 @@ pub fn encode_typed_body_json(
         MessageKind::ExecWriteResponse => {
             encode_value::<<message::ExecWriteResponse as Message>::Payload>(fixture, minor)
         }
+        MessageKind::ExecInterruptRequest => {
+            encode_value::<<message::ExecInterruptRequest as Message>::Payload>(fixture, minor)
+        }
+        MessageKind::ExecInterruptResponse => {
+            encode_value::<<message::ExecInterruptResponse as Message>::Payload>(fixture, minor)
+        }
         MessageKind::PatchApplyRequest => {
             encode_value::<<message::PatchApplyRequest as Message>::Payload>(fixture, minor)
         }
@@ -260,6 +266,12 @@ pub fn decode_typed_body_json(
         }
         MessageKind::ExecWriteResponse => {
             decode_value::<<message::ExecWriteResponse as Message>::Payload>(body, minor)
+        }
+        MessageKind::ExecInterruptRequest => {
+            decode_value::<<message::ExecInterruptRequest as Message>::Payload>(body, minor)
+        }
+        MessageKind::ExecInterruptResponse => {
+            decode_value::<<message::ExecInterruptResponse as Message>::Payload>(body, minor)
         }
         MessageKind::PatchApplyRequest => {
             decode_value::<<message::PatchApplyRequest as Message>::Payload>(body, minor)

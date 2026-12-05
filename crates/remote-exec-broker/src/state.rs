@@ -691,6 +691,7 @@ impl BrokerState {
             persistent_fields: Default::default(),
             session_id: new_session_id(),
             target: target_name.clone(),
+            is_pty: request.tty,
             daemon_id: info.daemon_id.clone(),
             daemon_session_id: String::new(),
             daemon_instance_id: info.daemon_instance_id.clone(),
@@ -968,13 +969,26 @@ impl BrokerState {
             )
             .into());
         }
+        let use_interrupt_rpc =
+            !record.is_pty && pty_size.is_none() && is_non_pty_interrupt_command(&chars);
         let request = ExecWriteRequest {
             daemon_session_id: record.daemon_session_id.clone(),
             chars,
             pty_size,
         };
         let link = target.link();
-        let response = link.exec_write(&request, target.request_timeout()).await;
+        let response = if use_interrupt_rpc {
+            link.exec_interrupt(
+                &remote_exec_proto::wire_contract::ExecInterruptRequest {
+                    daemon_session_id: record.daemon_session_id.clone(),
+                },
+                &request,
+                target.request_timeout(),
+            )
+            .await
+        } else {
+            link.exec_write(&request, target.request_timeout()).await
+        };
         let response = match response {
             Ok(response) => response,
             Err(err) if err.is_rpc_error_code(RpcErrorCode::UnknownSession) => {
@@ -1065,6 +1079,13 @@ impl BrokerState {
     }
 }
 
+fn is_non_pty_interrupt_command(chars: &str) -> bool {
+    chars == "\x03"
+        || chars.eq_ignore_ascii_case("^C")
+        || chars.eq_ignore_ascii_case("Ctrl+C")
+        || chars.eq_ignore_ascii_case("Ctrl-C")
+}
+
 fn admin_session(record: &SessionRecord, target: &str) -> crate::admin::AdminSession {
     use remote_exec_proto::wire_contract::{BrokerCompletion, ProcessExit, SourceOutcome};
 
@@ -1118,6 +1139,16 @@ mod recovery_tests {
     use crate::config::BrokerConfig;
     use crate::exec_transcripts::ExecViewStatus;
     use crate::session_store::TranscriptEndpoint;
+
+    #[test]
+    fn only_exact_interrupt_commands_use_the_non_pty_control_rpc() {
+        for input in ["\x03", "^C", "^c", "Ctrl+C", "ctrl+c", "Ctrl-C", "ctrl-c"] {
+            assert!(super::is_non_pty_interrupt_command(input), "{input:?}");
+        }
+        for input in ["", " Ctrl+C", "Ctrl+C\n", "Ctrl+C!", "Ctrl C"] {
+            assert!(!super::is_non_pty_interrupt_command(input), "{input:?}");
+        }
+    }
 
     #[tokio::test]
     async fn stdin_checks_the_saved_daemon_and_current_exec_capability_before_dispatch() {

@@ -38,8 +38,8 @@ pub(super) fn render(schema: &Schema) -> String {
         out.push_str("}\n");
     }
     // These fixed vectors intentionally do not derive expected bytes from the
-    // schema/renderer. They guard existing disk formats, including counted
-    // arrays and record lengths, when generator code or assignments change.
+    // schema/renderer. They guard private-store layouts when generator code or
+    // assignments change.
     out.push_str(BASELINE_TESTS);
     out
 }
@@ -51,7 +51,7 @@ mod baseline_tests {
     use crate::id_tlv::store::Record;
 
     #[test]
-    fn broker_sessions_keep_field_ids_and_accept_obsolete_metadata() {
+    fn broker_sessions_break_the_old_layout_and_store_pty_mode() {
         use broker_sessions::*;
         let session = Session {
             session_id: "s".into(), target: "t".into(), daemon_id: "d".into(),
@@ -59,24 +59,17 @@ mod baseline_tests {
             captured_through: 0, completion: None, delivery_kind: DeliveryKind::Pending,
             delivered_through: 0, intent: None, last_used_order: 1,
             endpoint_kind: EndpointKind::EmbeddedLocal, endpoint_daemon_id: None,
+            is_pty: 0,
             persistent_fields: Record::default(),
         };
         let root = Root {broker_id: "b".into(), sessions: vec![session], persistent_fields: Record::default()};
-        let expected = b"REXSESS\0\x01\0\0\0\x01\x01b\x02\x20\x01\x1e\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01";
+        let expected = b"REXSESS\0\x02\0\0\0\x01\x01b\x02\x23\x01\x21\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x0f\x01\0";
         assert_eq!(root.encode_file(0).unwrap(), expected);
         let (minor, decoded) = Root::decode_file(expected).unwrap();
         assert_eq!(minor, 0);
         assert_eq!(decoded, root);
-        // The passive codec preserves the old command and sequence counter.
-        // Only the broker restore adapter discards obsolete runtime metadata.
         let legacy = b"REXSESS\0\x01\0\0\0\x01\x01b\x02\x23\x01\x21\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x06\x01c\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x03\x01\x01";
-        let (minor, decoded) = Root::decode_file(legacy).unwrap();
-        assert_eq!(minor, 0);
-        let mut preserved = root;
-        preserved.sessions[0].persistent_fields.set(6, &"c".to_owned()).unwrap();
-        preserved.persistent_fields.set(3, &1u64).unwrap();
-        assert_eq!(decoded, preserved);
-        assert_eq!(decoded.encode_file(minor).unwrap(), legacy);
+        assert!(Root::decode_file(legacy).is_err());
     }
 
     #[test]

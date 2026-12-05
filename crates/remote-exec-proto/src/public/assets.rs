@@ -10,6 +10,9 @@ pub struct ApplyPatchInput {
     pub input: String,
     #[serde(default)]
     pub workdir: Option<String>,
+    /// Explicit encoding for files read or written by this patch. The target daemon validates support.
+    #[serde(default)]
+    pub encoding: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]

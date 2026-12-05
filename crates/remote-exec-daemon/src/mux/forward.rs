@@ -36,7 +36,6 @@ pub(crate) struct ForwardRuntimeLimits {
 
 pub(crate) struct ForwardManager {
     handle: Arc<MuxHandle>,
-    protocol_minor: u16,
     shutdown: CancellationToken,
     connection_id: String,
     broker_id: String,
@@ -466,13 +465,8 @@ impl ForwardRegistry {
 }
 
 impl ForwardManager {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the connection and its negotiated minor accompany owner and forward limits"
-    )]
     pub(crate) fn new(
         handle: Arc<MuxHandle>,
-        protocol_minor: u16,
         shutdown: CancellationToken,
         connection_id: String,
         broker_id: String,
@@ -482,7 +476,6 @@ impl ForwardManager {
     ) -> Self {
         Self {
             handle,
-            protocol_minor,
             shutdown,
             connection_id,
             broker_id,
@@ -492,6 +485,10 @@ impl ForwardManager {
             max_active_tcp_streams: limits.max_active_tcp_streams.max(1),
             max_udp_peers: limits.max_udp_peers.max(1),
         }
+    }
+
+    pub(crate) fn protocol_minor(&self) -> u16 {
+        self.handle.protocol_minor()
     }
 
     pub(crate) async fn register(
@@ -592,7 +589,6 @@ impl ForwardManager {
                                 workers.listener_task = workers.listener.as_ref().map(|listener| {
                                     spawn_listener_task(
                                         self.handle.clone(),
-                                        self.protocol_minor,
                                         entry.diagnostics.clone(),
                                         listener,
                                         entry.active_tcp_streams.clone(),
@@ -732,7 +728,6 @@ impl ForwardManager {
                         let task = listener.as_ref().map(|listener| {
                             spawn_listener_task(
                                 self.handle.clone(),
-                                self.protocol_minor,
                                 entry.diagnostics.clone(),
                                 listener,
                                 entry.active_tcp_streams.clone(),
@@ -972,7 +967,6 @@ async fn prepare_listener(registration: ForwardRegister) -> Result<PreparedListe
 
 fn spawn_listener_task(
     handle: Arc<MuxHandle>,
-    minor: u16,
     diagnostics: Arc<RelayDiagnostics>,
     listener: &RetainedListener,
     active_tcp_streams: Arc<AtomicUsize>,
@@ -985,7 +979,6 @@ fn spawn_listener_task(
             tokio::spawn(async move {
                 run_tcp_listener(
                     handle,
-                    minor,
                     diagnostics,
                     listener,
                     active_tcp_streams,
@@ -999,7 +992,7 @@ fn spawn_listener_task(
             let socket = socket.clone();
             tokio::spawn(async move {
                 if let Err(error) =
-                    run_udp_listener(handle, minor, diagnostics.clone(), socket, cancel).await
+                    run_udp_listener(handle, diagnostics.clone(), socket, cancel).await
                 {
                     diagnostics.failed("UDP", &error);
                 }
@@ -1018,7 +1011,6 @@ impl Drop for ActiveTcpGuard {
 
 async fn run_tcp_listener(
     handle: Arc<MuxHandle>,
-    minor: u16,
     diagnostics: Arc<RelayDiagnostics>,
     listener: Arc<TcpListener>,
     active_streams: Arc<AtomicUsize>,
@@ -1070,7 +1062,7 @@ async fn run_tcp_listener(
             let mut stream = tokio::select! {
                 _ = relay_cancel.cancelled() => return,
                 opened = relay_handle.open_stream() => match opened {
-                    Ok(stream) => stream.with_protocol_minor(minor),
+                    Ok(stream) => stream,
                     Err(error) => {
                         tracing::debug!(forward_id = %relay_forward_id, %error, "forward stream open failed");
                         return;
@@ -1164,7 +1156,6 @@ async fn relay_tcp_connect(
 
 async fn run_udp_listener(
     handle: Arc<MuxHandle>,
-    minor: u16,
     diagnostics: Arc<RelayDiagnostics>,
     socket: Arc<UdpSocket>,
     cancel: CancellationToken,
@@ -1174,9 +1165,8 @@ async fn run_udp_listener(
         _ = cancel.cancelled() => return Ok(()),
         opened = handle.open_stream() => opened,
     };
-    let mut stream = opened
-        .context("opening UDP listener lane")?
-        .with_protocol_minor(minor);
+    let mut stream = opened.context("opening UDP listener lane")?;
+    let minor = stream.protocol_minor();
     let mut guard = stream.abort_guard();
     let accept = ForwardAccept {
         forward_id: forward_id.clone(),
@@ -1687,7 +1677,6 @@ mod lifecycle_tests {
         let registry = ForwardRegistry::new(Duration::from_secs(10));
         Arc::new(ForwardManager::new(
             handle,
-            0,
             CancellationToken::new(),
             "connection-test".to_string(),
             "broker-test".to_string(),
@@ -1781,7 +1770,6 @@ mod lifecycle_tests {
         let cancel = CancellationToken::new();
         let task = tokio::spawn(run_tcp_listener(
             server.clone(),
-            0,
             Arc::new(RelayDiagnostics::new(
                 "tcp-admission-test".into(),
                 ForwardRole::Listen,
@@ -1977,7 +1965,6 @@ mod lifecycle_tests {
         // A new connection takes the same socket without allocating a slot.
         let replacement = Arc::new(ForwardManager::new(
             manager.handle.clone(),
-            0,
             CancellationToken::new(),
             "replacement".into(),
             manager.broker_id.clone(),
@@ -2108,7 +2095,6 @@ mod lifecycle_tests {
 
             let replacement = ForwardManager::new(
                 old.handle.clone(),
-                0,
                 CancellationToken::new(),
                 "replacement-connection".into(),
                 old.broker_id.clone(),
@@ -2297,7 +2283,6 @@ mod lifecycle_tests {
                 let mut lane = if listener {
                     task = Some(tokio::spawn(run_udp_listener(
                         Arc::new(server.clone()),
-                        0,
                         diagnostics.clone(),
                         socket,
                         CancellationToken::new(),
@@ -2417,7 +2402,6 @@ mod lifecycle_tests {
             let (mut lane, task) = if listener {
                 let task = tokio::spawn(run_udp_listener(
                     Arc::new(server.clone()),
-                    0,
                     diagnostics,
                     socket,
                     CancellationToken::new(),
@@ -2521,7 +2505,6 @@ mod lifecycle_tests {
         old.release_all().await;
         let replacement = Arc::new(ForwardManager::new(
             old.handle.clone(),
-            0,
             CancellationToken::new(),
             "replacement-connection".to_string(),
             old.broker_id.clone(),
@@ -2822,7 +2805,6 @@ mod lifecycle_tests {
         let cancel = CancellationToken::new();
         let relay = tokio::spawn(run_udp_listener(
             Arc::new(server.clone()),
-            0,
             Arc::new(RelayDiagnostics::new(
                 "udp-pressure".into(),
                 ForwardRole::Listen,

@@ -602,6 +602,7 @@ mod tests {
             path: "unused".into(),
             offset: None,
             limit: 1,
+            encoding: None,
         };
         assert!(resolved.file_read(&request, 1024).await.is_err());
         assert!(Arc::ptr_eq(

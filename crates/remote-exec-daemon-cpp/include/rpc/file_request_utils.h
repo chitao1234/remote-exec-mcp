@@ -33,12 +33,14 @@ struct FileReadRequestSpec {
     std::uint64_t offset;
     std::uint64_t limit;
     std::uint64_t max_bytes;
+    std::string encoding;
 };
 
 struct FileWriteRequestSpec {
     std::string path;
     std::string content;
     std::uint64_t max_bytes;
+    std::string encoding;
 };
 
 // A synchronous operation borrows its immutable request body. Reject temporary
@@ -72,4 +74,5 @@ struct FileEditRequestSpec {
     TextView new_string;
     bool replace_all;
     std::uint64_t max_bytes;
+    std::string encoding;
 };

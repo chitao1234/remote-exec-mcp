@@ -227,6 +227,20 @@ fn message_ExecWriteResponse() {
 
 #[test]
 #[allow(non_snake_case)]
+fn message_ExecInterruptRequest() {
+    tlv_roundtrip::<message::ExecInterruptRequest>("ExecInterruptRequest");
+    tlv_duplicate_field_rejections::<message::ExecInterruptRequest>("ExecInterruptRequest");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn message_ExecInterruptResponse() {
+    tlv_roundtrip::<message::ExecInterruptResponse>("ExecInterruptResponse");
+    tlv_duplicate_field_rejections::<message::ExecInterruptResponse>("ExecInterruptResponse");
+}
+
+#[test]
+#[allow(non_snake_case)]
 fn message_PatchApplyRequest() {
     tlv_roundtrip::<message::PatchApplyRequest>("PatchApplyRequest");
     tlv_duplicate_field_rejections::<message::PatchApplyRequest>("PatchApplyRequest");

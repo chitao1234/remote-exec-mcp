@@ -36,6 +36,7 @@ pub(crate) async fn serve_write(
     broker_id: String,
     timeout: std::time::Duration,
 ) {
+    let allow_legacy_interrupt_candidate = stream.protocol_minor() < 3;
     stream.set_raw_data_limit(start.content_bytes);
     let mut guard = stream.abort_guard();
     let started = tokio::time::Instant::now();
@@ -52,6 +53,7 @@ pub(crate) async fn serve_write(
     let preparing = remote_exec_host::exec::prepare_exec_input(
         state,
         start,
+        allow_legacy_interrupt_candidate,
         owner,
         cancel.clone(),
         interest.clone(),

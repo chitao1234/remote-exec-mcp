@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+use encoding_rs::Encoding;
 use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::rpc::{
     FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
@@ -79,6 +80,7 @@ pub async fn open_file_read(
             "read.limit must be greater than zero",
         ));
     }
+    let explicit_encoding = requested_text_encoding(req.encoding.as_deref())?;
     let authority = PathAuthority::for_state(&state);
     let resolved = resolve_file_path(&authority, &req.path, SandboxAccess::Read)?;
     let path = resolved.path().to_path_buf();
@@ -100,10 +102,14 @@ pub async fn open_file_read(
         .config
         .experimental_apply_patch_target_encoding_autodetect;
     let mut legacy = None;
-    if autodetect {
-        let descriptor = detect_file_encoding(&mut file)
-            .await
-            .map_err(|err| text_read_error(&path, err))?;
+    if explicit_encoding.is_some() || autodetect {
+        let descriptor = if let Some(encoding) = explicit_encoding {
+            TextEncoding::from_encoding(encoding)
+        } else {
+            detect_file_encoding(&mut file)
+                .await
+                .map_err(|err| text_read_error(&path, err))?
+        };
         if !matches!(descriptor, TextEncoding::Utf8) {
             let bom = descriptor.bom().len() as u64;
             if bom != 0 {
@@ -362,8 +368,14 @@ pub async fn write_file_local(
     state: Arc<AppState>,
     req: FileWriteRequest,
 ) -> Result<FileWriteResponse, FileError> {
-    let mut source =
-        open_file_write_cancellable(state, req.path, req.content.len() as u64, None).await?;
+    let mut source = open_file_write_cancellable(
+        state,
+        req.path,
+        req.content.len() as u64,
+        req.encoding,
+        None,
+    )
+    .await?;
     for chunk in req.content.as_bytes().chunks(32 * 1024) {
         source.write_chunk(chunk).await?;
     }
@@ -387,19 +399,26 @@ pub async fn open_file_write_cancellable(
     state: Arc<AppState>,
     path: String,
     content_bytes: u64,
+    encoding_label: Option<String>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<FileWriteStream, FileError> {
     let max_bytes = MAX_FILE_WRITE_BYTES;
+    let explicit_encoding = requested_text_encoding(encoding_label.as_deref())?;
     enforce_max_bytes(Path::new(&path), content_bytes, max_bytes)?;
     let authority = PathAuthority::for_state(&state);
     let resolved = resolve_file_path(&authority, &path, SandboxAccess::Write)?;
     let autodetect = state
         .config
         .experimental_apply_patch_target_encoding_autodetect;
-    let target =
-        ensure_writable_file_target(&authority, &resolved, (!autodetect).then_some(max_bytes))
-            .await?;
-    let encoding = if target.created {
+    let target = ensure_writable_file_target(
+        &authority,
+        &resolved,
+        (explicit_encoding.is_none() && !autodetect).then_some(max_bytes),
+    )
+    .await?;
+    let encoding = if let Some(encoding) = explicit_encoding {
+        TextEncoding::from_encoding(encoding)
+    } else if target.created {
         crate::text_file::TextEncoding::Utf8
     } else {
         let mut original = authority
@@ -549,6 +568,7 @@ pub async fn edit_file_local(
         &authority,
         &resolved_path,
         MAX_FILE_EDIT_SOURCE_BYTES,
+        req.encoding.as_deref(),
     )
     .await?;
     let matches = text.text.match_indices(&req.old_string).count();
@@ -672,8 +692,13 @@ async fn read_text_file_with_max_bytes(
     authority: &PathAuthority<'_>,
     resolved: &ResolvedHostPath,
     max_bytes: u64,
+    encoding_label: Option<&str>,
 ) -> Result<TextFile, FileError> {
     let path = resolved.path();
+    let allow_autodetect = state
+        .config
+        .experimental_apply_patch_target_encoding_autodetect;
+    let explicit_encoding = requested_text_encoding(encoding_label)?;
     let mut file = authority
         .open_read(resolved)
         .await
@@ -687,13 +712,25 @@ async fn read_text_file_with_max_bytes(
         .await
         .map_err(|err| text_read_error(path, TextFileError::Io(err)))?;
     enforce_max_bytes(path, bytes.len() as u64, max_bytes)?;
-    TextFile::from_bytes(
-        bytes,
-        state
-            .config
-            .experimental_apply_patch_target_encoding_autodetect,
-    )
-    .map_err(|err| text_read_error(path, err))
+    TextFile::from_bytes_with_encoding(bytes, allow_autodetect, explicit_encoding)
+        .map_err(|err| text_read_error(path, err))
+}
+
+pub(crate) fn requested_text_encoding(
+    label: Option<&str>,
+) -> Result<Option<&'static Encoding>, FileError> {
+    let Some(label) = label else {
+        return Ok(None);
+    };
+    let Some(encoding) = crate::text_file::encoding_for_label(label) else {
+        return Err(FileError::invalid_request("unsupported text encoding")
+            .with_fact(
+                "reason",
+                ExtensionValue::string("unsupported_text_encoding"),
+            )
+            .with_fact("encoding", ExtensionValue::string(label)));
+    };
+    Ok(Some(encoding))
 }
 
 fn normalize_offset(offset: Option<u64>) -> u64 {

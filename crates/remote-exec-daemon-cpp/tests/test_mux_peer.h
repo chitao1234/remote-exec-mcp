@@ -820,6 +820,16 @@ inline void send_exec_control(
     TEST_ASSERT_EQ((kind), (MessageKind::ExecWriteStart));
     send_exec_write(client, fd, stream, request);
 }
+inline void send_exec_control(
+    Connection& client,
+    SOCKET fd,
+    std::uint32_t stream,
+    MessageKind kind,
+    const remote_exec::wire::ExecInterruptRequest& request
+) {
+    TEST_ASSERT_EQ((kind), (MessageKind::ExecInterruptRequest));
+    send_tlv(client, fd, stream, kind, request);
+}
 
 // Physical service tests can feed one request block without inventing a wire
 // message containing chars. The source owns completion until its real write ends.
@@ -846,7 +856,9 @@ inline std::shared_ptr<ExecRequestInterest> write_exec_service(
                 });
         },
         done,
-        timeout
+        timeout,
+        nullptr,
+        true
     );
 }
 
@@ -866,8 +878,9 @@ remote_exec::wire::ExecControlResponse exec_control(
     TEST_ASSERT(read_one(client, fd, stream, &kind, &body));
     TEST_ASSERT_EQ(
         (kind),
-        ((request_kind == MessageKind::ExecOpen ? MessageKind::ExecOpened
-                                                : MessageKind::ExecWriteResponse))
+        ((request_kind == MessageKind::ExecOpen               ? MessageKind::ExecOpened
+          : request_kind == MessageKind::ExecInterruptRequest ? MessageKind::ExecInterruptResponse
+                                                              : MessageKind::ExecWriteResponse))
     );
     const auto response = decode_tlv<remote_exec::wire::ExecControlResponse>(body);
     TEST_ASSERT(!response.daemon_session_id.empty());

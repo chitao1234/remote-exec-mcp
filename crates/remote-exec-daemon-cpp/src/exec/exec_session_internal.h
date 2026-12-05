@@ -32,6 +32,7 @@ struct ExecControlWork {
     std::string carry;
     bool last_was_cr = false;
     bool input_finished = false;
+    bool allow_legacy_interrupt_candidate = false;
     Kind kind = Kind::Write;
     std::uint64_t deadline = 0U;
     std::atomic<bool> input_started{false};

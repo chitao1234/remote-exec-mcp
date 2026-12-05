@@ -57,6 +57,53 @@ inline void run_file_limit_tests() {
     TEST_ASSERT(!write_file_text(paths, settings, write).created);
     TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (write.content));
 
+#ifdef REMOTE_EXEC_CPP_HAS_TEXT_ENCODING
+    TextDecodeSettings explicit_encoding_settings;
+    DetectedTextEncoding shift_jis;
+    TEST_ASSERT(text_encoding_from_label("Shift_JIS", &shift_jis));
+    FileWriteRequestSpec explicit_write;
+    explicit_write.path = "explicit.txt";
+    explicit_write.content = "日本語\n";
+    explicit_write.max_bytes = 128U;
+    explicit_write.encoding = "Shift_JIS";
+    TEST_ASSERT(write_file_text(paths, explicit_encoding_settings, explicit_write).created);
+    TEST_ASSERT_EQ(
+        (test_fs::read_file_bytes(root / "explicit.txt")),
+        (encode_text(shift_jis, explicit_write.content))
+    );
+    FileReadRequestSpec explicit_read = read;
+    explicit_read.path = explicit_write.path;
+    explicit_read.encoding = "Shift_JIS";
+    TEST_ASSERT_EQ(
+        (read_file_text(paths, explicit_encoding_settings, explicit_read).output),
+        ("1: 日本語\n\n(EOF reached, file has 1 lines)")
+    );
+    FileEditRequestSpec explicit_edit;
+    explicit_edit.path = explicit_write.path;
+    explicit_edit.old_string = "日本語";
+    explicit_edit.new_string = "漢字";
+    explicit_edit.replace_all = false;
+    explicit_edit.max_bytes = 128U;
+    explicit_edit.encoding = "Shift_JIS";
+    TEST_ASSERT_EQ(
+        (edit_file_text(paths, explicit_encoding_settings, explicit_edit).replacements),
+        (1U)
+    );
+    TEST_ASSERT_EQ(
+        (test_fs::read_file_bytes(root / "explicit.txt")),
+        (encode_text(shift_jis, "漢字\n"))
+    );
+    bool unsupported_encoding_rejected = false;
+    try {
+        explicit_write.encoding = "UTF-32";
+        (void)write_file_text(paths, explicit_encoding_settings, explicit_write);
+    } catch (const FileFailure& error) {
+        unsupported_encoding_rejected =
+            error.code == remote_exec::contract::RpcErrorCode::BadRequest;
+    }
+    TEST_ASSERT(unsupported_encoding_rejected);
+#endif
+
     const std::string oversized(5U, static_cast<char>(0xff));
     test_fs::write_file_bytes(file, oversized);
     for (unsigned action = 0U; action < 2U; ++action) {

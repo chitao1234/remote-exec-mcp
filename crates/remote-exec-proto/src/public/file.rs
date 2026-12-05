@@ -10,6 +10,9 @@ pub struct ReadInput {
     pub offset: Option<u64>,
     #[serde(default)]
     pub limit: Option<u64>,
+    /// Explicit source text encoding. The target daemon validates support.
+    #[serde(default)]
+    pub encoding: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -18,6 +21,9 @@ pub struct WriteInput {
     pub target: String,
     pub file_path: String,
     pub content: String,
+    /// Explicit output text encoding. The target daemon validates support.
+    #[serde(default)]
+    pub encoding: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -29,4 +35,7 @@ pub struct EditInput {
     pub new_string: String,
     #[serde(default)]
     pub replace_all: bool,
+    /// Explicit source and output text encoding. The target daemon validates support.
+    #[serde(default)]
+    pub encoding: Option<String>,
 }

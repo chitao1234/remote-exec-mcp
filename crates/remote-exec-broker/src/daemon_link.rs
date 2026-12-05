@@ -22,9 +22,9 @@ use remote_exec_proto::id_tlv::value::{CodecError, Value};
 use remote_exec_proto::message_codec;
 use remote_exec_proto::transfer::{TransferFailure, TransferReply};
 use remote_exec_proto::wire_contract::{
-    Activate, Activated, ExecOpen, ExecProgress, ExecRelease, ExecReleased, ExecResume, ExecStop,
-    ExecStopped, ExecTakeover, ExportOpen, ForwardAccept, ForwardRegister, ForwardRegisterAck,
-    ForwardRemove, ForwardRemoveAck, Hello, ImportOpen, Roots, TranscriptOpen,
+    Activate, Activated, ExecInterruptRequest, ExecOpen, ExecProgress, ExecRelease, ExecReleased,
+    ExecResume, ExecStop, ExecStopped, ExecTakeover, ExportOpen, ForwardAccept, ForwardRegister,
+    ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, Hello, ImportOpen, Roots, TranscriptOpen,
     TranscriptOpenResult, TransferAccept,
 };
 use remote_exec_util::reconnect_log::ReconnectLog;
@@ -263,7 +263,6 @@ impl From<DaemonClientError> for TransferImportError {
 
 pub(crate) struct DaemonLink {
     handle: MuxHandle,
-    protocol_minor: u16,
     activation: Option<(MuxStream, tokio::time::Instant)>,
     connection_id: String,
     info: Arc<remote_exec_proto::rpc::TargetInfoResponse>,
@@ -277,7 +276,7 @@ pub(crate) struct DaemonLink {
 
 impl DaemonLink {
     pub(crate) fn protocol_minor(&self) -> u16 {
-        self.protocol_minor
+        self.handle.protocol_minor()
     }
 
     #[cfg(test)]
@@ -473,7 +472,6 @@ impl DaemonLink {
             )
             .await?;
             let welcome = read_welcome(&mut control).await?;
-            let control = control.with_protocol_minor(welcome.protocol_minor);
             Ok::<_, remote_exec_mux::MuxError>((control, welcome))
         })
         .await
@@ -528,15 +526,20 @@ impl DaemonLink {
             Ok(())
         })();
         checked.map_err(DaemonClientError::ConnectionRejected)?;
+        handle
+            .bind_protocol_minor(welcome.protocol_minor)
+            .map_err(|previous| {
+                DaemonClientError::ConnectionRejected(anyhow::anyhow!(
+                    "mux link was already bound to protocol minor {previous}"
+                ))
+            })?;
         let dispatcher_routes = forward_routes.clone();
-        let minor = welcome.protocol_minor;
         tokio::spawn(async move {
-            run_inbound_dispatcher(&mut inbound, dispatcher_routes, minor).await;
+            run_inbound_dispatcher(&mut inbound, dispatcher_routes).await;
         });
         close_on_cancel.0 = None;
         Ok(Self {
             handle,
-            protocol_minor: welcome.protocol_minor,
             activation: Some((control, deadline)),
             info: Arc::new(welcome.metadata),
             connection_id: welcome.connection_id,
@@ -556,7 +559,7 @@ impl DaemonLink {
             )));
         };
         let mut close_on_cancel = CandidateClose(Some(self.handle.clone()));
-        let minor = self.protocol_minor;
+        let minor = self.protocol_minor();
         tokio::time::timeout_at(deadline, async {
             write_message::<msg::Activate>(
                 &mut control,
@@ -637,7 +640,7 @@ impl DaemonLink {
         open: &ExportOpen,
         deadline: tokio::time::Instant,
     ) -> Result<(TrackedMuxStream, Roots), DaemonClientError> {
-        let minor = self.protocol_minor;
+        let minor = self.protocol_minor();
         tokio::time::timeout_at(deadline, async {
             let mut stream = self.open_stream().await?;
             write_message::<msg::ExportOpen>(&mut stream, open)
@@ -675,7 +678,7 @@ impl DaemonLink {
         open: &ImportOpen,
         deadline: tokio::time::Instant,
     ) -> Result<(TrackedMuxStream, TransferAccept), TransferImportError> {
-        let minor = self.protocol_minor;
+        let minor = self.protocol_minor();
         tokio::time::timeout_at(deadline, async {
             let mut stream = self.open_stream().await?;
             write_message::<msg::ImportOpen>(&mut stream, open)
@@ -716,7 +719,7 @@ impl DaemonLink {
         from_offset: u64,
         gaps_from_offset: u64,
     ) -> Result<Option<(MuxStream, TranscriptOpenResult)>, DaemonClientError> {
-        let minor = self.protocol_minor;
+        let minor = self.protocol_minor();
         if !self.supports_transcript_sink() {
             return Ok(None);
         }
@@ -726,8 +729,7 @@ impl DaemonLink {
             .handle
             .open_stream()
             .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?
-            .with_protocol_minor(self.protocol_minor);
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
         let abort = stream.abort_guard();
         write_message::<msg::TranscriptOpen>(
             &mut stream,
@@ -771,8 +773,7 @@ impl DaemonLink {
             .handle
             .open_stream()
             .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?
-            .with_protocol_minor(self.protocol_minor);
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
         Ok(TrackedMuxStream {
             abort: Some(inner.abort_guard()),
             inner,
@@ -853,8 +854,7 @@ impl DaemonLink {
                 .handle
                 .open_stream()
                 .await
-                .map_err(|error| DaemonClientError::Transport(error.into()))?
-                .with_protocol_minor(self.protocol_minor);
+                .map_err(|error| DaemonClientError::Transport(error.into()))?;
             let abort = stream.abort_guard();
             let result = Self::forward_exchange::<msg::ForwardRemove, msg::ForwardRemoveAck, _>(
                 &mut stream,
@@ -970,8 +970,7 @@ impl DaemonLink {
             .handle
             .open_stream()
             .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?
-            .with_protocol_minor(self.protocol_minor);
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
         let abort = stream.abort_guard();
         write_message::<msg::ExecOpen>(&mut stream, &ExecOpen::Resume(resume.clone()))
             .await
@@ -1085,8 +1084,7 @@ impl DaemonLink {
                 .handle
                 .open_stream()
                 .await
-                .map_err(|error| DaemonClientError::Transport(error.into()))?
-                .with_protocol_minor(self.protocol_minor);
+                .map_err(|error| DaemonClientError::Transport(error.into()))?;
             remote_exec_mux::exec::exec_write(stream, request)
                 .await
                 .map_err(map_rpc_error)
@@ -1095,6 +1093,19 @@ impl DaemonLink {
         .map_err(|_| {
             DaemonClientError::RequestTimeout(anyhow::anyhow!("exec control request timed out"))
         })?
+    }
+
+    pub(crate) async fn exec_interrupt(
+        &self,
+        request: &ExecInterruptRequest,
+        fallback: &remote_exec_proto::rpc::ExecWriteRequest,
+        timeout: Duration,
+    ) -> Result<remote_exec_proto::rpc::ExecControlResponse, DaemonClientError> {
+        if self.protocol_minor() < 3 {
+            return self.exec_write(fallback, timeout).await;
+        }
+        self.exec_control::<msg::ExecInterruptRequest, msg::ExecInterruptResponse>(request, timeout)
+            .await
     }
 
     pub(crate) async fn start_exec(
@@ -1109,8 +1120,7 @@ impl DaemonLink {
                 .handle
                 .open_stream()
                 .await
-                .map_err(|error| DaemonClientError::Transport(error.into()))?
-                .with_protocol_minor(self.protocol_minor);
+                .map_err(|error| DaemonClientError::Transport(error.into()))?;
             let abort = stream.abort_guard();
             write_message::<msg::ExecOpen>(&mut stream, &ExecOpen::Start(request))
                 .await
@@ -1155,7 +1165,7 @@ impl DaemonLink {
         timeout: Duration,
     ) -> Result<Resp::Payload, DaemonClientError> {
         let _busy = RpcInFlight::new(&self.in_flight);
-        let minor = self.protocol_minor;
+        let minor = self.protocol_minor();
         let (mut stream, result) = tokio::time::timeout(timeout, async {
             let mut stream = self.open_stream().await?;
             write_message::<Req>(&mut stream, request)
@@ -1275,8 +1285,7 @@ impl DaemonLink {
         let stream = tokio::time::timeout_at(deadline, self.handle.open_stream())
             .await
             .map_err(|error| DaemonClientError::RequestTimeout(error.into()))?
-            .map_err(|error| DaemonClientError::Transport(error.into()))?
-            .with_protocol_minor(self.protocol_minor);
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
         remote_exec_mux::file::file_write_with_timeout(stream, request, deadline, idle_timeout)
             .await
             .map_err(map_streaming_error)
@@ -1317,8 +1326,7 @@ impl DaemonLink {
             .handle
             .open_stream()
             .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?
-            .with_protocol_minor(self.protocol_minor);
+            .map_err(|error| DaemonClientError::Transport(error.into()))?;
         let abort = stream.abort_guard();
         write_request::<R>(&mut stream, request)
             .await
@@ -1427,7 +1435,6 @@ fn decode_exec_event(
 async fn run_inbound_dispatcher(
     inbound: &mut mpsc::Receiver<MuxStream>,
     routes: Arc<Mutex<HashMap<String, mpsc::Sender<InboundForward>>>>,
-    minor: u16,
 ) {
     const MAX_PENDING_PREFACES: usize = 64;
     let mut pending = tokio::task::JoinSet::new();
@@ -1444,7 +1451,7 @@ async fn run_inbound_dispatcher(
                 stream
             }
         };
-        stream = stream.with_protocol_minor(minor);
+        let minor = stream.protocol_minor();
         if pending.len() >= MAX_PENDING_PREFACES {
             stream.abort_handle().abort();
             tracing::debug!("rejecting inbound mux stream: too many pending prefaces");
@@ -1687,7 +1694,7 @@ mod inbound_tests {
             ("ready".to_string(), ready_tx),
         ])));
         let dispatcher = tokio::spawn(async move {
-            run_inbound_dispatcher(&mut inbound, routes, 0).await;
+            run_inbound_dispatcher(&mut inbound, routes).await;
         });
         let mut held = Vec::new();
         if partial_preface {
@@ -1754,7 +1761,7 @@ mod inbound_tests {
         let (sender, mut ready) = mpsc::channel(1);
         let routes = Arc::new(Mutex::new(HashMap::from([("ready".into(), sender)])));
         let dispatcher = tokio::spawn(async move {
-            run_inbound_dispatcher(&mut inbound, routes, MIN_PROTOCOL_MINOR).await;
+            run_inbound_dispatcher(&mut inbound, routes).await;
         });
 
         let mut held = Vec::new();
@@ -1956,6 +1963,7 @@ mod tests {
                     path: "slow.txt".to_string(),
                     offset: None,
                     limit: 1,
+                    encoding: None,
                 },
                 1024,
                 tokio::time::Instant::now() + Duration::from_millis(50),

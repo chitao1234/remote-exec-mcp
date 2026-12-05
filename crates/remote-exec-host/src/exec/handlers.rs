@@ -5,6 +5,7 @@ use std::{io, path::Path};
 
 use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::rpc::{ExecControlResponse, ExecStartRequest, ExecWarning, RpcErrorCode};
+use remote_exec_proto::wire_contract::ExecInterruptRequest;
 use remote_exec_proto::wire_contract::ExecStopped;
 use tokio_util::sync::CancellationToken;
 
@@ -314,6 +315,7 @@ impl ExecInput {
 pub async fn prepare_exec_input(
     state: Arc<AppState>,
     metadata: remote_exec_proto::wire_contract::ExecWriteStart,
+    allow_legacy_interrupt_candidate: bool,
     owner: ExecOwner,
     connection: CancellationToken,
     request: CancellationToken,
@@ -357,7 +359,10 @@ pub async fn prepare_exec_input(
         return Ok(input);
     }
     if !input.source.output.has_pty() {
-        if metadata.pty_size.is_none() && matches!(metadata.content_bytes, 1 | 2 | 6) {
+        if allow_legacy_interrupt_candidate
+            && metadata.pty_size.is_none()
+            && matches!(metadata.content_bytes, 1 | 2 | 6)
+        {
             input.interrupt = Some([0; b"Ctrl+C".len()]);
             return Ok(input);
         }
@@ -439,6 +444,45 @@ pub async fn exec_stop_for_owner(
         .spawn_background_task("exec-stop", async move { output.stop_process().await })
         .await;
     Ok(ExecStopped {})
+}
+
+pub async fn exec_interrupt_for_owner(
+    state: Arc<AppState>,
+    request: ExecInterruptRequest,
+    owner: &ExecOwner,
+    connection: &CancellationToken,
+) -> Result<ExecControlResponse, HostRpcError> {
+    if !state.config.allow_exec {
+        return Err(logged_bad_request(
+            RpcErrorCode::ExecDisabled,
+            "command execution is disabled by daemon config",
+        ));
+    }
+    check_execution(owner, connection)?;
+    let output = state
+        .sessions
+        .authorized_output(&request.daemon_session_id, owner)?
+        .ok_or_else(|| {
+            logged_bad_request(RpcErrorCode::UnknownSession, "Unknown daemon session")
+        })?;
+    if output.has_pty() {
+        return Err(logged_bad_request(
+            RpcErrorCode::BadRequest,
+            "explicit interrupt is only valid for non-PTY sessions",
+        ));
+    }
+    if output.exit_status().is_some() {
+        return Err(HostRpcError::new(RpcErrorCode::ExecSessionExited, ""));
+    }
+    if output.control_is_closed() {
+        return Err(HostRpcError::new(RpcErrorCode::ExecSessionClosing, ""));
+    }
+    output.interrupt_process();
+    Ok(ExecControlResponse {
+        daemon_session_id: request.daemon_session_id,
+        daemon_instance_id: state.daemon_instance_id.clone(),
+        warnings: Vec::new(),
+    })
 }
 
 fn local_owner(state: &AppState) -> ExecOwner {
@@ -766,6 +810,7 @@ mod tests {
                     content_bytes: 0,
                     pty_size: Some(remote_exec_proto::rpc::ExecPtySize { rows: 32, cols: 96 }),
                 },
+                false,
                 owner.clone(),
                 CancellationToken::new(),
                 CancellationToken::new(),
@@ -816,6 +861,7 @@ mod tests {
                     content_bytes: 0,
                     pty_size: Some(remote_exec_proto::rpc::ExecPtySize { rows: 32, cols: 96 }),
                 },
+                false,
                 ExecOwner::new("owner".into(), CancellationToken::new(), 1),
                 CancellationToken::new(),
                 CancellationToken::new(),
@@ -838,6 +884,7 @@ mod tests {
             let preparing = prepare_exec_input(
                 state.clone(),
                 input,
+                false,
                 owner,
                 connection.clone(),
                 request.clone(),

@@ -1495,6 +1495,35 @@ int main() {
         ))
     );
 
+    const fs::path explicit_sjis_path = root / "explicit-sjis.txt";
+    const std::string explicit_original = "日本語です。\n";
+    std::string explicit_original_bytes;
+    LegacyEncoding explicit_sjis;
+    TEST_ASSERT(legacy_encoding_from_label("SHIFT_JIS", &explicit_sjis));
+    TEST_ASSERT(legacy_encoding_encode(explicit_sjis, explicit_original, &explicit_original_bytes));
+    fs::write_file_bytes(explicit_sjis_path, explicit_original_bytes);
+    PatchApplyOptions explicit_options;
+    explicit_options.allow_encoding_autodetect = true;
+    explicit_options.encoding = "Shift_JIS";
+    const auto explicit_result = apply_patch_with_options(
+        root.string(),
+        "*** Begin Patch\n*** Update File: " + fs::name_string("explicit-sjis.txt")
+            + "\n@@\n-日本語です。\n+漢字です。\n*** End Patch\n",
+        nullptr,
+        std::string(),
+        explicit_options
+    );
+    TEST_ASSERT_NE(
+        (explicit_result.output.find("M " + fs::name_string("explicit-sjis.txt"))),
+        (std::string::npos)
+    );
+    DetectedTextEncoding expected_sjis;
+    TEST_ASSERT(text_encoding_from_label("Shift_JIS", &expected_sjis));
+    TEST_ASSERT_EQ(
+        (fs::read_file_bytes(explicit_sjis_path)),
+        (encode_text(expected_sjis, "漢字です。\n"))
+    );
+
     const fs::path iso2022_path = root / "legacy-iso2022-jp.txt";
     LegacyEncoding iso2022_jp_encoding;
     TEST_ASSERT(legacy_encoding_from_label("ISO-2022-JP", &iso2022_jp_encoding));

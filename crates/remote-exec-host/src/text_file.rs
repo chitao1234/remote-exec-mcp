@@ -35,16 +35,28 @@ pub(crate) enum TextFileError {
 
 impl TextFile {
     /// Select the codec from the prefix, then load and validate one patch source.
+    #[cfg(test)]
     pub(crate) async fn read_file(
         file: &mut tokio::fs::File,
         allow_autodetect: bool,
+        max_bytes: u64,
+    ) -> Result<Self, TextFileError> {
+        Self::read_file_with_encoding(file, allow_autodetect, None, max_bytes).await
+    }
+
+    pub(crate) async fn read_file_with_encoding(
+        file: &mut tokio::fs::File,
+        allow_autodetect: bool,
+        explicit_encoding: Option<&'static Encoding>,
         max_bytes: u64,
     ) -> Result<Self, TextFileError> {
         let length = file.metadata().await.map_err(TextFileError::Io)?.len();
         if length > max_bytes {
             return Err(TextFileError::TooLarge(max_bytes));
         }
-        let encoding = if allow_autodetect {
+        let encoding = if let Some(encoding) = explicit_encoding {
+            TextEncoding::from_encoding(encoding)
+        } else if allow_autodetect {
             detect_file_encoding(file).await?
         } else {
             TextEncoding::Utf8
@@ -100,11 +112,22 @@ impl TextFile {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_bytes(
         bytes: Vec<u8>,
         allow_encoding_autodetect: bool,
     ) -> Result<Self, TextFileError> {
-        let encoding = if allow_encoding_autodetect {
+        Self::from_bytes_with_encoding(bytes, allow_encoding_autodetect, None)
+    }
+
+    pub(crate) fn from_bytes_with_encoding(
+        bytes: Vec<u8>,
+        allow_encoding_autodetect: bool,
+        explicit_encoding: Option<&'static Encoding>,
+    ) -> Result<Self, TextFileError> {
+        let encoding = if let Some(encoding) = explicit_encoding {
+            TextEncoding::from_encoding(encoding)
+        } else if allow_encoding_autodetect {
             let size = bytes.len().min(ENCODING_SAMPLE_BYTES);
             detect_encoding(&bytes[..size], size == bytes.len())
         } else {
@@ -140,6 +163,17 @@ impl TextFile {
 }
 
 impl TextEncoding {
+    pub(crate) fn from_encoding(encoding: &'static Encoding) -> Self {
+        if encoding == UTF_8 {
+            Self::Utf8
+        } else {
+            Self::Detected {
+                encoding,
+                bom: Vec::new(),
+            }
+        }
+    }
+
     pub(crate) fn encoder(&self) -> TextEncoder {
         let encoding = match self {
             Self::Utf8 => UTF_8,
@@ -210,6 +244,64 @@ impl TextEncoding {
     pub(crate) fn is_utf8(&self) -> bool {
         matches!(self, Self::Utf8)
     }
+}
+
+/// Labels accepted by both daemon implementations. Keeping this intersection
+/// explicit avoids different codec-library alias inventories across daemons.
+pub(crate) fn encoding_for_label(label: &str) -> Option<&'static Encoding> {
+    let normalized = label.trim().to_ascii_lowercase();
+    if matches!(normalized.as_str(), "ascii" | "us-ascii") {
+        return Some(UTF_8);
+    }
+    if normalized == "cp932" {
+        return Some(encoding_rs::SHIFT_JIS);
+    }
+    let encoding = Encoding::for_label(normalized.as_bytes())?;
+    let supported_label = match encoding.name() {
+        "UTF-8" => matches!(normalized.as_str(), "utf-8" | "utf8"),
+        "UTF-16LE" => matches!(normalized.as_str(), "utf-16" | "utf-16le" | "utf16le"),
+        "UTF-16BE" => matches!(normalized.as_str(), "utf-16be" | "utf16be"),
+        "Shift_JIS" => matches!(
+            normalized.as_str(),
+            "shift_jis" | "shift-jis" | "sjis" | "cp932"
+        ),
+        "EUC-JP" => matches!(normalized.as_str(), "euc-jp" | "euc_jp"),
+        "GBK" => matches!(normalized.as_str(), "gbk" | "gb2312"),
+        "GB18030" => normalized == "gb18030",
+        "Big5" => matches!(normalized.as_str(), "big5" | "big5-hkscs"),
+        "EUC-KR" => matches!(normalized.as_str(), "euc-kr" | "euc_kr" | "uhc" | "cp949"),
+        "ISO-2022-JP" => matches!(normalized.as_str(), "iso-2022-jp" | "iso_2022_jp"),
+        "windows-1250" => normalized == "windows-1250",
+        "windows-1251" => normalized == "windows-1251",
+        "windows-1252" => matches!(normalized.as_str(), "windows-1252" | "iso-8859-1"),
+        "windows-1253" => normalized == "windows-1253",
+        "windows-1254" => matches!(normalized.as_str(), "windows-1254" | "iso-8859-9"),
+        "windows-1255" => normalized == "windows-1255",
+        "windows-1256" => normalized == "windows-1256",
+        "windows-1257" => normalized == "windows-1257",
+        "windows-1258" => normalized == "windows-1258",
+        "windows-874" => matches!(
+            normalized.as_str(),
+            "windows-874" | "iso-8859-11" | "tis-620"
+        ),
+        "ISO-8859-2" => normalized == "iso-8859-2",
+        "ISO-8859-3" => normalized == "iso-8859-3",
+        "ISO-8859-4" => normalized == "iso-8859-4",
+        "ISO-8859-5" => normalized == "iso-8859-5",
+        "ISO-8859-6" => normalized == "iso-8859-6",
+        "ISO-8859-7" => normalized == "iso-8859-7",
+        "ISO-8859-8" => matches!(normalized.as_str(), "iso-8859-8" | "iso-8859-8-i"),
+        "ISO-8859-10" => normalized == "iso-8859-10",
+        "ISO-8859-13" => normalized == "iso-8859-13",
+        "ISO-8859-14" => normalized == "iso-8859-14",
+        "ISO-8859-15" => normalized == "iso-8859-15",
+        "KOI8-R" => normalized == "koi8-r",
+        "KOI8-U" => matches!(normalized.as_str(), "koi8-u" | "koi8-ru"),
+        "macintosh" => matches!(normalized.as_str(), "macintosh" | "macroman"),
+        "IBM866" => matches!(normalized.as_str(), "ibm866" | "cp866"),
+        _ => false,
+    };
+    supported_label.then_some(encoding)
 }
 
 enum EncoderKind {
@@ -903,8 +995,22 @@ mod tests {
 
     use super::{
         TextEncoding, TextFile, TextFileError, TextWriter, encode_text_for_encoding,
-        probe_file_encoding,
+        encoding_for_label, probe_file_encoding,
     };
+
+    #[test]
+    fn explicit_encoding_aliases_match_the_cpp_codec_inventory() {
+        assert_eq!(encoding_for_label("Shift_JIS"), Some(SHIFT_JIS));
+        assert_eq!(encoding_for_label("CP932"), Some(SHIFT_JIS));
+        assert_eq!(encoding_for_label("GBK"), Some(GBK));
+        assert_eq!(
+            encoding_for_label("ISO-8859-1"),
+            Some(encoding_rs::WINDOWS_1252)
+        );
+        assert_eq!(encoding_for_label("US-ASCII"), Some(encoding_rs::UTF_8));
+        assert_eq!(encoding_for_label("x-sjis"), None);
+        assert_eq!(encoding_for_label("UTF-32"), None);
+    }
 
     #[test]
     fn roundtrip_comparison_handles_a_wrapped_queue_and_keeps_a_failed_prefix() {

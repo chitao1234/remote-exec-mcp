@@ -57,12 +57,17 @@ public:
     // experimental_apply_patch_target_encoding_autodetect behavior; when false
     // only UTF-8 is accepted.
     static TextFile from_bytes(std::string bytes, bool allow_autodetect);
+    static TextFile from_bytes_with_encoding(
+        std::string bytes,
+        const DetectedTextEncoding* encoding
+    );
     // The caller owns the descriptor. Decode directly into the owned source text.
     static TextFile load(
         FILE* file,
         bool allow_autodetect,
         std::uint64_t max_bytes,
-        std::size_t size_hint = 0U
+        std::size_t size_hint = 0U,
+        const DetectedTextEncoding* encoding = nullptr
     );
 
     const std::string& text() const { return text_; }
@@ -73,6 +78,8 @@ private:
     std::string text_;
     DetectedTextEncoding encoding_;
 };
+
+bool text_encoding_from_label(const std::string& label, DetectedTextEncoding* encoding);
 
 // True when decoded text looks like text rather than a binary blob: no NUL
 // bytes, and only a small share of control characters.

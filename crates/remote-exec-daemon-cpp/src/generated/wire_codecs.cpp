@@ -1358,6 +1358,33 @@ Json encode(const ExecControlResponse& value) {
     return out;
 }
 
+bool decode(const Json& value, ExecInterruptRequest* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ExecInterruptRequest must be an object", error);
+    }
+    {
+        const auto it = value.find("daemon_session_id");
+        if (it == value.end()) {
+            return fail("ExecInterruptRequest.daemon_session_id is required", error);
+        }
+        if (!decode_string(
+                *it,
+                &out->daemon_session_id,
+                "ExecInterruptRequest.daemon_session_id",
+                error
+            )) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Json encode(const ExecInterruptRequest& value) {
+    Json out = Json::object();
+    out["daemon_session_id"] = value.daemon_session_id;
+    return out;
+}
+
 bool decode(const Json& value, ExecStartRequest* out, std::string* error) {
     if (!value.is_object()) {
         return fail("ExecStartRequest must be an object", error);
@@ -2087,6 +2114,15 @@ bool decode(const Json& value, FileEditRequest* out, std::string* error) {
             return false;
         }
     }
+    {
+        const auto it = value.find("encoding");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->encoding.value, "FileEditRequest.encoding", error)) {
+                return false;
+            }
+            out->encoding.has = true;
+        }
+    }
     return true;
 }
 
@@ -2096,6 +2132,9 @@ Json encode(const FileEditRequest& value) {
     out["old_string"] = value.old_string;
     out["new_string"] = value.new_string;
     out["replace_all"] = value.replace_all;
+    if (value.encoding.has) {
+        out["encoding"] = value.encoding.value;
+    }
     return out;
 }
 
@@ -2206,6 +2245,15 @@ bool decode(const Json& value, FileReadRequest* out, std::string* error) {
             return false;
         }
     }
+    {
+        const auto it = value.find("encoding");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->encoding.value, "FileReadRequest.encoding", error)) {
+                return false;
+            }
+            out->encoding.has = true;
+        }
+    }
     return true;
 }
 
@@ -2216,6 +2264,9 @@ Json encode(const FileReadRequest& value) {
         out["offset"] = value.offset.value;
     }
     out["limit"] = value.limit;
+    if (value.encoding.has) {
+        out["encoding"] = value.encoding.value;
+    }
     return out;
 }
 
@@ -2273,6 +2324,15 @@ bool decode(const Json& value, FileWriteStart* out, std::string* error) {
             return false;
         }
     }
+    {
+        const auto it = value.find("encoding");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->encoding.value, "FileWriteStart.encoding", error)) {
+                return false;
+            }
+            out->encoding.has = true;
+        }
+    }
     return true;
 }
 
@@ -2280,6 +2340,9 @@ Json encode(const FileWriteStart& value) {
     Json out = Json::object();
     out["path"] = value.path;
     out["content_bytes"] = value.content_bytes;
+    if (value.encoding.has) {
+        out["encoding"] = value.encoding.value;
+    }
     return out;
 }
 
@@ -3097,6 +3160,15 @@ bool decode(const Json& value, PatchApplyRequest* out, std::string* error) {
             out->workdir.has = true;
         }
     }
+    {
+        const auto it = value.find("encoding");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->encoding.value, "PatchApplyRequest.encoding", error)) {
+                return false;
+            }
+            out->encoding.has = true;
+        }
+    }
     return true;
 }
 
@@ -3105,6 +3177,9 @@ Json encode(const PatchApplyRequest& value) {
     out["patch"] = value.patch;
     if (value.workdir.has) {
         out["workdir"] = value.workdir.value;
+    }
+    if (value.encoding.has) {
+        out["encoding"] = value.encoding.value;
     }
     return out;
 }

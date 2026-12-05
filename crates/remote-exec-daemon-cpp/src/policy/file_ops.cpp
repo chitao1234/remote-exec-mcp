@@ -129,9 +129,14 @@ void enforce_max_bytes(
 TextFile decode_text(
     std::string bytes,
     const TextDecodeSettings& settings,
-    const std::string& path
+    const std::string& path,
+    const std::string& encoding_label = std::string()
 ) {
     try {
+        if (!encoding_label.empty()) {
+            const auto encoding = request_text_encoding(encoding_label);
+            return TextFile::from_bytes_with_encoding(std::move(bytes), &encoding);
+        }
         return TextFile::from_bytes(std::move(bytes), settings.allow_encoding_autodetect);
     } catch (const TextFileError& ex) {
         switch (ex.kind()) {
@@ -263,6 +268,15 @@ std::size_t count_occurrences(const std::string& haystack, TextView needle) {
 
 } // namespace
 
+DetectedTextEncoding request_text_encoding(const std::string& label) {
+    DetectedTextEncoding encoding;
+    if (!text_encoding_from_label(label, &encoding))
+        throw FileFailure(RpcErrorCode::BadRequest, "unsupported text encoding")
+            .with_fact("reason", "unsupported_text_encoding")
+            .with_fact("encoding", label);
+    return encoding;
+}
+
 struct FileReadStream::Impl {
     ScopedFile file;
     std::string path;
@@ -293,6 +307,12 @@ struct FileReadStream::Impl {
           start(normalize_offset(request.has_offset, request.offset)),
           end(start + std::min(request.limit - 1U, UINT64_MAX - start)),
           max_bytes(request.max_bytes) {
+        if (!request.encoding.empty()) {
+            const auto encoding = request_text_encoding(request.encoding);
+            if (encoding.kind_id != 0U)
+                decoder.reset(new TextDecoder(encoding));
+            return;
+        }
         if (!settings.allow_encoding_autodetect)
             return;
         try {
@@ -663,7 +683,8 @@ std::unique_ptr<FileWriteStream> open_file_write(
     const TextDecodeSettings& settings,
     const std::string& raw_path,
     std::uint64_t max_bytes,
-    std::uint64_t content_bytes
+    std::uint64_t content_bytes,
+    const std::string& encoding_label
 ) {
     if (!max_bytes)
         throw FileFailure(RpcErrorCode::BadRequest, "write.max_bytes must be greater than zero");
@@ -673,7 +694,9 @@ std::unique_ptr<FileWriteStream> open_file_write(
     path_utils::PathMetadata metadata;
     const bool exists = authority.stat(path, &metadata);
     DetectedTextEncoding encoding;
-    if (exists) {
+    if (!encoding_label.empty()) {
+        encoding = request_text_encoding(encoding_label);
+    } else if (exists) {
         if (!metadata.is_regular_file)
             throw FileFailure(RpcErrorCode::FileNotFile, "file path `" + path + "` is not a file");
         if (!settings.allow_encoding_autodetect)
@@ -706,8 +729,14 @@ FileWriteOutcome write_file_text(
     const TextDecodeSettings& settings,
     const FileWriteRequestSpec& request
 ) {
-    auto output =
-        open_file_write(paths, settings, request.path, request.max_bytes, request.content.size());
+    auto output = open_file_write(
+        paths,
+        settings,
+        request.path,
+        request.max_bytes,
+        request.content.size(),
+        request.encoding
+    );
     for (std::size_t at = 0U; at < request.content.size();) {
         const auto count = std::min<std::size_t>(32U * 1024U, request.content.size() - at);
         output->write(request.content.data() + at, count);
@@ -732,7 +761,12 @@ FileEditOutcome edit_file_text(
     const std::string path = authority.resolve(request.path, SANDBOX_WRITE);
     require_regular_file(path, request.max_bytes);
 
-    auto file = decode_text(read_file_bytes(authority, path, request.max_bytes), settings, path);
+    auto file = decode_text(
+        read_file_bytes(authority, path, request.max_bytes),
+        settings,
+        path,
+        request.encoding
+    );
     const std::size_t matches = count_occurrences(file.text(), request.old_string);
     if (matches == 0U) {
         throw FileFailure(

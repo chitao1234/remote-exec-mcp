@@ -72,6 +72,7 @@ struct PatchApplyOptions {
     // result back in that encoding. Requires a build with the text encoding
     // feature; without it this flag has no effect.
     bool allow_encoding_autodetect;
+    std::string encoding;
 };
 
 PatchApplyResult apply_patch(

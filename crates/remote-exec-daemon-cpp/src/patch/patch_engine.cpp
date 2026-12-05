@@ -324,11 +324,19 @@ void enforce_patch_file_size(const std::string& path, std::uint64_t length) {
     }
 }
 
+DetectedTextEncoding patch_encoding(const PatchApplyOptions& options) {
+    DetectedTextEncoding encoding;
+    if (!text_encoding_from_label(options.encoding, &encoding))
+        throw std::invalid_argument("unsupported text encoding");
+    return encoding;
+}
+
 TextFile read_patch_source(
     const PathAuthority& authority,
     const std::string& path,
     const path_utils::PathMetadata& metadata,
-    bool allow_autodetect
+    bool allow_autodetect,
+    const DetectedTextEncoding* explicit_encoding
 ) {
     enforce_patch_file_size(path, metadata.size);
     ScopedFile input = authority.open_read(path);
@@ -341,7 +349,8 @@ TextFile read_patch_source(
             input.get(),
             allow_autodetect,
             PATCH_MAX_FILE_BYTES,
-            static_cast<std::size_t>(metadata.size)
+            static_cast<std::size_t>(metadata.size),
+            explicit_encoding
         );
     } catch (const TextFileError& error) {
         if (error.kind() == TextFileError::TOO_LARGE)
@@ -1025,7 +1034,9 @@ void execute_action(
     if (action.kind == PatchKind::Add) {
         ensure_writable_file_target(authority, source);
         DetectedTextEncoding encoding;
-        if (options.allow_encoding_autodetect && file_exists(authority, source)) {
+        if (!options.encoding.empty()) {
+            encoding = patch_encoding(options);
+        } else if (options.allow_encoding_autodetect && file_exists(authority, source)) {
             ScopedFile existing = authority.open_read(source);
             if (!existing.valid())
                 throw std::runtime_error("unable to read " + source + ": " + system_error_detail());
@@ -1044,8 +1055,19 @@ void execute_action(
     }
     if (!metadata.is_regular_file)
         throw std::runtime_error("patch target is not a file: " + source);
-    auto current =
-        read_patch_source(authority, source, metadata, options.allow_encoding_autodetect);
+    DetectedTextEncoding explicit_encoding;
+    const DetectedTextEncoding* selected_encoding = nullptr;
+    if (!options.encoding.empty()) {
+        explicit_encoding = patch_encoding(options);
+        selected_encoding = &explicit_encoding;
+    }
+    auto current = read_patch_source(
+        authority,
+        source,
+        metadata,
+        options.allow_encoding_autodetect,
+        selected_encoding
+    );
     const auto destination =
         action.move_to.empty()
             ? source
@@ -1120,6 +1142,9 @@ PatchApplyResult apply_patch_view_with_options(
 ) {
     if (patch_text.size() > PATCH_MAX_INPUT_BYTES) {
         throw PatchLimitError("patch input exceeds the 4 MiB limit");
+    }
+    if (!options.encoding.empty()) {
+        (void)patch_encoding(options);
     }
     // The CLI has no sandbox, so it uses the same authority with an allow-all
     // policy. The daemon passes its real authority.

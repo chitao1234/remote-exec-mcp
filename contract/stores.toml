@@ -18,7 +18,7 @@ fields = [
 [store.BrokerSessions]
 module = "broker_sessions"
 magic = "REXSESS\u0000"
-major = 1
+major = 2
 minor = 0
 root = "Root"
 
@@ -47,6 +47,7 @@ fields = [
   { name = "last_used_order", id = 12, type = "u64", presence = "required" },
   { name = "endpoint_kind", id = 13, type = "EndpointKind", presence = "required" },
   { name = "endpoint_daemon_id", id = 14, type = "string", presence = "optional" },
+  { name = "is_pty", id = 15, type = "u8", presence = "required" },
 ]
 
 [[store.BrokerSessions.record]]

@@ -57,6 +57,7 @@ impl SessionDelivery {
 pub struct SessionRecord {
     pub session_id: String,
     pub target: String,
+    pub is_pty: bool,
     pub daemon_id: String,
     pub daemon_session_id: String,
     pub daemon_instance_id: String,
@@ -812,6 +813,7 @@ impl SessionStore {
             SessionRecord {
                 session_id: remote_exec_host::ids::new_public_session_id(),
                 target,
+                is_pty: false,
                 daemon_id,
                 daemon_session_id,
                 daemon_instance_id,
@@ -857,6 +859,7 @@ fn session_view(session: &SessionRecord) -> layout::SessionRef<'_> {
     layout::SessionRef {
         session_id: &session.session_id,
         target: &session.target,
+        is_pty: u8::from(session.is_pty),
         daemon_id: &session.daemon_id,
         daemon_session_id: &session.daemon_session_id,
         daemon_instance_id: &session.daemon_instance_id,
@@ -900,6 +903,16 @@ fn restore_session(mut session: layout::Session) -> std::io::Result<SessionRecor
     Ok(SessionRecord {
         session_id: session.session_id,
         target: session.target,
+        is_pty: match session.is_pty {
+            0 => false,
+            1 => true,
+            value => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid stored PTY flag {value}"),
+                ));
+            }
+        },
         daemon_id: session.daemon_id,
         daemon_session_id: session.daemon_session_id,
         daemon_instance_id: session.daemon_instance_id,
@@ -1679,13 +1692,13 @@ mod tests {
         let (dir, store, _) = store().await;
         let path = store.path.as_ref().clone();
         let mut bytes = std::fs::read(&path).unwrap();
-        bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
+        bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
         let error = SessionStore::load_unlocked_for_test(path.clone(), "broker-a", 64)
             .await
             .err()
             .unwrap();
-        assert!(format!("{error:#}").contains("major 2"));
+        assert!(format!("{error:#}").contains("major 1"));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let path = dir.path().join("legacy.tlv");
         std::fs::write(path.with_extension("json"), b"{}").unwrap();

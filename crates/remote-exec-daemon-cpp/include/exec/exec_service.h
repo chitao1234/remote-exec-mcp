@@ -89,7 +89,8 @@ public:
         const std::function<void(const std::shared_ptr<ExecControlWork>&)>& ready,
         const ExecCallback& done,
         unsigned long timeout_ms = DEFAULT_REQUEST_TIMEOUT_MS,
-        EventLoop* request_loop = nullptr
+        EventLoop* request_loop = nullptr,
+        bool allow_legacy_interrupt_candidate = false
     );
     void write_input_async(
         const std::shared_ptr<ExecControlWork>& input,
@@ -104,6 +105,12 @@ public:
         const std::string& id,
         const std::shared_ptr<MuxConnectionLease>& lease,
         remote_exec::wire::ExecCloseCause cause,
+        const ExecCallback& done,
+        EventLoop* request_loop = nullptr
+    );
+    void interrupt_async(
+        const std::string& id,
+        const std::shared_ptr<MuxConnectionLease>& lease,
         const ExecCallback& done,
         EventLoop* request_loop = nullptr
     );

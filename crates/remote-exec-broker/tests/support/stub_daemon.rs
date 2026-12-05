@@ -530,7 +530,10 @@ async fn handle_stub_stream(
     }
     if matches!(
         kind,
-        MessageKind::ExecOpen | MessageKind::ExecStop | MessageKind::ExecRelease
+        MessageKind::ExecOpen
+            | MessageKind::ExecInterruptRequest
+            | MessageKind::ExecStop
+            | MessageKind::ExecRelease
     ) {
         return stub_daemon_exec::serve(stream, state, kind, &body).await;
     }
@@ -609,6 +612,9 @@ async fn handle_stub_stream(
     };
     match operation {
         remote_exec_mux::RpcOperation::ExecStop => {
+            unreachable!("exec control dispatch handled above")
+        }
+        remote_exec_mux::RpcOperation::ExecInterrupt => {
             unreachable!("exec control dispatch handled above")
         }
         remote_exec_mux::RpcOperation::PatchApply => {

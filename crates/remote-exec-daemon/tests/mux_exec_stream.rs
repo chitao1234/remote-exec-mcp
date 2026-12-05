@@ -244,8 +244,7 @@ async fn empty_stdin_poll_accepts_stopped_source_but_not_a_released_source() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn pipe_interrupt_waits_for_fin_and_escalates_if_sigint_is_ignored() {
-    use tokio::io::AsyncWriteExt;
+async fn explicit_pipe_interrupt_escalates_if_sigint_is_ignored() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = fixture.connect_mux().await;
     for ignores_interrupt in [false, true] {
@@ -261,46 +260,16 @@ async fn pipe_interrupt_waits_for_fin_and_escalates_if_sigint_is_ignored() {
             read_frame(&mut output).await.unwrap().0,
             MessageKind::ExecOutputChunk
         );
-        let start = ExecWriteStart {
-            daemon_session_id: response.daemon_session_id.clone(),
-            content_bytes: 6,
-            pty_size: None,
-        };
-        let mut abandoned = mux
-            .write_request::<remote_exec_proto::generated::messages::message::ExecWriteStart>(
-                &start,
+        let mut interrupt = mux
+            .write_request::<remote_exec_proto::generated::messages::message::ExecInterruptRequest>(
+                &ExecInterruptRequest {
+                    daemon_session_id: response.daemon_session_id.clone(),
+                },
             )
             .await;
-        remote_exec_mux::write_frame(&mut abandoned, MessageKind::RawData, b"Ctrl+C")
-            .await
-            .unwrap();
-        abandoned.flush().await.unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(350), read_frame(&mut output))
-                .await
-                .is_err()
-        );
-        abandoned.abort_handle().abort();
-        mux.client.ping(Duration::from_secs(2)).await.unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(350), read_frame(&mut output))
-                .await
-                .is_err()
-        );
-        let mut committed = mux
-            .write_request::<remote_exec_proto::generated::messages::message::ExecWriteStart>(
-                &start,
-            )
-            .await;
-        for bytes in [b"cTr".as_slice(), b"L-", b"c"] {
-            remote_exec_mux::write_frame(&mut committed, MessageKind::RawData, bytes)
-                .await
-                .unwrap();
-        }
-        committed.shutdown().await.unwrap();
-        let _: ExecControlResponse = read_reply::<
-            remote_exec_proto::generated::messages::message::ExecWriteResponse,
-        >(&mut committed)
+        read_reply::<remote_exec_proto::generated::messages::message::ExecInterruptResponse>(
+            &mut interrupt,
+        )
         .await
         .unwrap();
         let (text, exit) =

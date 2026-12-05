@@ -1011,6 +1011,10 @@ void MuxSession::dispatch_request(
         return;
     }
 
+    if (kind == remote_exec::contract::MessageKind::ExecInterruptRequest) {
+        dispatch_exec_interrupt(stream_id, body);
+        return;
+    }
     if (kind == remote_exec::contract::MessageKind::ExecRelease
         || kind == remote_exec::contract::MessageKind::ExecStop) {
         dispatch_exec_control(stream_id, kind, body);
@@ -1744,7 +1748,8 @@ void MuxSession::dispatch_exec_input(std::uint32_t id, const OwnedBytes& body) {
             self->streams_.erase(id);
         },
         timeout,
-        loop
+        loop,
+        protocol_minor_ < 3U
     );
 }
 void MuxSession::append_exec_input(std::uint32_t id, OwnedBytes bytes) {
@@ -1981,19 +1986,18 @@ void MuxSession::dispatch_exec_control(
     remote_exec::wire::ExecRelease release;
     remote_exec::wire::ExecStop stop;
     const bool releasing = kind == remote_exec::contract::MessageKind::ExecRelease;
-    const bool valid =
-        (releasing ? decode_message<remote_exec::contract::MessageKind::ExecRelease>(
-                         body,
-                         &release,
-                         protocol_minor_,
-                         &error
-                     )
-                   : decode_message<remote_exec::contract::MessageKind::ExecStop>(
-                         body,
-                         &stop,
-                         protocol_minor_,
-                         &error
-                     ));
+    const bool valid = releasing ? decode_message<remote_exec::contract::MessageKind::ExecRelease>(
+                                       body,
+                                       &release,
+                                       protocol_minor_,
+                                       &error
+                                   )
+                                 : decode_message<remote_exec::contract::MessageKind::ExecStop>(
+                                       body,
+                                       &stop,
+                                       protocol_minor_,
+                                       &error
+                                   );
     if (!valid) {
         send_error(
             stream_id,
@@ -2057,6 +2061,66 @@ void MuxSession::dispatch_exec_control(
     } else
         options_.exec
             ->stop_async(stop.daemon_session_id, options_.connection_lease, stop.cause, done, loop);
+}
+
+void MuxSession::dispatch_exec_interrupt(std::uint32_t stream_id, const OwnedBytes& body) {
+    if (!options_.exec || !options_.loop) {
+        send_error(
+            stream_id,
+            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+            "exec service unavailable"
+        );
+        streams_.erase(stream_id);
+        return;
+    }
+    remote_exec::wire::ExecInterruptRequest request;
+    std::string error;
+    if (!decode_message<remote_exec::contract::MessageKind::ExecInterruptRequest>(
+            body,
+            &request,
+            protocol_minor_,
+            &error
+        )) {
+        send_error(
+            stream_id,
+            remote_exec::contract::RpcErrorCode::BadRequest,
+            error.empty() ? "invalid exec interrupt body" : error
+        );
+        streams_.erase(stream_id);
+        return;
+    }
+
+    const std::weak_ptr<MuxSession> weak = shared_from_this();
+    EventLoop* loop = options_.loop;
+    const auto timeout = options_.config ? options_.config->request_timeout_ms : 300000UL;
+    rpc_timers_[stream_id] = loop->add_timer(
+        platform::monotonic_ms() + timeout,
+        [weak, stream_id](const EventLoop::TimerKey& fired) {
+            if (const auto self = weak.lock())
+                self->on_rpc_timeout(stream_id, fired);
+        }
+    );
+    const auto done = [weak, stream_id](const ExecRpcOutcome& outcome) {
+        const auto self = weak.lock();
+        if (!self || self->closed_ || self->streams_.find(stream_id) == self->streams_.end())
+            return;
+        self->cancel_rpc_timer(stream_id);
+        if (outcome.has_error) {
+            self->send_wire_error(stream_id, outcome.error);
+        } else {
+            self->send_stream(
+                stream_id,
+                encode_message<remote_exec::contract::MessageKind::ExecInterruptResponse>(
+                    outcome.response,
+                    self->protocol_minor_
+                ),
+                true
+            );
+        }
+        self->streams_.erase(stream_id);
+    };
+    options_.exec
+        ->interrupt_async(request.daemon_session_id, options_.connection_lease, done, loop);
 }
 
 void MuxSession::send_error(

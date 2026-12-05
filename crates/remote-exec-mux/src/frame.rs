@@ -5,7 +5,7 @@ use remote_exec_proto::message_codec::{EncodedMessage, MessageBody};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -39,6 +39,34 @@ pub enum FrameError {
     Unusable,
     #[error("frame I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Negotiated protocol version shared by every stream on one mux link.
+///
+/// The version starts at the bootstrap minor and is bound once handshake
+/// negotiation completes. Streams opened before and after that point all read
+/// the same link-owned value.
+#[derive(Clone, Default)]
+pub(crate) struct ProtocolMinor(Arc<OnceLock<u16>>);
+
+impl ProtocolMinor {
+    pub(crate) fn get(&self) -> u16 {
+        *self.0.get().unwrap_or(&0)
+    }
+
+    pub(crate) fn set(&self, minor: u16) -> Result<(), u16> {
+        match self.0.set(minor) {
+            Ok(()) => Ok(()),
+            Err(attempted) => {
+                let selected = self.0.get().copied().unwrap_or_default();
+                if selected == attempted {
+                    Ok(())
+                } else {
+                    Err(selected)
+                }
+            }
+        }
+    }
 }
 
 struct IdleTimeout {
@@ -526,7 +554,7 @@ fn write_half_owned<S: AsyncWrite + Unpin>(
 
 /// A framed stream that may switch to raw byte forwarding at frame boundaries.
 pub struct Framed<S> {
-    protocol_minor: u16,
+    protocol_minor: ProtocolMinor,
     inner: S,
     receive: ReceiveState,
     send: SendState,
@@ -534,12 +562,12 @@ pub struct Framed<S> {
     owned_writer: OwnedWriter<S>,
 }
 pub struct FramedRead<R> {
-    protocol_minor: u16,
+    protocol_minor: ProtocolMinor,
     inner: R,
     receive: ReceiveState,
 }
 pub struct FramedWrite<W> {
-    protocol_minor: u16,
+    protocol_minor: ProtocolMinor,
     inner: W,
     send: SendState,
     write_idle: Option<IdleTimeout>,
@@ -550,7 +578,7 @@ impl<S: AsyncWrite + Unpin> Framed<S> {
     // Before Hello/Welcome completes, only baseline bootstrap messages exist.
     pub fn new(inner: S) -> Self {
         Self {
-            protocol_minor: 0,
+            protocol_minor: ProtocolMinor::default(),
             inner,
             receive: ReceiveState::default(),
             send: SendState::default(),
@@ -566,13 +594,20 @@ impl<S: AsyncWrite + Unpin> Framed<S> {
 }
 impl<S> Framed<S> {
     /// Bind the immutable connection minor while admitting a newly created stream.
-    pub fn with_protocol_minor(mut self, minor: u16) -> Self {
-        self.protocol_minor = minor;
+    pub fn with_protocol_minor(self, minor: u16) -> Self {
+        self.protocol_minor
+            .set(minor)
+            .expect("framed protocol minor was already bound differently");
         self
     }
 
     pub fn protocol_minor(&self) -> u16 {
-        self.protocol_minor
+        self.protocol_minor.get()
+    }
+
+    pub(crate) fn with_protocol_minor_context(mut self, minor: ProtocolMinor) -> Self {
+        self.protocol_minor = minor;
+        self
     }
 
     /// Inspect transport lifecycle without consuming or replacing frame state.
@@ -583,7 +618,7 @@ impl<S> Framed<S> {
 impl<R> FramedRead<R> {
     pub fn new(inner: R) -> Self {
         Self {
-            protocol_minor: 0,
+            protocol_minor: ProtocolMinor::default(),
             inner,
             receive: ReceiveState::default(),
         }
@@ -623,7 +658,7 @@ write_idle_methods!(FramedWrite);
 impl<W: AsyncWrite + Unpin> FramedWrite<W> {
     pub fn new(inner: W) -> Self {
         Self {
-            protocol_minor: 0,
+            protocol_minor: ProtocolMinor::default(),
             inner,
             send: SendState::default(),
             write_idle: None,
@@ -642,7 +677,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
         };
         (
             FramedRead {
-                protocol_minor: self.protocol_minor,
+                protocol_minor: self.protocol_minor.clone(),
                 inner: reader,
                 receive: self.receive,
             },
@@ -664,23 +699,21 @@ macro_rules! frame_read_impl {
                 self.receive.raw_data_limit = Some(max_bytes);
             }
             fn protocol_minor(&self) -> u16 {
-                self.protocol_minor
+                self.protocol_minor.get()
             }
             fn poll_frame(
                 self: Pin<&mut Self>,
                 cx: &mut Context<'_>,
             ) -> Poll<Result<(MessageKind, Vec<u8>), FrameError>> {
                 let this = self.get_mut();
+                let minor = this.protocol_minor.get();
                 let FramePiece {
                     kind, body, end, ..
-                } = ready!(
-                    this.receive
-                        .poll(&mut this.inner, cx, this.protocol_minor, false)
-                )?;
+                } = ready!(this.receive.poll(&mut this.inner, cx, minor, false))?;
                 if !end {
                     return Poll::Ready(Err(FrameError::Unusable));
                 }
-                if let Err(error) = check_message_minor(kind, this.protocol_minor) {
+                if let Err(error) = check_message_minor(kind, minor) {
                     this.receive.failed = true;
                     return Poll::Ready(Err(error));
                 }
@@ -691,8 +724,8 @@ macro_rules! frame_read_impl {
                 cx: &mut Context<'_>,
             ) -> Poll<Result<FramePiece, FrameError>> {
                 let this = self.get_mut();
-                this.receive
-                    .poll(&mut this.inner, cx, this.protocol_minor, true)
+                let minor = this.protocol_minor.get();
+                this.receive.poll(&mut this.inner, cx, minor, true)
             }
         }
         impl<R: AsyncRead + Unpin> AsyncRead for $name<R> {
@@ -717,14 +750,14 @@ macro_rules! frame_write_impl {
     ($name:ident) => {
         impl<W: AsyncWrite + Unpin> FrameWrite for $name<W> {
             fn protocol_minor(&self) -> u16 {
-                self.protocol_minor
+                self.protocol_minor.get()
             }
             fn enqueue_owned_frame(
                 &mut self,
                 kind: MessageKind,
                 body: &mut MessageBody,
             ) -> Result<(), FrameError> {
-                check_message_minor(kind, self.protocol_minor)?;
+                check_message_minor(kind, self.protocol_minor.get())?;
                 self.send.enqueue(kind, body)
             }
             fn poll_flush_frame(

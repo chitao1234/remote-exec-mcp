@@ -4,6 +4,7 @@ mod matcher;
 pub mod parser;
 mod verify;
 
+use encoding_rs::Encoding;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -90,11 +91,14 @@ pub async fn apply_patch_local_detailed(
             error
         })
         .map_err(PatchApplyFailure::without_updates)?;
+    let explicit_encoding = crate::file::requested_text_encoding(req.encoding.as_deref())
+        .map_err(HostRpcError::from)
+        .map_err(PatchApplyFailure::without_updates)?;
     let resolved_cwd = crate::exec::resolve_workdir_for_operation(&state, req.workdir.as_deref())
         .map_err(crate::exec::internal_error)
         .map_err(PatchApplyFailure::without_updates)?;
     let cwd = resolved_cwd.into_path_buf();
-    let summary = execute_actions(&state, &cwd, parsed.actions)
+    let summary = execute_actions(&state, &cwd, parsed.actions, explicit_encoding)
         .await
         .map_err(|failure| PatchApplyFailure {
             error: failure.error.into(),
@@ -136,13 +140,14 @@ async fn execute_actions(
     state: &Arc<AppState>,
     cwd: &Path,
     actions: Vec<parser::PatchAction<'_>>,
+    explicit_encoding: Option<&'static Encoding>,
 ) -> Result<Vec<String>, ExecuteActionsFailure> {
     let mut summary = Vec::with_capacity(actions.len());
     let mut auth_cache = PathAuthorizationCache::default();
 
     for action in actions {
         let description = action_description(&action);
-        let result = execute_action(state, cwd, &mut auth_cache, action).await;
+        let result = execute_action(state, cwd, &mut auth_cache, action, explicit_encoding).await;
 
         match result {
             Ok(updated_path) => summary.push(updated_path),
@@ -176,17 +181,29 @@ async fn execute_action(
     cwd: &Path,
     auth_cache: &mut PathAuthorizationCache,
     action: parser::PatchAction<'_>,
+    explicit_encoding: Option<&'static Encoding>,
 ) -> Result<String, PatchError> {
     match action {
         parser::PatchAction::Add { path, lines } => {
-            add_file(state, cwd, auth_cache, path, lines).await
+            add_file(state, cwd, auth_cache, path, lines, explicit_encoding).await
         }
         parser::PatchAction::Delete { path } => delete_file(state, cwd, auth_cache, path).await,
         parser::PatchAction::Update {
             path,
             move_to,
             hunks,
-        } => update_file(state, cwd, auth_cache, path, move_to, hunks).await,
+        } => {
+            update_file(
+                state,
+                cwd,
+                auth_cache,
+                path,
+                move_to,
+                hunks,
+                explicit_encoding,
+            )
+            .await
+        }
     }
 }
 
@@ -196,38 +213,43 @@ async fn add_file(
     auth_cache: &mut PathAuthorizationCache,
     path: std::path::PathBuf,
     lines: LineRange<'_>,
+    explicit_encoding: Option<&'static Encoding>,
 ) -> Result<String, PatchError> {
     let authority = PathAuthority::for_state(state);
     let resolved_path = verify::resolve_patch_path(&authority, auth_cache, cwd, &path)?;
     let path = resolved_path.path();
     let summary_path = verify::display_relative(cwd, path);
-    let encoding = match authority.stat(&resolved_path).await {
-        Ok(metadata) if metadata.is_file() => {
-            if !state
-                .config
-                .experimental_apply_patch_target_encoding_autodetect
-            {
-                // Add replaces the contents. Only encoding-preserving writes
-                // need to read or bound the old document.
-                TextEncoding::Utf8
-            } else {
-                let mut original = authority.open_read(&resolved_path).await?;
-                crate::text_file::probe_file_encoding(
-                    &mut original,
-                    true,
-                    MAX_PATCH_FILE_BYTES,
-                    None,
-                )
-                .await?
+    let encoding = if let Some(encoding) = explicit_encoding {
+        TextEncoding::from_encoding(encoding)
+    } else {
+        match authority.stat(&resolved_path).await {
+            Ok(metadata) if metadata.is_file() => {
+                if !state
+                    .config
+                    .experimental_apply_patch_target_encoding_autodetect
+                {
+                    // Add replaces the contents. Only encoding-preserving writes
+                    // need to read or bound the old document.
+                    TextEncoding::Utf8
+                } else {
+                    let mut original = authority.open_read(&resolved_path).await?;
+                    crate::text_file::probe_file_encoding(
+                        &mut original,
+                        true,
+                        MAX_PATCH_FILE_BYTES,
+                        None,
+                    )
+                    .await?
+                }
             }
+            Ok(_) => {
+                return Err(PatchError::failed(format!(
+                    "`{summary_path}` is not a file"
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => TextEncoding::Utf8,
+            Err(error) => return Err(error.into()),
         }
-        Ok(_) => {
-            return Err(PatchError::failed(format!(
-                "`{summary_path}` is not a file"
-            )));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => TextEncoding::Utf8,
-        Err(error) => return Err(error.into()),
     };
     encoding.validate_new_texts(lines.iter())?;
     write_patch_sequence(
@@ -263,11 +285,13 @@ async fn update_file(
     path: std::path::PathBuf,
     move_to: Option<std::path::PathBuf>,
     hunks: Vec<parser::UpdateChunk<'_>>,
+    explicit_encoding: Option<&'static Encoding>,
 ) -> Result<String, PatchError> {
     let authority = PathAuthority::for_state(state);
     let resolved_source_path = verify::resolve_patch_path(&authority, auth_cache, cwd, &path)?;
     let source_path = resolved_source_path.path().to_path_buf();
-    let current = read_patch_text(state, &authority, &resolved_source_path).await?;
+    let current =
+        read_patch_text(state, &authority, &resolved_source_path, explicit_encoding).await?;
     let line_ending = detect_line_ending(&current.text);
     let lines =
         engine::apply_sequence(&current.text, &hunks).map_err(|error| error.at_path(&path))?;
@@ -325,13 +349,15 @@ async fn read_patch_text(
     state: &Arc<AppState>,
     authority: &PathAuthority<'_>,
     path: &crate::host_path::ResolvedHostPath,
+    explicit_encoding: Option<&'static Encoding>,
 ) -> Result<crate::text_file::TextFile, PatchError> {
     let mut file = authority.open_read(path).await?;
-    crate::text_file::TextFile::read_file(
+    crate::text_file::TextFile::read_file_with_encoding(
         &mut file,
         state
             .config
             .experimental_apply_patch_target_encoding_autodetect,
+        explicit_encoding,
         MAX_PATCH_FILE_BYTES,
     )
     .await

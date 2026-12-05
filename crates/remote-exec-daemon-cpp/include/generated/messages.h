@@ -168,6 +168,16 @@ template <> struct MessageTraits<MessageKind::ExecWriteResponse> {
     static constexpr MessageKind kKind = MessageKind::ExecWriteResponse;
     static constexpr bool kTlv = true;
 };
+template <> struct MessageTraits<MessageKind::ExecInterruptRequest> {
+    using Payload = wire::ExecInterruptRequest;
+    static constexpr MessageKind kKind = MessageKind::ExecInterruptRequest;
+    static constexpr bool kTlv = true;
+};
+template <> struct MessageTraits<MessageKind::ExecInterruptResponse> {
+    using Payload = wire::ExecControlResponse;
+    static constexpr MessageKind kKind = MessageKind::ExecInterruptResponse;
+    static constexpr bool kTlv = true;
+};
 template <> struct MessageTraits<MessageKind::PatchApplyRequest> {
     using Payload = wire::PatchApplyRequest;
     static constexpr MessageKind kKind = MessageKind::PatchApplyRequest;
@@ -281,6 +291,7 @@ template <> struct MessageTraits<MessageKind::ImageReadComplete> {
 
 enum class RpcOperation : std::uint8_t {
     ExecStop,
+    ExecInterrupt,
     PatchApply,
     FileEdit,
 };
@@ -288,6 +299,14 @@ template <RpcOperation Operation> struct RpcTraits;
 template <> struct RpcTraits<RpcOperation::ExecStop> {
     using RequestMessage = MessageTraits<MessageKind::ExecStop>;
     using ResponseMessage = MessageTraits<MessageKind::ExecStopped>;
+    using Request = RequestMessage::Payload;
+    using Response = ResponseMessage::Payload;
+    static constexpr MessageKind kRequestKind = RequestMessage::kKind;
+    static constexpr MessageKind kResponseKind = ResponseMessage::kKind;
+};
+template <> struct RpcTraits<RpcOperation::ExecInterrupt> {
+    using RequestMessage = MessageTraits<MessageKind::ExecInterruptRequest>;
+    using ResponseMessage = MessageTraits<MessageKind::ExecInterruptResponse>;
     using Request = RequestMessage::Payload;
     using Response = ResponseMessage::Payload;
     static constexpr MessageKind kRequestKind = RequestMessage::kKind;
@@ -315,6 +334,9 @@ inline bool rpc_operation_from_request_kind(MessageKind kind, RpcOperation* out)
     case MessageKind::ExecStop:
         *out = RpcOperation::ExecStop;
         return true;
+    case MessageKind::ExecInterruptRequest:
+        *out = RpcOperation::ExecInterrupt;
+        return true;
     case MessageKind::PatchApplyRequest:
         *out = RpcOperation::PatchApply;
         return true;
@@ -329,6 +351,8 @@ inline MessageKind rpc_request_kind(RpcOperation operation) {
     switch (operation) {
     case RpcOperation::ExecStop:
         return MessageKind::ExecStop;
+    case RpcOperation::ExecInterrupt:
+        return MessageKind::ExecInterruptRequest;
     case RpcOperation::PatchApply:
         return MessageKind::PatchApplyRequest;
     case RpcOperation::FileEdit:
@@ -340,6 +364,8 @@ inline MessageKind rpc_response_kind(RpcOperation operation) {
     switch (operation) {
     case RpcOperation::ExecStop:
         return MessageKind::ExecStopped;
+    case RpcOperation::ExecInterrupt:
+        return MessageKind::ExecInterruptResponse;
     case RpcOperation::PatchApply:
         return MessageKind::PatchApplyResponse;
     case RpcOperation::FileEdit:

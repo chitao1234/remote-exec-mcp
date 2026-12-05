@@ -3,6 +3,14 @@
   "title": "EditInput",
   "type": "object",
   "properties": {
+    "encoding": {
+      "description": "Explicit source and output text encoding. The target daemon validates support.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
     "file_path": {
       "type": "string"
     },

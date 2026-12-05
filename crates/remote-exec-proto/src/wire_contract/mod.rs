@@ -16,8 +16,8 @@ mod transfer;
 
 pub use error_context::*;
 pub use exec::{
-    ExecControlResponse, ExecPtySize, ExecStartRequest, ExecWarning, ExecWriteStart,
-    ExecYieldPolicy, ExecYieldTime,
+    ExecControlResponse, ExecInterruptRequest, ExecPtySize, ExecStartRequest, ExecWarning,
+    ExecWriteStart, ExecYieldPolicy, ExecYieldTime,
 };
 pub use exec_authority::*;
 pub use forward::{
@@ -191,6 +191,8 @@ pub struct FileReadComplete {
 pub struct FileWriteStart {
     pub path: String,
     pub content_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
 }
 
 /// Commits one image after all independently framed image bytes were read.

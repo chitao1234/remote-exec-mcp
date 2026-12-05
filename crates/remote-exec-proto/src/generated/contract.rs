@@ -3,7 +3,7 @@
 pub const PROTOCOL_MAGIC: &[u8; 8] = b"REXIDTLV";
 pub const PROTOCOL_MAJOR: u16 = 7;
 pub const MIN_PROTOCOL_MINOR: u16 = 0;
-pub const MAX_PROTOCOL_MINOR: u16 = 2;
+pub const MAX_PROTOCOL_MINOR: u16 = 3;
 
 pub const PROTOCOL_PREFACE_LEN: usize = PROTOCOL_MAGIC.len() + std::mem::size_of::<u16>();
 
@@ -60,6 +60,8 @@ pub enum MessageKind {
     ExecOpened,
     ExecWriteStart,
     ExecWriteResponse,
+    ExecInterruptRequest,
+    ExecInterruptResponse,
     PatchApplyRequest,
     PatchApplyResponse,
     ImageReadRequest,
@@ -123,6 +125,8 @@ impl MessageKind {
             Self::ExecOpened => 35,
             Self::ExecWriteStart => 36,
             Self::ExecWriteResponse => 37,
+            Self::ExecInterruptRequest => 67,
+            Self::ExecInterruptResponse => 68,
             Self::PatchApplyRequest => 38,
             Self::PatchApplyResponse => 39,
             Self::ImageReadRequest => 40,
@@ -182,6 +186,8 @@ impl MessageKind {
             Self::ExecOpened => 0,
             Self::ExecWriteStart => 0,
             Self::ExecWriteResponse => 0,
+            Self::ExecInterruptRequest => 3,
+            Self::ExecInterruptResponse => 3,
             Self::PatchApplyRequest => 0,
             Self::PatchApplyResponse => 0,
             Self::ImageReadRequest => 0,
@@ -241,6 +247,8 @@ impl MessageKind {
             Self::ExecOpened => "ExecOpened",
             Self::ExecWriteStart => "ExecWriteStart",
             Self::ExecWriteResponse => "ExecWriteResponse",
+            Self::ExecInterruptRequest => "ExecInterruptRequest",
+            Self::ExecInterruptResponse => "ExecInterruptResponse",
             Self::PatchApplyRequest => "PatchApplyRequest",
             Self::PatchApplyResponse => "PatchApplyResponse",
             Self::ImageReadRequest => "ImageReadRequest",
@@ -300,6 +308,8 @@ impl MessageKind {
             35 => Some(Self::ExecOpened),
             36 => Some(Self::ExecWriteStart),
             37 => Some(Self::ExecWriteResponse),
+            67 => Some(Self::ExecInterruptRequest),
+            68 => Some(Self::ExecInterruptResponse),
             38 => Some(Self::PatchApplyRequest),
             39 => Some(Self::PatchApplyResponse),
             40 => Some(Self::ImageReadRequest),

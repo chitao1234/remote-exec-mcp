@@ -123,6 +123,19 @@ async fn dispatch(
         ));
     }
     match operation {
+        RpcOperation::ExecInterrupt => {
+            let request = decode::<rpc::ExecInterrupt>(&body, minor)?;
+            drop(body);
+            let owner = ownership.exec_owner(broker_id)?;
+            let response = remote_exec_host::exec::exec_interrupt_for_owner(
+                state.clone(),
+                request,
+                &owner,
+                cancel,
+            )
+            .await?;
+            encode::<rpc::ExecInterrupt>(response, minor)
+        }
         RpcOperation::ExecStop => {
             let request = decode::<rpc::ExecStop>(&body, minor)?;
             drop(body);
@@ -300,6 +313,7 @@ mod tests {
                     &FileWriteStart {
                         path: path.to_string_lossy().into_owned(),
                         content_bytes: 26,
+                        encoding: None,
                     },
                     request.protocol_minor(),
                 )

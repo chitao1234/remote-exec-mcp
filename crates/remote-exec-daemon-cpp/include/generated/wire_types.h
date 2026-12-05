@@ -341,6 +341,12 @@ struct ExecControlResponse {
     std::vector<ExecWarning> warnings{};
 };
 
+// An explicit process interrupt. PTY input bytes continue to use ExecWriteStart.
+struct ExecInterruptRequest {
+    // Daemon-local session identifier.
+    std::string daemon_session_id{};
+};
+
 struct ExecStartRequest {
     // Shell command line.
     std::string cmd{};
@@ -523,6 +529,7 @@ struct FileEditRequest {
     std::string old_string{};
     std::string new_string{};
     bool replace_all{};
+    Optional<std::string> encoding{};
 };
 
 struct FileEditResponse {
@@ -540,6 +547,7 @@ struct FileReadRequest {
     std::string path{};
     Optional<std::uint64_t> offset{};
     std::uint64_t limit{};
+    Optional<std::string> encoding{};
 };
 
 struct FileWriteResponse {
@@ -550,6 +558,7 @@ struct FileWriteResponse {
 struct FileWriteStart {
     std::string path{};
     std::uint64_t content_bytes{};
+    Optional<std::string> encoding{};
 };
 
 // Open a forwarded TCP stream on the listen side.
@@ -747,6 +756,7 @@ struct InstanceId {
 struct PatchApplyRequest {
     std::string patch{};
     Optional<std::string> workdir{};
+    Optional<std::string> encoding{};
 };
 
 struct PatchApplyResponse {

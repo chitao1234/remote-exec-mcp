@@ -13,7 +13,7 @@ namespace contract {
 constexpr char kProtocolMagic[] = "REXIDTLV";
 constexpr std::uint16_t kProtocolMajor = 7;
 constexpr std::uint16_t kMinProtocolMinor = 0;
-constexpr std::uint16_t kMaxProtocolMinor = 2;
+constexpr std::uint16_t kMaxProtocolMinor = 3;
 constexpr std::size_t kProtocolPrefaceBytes = sizeof(kProtocolMagic) - 1U + sizeof(kProtocolMajor);
 
 enum class ExtensionKind : std::uint8_t {
@@ -69,6 +69,8 @@ enum class MessageKind : std::uint8_t {
     ExecOpened,
     ExecWriteStart,
     ExecWriteResponse,
+    ExecInterruptRequest,
+    ExecInterruptResponse,
     PatchApplyRequest,
     PatchApplyResponse,
     ImageReadRequest,
@@ -167,6 +169,10 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 36;
     case MessageKind::ExecWriteResponse:
         return 37;
+    case MessageKind::ExecInterruptRequest:
+        return 67;
+    case MessageKind::ExecInterruptResponse:
+        return 68;
     case MessageKind::PatchApplyRequest:
         return 38;
     case MessageKind::PatchApplyResponse:
@@ -281,6 +287,10 @@ inline std::uint16_t message_kind_since_minor(MessageKind kind) {
         return 0;
     case MessageKind::ExecWriteResponse:
         return 0;
+    case MessageKind::ExecInterruptRequest:
+        return 3;
+    case MessageKind::ExecInterruptResponse:
+        return 3;
     case MessageKind::PatchApplyRequest:
         return 0;
     case MessageKind::PatchApplyResponse:
@@ -395,6 +405,10 @@ inline const char* message_kind_name(MessageKind kind) {
         return "ExecWriteStart";
     case MessageKind::ExecWriteResponse:
         return "ExecWriteResponse";
+    case MessageKind::ExecInterruptRequest:
+        return "ExecInterruptRequest";
+    case MessageKind::ExecInterruptResponse:
+        return "ExecInterruptResponse";
     case MessageKind::PatchApplyRequest:
         return "PatchApplyRequest";
     case MessageKind::PatchApplyResponse:
@@ -540,6 +554,12 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         return true;
     case 37:
         *out = MessageKind::ExecWriteResponse;
+        return true;
+    case 67:
+        *out = MessageKind::ExecInterruptRequest;
+        return true;
+    case 68:
+        *out = MessageKind::ExecInterruptResponse;
         return true;
     case 38:
         *out = MessageKind::PatchApplyRequest;

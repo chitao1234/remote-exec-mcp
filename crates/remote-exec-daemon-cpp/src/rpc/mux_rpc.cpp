@@ -299,6 +299,7 @@ MuxRpc::Result MuxRpc::file_read(
         spec.offset = request.offset.value;
         spec.limit = request.limit;
         spec.max_bytes = UINT64_MAX;
+        spec.encoding = request.encoding.has ? request.encoding.value : std::string();
         return Result::produced(
             std::make_shared<TextReadProducer>(open_file_read(paths_, text_decode_, spec), minor)
         );
@@ -317,7 +318,8 @@ std::unique_ptr<FileWriteStream> MuxRpc::open_file_write(
         text_decode_,
         request.path,
         MAX_FILE_WRITE_BYTES,
-        request.content_bytes
+        request.content_bytes,
+        request.encoding.has ? request.encoding.value : std::string()
     );
 }
 
@@ -338,6 +340,13 @@ MuxRpc::Result MuxRpc::file_edit(
         );
         spec.replace_all = request.replace_all;
         spec.max_bytes = MAX_FILE_EDIT_SOURCE_BYTES;
+        spec.encoding.assign(
+            request.encoding.has ? std::string(
+                                       reinterpret_cast<const char*>(request.encoding.value.data),
+                                       request.encoding.value.size
+                                   )
+                                 : std::string()
+        );
         const FileEditOutcome outcome = edit_file_text(paths_, text_decode_, spec);
 
         remote_exec::wire::FileEditResponse response;
@@ -394,12 +403,20 @@ MuxRpc::Result MuxRpc::patch_apply(
                                 : std::string();
         const std::string resolved_workdir = resolve_typed_workdir(paths_, workdir);
         const PathAuthority authority(paths_);
+        PatchApplyOptions options = patch_options_;
+        if (request.encoding.has) {
+            options.encoding.assign(
+                reinterpret_cast<const char*>(request.encoding.value.data),
+                request.encoding.value.size
+            );
+            (void)request_text_encoding(options.encoding);
+        }
         const PatchApplyResult applied = apply_patch_view_with_options(
             resolved_workdir,
             TextView(reinterpret_cast<const char*>(request.patch.data), request.patch.size),
             &authority,
             paths_.windows_posix_root,
-            patch_options_
+            options
         );
         remote_exec::wire::PatchApplyResponse response;
         response.output = applied.output;
@@ -412,6 +429,8 @@ MuxRpc::Result MuxRpc::patch_apply(
         }
         return Result::success<remote_exec::contract::RpcOperation::PatchApply>(response, minor);
     } catch (const SandboxError&) {
+        return Result::failure(rpc_failure(std::current_exception()), minor);
+    } catch (const FileFailure&) {
         return Result::failure(rpc_failure(std::current_exception()), minor);
     } catch (const PatchDiagnostic& error) {
         return make_error(RpcErrorCode::PatchFailed, "", minor, error.updated_paths(), &error);

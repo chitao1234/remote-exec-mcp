@@ -241,6 +241,28 @@ pub(super) async fn serve(
             write_message::<msg::ExecStopped>(stream, &ExecStopped {}).await?;
             Ok(())
         }
+        MessageKind::ExecInterruptRequest => {
+            let interrupt =
+                message_codec::decode::<msg::ExecInterruptRequest>(body, stream.protocol_minor())?;
+            anyhow::ensure!(
+                interrupt.daemon_session_id == *state.daemon_session_id.lock().await,
+                "unknown stub exec session"
+            );
+            state
+                .exec_terminate_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            state.exec_finished.send_replace(true);
+            write_message::<msg::ExecInterruptResponse>(
+                stream,
+                &ExecControlResponse {
+                    daemon_session_id: interrupt.daemon_session_id,
+                    daemon_instance_id: state.daemon_instance_id.lock().await.clone(),
+                    warnings: Vec::new(),
+                },
+            )
+            .await?;
+            Ok(())
+        }
         MessageKind::ExecRelease => {
             let release: ExecRelease =
                 message_codec::decode::<msg::ExecRelease>(body, stream.protocol_minor())?;

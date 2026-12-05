@@ -146,6 +146,7 @@ async fn early_write_rejection_aborts_pending_body_and_preserves_other_streams()
     let request = FileWriteRequest {
         path: "rejected.txt".into(),
         content: "x".repeat(1024 * 1024),
+        encoding: None,
     };
     let peer = async {
         let mut stream = inbound.recv().await.unwrap();

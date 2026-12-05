@@ -200,6 +200,7 @@ private:
     void drop_transcript_sink(std::uint32_t stream_id);
 #endif
     void dispatch_exec_open(std::uint32_t stream_id, const OwnedBytes& body);
+    void dispatch_exec_interrupt(std::uint32_t stream_id, const OwnedBytes& body);
     void dispatch_exec_attach(std::uint32_t stream_id, const remote_exec::wire::ExecResume& attach);
     void begin_exec_output(const std::shared_ptr<ExecAttachState>& state);
     void pump_exec_attach(std::uint32_t stream_id);

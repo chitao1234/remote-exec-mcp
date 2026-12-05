@@ -7,7 +7,7 @@
 magic = "REXIDTLV"
 major = 7
 min_minor = 0
-max_minor = 2
+max_minor = 3
 
 [limits]
 max_preview_tokens = 250000
@@ -612,6 +612,18 @@ id = 37
 payload = "wire_contract::ExecControlResponse"
 
 [[message]]
+name = "ExecInterruptRequest"
+id = 67
+since_minor = 3
+payload = "wire_contract::ExecInterruptRequest"
+
+[[message]]
+name = "ExecInterruptResponse"
+id = 68
+since_minor = 3
+payload = "wire_contract::ExecControlResponse"
+
+[[message]]
 name = "PatchApplyRequest"
 id = 38
 payload = "rpc::PatchApplyRequest"
@@ -734,6 +746,11 @@ payload = "wire_contract::ImageReadComplete"
 name = "ExecStop"
 request = "ExecStop"
 response = "ExecStopped"
+
+[[rpc]]
+name = "ExecInterrupt"
+request = "ExecInterruptRequest"
+response = "ExecInterruptResponse"
 
 [[rpc]]
 name = "PatchApply"

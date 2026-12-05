@@ -111,6 +111,7 @@ async fn handshake_and_rpc_round_trip() {
             old_string: "old".into(),
             new_string: "new".into(),
             replace_all: false,
+            encoding: None,
         },
     )
     .await
@@ -438,8 +439,10 @@ async fn rpc_descriptors_bind_payload_kinds_on_bound_streams() {
     use remote_exec_proto::message_codec;
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let (client, _, _) = start_client(boxed(client_io), Config::default());
-    let (_server, mut incoming, _) = start_server(boxed(server_io), Config::default());
-    let mut request = client.open_stream().await.unwrap().with_protocol_minor(7);
+    let (server, mut incoming, _) = start_server(boxed(server_io), Config::default());
+    client.bind_protocol_minor(7).unwrap();
+    server.bind_protocol_minor(7).unwrap();
+    let mut request = client.open_stream().await.unwrap();
     write_request::<rpc::FileEdit>(
         &mut request,
         &remote_exec_proto::rpc::FileEditRequest {
@@ -447,11 +450,12 @@ async fn rpc_descriptors_bind_payload_kinds_on_bound_streams() {
             old_string: "old".into(),
             new_string: "new".into(),
             replace_all: false,
+            encoding: None,
         },
     )
     .await
     .unwrap();
-    let mut server_request = incoming.recv().await.unwrap().with_protocol_minor(7);
+    let mut server_request = incoming.recv().await.unwrap();
     let (operation, body) = read_request(&mut server_request).await.unwrap();
     assert_eq!(operation, RpcOperation::FileEdit);
     assert_eq!(request.protocol_minor(), 7);

@@ -88,6 +88,9 @@ Json encode(const ExecWarning& value);
 bool decode(const Json& value, ExecControlResponse* out, std::string* error);
 Json encode(const ExecControlResponse& value);
 
+bool decode(const Json& value, ExecInterruptRequest* out, std::string* error);
+Json encode(const ExecInterruptRequest& value);
+
 bool decode(const Json& value, ExecStartRequest* out, std::string* error);
 Json encode(const ExecStartRequest& value);
 

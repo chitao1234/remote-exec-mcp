@@ -30,6 +30,8 @@ async fn stalled_file_read_resets_only_its_stream() {
                 path: "large.log".into(),
                 offset: None,
                 limit: 256 * 1024,
+
+                encoding: None,
             },
         )
         .await;
@@ -59,6 +61,8 @@ async fn resetting_a_backpressured_file_read_releases_the_source_descriptor() {
                 path: "cancel-read.txt".into(),
                 offset: None,
                 limit: 512 * 1024,
+
+                encoding: None,
             },
         )
         .await;
@@ -93,6 +97,8 @@ async fn malformed_file_text_after_streamed_data_returns_a_typed_error() {
         path: path.into(),
         offset: None,
         limit: 2,
+
+        encoding: None,
     };
     let mut stream = mux
         .write_request::<remote_exec_proto::generated::messages::message::FileReadRequest>(&request)
@@ -167,6 +173,8 @@ async fn file_read_keeps_success_when_receive_progress_crosses_the_setup_deadlin
                 path: "complete.log".into(),
                 offset: None,
                 limit: 1000,
+
+                encoding: None,
             },
         )
         .await;
@@ -207,6 +215,8 @@ async fn write_timeout_delivers_error_after_deadline_and_the_target_recovers() {
             &FileWriteStart {
                 path: "timed-out.txt".into(),
                 content_bytes: 10,
+
+                encoding: None,
             },
         )
         .await;
@@ -222,6 +232,8 @@ async fn write_timeout_delivers_error_after_deadline_and_the_target_recovers() {
         .file_write(&remote_exec_proto::rpc::FileWriteRequest {
             path: "timed-out.txt".into(),
             content: "recovered".into(),
+
+            encoding: None,
         })
         .await
         .unwrap();

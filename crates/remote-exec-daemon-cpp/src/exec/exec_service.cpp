@@ -899,10 +899,12 @@ std::shared_ptr<ExecRequestInterest> ExecService::open_input_async(
     const std::function<void(const std::shared_ptr<ExecControlWork>&)>& ready,
     const ExecCallback& done,
     unsigned long timeout_ms,
-    EventLoop* request_loop
+    EventLoop* request_loop,
+    bool allow_legacy_interrupt_candidate
 ) {
     const auto interest = std::make_shared<ExecRequestInterest>();
     const auto work = std::make_shared<ExecControlWork>();
+    work->allow_legacy_interrupt_candidate = allow_legacy_interrupt_candidate;
     work->deadline = platform::monotonic_ms() + timeout_ms;
     work->request_loop = request_loop ? request_loop : session_loops_.front();
     EventLoop* const callback_loop = work->request_loop;
@@ -978,7 +980,7 @@ std::shared_ptr<ExecRequestInterest> ExecService::open_input_async(
             if (!request.pty_size.has) {
                 if (request.content_bytes == 0U)
                     work->kind = ExecControlWork::Kind::Poll;
-                else if (!session->accepts_stdin
+                else if (work->allow_legacy_interrupt_candidate && !session->accepts_stdin
                          && (request.content_bytes == 1U || request.content_bytes == 2U
                              || request.content_bytes == 6U))
                     work->kind = ExecControlWork::Kind::InterruptCandidate;
@@ -1682,6 +1684,65 @@ void ExecService::stop_async(
         }
         stop_session(session, false, cause);
         deliver_exec_callback(callback_loop, done, ExecRpcOutcome());
+    });
+}
+void ExecService::interrupt_async(
+    const std::string& id,
+    const std::shared_ptr<MuxConnectionLease>& lease,
+    const ExecCallback& done,
+    EventLoop* request_loop
+) {
+    ExecRpcOutcome result;
+    const auto session = authorized_session(id, lease, &result.error);
+    EventLoop* const callback_loop =
+        request_loop ? request_loop : (session ? session->loop : session_loops_.front());
+    if (!session) {
+        result.has_error = true;
+        deliver_exec_callback(callback_loop, done, result);
+        return;
+    }
+    session->loop->post([this, session, lease, done, callback_loop]() {
+        const auto available = request_availability(lease);
+        if (available.has_error) {
+            deliver_exec_callback(callback_loop, done, available);
+            return;
+        }
+        if (session->retirement) {
+            deliver_exec_callback(
+                callback_loop,
+                done,
+                catalog_error(
+                    remote_exec::contract::RpcErrorCode::UnknownSession,
+                    "Unknown daemon session"
+                )
+            );
+            return;
+        }
+        if (session->accepts_stdin) {
+            deliver_exec_callback(
+                callback_loop,
+                done,
+                catalog_error(
+                    remote_exec::contract::RpcErrorCode::BadRequest,
+                    "explicit interrupt is only valid for non-PTY sessions"
+                )
+            );
+            return;
+        }
+        if (session->process_exit || session->close) {
+            deliver_exec_callback(
+                callback_loop,
+                done,
+                catalog_error(
+                    session->process_exit ? remote_exec::contract::RpcErrorCode::ExecSessionExited
+                                          : remote_exec::contract::RpcErrorCode::ExecSessionClosing,
+                    ""
+                )
+            );
+            return;
+        }
+        interrupt_session(session);
+        deliver_exec_callback(callback_loop, done, acknowledgement(session));
     });
 }
 void ExecService::release_async(

@@ -84,11 +84,13 @@ pub async fn build_apply_patch_input(
     input: Option<String>,
     input_file: Option<PathBuf>,
     workdir: Option<String>,
+    encoding: Option<String>,
 ) -> anyhow::Result<ApplyPatchInput> {
     Ok(ApplyPatchInput {
         target,
         input: load_text_input_or_stdin(input, input_file).await?,
         workdir,
+        encoding,
     })
 }
 
@@ -111,12 +113,14 @@ pub fn build_read_input(
     path: String,
     offset: Option<u64>,
     limit: Option<u64>,
+    encoding: Option<String>,
 ) -> ReadInput {
     ReadInput {
         target,
         file_path: path,
         offset,
         limit,
+        encoding,
     }
 }
 
@@ -125,11 +129,13 @@ pub async fn build_write_input(
     path: String,
     content: Option<String>,
     content_file: Option<PathBuf>,
+    encoding: Option<String>,
 ) -> anyhow::Result<WriteInput> {
     Ok(WriteInput {
         target,
         file_path: path,
         content: load_text_input_or_stdin(content, content_file).await?,
+        encoding,
     })
 }
 
@@ -142,6 +148,7 @@ pub async fn build_edit_input(
     new_string: Option<String>,
     new_string_file: Option<PathBuf>,
     replace_all: bool,
+    encoding: Option<String>,
 ) -> anyhow::Result<EditInput> {
     Ok(EditInput {
         target,
@@ -151,6 +158,7 @@ pub async fn build_edit_input(
             .await?
             .unwrap_or_default(),
         replace_all,
+        encoding,
     })
 }
 
