@@ -16,6 +16,15 @@ struct rex_condition {
     HEV value;
 };
 
+#if defined(REX_OS2_TEST)
+static int mutex_test_fail_api;
+
+void rex_os2_mutex_test_fail_api(int which)
+{
+    mutex_test_fail_api = which;
+}
+#endif
+
 rex_result rex_mutex_init(rex_mutex **out, rex_error *err)
 {
     rex_mutex *mutex;
@@ -25,12 +34,17 @@ rex_result rex_mutex_init(rex_mutex **out, rex_error *err)
         rex_error_set(err, REX_ERR_INVALID, "invalid mutex output");
         return REX_ERR_INVALID;
     }
+    *out = NULL;
     mutex = (rex_mutex *)calloc(1U, sizeof(*mutex));
     if (mutex == NULL) {
         rex_error_set(err, REX_ERR_NOMEM, "mutex allocation failed");
         return REX_ERR_NOMEM;
     }
     rc = DosCreateMutexSem(NULL, &mutex->value, 0UL, FALSE);
+#if defined(REX_OS2_TEST)
+    if (mutex_test_fail_api == REX_OS2_MUTEX_TEST_FAIL_MUTEX_CREATE)
+        rc = ERROR_NOT_ENOUGH_MEMORY;
+#endif
     if (rc != NO_ERROR) {
         free(mutex);
         rex_error_set(err, REX_ERR_IO, "mutex initialization failed");
@@ -95,6 +109,10 @@ rex_result rex_condition_init(rex_condition **out, rex_error *err)
         return REX_ERR_NOMEM;
     }
     rc = DosCreateEventSem(NULL, &condition->value, 0UL, FALSE);
+#if defined(REX_OS2_TEST)
+    if (mutex_test_fail_api == REX_OS2_MUTEX_TEST_FAIL_EVENT_CREATE)
+        rc = ERROR_NOT_ENOUGH_MEMORY;
+#endif
     if (rc != NO_ERROR) {
         free(condition);
         rex_error_set(err, REX_ERR_IO, "condition initialization failed");

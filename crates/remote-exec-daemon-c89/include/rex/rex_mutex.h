@@ -21,4 +21,11 @@ rex_result
 rex_condition_wait(rex_condition *condition, rex_mutex *locked_mutex, rex_u32 timeout_ms);
 rex_result rex_condition_signal(rex_condition *condition);
 
+#if defined(REX_OS2_TEST)
+#define REX_OS2_MUTEX_TEST_FAIL_NONE 0
+#define REX_OS2_MUTEX_TEST_FAIL_MUTEX_CREATE 1
+#define REX_OS2_MUTEX_TEST_FAIL_EVENT_CREATE 2
+void rex_os2_mutex_test_fail_api(int which);
+#endif
+
 #endif

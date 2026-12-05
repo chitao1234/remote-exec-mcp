@@ -18,6 +18,7 @@
 #include "rex/rex_config.h"
 #include "rex/rex_core.h"
 #include "rex/rex_loop.h"
+#include "rex/rex_mutex.h"
 #include "rex/rex_platform.h"
 #include "rex/rex_source.h"
 #include "rex/rex_spawn.h"
@@ -212,6 +213,31 @@ static void test_open_failures(void)
     rex_spawner_close(NULL);
 }
 
+static void test_sync_creation_failures(void)
+{
+    rex_mutex *mutex = (rex_mutex *)1;
+    rex_condition *condition = (rex_condition *)1;
+    rex_error err;
+
+    rex_error_clear(&err);
+    rex_os2_mutex_test_fail_api(REX_OS2_MUTEX_TEST_FAIL_MUTEX_CREATE);
+    CHECK(rex_mutex_init(&mutex, &err) == REX_ERR_IO);
+    CHECK(mutex == NULL);
+    rex_os2_mutex_test_fail_api(REX_OS2_MUTEX_TEST_FAIL_EVENT_CREATE);
+    CHECK(rex_condition_init(&condition, &err) == REX_ERR_IO);
+    CHECK(condition == NULL);
+    rex_os2_mutex_test_fail_api(REX_OS2_MUTEX_TEST_FAIL_NONE);
+
+    CHECK(rex_mutex_init(&mutex, &err) == REX_OK);
+    CHECK(rex_mutex_lock(mutex) == REX_OK);
+    CHECK(rex_mutex_unlock(mutex) == REX_OK);
+    rex_mutex_destroy(mutex);
+    CHECK(rex_condition_init(&condition, &err) == REX_OK);
+    rex_condition_destroy(condition);
+    rex_mutex_destroy(NULL);
+    rex_condition_destroy(NULL);
+}
+
 static void test_async_stop(void)
 {
     rex_loop *loop = NULL;
@@ -315,6 +341,7 @@ int main(int argc, char **argv)
     test_stop_api();
     test_loop_timeout();
     test_open_failures();
+    test_sync_creation_failures();
     test_spawn_api_failures();
     test_spawn_watchdog_failure();
     test_self_test_failure();

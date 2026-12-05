@@ -196,7 +196,8 @@
 - `test_port_shared.c` 在 POSIX/OS/2 两端共用 capture close/exit、source failure notice、
   `rex_source_write_text` 等待字符空间、capture space wakeup、detached stdin release。
 - `rex_loop_open`/`wait_event`/`poll_event`/`wake`；`DosCreateEventSem` 失败。
-- `rex_spawner` mutex 失败；附加 `DosCreateMutexSem`/`DosCreateEventSem` 失败点。
+- `rex_spawner` mutex 失败；同步原语的 `DosCreateMutexSem` / `DosCreateEventSem` 初始化失败通过
+  `os2-port` APIRET failpoint 覆盖。
 - spawn timeout、watchdog 超时、进程树清理。
 - `DosWaitThread`/`DosWaitEventSem`/`DosWaitChild` 边界。
 - `reap_pid` 的 `DosWaitChild` 需要重试 `ERROR_INTERRUPT`（与 `port_os2.c:2048` 的重试行为不一致）。
