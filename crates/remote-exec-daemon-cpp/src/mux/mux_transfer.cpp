@@ -20,6 +20,8 @@
 #include "rpc/rpc_failures.h"
 #include "transfer/transfer_stream.h"
 
+using remote_exec::contract::RpcErrorCode;
+
 using namespace mux_session_detail;
 
 namespace {
@@ -33,15 +35,15 @@ typename remote_exec::contract::MessageTraits<Kind>::Payload decode_body(
     std::string error;
     if (!decode_message<Kind>(body, &value, minor, &error))
         throw TransferFailure(
-            TransferRpcCode::BadRequest,
+            RpcErrorCode::BadRequest,
             std::string("invalid ") + remote_exec::contract::message_kind_name(Kind)
                 + " body: " + error
         );
     return value;
 }
 
-RpcFailure error_value(TransferRpcCode code, const std::string& message) {
-    RpcFailure error(transfer_error_code(code));
+RpcFailure error_value(RpcErrorCode code, const std::string& message) {
+    RpcFailure error(code);
     error.message = utf8_text::diagnostic(message);
     return error;
 }
@@ -220,7 +222,7 @@ private:
         const auto result = std::make_shared<TransferResult>();
         try {
             if (stop->stopped())
-                throw TransferFailure(TransferRpcCode::TransferFailed, "transfer cancelled");
+                throw TransferFailure(RpcErrorCode::TransferFailed, "transfer cancelled");
             work->run(*this, *result);
         } catch (...) {
             const auto failure = std::current_exception();
@@ -329,7 +331,7 @@ void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBy
         || !options_.metadata) {
         send_error(
             stream_id,
-            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+            RpcErrorCode::DaemonUnavailable,
             "mux transfer runtime is unavailable"
         );
         streams_.erase(stream_id);
@@ -341,7 +343,7 @@ void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBy
     } catch (const std::exception& error) {
         send_error(
             stream_id,
-            remote_exec::contract::RpcErrorCode::BadRequest,
+            RpcErrorCode::BadRequest,
             exception_message(std::current_exception())
         );
         streams_.erase(stream_id);
@@ -408,10 +410,8 @@ void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBy
 
 void MuxSession::dispatch_transfer_import(std::uint32_t stream_id, const OwnedBytes& body) {
     if (!options_.pool || !options_.loop || !options_.mux_rpc || !options_.config) {
-        auto error = rpc_failure(
-            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
-            "mux transfer runtime is unavailable"
-        );
+        auto error =
+            rpc_failure(RpcErrorCode::DaemonUnavailable, "mux transfer runtime is unavailable");
         remote_exec::wire::TransferComplete partial;
         partial.destination_state = remote_exec::wire::DestinationState::Unchanged;
         set_destination_result(error, partial);
@@ -424,7 +424,7 @@ void MuxSession::dispatch_transfer_import(std::uint32_t stream_id, const OwnedBy
         open = decode_body<remote_exec::contract::MessageKind::ImportOpen>(body, protocol_minor_);
     } catch (const std::exception&) {
         auto error =
-            error_value(TransferRpcCode::BadRequest, exception_message(std::current_exception()));
+            error_value(RpcErrorCode::BadRequest, exception_message(std::current_exception()));
         remote_exec::wire::TransferComplete partial;
         partial.destination_state = remote_exec::wire::DestinationState::Unchanged;
         set_destination_result(error, partial);
@@ -560,7 +560,7 @@ void MuxSession::pump_export(std::uint32_t id) {
         if (state->input->peer_fin()) {
             send_error(
                 id,
-                remote_exec::contract::RpcErrorCode::BadRequest,
+                RpcErrorCode::BadRequest,
                 "transfer export stream closed during acceptance"
             );
             drop_transfer(id);
@@ -577,10 +577,10 @@ void MuxSession::pump_export(std::uint32_t id) {
         if (!backend.exporter->next(&step, &error)) {
             if (error.empty())
                 throw TransferFailure(
-                    TransferRpcCode::Internal,
+                    RpcErrorCode::Internal,
                     "transfer source ended without completion"
                 );
-            throw TransferFailure(TransferRpcCode::TransferFailed, error);
+            throw TransferFailure(RpcErrorCode::TransferFailed, error);
         }
         result.kind = TransferResult::Kind::Output;
         switch (step.kind) {
@@ -683,7 +683,7 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
             bool needs_accept = awaiting;
             for (const auto& message : *batch) {
                 if (backend.stop->stopped())
-                    throw TransferFailure(TransferRpcCode::TransferFailed, "transfer cancelled");
+                    throw TransferFailure(RpcErrorCode::TransferFailed, "transfer cancelled");
                 const auto kind = message.kind;
                 const auto& body = message.body;
                 if (kind == remote_exec::contract::MessageKind::Error) {
@@ -696,7 +696,7 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
                 }
                 if (kind != remote_exec::contract::MessageKind::TransferAccept || !needs_accept)
                     throw TransferFailure(
-                        TransferRpcCode::BadRequest,
+                        RpcErrorCode::BadRequest,
                         "unexpected transfer export message"
                     );
                 const auto accept = decode_body<remote_exec::contract::MessageKind::TransferAccept>(
@@ -705,7 +705,7 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
                 );
                 if (accept.compression != remote_exec::wire::TransferCompression::None)
                     throw TransferFailure(
-                        TransferRpcCode::CompressionUnsupported,
+                        RpcErrorCode::TransferCompressionUnsupported,
                         "this daemon does not support transfer compression"
                     );
                 backend.exporter.reset(
@@ -716,7 +716,7 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
             }
             if (malformed || incomplete)
                 throw TransferFailure(
-                    TransferRpcCode::BadRequest,
+                    RpcErrorCode::BadRequest,
                     "invalid or truncated transfer envelope"
                 );
         };
@@ -800,7 +800,7 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
         [batch, malformed, incomplete, trailing](TransferBackend& backend, TransferResult& result) {
             for (std::size_t index = 0U; index < batch->size(); ++index) {
                 if (backend.stop->stopped())
-                    throw TransferFailure(TransferRpcCode::TransferFailed, "transfer cancelled");
+                    throw TransferFailure(RpcErrorCode::TransferFailed, "transfer cancelled");
                 const auto& message = (*batch)[index];
                 const auto kind = message.kind;
                 const auto& body = message.body;
@@ -834,7 +834,7 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
                     );
                     if (index + 1U != batch->size() || trailing)
                         throw TransferFailure(
-                            TransferRpcCode::BadRequest,
+                            RpcErrorCode::BadRequest,
                             "transfer data follows completion"
                         );
                     const auto complete = backend.writer->finish();
@@ -868,13 +868,13 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
                     return;
                 } else
                     throw TransferFailure(
-                        TransferRpcCode::BadRequest,
+                        RpcErrorCode::BadRequest,
                         "unexpected transfer import message"
                     );
             }
             if (malformed || incomplete)
                 throw TransferFailure(
-                    TransferRpcCode::BadRequest,
+                    RpcErrorCode::BadRequest,
                     "transfer import stream ended during a frame or before completion"
                 );
         };

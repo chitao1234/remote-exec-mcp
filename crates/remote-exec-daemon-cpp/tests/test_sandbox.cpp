@@ -675,7 +675,7 @@ void run_transfer_destination_boundary_cases() {
     try {
         (void)transfer_stream::prepare_import(config, paths, request, {}, endpoint);
     } catch (const TransferFailure& error) {
-        overlap = error.code == TransferRpcCode::DestinationExists;
+        overlap = error.code == remote_exec::contract::RpcErrorCode::TransferDestinationExists;
     }
     TEST_ASSERT(overlap);
     TEST_ASSERT_EQ((fs::read_file_bytes(source)), ("source must survive"));
@@ -684,7 +684,7 @@ void run_transfer_destination_boundary_cases() {
     try {
         (void)transfer_stream::prepare_import(config, paths, request, {}, endpoint);
     } catch (const TransferFailure& error) {
-        missing_path = error.code == TransferRpcCode::BadRequest;
+        missing_path = error.code == remote_exec::contract::RpcErrorCode::BadRequest;
     }
     TEST_ASSERT(missing_path);
     // A foreign endpoint's spelling is opaque; it may even name a path which
@@ -704,7 +704,7 @@ void run_transfer_destination_boundary_cases() {
     try {
         (void)transfer_stream::prepare_import(config, paths, request, {}, endpoint);
     } catch (const TransferFailure& error) {
-        overlap = error.code == TransferRpcCode::DestinationExists;
+        overlap = error.code == remote_exec::contract::RpcErrorCode::TransferDestinationExists;
     }
     TEST_ASSERT(overlap && !fs::exists(tree / "new-parent"));
 
@@ -715,7 +715,7 @@ void run_transfer_destination_boundary_cases() {
     try {
         (void)transfer_stream::prepare_import(config, paths, request, {}, endpoint);
     } catch (const TransferFailure& error) {
-        overlap = error.code == TransferRpcCode::DestinationExists;
+        overlap = error.code == remote_exec::contract::RpcErrorCode::TransferDestinationExists;
     }
     TEST_ASSERT(overlap && !fs::exists(tree / "copy"));
     const auto source_alias = root / "source-hardlink";
@@ -727,7 +727,7 @@ void run_transfer_destination_boundary_cases() {
     try {
         (void)transfer_stream::prepare_import(config, paths, request, {}, endpoint);
     } catch (const TransferFailure& error) {
-        overlap = error.code == TransferRpcCode::DestinationExists
+        overlap = error.code == remote_exec::contract::RpcErrorCode::TransferDestinationExists
                   && std::string(error.what()).find("identify the same file") != std::string::npos;
     }
     TEST_ASSERT(overlap);
@@ -762,7 +762,8 @@ void run_transfer_destination_boundary_cases() {
     try {
         transfer_entry(duplicate, remote_exec::wire::EntryKind::File, "FILE.txt", "second");
     } catch (const TransferFailure& error) {
-        duplicate_rejected = error.code == TransferRpcCode::DestinationExists;
+        duplicate_rejected =
+            error.code == remote_exec::contract::RpcErrorCode::TransferDestinationExists;
     }
     TEST_ASSERT_EQ((duplicate_rejected), (insensitive));
     if (insensitive) {
@@ -790,7 +791,7 @@ void run_transfer_destination_boundary_cases() {
     try {
         roots.begin_root(1U, root_plan.accept.root_plan[1]);
     } catch (const TransferFailure& error) {
-        root_alias = error.code == TransferRpcCode::DestinationExists;
+        root_alias = error.code == remote_exec::contract::RpcErrorCode::TransferDestinationExists;
     }
     TEST_ASSERT_EQ((root_alias), (insensitive));
     (void)roots.abort();
@@ -894,7 +895,7 @@ void run_transfer_destination_boundary_cases() {
     try {
         transfer_entry(dangling, remote_exec::wire::EntryKind::File, "", "data");
     } catch (const TransferFailure& error) {
-        collided = error.code == TransferRpcCode::DestinationExists;
+        collided = error.code == remote_exec::contract::RpcErrorCode::TransferDestinationExists;
     }
     TEST_ASSERT(collided);
     TEST_ASSERT_EQ(
@@ -919,7 +920,7 @@ void run_transfer_destination_boundary_cases() {
     try {
         transfer_entry(traversal, remote_exec::wire::EntryKind::File, "parent-link/escape", "data");
     } catch (const TransferFailure& error) {
-        traversal_rejected = error.code == TransferRpcCode::BadRequest;
+        traversal_rejected = error.code == remote_exec::contract::RpcErrorCode::BadRequest;
     }
     TEST_ASSERT(traversal_rejected);
     TEST_ASSERT_EQ(
@@ -997,7 +998,7 @@ void test_transfer_glob_matcher() {
         (void)transfer_glob::Matcher(std::vector<std::string>{"["});
     } catch (const TransferFailure& failure) {
         invalid_pattern_rejected =
-            failure.code == TransferRpcCode::TransferFailed
+            failure.code == remote_exec::contract::RpcErrorCode::TransferFailed
             && std::string(failure.what()).find("unterminated character class")
                    != std::string::npos;
     }
@@ -1189,7 +1190,8 @@ void test_transfer_skip_warnings_and_unsupported_roots() {
         try {
             (void)transfer_stream::prepare_export(config, paths, "source-instance", request);
         } catch (const TransferFailure& failure) {
-            rejected = failure.code == TransferRpcCode::SourceUnsupported;
+            rejected =
+                failure.code == remote_exec::contract::RpcErrorCode::TransferSourceUnsupported;
         }
         TEST_ASSERT(rejected);
     }
@@ -1225,7 +1227,7 @@ void test_transfer_ambiguous_destination_hardlinks() {
         );
     } catch (const TransferFailure& failure) {
         rejected =
-            failure.code == TransferRpcCode::DestinationExists
+            failure.code == remote_exec::contract::RpcErrorCode::TransferDestinationExists
             && std::string(failure.what()).find("ambiguous hardlink names") != std::string::npos;
     }
     TEST_ASSERT(rejected);
@@ -1259,7 +1261,7 @@ void test_transfer_nul_destination_components() {
         try {
             transfer_entry(writer, remote_exec::wire::EntryKind::File, path, "changed", false);
         } catch (const TransferFailure& failure) {
-            rejected = failure.code == TransferRpcCode::BadRequest
+            rejected = failure.code == remote_exec::contract::RpcErrorCode::BadRequest
                        && std::string(failure.what()).find("contains NUL") != std::string::npos;
         }
         TEST_ASSERT(rejected);
@@ -1275,7 +1277,7 @@ void test_transfer_nul_destination_components() {
     try {
         (void)transfer_stream::prepare_import(config, paths, request);
     } catch (const TransferFailure& failure) {
-        root_rejected = failure.code == TransferRpcCode::BadRequest
+        root_rejected = failure.code == remote_exec::contract::RpcErrorCode::BadRequest
                         && std::string(failure.what()).find("contains NUL") != std::string::npos;
     }
     TEST_ASSERT(root_rejected);
@@ -1301,7 +1303,8 @@ void run_transfer_content_and_completion_cases() {
         try {
             transfer_entry(writer, remote_exec::wire::EntryKind::File, name, "data", false);
         } catch (const TransferFailure& failure) {
-            rejected = failure.code == TransferRpcCode::DestinationUnsupported;
+            rejected =
+                failure.code == remote_exec::contract::RpcErrorCode::TransferDestinationUnsupported;
         }
         TEST_ASSERT(rejected);
     }
@@ -1316,7 +1319,8 @@ void run_transfer_content_and_completion_cases() {
     try {
         (void)transfer_stream::prepare_import(config, paths, request);
     } catch (const TransferFailure& failure) {
-        root_rejected = failure.code == TransferRpcCode::DestinationUnsupported;
+        root_rejected =
+            failure.code == remote_exec::contract::RpcErrorCode::TransferDestinationUnsupported;
     }
     TEST_ASSERT(root_rejected && !fs::exists(destination));
 #elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
@@ -1361,7 +1365,8 @@ void run_transfer_content_and_completion_cases() {
             remote_exec::wire::TransferSymlinkMode::Follow
         );
     } catch (const TransferFailure& failure) {
-        cycle_rejected = failure.code == TransferRpcCode::SourceUnsupported;
+        cycle_rejected =
+            failure.code == remote_exec::contract::RpcErrorCode::TransferSourceUnsupported;
     }
     TEST_ASSERT(cycle_rejected);
 
@@ -1430,7 +1435,7 @@ void run_transfer_content_and_completion_cases() {
     try {
         (void)failed.finish();
     } catch (const TransferFailure& failure) {
-        mode_failed = failure.code == TransferRpcCode::Internal;
+        mode_failed = failure.code == remote_exec::contract::RpcErrorCode::Internal;
     }
     TEST_ASSERT(mode_failed);
     const auto partial = failed.abort();
@@ -1501,7 +1506,7 @@ void run_transfer_local_limit_cases() {
     try {
         transfer_entry(writer, remote_exec::wire::EntryKind::File, "extra");
     } catch (const TransferFailure& failure) {
-        entry_limited = failure.code == TransferRpcCode::LimitExceeded;
+        entry_limited = failure.code == remote_exec::contract::RpcErrorCode::TransferLimitExceeded;
     }
     TEST_ASSERT(entry_limited);
     const auto partial = writer.abort();
@@ -1522,7 +1527,7 @@ void run_transfer_local_limit_cases() {
             false
         );
     } catch (const TransferFailure& failure) {
-        path_limited = failure.code == TransferRpcCode::LimitExceeded;
+        path_limited = failure.code == remote_exec::contract::RpcErrorCode::TransferLimitExceeded;
     }
     TEST_ASSERT(path_limited && !fs::exists(root / "long-path"));
     TEST_ASSERT_EQ(
@@ -1534,7 +1539,7 @@ void run_transfer_local_limit_cases() {
     try {
         (void)transfer_stream::prepare_import(config, paths, request);
     } catch (const TransferFailure& failure) {
-        root_limited = failure.code == TransferRpcCode::LimitExceeded;
+        root_limited = failure.code == remote_exec::contract::RpcErrorCode::TransferLimitExceeded;
     }
     TEST_ASSERT(root_limited);
 
@@ -1558,7 +1563,7 @@ void run_transfer_local_limit_cases() {
     try {
         multi.data(std::vector<std::uint8_t>(2U, 'x'));
     } catch (const TransferFailure& failure) {
-        byte_limited = failure.code == TransferRpcCode::LimitExceeded;
+        byte_limited = failure.code == remote_exec::contract::RpcErrorCode::TransferLimitExceeded;
     }
     TEST_ASSERT(byte_limited);
     TEST_ASSERT_EQ((multi.abort().bytes), (3U));
@@ -1582,7 +1587,8 @@ void run_transfer_local_limit_cases() {
     try {
         (void)exported.next(&step, &error);
     } catch (const TransferFailure& failure) {
-        enumeration_limited = failure.code == TransferRpcCode::LimitExceeded;
+        enumeration_limited =
+            failure.code == remote_exec::contract::RpcErrorCode::TransferLimitExceeded;
     }
     TEST_ASSERT(enumeration_limited);
 
@@ -1602,7 +1608,7 @@ void run_transfer_local_limit_cases() {
     try {
         transfer_entry(names_writer, remote_exec::wire::EntryKind::File, "file0", "new");
     } catch (const TransferFailure& failure) {
-        names_limited = failure.code == TransferRpcCode::LimitExceeded;
+        names_limited = failure.code == remote_exec::contract::RpcErrorCode::TransferLimitExceeded;
     }
     TEST_ASSERT(names_limited);
     TEST_ASSERT_EQ((fs::read_file_bytes(names / "file0")), ("old"));
@@ -1611,7 +1617,8 @@ void run_transfer_local_limit_cases() {
     try {
         (void)names_writer.finish();
     } catch (const TransferFailure& failure) {
-        cleanup_limited = failure.code == TransferRpcCode::LimitExceeded;
+        cleanup_limited =
+            failure.code == remote_exec::contract::RpcErrorCode::TransferLimitExceeded;
     }
     TEST_ASSERT(cleanup_limited);
     const auto names_partial = names_writer.abort();
@@ -1656,7 +1663,8 @@ void run_transfer_size_hint_cases() {
     try {
         oversized_writer.data(std::vector<std::uint8_t>{'f', 'i', 'v', 'e', '!'});
     } catch (const TransferFailure& failure) {
-        actual_bytes_limited = failure.code == TransferRpcCode::LimitExceeded;
+        actual_bytes_limited =
+            failure.code == remote_exec::contract::RpcErrorCode::TransferLimitExceeded;
     }
     TEST_ASSERT(actual_bytes_limited);
     TEST_ASSERT_EQ((oversized_writer.abort().bytes), (0U));

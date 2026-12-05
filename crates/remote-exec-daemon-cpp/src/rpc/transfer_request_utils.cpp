@@ -16,7 +16,7 @@ std::string resolve_absolute_transfer_path(
         native = path_encoding::to_native_path(path, filename_encoding);
     } catch (const path_encoding::Error&) {
         throw TransferFailure(
-            TransferRpcCode::DestinationUnsupported,
+            remote_exec::contract::RpcErrorCode::TransferDestinationUnsupported,
             "transfer path cannot be represented in the native filename encoding",
             "reason",
             "filename_encoding"
@@ -25,7 +25,10 @@ std::string resolve_absolute_transfer_path(
     }
     std::string resolved;
     if (!host_path::resolve_absolute_input(native, windows_posix_root, &resolved)) {
-        throw TransferFailure(TransferRpcCode::PathNotAbsolute, "transfer path is not absolute");
+        throw TransferFailure(
+            remote_exec::contract::RpcErrorCode::TransferPathNotAbsolute,
+            "transfer path is not absolute"
+        );
     }
     return resolved;
 }
@@ -43,10 +46,10 @@ std::string resolve_authorized_transfer_path(
             context.filename_encoding
         );
     } catch (const TransferFailure& error) {
-        if (error.code != TransferRpcCode::DestinationUnsupported)
+        if (error.code != remote_exec::contract::RpcErrorCode::TransferDestinationUnsupported)
             throw;
         throw TransferFailure(
-            TransferRpcCode::SourceUnsupported,
+            remote_exec::contract::RpcErrorCode::TransferSourceUnsupported,
             "transfer source cannot be represented in the native filename encoding",
             "reason",
             "filename_encoding"

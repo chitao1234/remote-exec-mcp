@@ -55,21 +55,22 @@ inline RpcFailure rpc_failure(const std::exception_ptr& failure) {
         );
         return result;
     } catch (const FileFailure& error) {
-        auto result = rpc_failure(file_error_code(error.code), error.what());
+        auto result = rpc_failure(error.code, error.what());
         result.details = error.details;
         attach_error_path(result, error.path);
         attach_errno(result, error.native_code);
         if (!result.details.get("phase")) {
-            const char* phase = error.code == FileRpcCode::DecodeFailed  ? "decode"
-                                : error.code == FileRpcCode::ReadFailed  ? "read"
-                                : error.code == FileRpcCode::WriteFailed ? "write"
-                                                                         : nullptr;
+            const char* phase =
+                error.code == remote_exec::contract::RpcErrorCode::FileDecodeFailed  ? "decode"
+                : error.code == remote_exec::contract::RpcErrorCode::FileReadFailed  ? "read"
+                : error.code == remote_exec::contract::RpcErrorCode::FileWriteFailed ? "write"
+                                                                                     : nullptr;
             if (phase)
                 result.details.set("phase", remote_exec::id_tlv::ExtensionValue::string(phase));
         }
         return result;
     } catch (const ImageFailure& error) {
-        auto result = rpc_failure(image_error_code(error.code), error.what());
+        auto result = rpc_failure(error.code, error.what());
         result.details = error.details;
         attach_error_path(result, error.path);
         attach_errno(result, error.native_code);
@@ -81,15 +82,16 @@ inline RpcFailure rpc_failure(const std::exception_ptr& failure) {
         if (error.has_offset)
             result.details.set("offset", remote_exec::id_tlv::ExtensionValue::uint(error.offset));
         if (!result.details.get("phase")) {
-            const char* phase = error.code == ImageRpcCode::DecodeFailed    ? "decode"
-                                : error.code == ImageRpcCode::LimitExceeded ? "decode"
-                                                                            : nullptr;
+            const char* phase =
+                error.code == remote_exec::contract::RpcErrorCode::ImageDecodeFailed    ? "decode"
+                : error.code == remote_exec::contract::RpcErrorCode::ImageLimitExceeded ? "decode"
+                                                                                        : nullptr;
             if (phase)
                 result.details.set("phase", remote_exec::id_tlv::ExtensionValue::string(phase));
         }
         return result;
     } catch (const TransferFailure& error) {
-        auto result = rpc_failure(transfer_error_code(error.code), error.what());
+        auto result = rpc_failure(error.code, error.what());
         result.details = error.details;
         attach_error_path(result, error.path);
         attach_errno(result, error.native_code);

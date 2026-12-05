@@ -114,9 +114,12 @@ void test_typed_message_binding() {
         try {
             throw std::runtime_error("native read failed with errno 5");
         } catch (...) {
-            std::throw_with_nested(
-                FileFailure(FileRpcCode::ReadFailed, "reading selected range", "test.txt", EIO)
-            );
+            std::throw_with_nested(FileFailure(
+                remote_exec::contract::RpcErrorCode::FileReadFailed,
+                "reading selected range",
+                "test.txt",
+                EIO
+            ));
         }
     } catch (...) {
         const auto nested = rpc_failure(std::current_exception());
@@ -132,7 +135,11 @@ void test_typed_message_binding() {
         TEST_ASSERT_EQ((phase), (std::string("read")));
     }
     try {
-        throw ImageFailure(ImageRpcCode::LimitExceeded, "image exceeds pixel limit", "image.png")
+        throw ImageFailure(
+            remote_exec::contract::RpcErrorCode::ImageLimitExceeded,
+            "image exceeds pixel limit",
+            "image.png"
+        )
             .with_fact("phase", "decode")
             .with_fact("limit_resource", "max_dimension")
             .with_fact("limit", std::uint64_t(8000U))
@@ -165,7 +172,10 @@ void test_typed_message_binding() {
         TEST_ASSERT_NE((unknown.message.find("non-standard")), (std::string::npos));
     }
     try {
-        throw TransferFailure(TransferRpcCode::Internal, "destination write failed")
+        throw TransferFailure(
+            remote_exec::contract::RpcErrorCode::Internal,
+            "destination write failed"
+        )
             .with_path("/tmp/target.bin")
             .with_fact("phase", "destination_write")
             .with_errno(EIO);
@@ -197,7 +207,10 @@ void test_typed_message_binding() {
     // UTF-8. Keep errno and the domain code while escaping only display text.
     const std::string native_path = std::string("/tmp/raw-") + char(0xff);
     try {
-        throw TransferFailure(TransferRpcCode::SourceMissing, "missing `" + native_path + "`")
+        throw TransferFailure(
+            remote_exec::contract::RpcErrorCode::TransferSourceMissing,
+            "missing `" + native_path + "`"
+        )
             .with_path(native_path)
             .with_errno(ENOENT);
     } catch (...) {
@@ -2338,7 +2351,7 @@ void test_transfer_writer_terminal_ownership() {
     try {
         (void)writer.finish();
     } catch (const TransferFailure& failure) {
-        cancelled = failure.code == TransferRpcCode::TransferFailed;
+        cancelled = failure.code == remote_exec::contract::RpcErrorCode::TransferFailed;
     }
     TEST_ASSERT(cancellation_reached);
     TEST_ASSERT(cancelled);
@@ -2398,7 +2411,7 @@ void test_transfer_writer_terminal_ownership() {
     try {
         full.end_entry();
     } catch (const TransferFailure& failure) {
-        close_failed = failure.code == TransferRpcCode::Internal;
+        close_failed = failure.code == remote_exec::contract::RpcErrorCode::Internal;
     }
     TEST_ASSERT(close_failed);
     const auto failed = full.abort();

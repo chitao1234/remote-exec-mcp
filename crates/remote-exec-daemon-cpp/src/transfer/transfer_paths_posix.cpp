@@ -72,13 +72,13 @@ std::string DestinationNames::lookup(
     const auto found = directory.identities.find(Identity(identity.device, identity.file));
     if (found == directory.identities.end() || found->second.empty()) {
         throw TransferFailure(
-            TransferRpcCode::DestinationExists,
+            remote_exec::contract::RpcErrorCode::TransferDestinationExists,
             "destination entry spelling changed during transfer"
         );
     }
     if (found->second.size() != 1U) {
         throw TransferFailure(
-            TransferRpcCode::DestinationExists,
+            remote_exec::contract::RpcErrorCode::TransferDestinationExists,
             "destination alias has ambiguous hardlink names"
         );
     }

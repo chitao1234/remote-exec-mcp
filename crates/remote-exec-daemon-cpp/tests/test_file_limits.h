@@ -34,7 +34,7 @@ inline void run_file_limit_tests() {
     try {
         (void)read_file_text(paths, settings, missing);
     } catch (const FileFailure& error) {
-        missing_failed = error.code == FileRpcCode::Missing;
+        missing_failed = error.code == remote_exec::contract::RpcErrorCode::FileMissing;
         TEST_ASSERT_NE((std::string(error.what()).find("missing.txt")), (std::string::npos));
         TEST_ASSERT_NE((std::string(error.what()).find("errno")), (std::string::npos));
         TEST_ASSERT_EQ((error.path), ((root / "missing.txt").string()));
@@ -67,7 +67,7 @@ inline void run_file_limit_tests() {
             else
                 write_file_text(paths, settings, write);
         } catch (const FileFailure& error) {
-            limited = error.code == FileRpcCode::TooLarge;
+            limited = error.code == remote_exec::contract::RpcErrorCode::FileTooLarge;
         }
         TEST_ASSERT(limited);
         TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (oversized));
@@ -110,7 +110,7 @@ inline void run_file_limit_tests() {
     try {
         read_file_text(paths, settings, read);
     } catch (const FileFailure& error) {
-        limited = error.code == FileRpcCode::TooLarge;
+        limited = error.code == remote_exec::contract::RpcErrorCode::FileTooLarge;
     }
     TEST_ASSERT(limited);
 
@@ -151,7 +151,7 @@ inline void run_file_limit_tests() {
         try {
             open_file_write(paths, options, "bounded.txt", 128U, 1U);
         } catch (const FileFailure& error) {
-            rejected = error.code == FileRpcCode::DecodeFailed;
+            rejected = error.code == remote_exec::contract::RpcErrorCode::FileDecodeFailed;
         }
         TEST_ASSERT(rejected);
         TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (binary));
@@ -182,7 +182,7 @@ inline void run_file_limit_tests() {
         try {
             read_file_text(paths, autodetect, page_request);
         } catch (const FileFailure& error) {
-            rejected = error.code == FileRpcCode::DecodeFailed;
+            rejected = error.code == remote_exec::contract::RpcErrorCode::FileDecodeFailed;
         }
         TEST_ASSERT(rejected);
 
@@ -195,7 +195,7 @@ inline void run_file_limit_tests() {
         try {
             edit_file_text(paths, autodetect, mutate);
         } catch (const FileFailure& error) {
-            rejected = error.code == FileRpcCode::DecodeFailed;
+            rejected = error.code == remote_exec::contract::RpcErrorCode::FileDecodeFailed;
         }
         TEST_ASSERT(rejected);
         TEST_ASSERT(test_fs::read_file_bytes(file) == source);
@@ -252,7 +252,7 @@ inline void run_file_limit_tests() {
     try {
         read_file_text(paths, settings, read);
     } catch (const FileFailure& error) {
-        legacy_rejected = error.code == FileRpcCode::DecodeFailed;
+        legacy_rejected = error.code == remote_exec::contract::RpcErrorCode::FileDecodeFailed;
     }
     TEST_ASSERT(legacy_rejected);
     const std::string updated("価格を更新します。\n");
@@ -277,7 +277,7 @@ inline void run_file_limit_tests() {
         unrepresentable->write("\xf0\x9f\x99\x82", 4U);
         unrepresentable->finish();
     } catch (const FileFailure& error) {
-        encode_rejected = error.code == FileRpcCode::WriteFailed;
+        encode_rejected = error.code == remote_exec::contract::RpcErrorCode::FileWriteFailed;
         TEST_ASSERT_NE(
             (std::string(error.what()).find("cannot be represented")),
             (std::string::npos)
@@ -298,7 +298,7 @@ inline void run_file_limit_tests() {
     try {
         edit_file_text(paths, autodetect, edit);
     } catch (const FileFailure& error) {
-        edit_rejected = error.code == FileRpcCode::WriteFailed;
+        edit_rejected = error.code == remote_exec::contract::RpcErrorCode::FileWriteFailed;
     }
     TEST_ASSERT(edit_rejected);
     TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (rewritten));

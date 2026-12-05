@@ -81,7 +81,10 @@ void remove_existing_path_recursive(
         }
         if (!path_utils::remove_directory(path)) {
             const int native_code = errno;
-            throw TransferFailure(TransferRpcCode::Internal, "unable to remove existing directory")
+            throw TransferFailure(
+                remote_exec::contract::RpcErrorCode::Internal,
+                "unable to remove existing directory"
+            )
                 .with_path(path)
                 .with_fact("phase", "destination_remove")
                 .with_errno(native_code);
@@ -91,7 +94,10 @@ void remove_existing_path_recursive(
 
     if (!path_utils::remove_path(path)) {
         const int native_code = errno;
-        throw TransferFailure(TransferRpcCode::Internal, "unable to remove existing file")
+        throw TransferFailure(
+            remote_exec::contract::RpcErrorCode::Internal,
+            "unable to remove existing file"
+        )
             .with_path(path)
             .with_fact("phase", "destination_remove")
             .with_errno(native_code);
@@ -143,14 +149,14 @@ std::vector<DirectoryEntry> list_directory_entries(
             if (limits != nullptr) {
                 if (count >= limits->max_entries)
                     throw TransferFailure(
-                        TransferRpcCode::LimitExceeded,
+                        remote_exec::contract::RpcErrorCode::TransferLimitExceeded,
                         "transfer directory metadata exceeds transfer_limits.max_entries",
                         "limit_resource",
                         "max_entries"
                     );
                 if (name.size() > limits->max_path_bytes)
                     throw TransferFailure(
-                        TransferRpcCode::LimitExceeded,
+                        remote_exec::contract::RpcErrorCode::TransferLimitExceeded,
                         "transfer directory name exceeds transfer_limits.max_path_bytes",
                         "limit_resource",
                         "max_path_bytes"

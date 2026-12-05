@@ -20,10 +20,7 @@ pub use config::{
     ProcessEnvironment, PtyMode, WindowsPtyBackendOverride, YieldTimeConfig, YieldTimeOperation,
     YieldTimeOperationConfig,
 };
-pub use error::{
-    FileError, FileErrorKind, HostRpcError, ImageError, ImageErrorKind, TransferError,
-    TransferErrorKind,
-};
+pub use error::{FileError, HostRpcError, ImageError, TransferError};
 pub use state::{HostRuntimeState, build_runtime_state, target_info_response};
 
 pub type AppState = HostRuntimeState;

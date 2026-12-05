@@ -7,35 +7,10 @@
 #include "core/id_tlv_extensions.h"
 #include "generated/contract.h"
 
-enum class TransferRpcCode : std::uint8_t {
-    BadRequest,
-    SandboxDenied,
-    PathNotAbsolute,
-    DestinationExists,
-    ParentMissing,
-    DestinationUnsupported,
-    CompressionUnsupported,
-    SourceUnsupported,
-    SourceMissing,
-    Internal,
-    TransferFailed,
-    LimitExceeded,
-};
-
-enum class ImageRpcCode : std::uint8_t {
-    SandboxDenied,
-    InvalidDetail,
-    Missing,
-    NotFile,
-    DecodeFailed,
-    LimitExceeded,
-    Internal,
-};
-
 class TransferFailure : public std::runtime_error {
 public:
     TransferFailure(
-        TransferRpcCode code,
+        remote_exec::contract::RpcErrorCode code,
         const std::string& message,
         const char* fact_key = nullptr,
         const char* fact_value = nullptr
@@ -44,7 +19,7 @@ public:
     TransferFailure with_path(const std::string& path) const;
     TransferFailure with_errno(int code) const;
 
-    TransferRpcCode code;
+    remote_exec::contract::RpcErrorCode code;
     remote_exec::id_tlv::Extensions details;
     std::string path;
     int native_code = 0;
@@ -53,7 +28,7 @@ public:
 class ImageFailure : public std::runtime_error {
 public:
     ImageFailure(
-        ImageRpcCode code,
+        remote_exec::contract::RpcErrorCode code,
         const std::string& message,
         const std::string& path = {},
         int native_code = 0,
@@ -62,7 +37,7 @@ public:
         bool has_offset = false
     );
 
-    ImageRpcCode code;
+    remote_exec::contract::RpcErrorCode code;
     std::string path;
     int native_code;
     std::string reason;
@@ -73,6 +48,3 @@ public:
     ImageFailure with_fact(const std::string& key, const std::string& value) const;
     ImageFailure with_fact(const std::string& key, std::uint64_t value) const;
 };
-
-remote_exec::contract::RpcErrorCode transfer_error_code(TransferRpcCode code);
-remote_exec::contract::RpcErrorCode image_error_code(ImageRpcCode code);

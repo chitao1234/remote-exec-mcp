@@ -14,11 +14,13 @@
 #include "policy/path_authority.h"
 #include "rpc/rpc_failures.h"
 
+using remote_exec::contract::RpcErrorCode;
+
 namespace {
 
 ImageFailure missing_image_failure(const std::string& path, int code) {
     return ImageFailure(
-               ImageRpcCode::Missing,
+               RpcErrorCode::ImageMissing,
                "unable to locate image at `" + path + "`: No such file or directory",
                path,
                code
@@ -27,7 +29,7 @@ ImageFailure missing_image_failure(const std::string& path, int code) {
 }
 
 ImageFailure not_file_image_failure(const std::string& path) {
-    return ImageFailure(ImageRpcCode::NotFile, "image path `" + path + "` is not a file", path)
+    return ImageFailure(RpcErrorCode::ImageNotFile, "image path `" + path + "` is not a file", path)
         .with_fact("phase", "metadata");
 }
 
@@ -36,7 +38,7 @@ ImageFailure decode_failed_image(
     const std::string& message,
     const std::string& reason
 ) {
-    return ImageFailure(ImageRpcCode::DecodeFailed, message, path, 0, reason)
+    return ImageFailure(RpcErrorCode::ImageDecodeFailed, message, path, 0, reason)
         .with_fact("phase", "decode");
 }
 
@@ -44,7 +46,7 @@ ImageFailure decode_failed_image(
     const int code = errno;
     const auto context = std::string(operation) + " image `" + path + "`";
     throw ImageFailure(
-        ImageRpcCode::Internal,
+        RpcErrorCode::Internal,
         code
             ? errno_error::operation_failed(context, code) + " (errno " + std::to_string(code) + ")"
             : context + " failed without an errno value",
@@ -57,7 +59,7 @@ ImageFailure decode_failed_image(
 void check_image_bytes(const std::string& path, std::uint64_t size) {
     if (size > MAX_IMAGE_BYTES)
         throw ImageFailure(
-            ImageRpcCode::LimitExceeded,
+            RpcErrorCode::ImageLimitExceeded,
             "image `" + path + "` exceeds the 20 MiB image limit",
             path
         )
@@ -86,7 +88,7 @@ public:
         position_ = offset + received;
         if (received != count)
             throw ImageFailure(
-                ImageRpcCode::DecodeFailed,
+                RpcErrorCode::ImageDecodeFailed,
                 "unexpected EOF reading image header `" + path_ + "` at offset "
                     + std::to_string(offset) + " (read " + std::to_string(received) + "/"
                     + std::to_string(count) + " bytes)",
@@ -123,7 +125,7 @@ std::uint64_t require_regular_image_file(const PathAuthority& authority, const s
     }
 
     throw ImageFailure(
-        ImageRpcCode::Internal,
+        RpcErrorCode::Internal,
         "unable to access image at `" + path + "`: " + errno_error::message_from_errno(error_code)
             + " (errno " + std::to_string(error_code) + ")",
         path,
@@ -162,7 +164,7 @@ void check_dimensions(const std::string& path, std::uint32_t width, std::uint32_
         const char* resource = dimension_limit ? "max_dimension" : "max_pixels";
         const std::uint64_t limit = dimension_limit ? MAX_IMAGE_DIMENSION : MAX_IMAGE_PIXELS;
         throw ImageFailure(
-            ImageRpcCode::LimitExceeded,
+            RpcErrorCode::ImageLimitExceeded,
             "image `" + path + "` exceeds image dimension/pixel limits",
             path
         )

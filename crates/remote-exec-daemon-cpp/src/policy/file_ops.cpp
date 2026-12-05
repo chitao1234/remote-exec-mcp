@@ -25,6 +25,8 @@
 #include "rpc/server_request_utils.h"
 #include "runtime/route_context.h"
 
+using remote_exec::contract::RpcErrorCode;
+
 namespace {
 
 std::string system_error_detail(int code) {
@@ -34,7 +36,11 @@ std::string system_error_detail(int code) {
                 : "I/O failure without an errno value";
 }
 
-[[noreturn]] void file_io_failed(FileRpcCode code, const char* operation, const std::string& path) {
+[[noreturn]] void file_io_failed(
+    RpcErrorCode code,
+    const char* operation,
+    const std::string& path
+) {
     const int native_code = errno;
     throw FileFailure(
         code,
@@ -59,7 +65,7 @@ std::string read_file_bytes(
 ) {
     ScopedFile input = authority.open_read(path);
     if (!input.valid()) {
-        file_io_failed(FileRpcCode::ReadFailed, "open for read", path);
+        file_io_failed(RpcErrorCode::FileReadFailed, "open for read", path);
     }
 
     std::string bytes;
@@ -77,7 +83,7 @@ std::string read_file_bytes(
         }
         if (received < wanted) {
             if (std::ferror(input.get()) != 0) {
-                file_io_failed(FileRpcCode::ReadFailed, "read", path);
+                file_io_failed(RpcErrorCode::FileReadFailed, "read", path);
             }
             break;
         }
@@ -89,10 +95,14 @@ void require_regular_file(const std::string& path, std::uint64_t max_bytes) {
     path_utils::PathMetadata metadata;
     if (!path_utils::path_metadata(path, &metadata)) {
         const bool missing = errno == ENOENT || errno == ENOTDIR;
-        file_io_failed(missing ? FileRpcCode::Missing : FileRpcCode::ReadFailed, "stat", path);
+        file_io_failed(
+            missing ? RpcErrorCode::FileMissing : RpcErrorCode::FileReadFailed,
+            "stat",
+            path
+        );
     }
     if (!metadata.is_regular_file) {
-        throw FileFailure(FileRpcCode::NotFile, "file path `" + path + "` is not a file");
+        throw FileFailure(RpcErrorCode::FileNotFile, "file path `" + path + "` is not a file");
     }
     enforce_max_bytes(path, metadata.size, max_bytes);
 }
@@ -108,7 +118,7 @@ void enforce_max_bytes(
         std::ostringstream out;
         out << "file `" << path << "` is " << length << " bytes, exceeding max_read_bytes "
             << max_bytes;
-        throw FileFailure(FileRpcCode::TooLarge, out.str(), path)
+        throw FileFailure(RpcErrorCode::FileTooLarge, out.str(), path)
             .with_fact("phase", phase)
             .with_fact("actual_bytes", length)
             .with_fact("limit_bytes", max_bytes)
@@ -127,7 +137,7 @@ TextFile decode_text(
         switch (ex.kind()) {
         case TextFileError::TOO_LARGE:
             throw FileFailure(
-                FileRpcCode::TooLarge,
+                RpcErrorCode::FileTooLarge,
                 exception_message(std::current_exception()),
                 path
             )
@@ -135,7 +145,7 @@ TextFile decode_text(
                 .with_fact("limit_resource", "file_bytes");
         case TextFileError::READ_FAILED:
             throw FileFailure(
-                FileRpcCode::ReadFailed,
+                RpcErrorCode::FileReadFailed,
                 "unable to read file `" + path
                     + "`: " + exception_message(std::current_exception()),
                 path
@@ -144,7 +154,7 @@ TextFile decode_text(
         case TextFileError::ENCODE_FAILED:
         case TextFileError::BINARY:
             throw FileFailure(
-                FileRpcCode::DecodeFailed,
+                RpcErrorCode::FileDecodeFailed,
                 "unable to decode file `" + path
                     + "` as text: " + exception_message(std::current_exception()),
                 path
@@ -152,7 +162,7 @@ TextFile decode_text(
         }
     }
     throw FileFailure(
-        FileRpcCode::DecodeFailed,
+        RpcErrorCode::FileDecodeFailed,
         "unable to decode file `" + path + "` as text",
         path
     );
@@ -169,7 +179,7 @@ DetectedTextEncoding probe_encoding(
     } catch (const TextFileError& error) {
         if (error.kind() == TextFileError::TOO_LARGE)
             throw FileFailure(
-                FileRpcCode::TooLarge,
+                RpcErrorCode::FileTooLarge,
                 "file `" + path + "` exceeds max_read_bytes " + std::to_string(max_bytes),
                 path
             )
@@ -178,13 +188,13 @@ DetectedTextEncoding probe_encoding(
                 .with_fact("limit_bytes", max_bytes);
         if (error.kind() == TextFileError::READ_FAILED)
             throw FileFailure(
-                FileRpcCode::ReadFailed,
+                RpcErrorCode::FileReadFailed,
                 "unable to read file `" + path
                     + "`: " + exception_message(std::current_exception()),
                 path
             );
         throw FileFailure(
-            FileRpcCode::DecodeFailed,
+            RpcErrorCode::FileDecodeFailed,
             "unable to decode file `" + path
                 + "` as text: " + exception_message(std::current_exception()),
             path
@@ -202,10 +212,10 @@ void write_encoded_pieces(
 ) {
     ScopedFile output = authority.open_write(path, create_parent);
     if (!output.valid())
-        file_io_failed(FileRpcCode::WriteFailed, "open for write", path);
+        file_io_failed(RpcErrorCode::FileWriteFailed, "open for write", path);
     const auto sink = [&](const char* data, std::size_t size) {
         if (size && !stdio_retry::fwrite_all(output.get(), data, size))
-            file_io_failed(FileRpcCode::WriteFailed, "write", path);
+            file_io_failed(RpcErrorCode::FileWriteFailed, "write", path);
     };
     try {
         sink(encoding.bom.data(), encoding.bom.size());
@@ -214,7 +224,7 @@ void write_encoded_pieces(
         encoder.finish(sink);
     } catch (const TextFileError& error) {
         throw FileFailure(
-            FileRpcCode::WriteFailed,
+            RpcErrorCode::FileWriteFailed,
             "unable to encode updated text for file `" + path
                 + "`: " + exception_message(std::current_exception()),
             path
@@ -222,7 +232,7 @@ void write_encoded_pieces(
             .with_fact("phase", "encode");
     }
     if (output.close() != 0)
-        file_io_failed(FileRpcCode::WriteFailed, "fclose after write", path);
+        file_io_failed(RpcErrorCode::FileWriteFailed, "fclose after write", path);
 }
 
 std::uint64_t normalize_offset(bool has_offset, std::uint64_t offset) {
@@ -291,14 +301,16 @@ struct FileReadStream::Impl {
                 decoder.reset(new TextDecoder(encoding));
         } catch (const TextFileError& error) {
             if (error.kind() == TextFileError::READ_FAILED)
-                throw FileFailure(FileRpcCode::ReadFailed, error.what(), path);
+                throw FileFailure(RpcErrorCode::FileReadFailed, error.what(), path);
             decode_failed(error.what());
         }
     }
-    void read_failed() const { file_io_failed(FileRpcCode::ReadFailed, "open for read", path); }
+    void read_failed() const {
+        file_io_failed(RpcErrorCode::FileReadFailed, "open for read", path);
+    }
     void decode_failed(const std::string& cause = "invalid or incomplete Unicode") const {
         throw FileFailure(
-            FileRpcCode::DecodeFailed,
+            RpcErrorCode::FileDecodeFailed,
             "unable to decode file `" + path + "` as text: " + cause,
             path
         );
@@ -375,7 +387,7 @@ struct FileReadStream::Impl {
     void append(const std::string& text, std::string* chunk) {
         if (text.size() > max_bytes - emitted)
             throw FileFailure(
-                FileRpcCode::TooLarge,
+                RpcErrorCode::FileTooLarge,
                 "formatted read exceeds max_read_bytes " + format_u64(max_bytes),
                 path
             )
@@ -478,7 +490,7 @@ std::unique_ptr<FileReadStream> open_file_read(
 ) {
     if (!request.limit || !request.max_bytes)
         throw FileFailure(
-            FileRpcCode::InvalidRequest,
+            RpcErrorCode::BadRequest,
             "read.limit and read.max_bytes must be greater than zero"
         );
     const PathAuthority authority(paths);
@@ -487,13 +499,17 @@ std::unique_ptr<FileReadStream> open_file_read(
     path_utils::PathMetadata metadata;
     if (!authority.stat(path, &metadata)) {
         const bool missing = errno == ENOENT || errno == ENOTDIR;
-        file_io_failed(missing ? FileRpcCode::Missing : FileRpcCode::ReadFailed, "stat", path);
+        file_io_failed(
+            missing ? RpcErrorCode::FileMissing : RpcErrorCode::FileReadFailed,
+            "stat",
+            path
+        );
     }
     if (!metadata.is_regular_file)
-        throw FileFailure(FileRpcCode::NotFile, "file path `" + path + "` is not a file");
+        throw FileFailure(RpcErrorCode::FileNotFile, "file path `" + path + "` is not a file");
     auto file = authority.open_read(path);
     if (!file.valid())
-        file_io_failed(FileRpcCode::ReadFailed, "open for read", path);
+        file_io_failed(RpcErrorCode::FileReadFailed, "open for read", path);
     return std::unique_ptr<FileReadStream>(new FileReadStream(
         std::unique_ptr<FileReadStream::Impl>(
             new FileReadStream::Impl(std::move(file), path, settings, request)
@@ -545,13 +561,13 @@ struct FileWriteStream::Impl {
     void sink(const char* data, std::size_t size) {
         enforce_max_bytes(path, encoded + size, max_bytes, "encoded_file_bytes", "encode");
         if (size && !stdio_retry::fwrite_all(file.get(), data, size))
-            file_io_failed(FileRpcCode::WriteFailed, "write", path);
+            file_io_failed(RpcErrorCode::FileWriteFailed, "write", path);
         encoded += size;
     }
     void write(const char* data, std::size_t size) {
         if (size > expected - received)
             throw FileFailure(
-                FileRpcCode::InvalidRequest,
+                RpcErrorCode::BadRequest,
                 "file write exceeds its declared input length"
             );
         received += size;
@@ -607,7 +623,7 @@ void FileWriteStream::write(const char* data, std::size_t size) {
         impl_->write(data, size);
     } catch (const TextFileError& error) {
         throw FileFailure(
-            FileRpcCode::WriteFailed,
+            RpcErrorCode::FileWriteFailed,
             "unable to encode updated text for file `" + impl_->path
                 + "`: " + exception_message(std::current_exception()),
             impl_->path
@@ -618,7 +634,7 @@ void FileWriteStream::write(const char* data, std::size_t size) {
 FileWriteOutcome FileWriteStream::finish() {
     if (impl_->received != impl_->expected || !impl_->carry.empty())
         throw FileFailure(
-            FileRpcCode::InvalidRequest,
+            RpcErrorCode::BadRequest,
             "file write input is truncated or ends in incomplete UTF-8",
             impl_->path
         );
@@ -628,7 +644,7 @@ FileWriteOutcome FileWriteStream::finish() {
         });
     } catch (const TextFileError&) {
         throw FileFailure(
-            FileRpcCode::WriteFailed,
+            RpcErrorCode::FileWriteFailed,
             "unable to encode updated text for file `" + impl_->path
                 + "`: " + exception_message(std::current_exception()),
             impl_->path
@@ -636,7 +652,7 @@ FileWriteOutcome FileWriteStream::finish() {
             .with_fact("phase", "encode");
     }
     if (impl_->file.close() != 0)
-        file_io_failed(FileRpcCode::WriteFailed, "fclose after write", impl_->path);
+        file_io_failed(RpcErrorCode::FileWriteFailed, "fclose after write", impl_->path);
     FileWriteOutcome result;
     result.created = impl_->created;
     result.line_count = impl_->lines + (impl_->received && !impl_->last_newline ? 1U : 0U);
@@ -650,7 +666,7 @@ std::unique_ptr<FileWriteStream> open_file_write(
     std::uint64_t content_bytes
 ) {
     if (!max_bytes)
-        throw FileFailure(FileRpcCode::InvalidRequest, "write.max_bytes must be greater than zero");
+        throw FileFailure(RpcErrorCode::BadRequest, "write.max_bytes must be greater than zero");
     const PathAuthority authority(paths);
     const auto path = authority.resolve(raw_path, SANDBOX_WRITE);
     enforce_max_bytes(path, content_bytes, max_bytes, "file_bytes", "receive");
@@ -659,7 +675,7 @@ std::unique_ptr<FileWriteStream> open_file_write(
     DetectedTextEncoding encoding;
     if (exists) {
         if (!metadata.is_regular_file)
-            throw FileFailure(FileRpcCode::NotFile, "file path `" + path + "` is not a file");
+            throw FileFailure(RpcErrorCode::FileNotFile, "file path `" + path + "` is not a file");
         if (!settings.allow_encoding_autodetect)
             enforce_max_bytes(path, metadata.size, max_bytes, "file_bytes", "prepare");
         // Old contents are needed only to determine a safe encoding. Keep the
@@ -667,12 +683,12 @@ std::unique_ptr<FileWriteStream> open_file_write(
         // survives opening/truncating the output on Windows or POSIX.
         ScopedFile old = authority.open_read(path);
         if (!old.valid())
-            file_io_failed(FileRpcCode::ReadFailed, "open for read", path);
+            file_io_failed(RpcErrorCode::FileReadFailed, "open for read", path);
         encoding = probe_encoding(old.get(), settings, path, max_bytes);
     }
     auto file = authority.open_write(path, true);
     if (!file.valid())
-        file_io_failed(FileRpcCode::WriteFailed, "open for write", path);
+        file_io_failed(RpcErrorCode::FileWriteFailed, "open for write", path);
     auto impl = std::unique_ptr<FileWriteStream::Impl>(new FileWriteStream::Impl(
         std::move(file),
         path,
@@ -706,10 +722,10 @@ FileEditOutcome edit_file_text(
     const FileEditRequestSpec& request
 ) {
     if (request.max_bytes == 0U) {
-        throw FileFailure(FileRpcCode::InvalidRequest, "edit.max_bytes must be greater than zero");
+        throw FileFailure(RpcErrorCode::BadRequest, "edit.max_bytes must be greater than zero");
     }
     if (request.old_string.empty()) {
-        throw FileFailure(FileRpcCode::InvalidRequest, "edit.old_string must not be empty");
+        throw FileFailure(RpcErrorCode::BadRequest, "edit.old_string must not be empty");
     }
 
     const PathAuthority authority(paths);
@@ -720,7 +736,7 @@ FileEditOutcome edit_file_text(
     const std::size_t matches = count_occurrences(file.text(), request.old_string);
     if (matches == 0U) {
         throw FileFailure(
-            FileRpcCode::OldStringNotFound,
+            RpcErrorCode::FileOldStringNotFound,
             "old_string was not found in `" + path + "`"
         );
     }
@@ -728,7 +744,7 @@ FileEditOutcome edit_file_text(
         std::ostringstream out;
         out << "old_string matched " << matches << " times in `" << path
             << "`; set replace_all to replace every match";
-        throw FileFailure(FileRpcCode::OldStringAmbiguous, out.str());
+        throw FileFailure(RpcErrorCode::FileOldStringAmbiguous, out.str());
     }
 
     const auto encoding = file.encoding();
@@ -736,7 +752,7 @@ FileEditOutcome edit_file_text(
         validate_new_text(encoding, request.new_string.data(), request.new_string.size());
     } catch (const TextFileError& error) {
         throw FileFailure(
-            FileRpcCode::WriteFailed,
+            RpcErrorCode::FileWriteFailed,
             "unable to encode updated text for file `" + path
                 + "`: " + exception_message(std::current_exception())
         );

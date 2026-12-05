@@ -216,7 +216,7 @@ inline std::vector<std::uint8_t> read_source(const std::shared_ptr<RpcFileSource
 inline void expect_failure(
     const PathAuthority& authority,
     const test_fs::path& path,
-    ImageRpcCode expected
+    remote_exec::contract::RpcErrorCode expected
 ) {
     bool failed = false;
     try {
@@ -229,7 +229,7 @@ inline void expect_failure(
         std::string phase;
         TEST_ASSERT(phase_value);
         TEST_ASSERT(phase_value->get(remote_exec::id_tlv::ExtensionKind::String, &phase));
-        if (expected == ImageRpcCode::LimitExceeded) {
+        if (expected == remote_exec::contract::RpcErrorCode::ImageLimitExceeded) {
             TEST_ASSERT(error.details.get("limit_resource"));
             const auto* resource_value = error.details.get("limit_resource");
             std::string resource;
@@ -250,7 +250,7 @@ inline void expect_failure(
     const PathAuthority& authority,
     const test_fs::path& path,
     const std::vector<std::uint8_t>& bytes,
-    ImageRpcCode expected
+    remote_exec::contract::RpcErrorCode expected
 ) {
     write(path, bytes);
     expect_failure(authority, path, expected);
@@ -285,7 +285,12 @@ inline void test_format_headers_and_limits() {
           webp_lossless(1U, 8001U),
           webp_lossy(8001U, 1U),
           png(4097U, 4096U)})
-        expect_failure(authority, file, bytes, ImageRpcCode::LimitExceeded);
+        expect_failure(
+            authority,
+            file,
+            bytes,
+            remote_exec::contract::RpcErrorCode::ImageLimitExceeded
+        );
 
     auto truncated_png = png(1U, 1U);
     truncated_png.pop_back();
@@ -308,7 +313,12 @@ inline void test_format_headers_and_limits() {
           truncated_webp,
           malformed_webp,
           webp_lossy(0U, 1U)})
-        expect_failure(authority, file, bytes, ImageRpcCode::DecodeFailed);
+        expect_failure(
+            authority,
+            file,
+            bytes,
+            remote_exec::contract::RpcErrorCode::ImageDecodeFailed
+        );
 
     if (test_assert::reduced_mux_profile_enabled()) {
         std::fprintf(stderr, "[ SKIPPED ] exact 20 MiB image boundary in mux REDUCED profile\n");
@@ -326,7 +336,7 @@ inline void test_format_headers_and_limits() {
             TEST_ASSERT_NE((std::fputc(0, append.get())), (EOF));
             TEST_ASSERT_EQ((append.close()), (0));
         }
-        expect_failure(authority, file, ImageRpcCode::LimitExceeded);
+        expect_failure(authority, file, remote_exec::contract::RpcErrorCode::ImageLimitExceeded);
     }
     test_fs::remove_all(root);
 }
