@@ -15,6 +15,27 @@
 #include "rex/rex_yamux.h"
 #include "rex/generated/messages.h"
 
+static rex_result feed_yamux(rex_yamux *connection, const rex_u8 *data, rex_size len)
+{
+    while (len != 0U) {
+        rex_u8 *dst = NULL;
+        rex_size capacity = 0U;
+        rex_result result = rex_yamux_input_reserve(connection, &dst, &capacity, NULL);
+
+        if (result != REX_OK)
+            return result;
+        if (capacity > len)
+            capacity = len;
+        memcpy(dst, data, capacity);
+        result = rex_yamux_input_commit(connection, capacity, NULL);
+        if (result != REX_OK)
+            return result;
+        data += capacity;
+        len -= capacity;
+    }
+    return REX_OK;
+}
+
 static int send_all(int fd, const void *data, size_t len)
 {
     const unsigned char *bytes = (const unsigned char *)data;
@@ -198,7 +219,7 @@ static int run_client(const char *address)
             close(fd);
             return 1;
         }
-        if (rex_yamux_input(connection, buffer, (rex_size)count, NULL) != REX_OK
+        if (feed_yamux(connection, buffer, (rex_size)count) != REX_OK
             || !drain_events(connection, fd, 0, &received)) {
             fprintf(stderr, "client yamux failed: %s\n", rex_yamux_last_error(connection));
             rex_yamux_destroy(connection);
@@ -249,7 +270,7 @@ static int run_server(int port)
         }
         if (count == 0)
             break;
-        if (rex_yamux_input(connection, buffer, (rex_size)count, NULL) != REX_OK
+        if (feed_yamux(connection, buffer, (rex_size)count) != REX_OK
             || !drain_events(connection, fd, 1, NULL)) {
             fprintf(stderr, "server yamux failed: %s\n", rex_yamux_last_error(connection));
             rex_yamux_destroy(connection);

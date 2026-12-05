@@ -2292,6 +2292,13 @@ rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_
         rex_error_set(err, REX_ERR_CLOSED, "stdin is closed");
         return REX_ERR_CLOSED;
     }
+    /* The writer takes the whole queue as one batch. Refusing a second batch
+       bounds pending stdin to one written and one queued slice. */
+    if (proc->stdin_queue.len != 0U) {
+        release_mutex(proc->mutex);
+        rex_error_set(err, REX_ERR_AGAIN, "stdin queue is full");
+        return REX_ERR_AGAIN;
+    }
     result = rex_buf_append(&proc->stdin_queue, data, len, err);
     release_mutex(proc->mutex);
     if (result == REX_OK)

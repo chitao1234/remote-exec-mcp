@@ -31,6 +31,27 @@ static rex_result observe_wait(rex_loop *, rex_event *, rex_u32, rex_bool *);
 #undef rex_net_wait_writable
 #undef rex_loop_wait_event
 
+static rex_result feed_yamux(rex_yamux *connection, const rex_u8 *data, rex_size len)
+{
+    while (len != 0U) {
+        rex_u8 *dst = NULL;
+        rex_size capacity = 0U;
+        rex_result result = rex_yamux_input_reserve(connection, &dst, &capacity, NULL);
+
+        if (result != REX_OK)
+            return result;
+        if (capacity > len)
+            capacity = len;
+        memcpy(dst, data, capacity);
+        result = rex_yamux_input_commit(connection, capacity, NULL);
+        if (result != REX_OK)
+            return result;
+        data += capacity;
+        len -= capacity;
+    }
+    return REX_OK;
+}
+
 static void count_kill(rex_proc *proc)
 {
     ++kill_calls;
@@ -694,7 +715,7 @@ static void test_transfer_stream_isolation(void)
             header.flags = REX_YAMUX_FLAG_RST;
             header.stream_id = id;
             rex_yamux_encode_header(wire, &header);
-            CHECK(rex_yamux_input(fixture.link.mux, wire, sizeof(wire), NULL) == REX_OK);
+            CHECK(feed_yamux(fixture.link.mux, wire, sizeof(wire)) == REX_OK);
             CHECK(!rex_yamux_has_stream(fixture.link.mux, id));
         }
         progress = REX_FALSE;
@@ -760,7 +781,7 @@ static void restore_window(runtime_fixture *fixture, rex_u32 id)
     header.stream_id = id;
     header.length = 128U;
     rex_yamux_encode_header(wire, &header);
-    CHECK(rex_yamux_input(fixture->link.mux, wire, sizeof(wire), NULL) == REX_OK);
+    CHECK(feed_yamux(fixture->link.mux, wire, sizeof(wire)) == REX_OK);
 }
 
 static void peer_stream_close(runtime_fixture *fixture, rex_u32 id, rex_u16 flags)
@@ -773,7 +794,7 @@ static void peer_stream_close(runtime_fixture *fixture, rex_u32 id, rex_u16 flag
     header.stream_id = id;
     header.flags = flags;
     rex_yamux_encode_header(wire, &header);
-    CHECK(rex_yamux_input(fixture->link.mux, wire, sizeof(wire), NULL) == REX_OK);
+    CHECK(feed_yamux(fixture->link.mux, wire, sizeof(wire)) == REX_OK);
 }
 
 static void test_release_fin_then_reply_backpressure(void)
@@ -2258,7 +2279,7 @@ static void test_resume_eviction_while_blocked(void)
             update.stream_id = id;
             update.length = (rex_u32)credit;
             rex_yamux_encode_header(wire, &update);
-            CHECK(rex_yamux_input(fixture.link.mux, wire, sizeof(wire), NULL) == REX_OK);
+            CHECK(feed_yamux(fixture.link.mux, wire, sizeof(wire)) == REX_OK);
         }
         CHECK(flush_sessions(&fixture.daemon, &progress, NULL) == REX_OK);
         CHECK(session->attachment.sent_offset == 0U);
@@ -2652,7 +2673,7 @@ static void test_transfer_data_credit_once(void)
         rex_buf_clear(&wire);
         CHECK(rex_buf_append(&wire, encoded, sizeof(encoded), NULL) == REX_OK);
         CHECK(rex_buf_append(&wire, requests.data + offset, length, NULL) == REX_OK);
-        CHECK(rex_yamux_input(fixture.link.mux, wire.data, wire.len, NULL) == REX_OK);
+        CHECK(feed_yamux(fixture.link.mux, wire.data, wire.len) == REX_OK);
         offset += length;
     }
     CHECK(rex_yamux_recv_window(fixture.link.mux, id) == config.initial_window - requests.len);
@@ -2737,7 +2758,7 @@ static void test_transfer_data_credit_once(void)
         CHECK(rex_buf_append(&wire, encoded, sizeof(encoded), NULL) == REX_OK);
     }
     CHECK(rex_buf_append(&wire, "x", 1U, NULL) == REX_OK);
-    CHECK(rex_yamux_input(fixture.link.mux, wire.data, wire.len, NULL) == REX_OK);
+    CHECK(feed_yamux(fixture.link.mux, wire.data, wire.len) == REX_OK);
     CHECK(rex_yamux_next_event(fixture.link.mux, &event));
     CHECK(event.type == REX_YAMUX_EV_STREAM_DATA && event.stream_id == rejected_id);
     CHECK(handle_stream_event(&fixture.daemon, &fixture.link, &event, NULL) == REX_ERR_INVALID);

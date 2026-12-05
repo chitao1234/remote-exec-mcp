@@ -49,6 +49,27 @@
 #include "rex/generated/messages.h"
 #include "rex/generated/wire_types.h"
 
+static rex_result feed_yamux(rex_yamux *connection, const rex_u8 *data, rex_size len)
+{
+    while (len != 0U) {
+        rex_u8 *dst = NULL;
+        rex_size capacity = 0U;
+        rex_result result = rex_yamux_input_reserve(connection, &dst, &capacity, NULL);
+
+        if (result != REX_OK)
+            return result;
+        if (capacity > len)
+            capacity = len;
+        memcpy(dst, data, capacity);
+        result = rex_yamux_input_commit(connection, capacity, NULL);
+        if (result != REX_OK)
+            return result;
+        data += capacity;
+        len -= capacity;
+    }
+    return REX_OK;
+}
+
 #define PEER_TARGET "c89-peer"
 #define PEER_DAEMON_ID "00000000-0000-4000-8000-0000000000c3"
 #define PEER_BROKER_PRIMARY "00000000-0000-4000-8000-0000000000b1"
@@ -719,7 +740,7 @@ static int peer_pump(peer *self, rex_u32 timeout_ms)
         return 0;
     if (result != REX_OK || got == 0U)
         return -1;
-    if (rex_yamux_input(self->mux, buffer, got, NULL) != REX_OK) {
+    if (feed_yamux(self->mux, buffer, got) != REX_OK) {
         NOTE(rex_yamux_last_error(self->mux));
         ++self->failures;
         return -1;

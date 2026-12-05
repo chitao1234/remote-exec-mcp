@@ -97,9 +97,15 @@ rex_yamux_header_result rex_yamux_decode_header(
 );
 void rex_yamux_encode_header(rex_u8 out[REX_YAMUX_HEADER_LEN], const rex_yamux_header *header);
 
-rex_result rex_yamux_input(rex_yamux *connection, const rex_u8 *data, rex_size len, rex_error *err);
-/* Input may be retained while bounded control output drains. Do not read more
-   network bytes while blocked; output progress resumes retained input. */
+/* Streaming input: reserve the next writable region, read socket bytes
+   directly into it, then commit exactly the bytes read. AGAIN means the
+   parser needs event/output progress before accepting more input; the
+   caller must not read more until a later reserve succeeds. */
+rex_result
+rex_yamux_input_reserve(rex_yamux *connection, rex_u8 **data, rex_size *capacity, rex_error *err);
+rex_result rex_yamux_input_commit(rex_yamux *connection, rex_size len, rex_error *err);
+/* True while a completed frame is waiting for bounded control output. Drain
+   output; do not read more network bytes. */
 rex_bool rex_yamux_input_blocked(const rex_yamux *connection);
 rex_result rex_yamux_open_stream(rex_yamux *connection, rex_u32 *stream_id, rex_error *err);
 /* AGAIN accepts no bytes. Retry after window/output progress; a write that
@@ -120,8 +126,8 @@ rex_result
 rex_yamux_consume_stream(rex_yamux *connection, rex_u32 stream_id, rex_size len, rex_error *err);
 rex_result rex_yamux_ping(rex_yamux *connection, rex_u32 value, rex_error *err);
 
-/* On success, event->data is owned by the caller; release it with
-   rex_yamux_event_release(). */
+/* On success, event->data is a system-allocated chunk owned by the event;
+   release it with rex_yamux_event_release(). */
 int rex_yamux_next_event(rex_yamux *connection, rex_yamux_event *event);
 void rex_yamux_event_release(rex_yamux_event *event);
 /* Copy a wire prefix without releasing queue storage or control ownership.

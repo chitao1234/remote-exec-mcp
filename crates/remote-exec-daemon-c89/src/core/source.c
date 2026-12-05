@@ -63,6 +63,10 @@ static void notify_source(rex_source *source)
     rex_source_queue *queue = source->queue;
     rex_bool wake = REX_FALSE;
 
+    /* Teardown owns no loop work: a discarded source is never polled again,
+       so publishing it would only leave an unconsumed ready node. */
+    if (source->data == NULL)
+        return;
     lock_source(queue->mutex);
     if (!source->queued) {
         source->ready_next = NULL;

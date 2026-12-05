@@ -5,6 +5,7 @@
 #include <string.h>
 
 #define YAMUX_TRANSIENT_CONTROLS 16U
+#define YAMUX_MAX_FRAME_EVENTS 3U
 
 typedef enum {
     YAMUX_SLOT_FREE = 0,
@@ -38,17 +39,29 @@ typedef struct {
     rex_size body_len;
 } rex_yamux_queued_frame;
 
+typedef struct {
+    rex_u8 header[REX_YAMUX_HEADER_LEN];
+    rex_size header_len;
+    rex_yamux_header decoded;
+    rex_u8 *payload;
+    rex_size payload_len;
+    rex_size payload_read;
+    rex_bool header_ready;
+    rex_bool payload_ready;
+} rex_yamux_input_state;
+
 struct rex_yamux {
     rex_yamux_mode mode;
     rex_yamux_config config;
     rex_bool closed;
     rex_bool failed;
+    rex_bool terminal_event_emitted;
     char last_error[160];
     rex_u32 next_stream_id;
     rex_yamux_stream_state *streams;
     rex_u32 stream_capacity;
     rex_u32 stream_used;
-    rex_buf input;
+    rex_yamux_input_state input;
     rex_yamux_event *events;
     rex_size event_head;
     rex_size event_count;
@@ -246,18 +259,17 @@ static void remove_stream(rex_yamux *connection, rex_u32 stream_id)
 
 static void connection_fail(rex_yamux *connection, const char *message);
 
-static rex_bool ensure_events(rex_yamux *connection, rex_error *err)
+static rex_bool ensure_events(rex_yamux *connection, rex_size needed, rex_error *err)
 {
     rex_size capacity;
     rex_yamux_event *events;
 
+    if (needed == 0U)
+        needed = 1U;
     if (connection->event_head == connection->event_count) {
         connection->event_head = 0U;
         connection->event_count = 0U;
-    }
-    if (connection->event_count < connection->event_cap)
-        return REX_TRUE;
-    if (connection->event_head > 0U) {
+    } else if (connection->event_head > 0U) {
         memmove(
             connection->events,
             connection->events + connection->event_head,
@@ -265,16 +277,18 @@ static rex_bool ensure_events(rex_yamux *connection, rex_error *err)
         );
         connection->event_count -= connection->event_head;
         connection->event_head = 0U;
-        if (connection->event_count < connection->event_cap)
-            return REX_TRUE;
     }
+    if (connection->event_cap - connection->event_count >= needed)
+        return REX_TRUE;
 #if defined(REX_YAMUX_TEST)
     if (yamux_test_fail_events) {
-        rex_error_set(err, REX_ERR_NOMEM, "yamux event allocation failed");
+        rex_error_set(err, REX_ERR_AGAIN, "yamux event allocation failed");
         return REX_FALSE;
     }
 #endif
     capacity = (connection->event_cap == 0U) ? 8U : connection->event_cap * 2U;
+    if (capacity < connection->event_count + needed)
+        capacity = connection->event_count + needed;
     events = (rex_yamux_event *)realloc(connection->events, capacity * sizeof(*events));
     if (events == NULL) {
         rex_error_set(err, REX_ERR_NOMEM, "yamux event allocation failed");
@@ -355,7 +369,7 @@ static rex_bool emit_event(rex_yamux *connection, rex_yamux_event_type type, rex
 {
     rex_yamux_event *event;
 
-    if (!ensure_events(connection, NULL))
+    if (!ensure_events(connection, 1U, NULL))
         return REX_FALSE;
     event = &connection->events[connection->event_count];
     memset(event, 0, sizeof(*event));
@@ -365,30 +379,18 @@ static rex_bool emit_event(rex_yamux *connection, rex_yamux_event_type type, rex
     return REX_TRUE;
 }
 
-static rex_bool
-emit_data(rex_yamux *connection, rex_u32 stream_id, const rex_u8 *data, rex_size len)
+static rex_bool emit_data(rex_yamux *connection, rex_u32 stream_id, rex_u8 *data, rex_size len)
 {
     rex_yamux_event *event;
-    rex_u8 *copy = NULL;
 
-    if (!ensure_events(connection, NULL))
+    if (!ensure_events(connection, 1U, NULL))
         return REX_FALSE;
-    if (len != 0U) {
-#if defined(REX_YAMUX_TEST)
-        if (yamux_test_fail_data)
-            return REX_FALSE;
-#endif
-        copy = (rex_u8 *)malloc(len);
-        if (copy == NULL)
-            return REX_FALSE;
-        memcpy(copy, data, len);
-    }
     event = &connection->events[connection->event_count];
     memset(event, 0, sizeof(*event));
     event->type = REX_YAMUX_EV_STREAM_DATA;
     event->stream_id = stream_id;
     event->len = len;
-    event->data = copy;
+    event->data = data;
     ++connection->event_count;
     return REX_TRUE;
 }
@@ -397,7 +399,7 @@ static rex_bool emit_ping(rex_yamux *connection, rex_yamux_event_type type, rex_
 {
     rex_yamux_event *event;
 
-    if (!ensure_events(connection, NULL))
+    if (!ensure_events(connection, 1U, NULL))
         return REX_FALSE;
     event = &connection->events[connection->event_count];
     memset(event, 0, sizeof(*event));
@@ -414,11 +416,19 @@ static void connection_fail(rex_yamux *connection, const char *message)
     connection->failed = REX_TRUE;
     connection->closed = REX_TRUE;
     rex_strlcpy(connection->last_error, message, sizeof(connection->last_error));
-    rex_buf_clear(&connection->input);
+    free(connection->input.payload);
+    connection->input.payload = NULL;
+    connection->input.payload_len = 0U;
+    connection->input.payload_read = 0U;
+    connection->input.header_len = 0U;
+    connection->input.header_ready = REX_FALSE;
+    connection->input.payload_ready = REX_FALSE;
+    connection->input_blocked = REX_FALSE;
     rex_yamux_discard_output(connection);
-    /* failed/last_error are authoritative; the event is best-effort and
-       may itself require allocation. */
-    emit_event(connection, REX_YAMUX_EV_ERROR, 0U);
+    /* failed/last_error are authoritative; the event is best-effort. If the
+       event ring is full, next_event synthesizes the terminal ERROR. */
+    if (emit_event(connection, REX_YAMUX_EV_ERROR, 0U))
+        connection->terminal_event_emitted = REX_TRUE;
 }
 
 rex_yamux *rex_yamux_create(rex_yamux_mode mode, const rex_yamux_config *config, rex_error *err)
@@ -455,7 +465,6 @@ rex_yamux *rex_yamux_create(rex_yamux_mode mode, const rex_yamux_config *config,
         rex_error_set(err, REX_ERR_NOMEM, "yamux stream table allocation failed");
         return NULL;
     }
-    rex_buf_init(&connection->input);
     connection->next_stream_id = (mode == REX_YAMUX_MODE_CLIENT) ? 1U : 2U;
     return connection;
 }
@@ -474,7 +483,7 @@ void rex_yamux_destroy(rex_yamux *connection)
     free(connection->frames);
     free(connection->pending);
     free(connection->streams);
-    rex_buf_free(&connection->input);
+    free(connection->input.payload);
     free(connection);
 }
 
@@ -659,7 +668,7 @@ static rex_bool has_flag(rex_u16 flags, rex_yamux_flag flag)
 static rex_bool handle_data(
     rex_yamux *connection,
     const rex_yamux_header *header,
-    const rex_u8 *payload,
+    rex_u8 *payload,
     rex_size payload_len,
     rex_error *err
 )
@@ -698,6 +707,8 @@ static rex_bool handle_data(
             connection_fail(connection, "event data allocation failed");
             return REX_FALSE;
         }
+        /* The DATA event now owns the system-allocated chunk. */
+        connection->input.payload = NULL;
     }
     if (has_flag(header->flags, REX_YAMUX_FLAG_FIN))
         return close_from_peer(connection, stream);
@@ -777,7 +788,7 @@ static rex_bool handle_ping(rex_yamux *connection, const rex_yamux_header *heade
 static rex_bool handle_frame(
     rex_yamux *connection,
     const rex_yamux_header *header,
-    const rex_u8 *payload,
+    rex_u8 *payload,
     rex_size payload_len,
     rex_error *err
 )
@@ -801,61 +812,152 @@ static rex_bool handle_frame(
     return REX_FALSE;
 }
 
-static void process_input(rex_yamux *connection)
+static rex_bool frame_needs_control(const rex_yamux_header *header)
 {
-    connection->input_blocked = REX_FALSE;
-    while (!connection->failed && connection->input.len >= REX_YAMUX_HEADER_LEN) {
-        rex_yamux_header header;
-        rex_yamux_header_result decoded;
-        rex_size payload_len;
-        rex_size frame_len;
+    return (header->type == (rex_u8)REX_YAMUX_PING && has_flag(header->flags, REX_YAMUX_FLAG_SYN)
+            && !has_flag(header->flags, REX_YAMUX_FLAG_ACK))
+           || ((header->type == (rex_u8)REX_YAMUX_DATA
+                || header->type == (rex_u8)REX_YAMUX_WINDOW_UPDATE)
+               && has_flag(header->flags, REX_YAMUX_FLAG_SYN));
+}
 
-        decoded = rex_yamux_decode_header(
-            connection->input.data,
-            REX_YAMUX_HEADER_LEN,
-            connection->config.max_frame_data,
-            &header
-        );
-        if (decoded != REX_YAMUX_HEADER_OK) {
-            connection_fail(connection, "invalid frame header");
-            return;
+static rex_bool control_output_blocked(const rex_yamux *connection, const rex_yamux_header *header)
+{
+    if (!frame_needs_control(header))
+        return REX_FALSE;
+    if (connection->pending_head < connection->pending_count)
+        return REX_TRUE;
+    if (connection->transient_controls < YAMUX_TRANSIENT_CONTROLS)
+        return REX_FALSE;
+    return header->type == (rex_u8)REX_YAMUX_PING
+           || connection->stream_used >= connection->stream_capacity;
+}
+
+static rex_result ensure_payload(rex_yamux *connection, rex_error *err)
+{
+    rex_u8 *payload;
+
+    if (connection->input.decoded.length == 0U)
+        return REX_OK;
+#if defined(REX_YAMUX_TEST)
+    if (yamux_test_fail_data) {
+        rex_error_set(err, REX_ERR_AGAIN, "yamux payload allocation failed");
+        return REX_ERR_AGAIN;
+    }
+#endif
+    payload = (rex_u8 *)malloc((rex_size)connection->input.decoded.length);
+    if (payload == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "yamux payload allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    connection->input.payload = payload;
+    connection->input.payload_len = (rex_size)connection->input.decoded.length;
+    connection->input.payload_read = 0U;
+    return REX_OK;
+}
+
+static rex_result process_ready_frame(rex_yamux *connection, rex_error *err)
+{
+    rex_yamux_header *header = &connection->input.decoded;
+    rex_u8 *payload = NULL;
+    rex_size payload_len = 0U;
+    rex_bool ready = connection->input.payload_ready;
+
+    if (!connection->input.header_ready && !connection->input.payload_ready)
+        return REX_OK;
+    if (control_output_blocked(connection, header)) {
+        connection->input_blocked = REX_TRUE;
+        return REX_ERR_AGAIN;
+    }
+    if (!ensure_events(connection, YAMUX_MAX_FRAME_EVENTS + 1U, err)) {
+        rex_result code =
+            (err != NULL && err->code == REX_ERR_NOMEM) ? REX_ERR_NOMEM : REX_ERR_AGAIN;
+        return code;
+    }
+    if (frame_needs_control(header) && !ensure_frames(connection, err)) {
+        rex_result code =
+            (err != NULL && err->code == REX_ERR_NOMEM) ? REX_ERR_NOMEM : REX_ERR_AGAIN;
+        return code;
+    }
+    if (ready) {
+        payload = connection->input.payload;
+        payload_len = connection->input.payload_len;
+    }
+    if (!handle_frame(connection, header, payload, payload_len, err)) {
+        if (connection->failed)
+            return REX_ERR_INVALID;
+        connection_fail(connection, "yamux frame handling failed");
+        return REX_ERR_INVALID;
+    }
+    if (ready && connection->input.payload != NULL) {
+        /* Rejected or unknown stream: the frame produced no DATA event. */
+        free(connection->input.payload);
+    }
+    connection->input.payload = NULL;
+    connection->input.payload_len = 0U;
+    connection->input.payload_read = 0U;
+    connection->input.header_len = 0U;
+    connection->input.header_ready = REX_FALSE;
+    connection->input.payload_ready = REX_FALSE;
+    connection->input_blocked = REX_FALSE;
+    return REX_OK;
+}
+
+rex_result
+rex_yamux_input_reserve(rex_yamux *connection, rex_u8 **data, rex_size *capacity, rex_error *err)
+{
+    rex_result result;
+
+    if (data != NULL)
+        *data = NULL;
+    if (capacity != NULL)
+        *capacity = 0U;
+    if (connection == NULL || data == NULL || capacity == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid yamux input reserve");
+        return REX_ERR_INVALID;
+    }
+    if (connection->failed) {
+        rex_error_set(err, REX_ERR_CLOSED, "yamux connection failed");
+        return REX_ERR_CLOSED;
+    }
+    if (connection->input_blocked) {
+        rex_error_set(err, REX_ERR_AGAIN, "yamux input is waiting for control output");
+        return REX_ERR_AGAIN;
+    }
+    for (;;) {
+        if (connection->input.header_ready || connection->input.payload_ready) {
+            result = process_ready_frame(connection, err);
+            if (result != REX_OK)
+                return result;
+            continue;
         }
-        payload_len = (header.type == (rex_u8)REX_YAMUX_DATA) ? (rex_size)header.length : 0U;
-        frame_len = (rex_size)REX_YAMUX_HEADER_LEN + payload_len;
-        if (connection->input.len < frame_len)
-            break;
-        /* Pause before committing a frame that needs a new automatic reply.
-           Drain existing credits first; bounded local FIN/RST can still join
-           the FIFO while input is paused. */
-        if (((header.type == REX_YAMUX_PING && has_flag(header.flags, REX_YAMUX_FLAG_SYN)
-              && !has_flag(header.flags, REX_YAMUX_FLAG_ACK))
-             || ((header.type == REX_YAMUX_DATA || header.type == REX_YAMUX_WINDOW_UPDATE)
-                 && has_flag(header.flags, REX_YAMUX_FLAG_SYN)))
-            && (connection->pending_head < connection->pending_count
-                || (connection->transient_controls >= YAMUX_TRANSIENT_CONTROLS
-                    && (header.type == REX_YAMUX_PING
-                        || connection->stream_used >= connection->stream_capacity)))) {
-            connection->input_blocked = REX_TRUE;
-            return;
+        if (connection->input.header_len < REX_YAMUX_HEADER_LEN) {
+            *data = connection->input.header + connection->input.header_len;
+            *capacity = REX_YAMUX_HEADER_LEN - connection->input.header_len;
+            return REX_OK;
         }
-        if (!handle_frame(
-                connection,
-                &header,
-                connection->input.data + REX_YAMUX_HEADER_LEN,
-                payload_len,
-                NULL
-            )) {
-            if (!connection->failed)
-                connection_fail(connection, "yamux frame handling failed");
-            return;
+        if (connection->input.decoded.type == (rex_u8)REX_YAMUX_DATA
+            && connection->input.decoded.length != 0U) {
+            if (connection->input.payload == NULL) {
+                result = ensure_payload(connection, err);
+                if (result != REX_OK)
+                    return result;
+            }
+            if (connection->input.payload_read < connection->input.payload_len) {
+                *data = connection->input.payload + connection->input.payload_read;
+                *capacity = connection->input.payload_len - connection->input.payload_read;
+                return REX_OK;
+            }
+            connection->input.payload_ready = REX_TRUE;
+            continue;
         }
-        rex_buf_consume(&connection->input, frame_len);
+        connection->input.header_ready = REX_TRUE;
     }
 }
 
-rex_result rex_yamux_input(rex_yamux *connection, const rex_u8 *data, rex_size len, rex_error *err)
+rex_result rex_yamux_input_commit(rex_yamux *connection, rex_size len, rex_error *err)
 {
-    rex_result result;
+    rex_result processed;
 
     if (connection == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "yamux connection is null");
@@ -865,17 +967,48 @@ rex_result rex_yamux_input(rex_yamux *connection, const rex_u8 *data, rex_size l
         rex_error_set(err, REX_ERR_CLOSED, "yamux connection failed");
         return REX_ERR_CLOSED;
     }
-    if (connection->input_blocked && len != 0U) {
-        rex_error_set(err, REX_ERR_AGAIN, "yamux input is waiting for control output");
-        return REX_ERR_AGAIN;
+    if (len == 0U)
+        return REX_OK;
+    if (connection->input.header_len < REX_YAMUX_HEADER_LEN) {
+        rex_yamux_header_result decoded;
+
+        if (len > REX_YAMUX_HEADER_LEN - connection->input.header_len) {
+            rex_error_set(err, REX_ERR_INVALID, "yamux input commit exceeds header");
+            return REX_ERR_INVALID;
+        }
+        connection->input.header_len += len;
+        if (connection->input.header_len != REX_YAMUX_HEADER_LEN)
+            return REX_OK;
+        decoded = rex_yamux_decode_header(
+            connection->input.header,
+            REX_YAMUX_HEADER_LEN,
+            connection->config.max_frame_data,
+            &connection->input.decoded
+        );
+        if (decoded != REX_YAMUX_HEADER_OK) {
+            connection_fail(connection, "invalid frame header");
+            rex_error_set(err, REX_ERR_INVALID, connection->last_error);
+            return REX_ERR_INVALID;
+        }
+        if (connection->input.decoded.type != (rex_u8)REX_YAMUX_DATA
+            || connection->input.decoded.length == 0U)
+            connection->input.header_ready = REX_TRUE;
+    } else {
+        if (connection->input.payload == NULL
+            || len > connection->input.payload_len - connection->input.payload_read) {
+            rex_error_set(err, REX_ERR_INVALID, "yamux input commit exceeds payload");
+            return REX_ERR_INVALID;
+        }
+        connection->input.payload_read += len;
+        if (connection->input.payload_read == connection->input.payload_len)
+            connection->input.payload_ready = REX_TRUE;
     }
-    result = rex_buf_append(&connection->input, data, len, err);
-    if (result != REX_OK)
-        return result;
-    process_input(connection);
-    if (connection->failed) {
-        rex_error_set(err, REX_ERR_INVALID, connection->last_error);
-        return REX_ERR_INVALID;
+    /* Process a completed frame now when capacity allows; a deferred frame
+       stays ready and is retried by reserve/next_event after drain. */
+    if (connection->input.header_ready || connection->input.payload_ready) {
+        processed = process_ready_frame(connection, err);
+        if (processed != REX_OK && processed != REX_ERR_AGAIN)
+            return processed;
     }
     return REX_OK;
 }
@@ -1143,8 +1276,20 @@ rex_result rex_yamux_ping(rex_yamux *connection, rex_u32 value, rex_error *err)
 
 int rex_yamux_next_event(rex_yamux *connection, rex_yamux_event *event)
 {
-    if (connection == NULL || event == NULL || connection->event_head == connection->event_count)
+    if (connection == NULL || event == NULL)
         return 0;
+    if (connection->event_head == connection->event_count
+        && (connection->input.header_ready || connection->input.payload_ready))
+        process_ready_frame(connection, NULL);
+    if (connection->event_head == connection->event_count) {
+        if (connection->failed && !connection->terminal_event_emitted) {
+            memset(event, 0, sizeof(*event));
+            event->type = REX_YAMUX_EV_ERROR;
+            connection->terminal_event_emitted = REX_TRUE;
+            return 1;
+        }
+        return 0;
+    }
     *event = connection->events[connection->event_head];
     connection->events[connection->event_head].data = NULL;
     connection->events[connection->event_head].len = 0U;
@@ -1163,9 +1308,11 @@ void rex_yamux_event_release(rex_yamux_event *event)
 
 static void resume_output_input(rex_yamux *connection)
 {
-    if (connection->input_blocked && connection->transient_controls < YAMUX_TRANSIENT_CONTROLS
-        && connection->pending_head == connection->pending_count)
-        process_input(connection);
+    if (!connection->input_blocked)
+        return;
+    connection->input_blocked = REX_FALSE;
+    if (connection->input.header_ready || connection->input.payload_ready)
+        process_ready_frame(connection, NULL);
 }
 
 static void release_head_frame(rex_yamux *connection, rex_yamux_frame *out)

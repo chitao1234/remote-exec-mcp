@@ -2718,6 +2718,28 @@ static rex_result handle_port_event(daemon_state *daemon, rex_event *event, rex_
     return REX_OK;
 }
 
+static rex_result reap_retiring_sessions(daemon_state *daemon, rex_error *err)
+{
+    exec_session *session = daemon->broker.sessions;
+
+    while (session != NULL) {
+        exec_session *next = session->next;
+
+        if (session_retiring(session)) {
+            rex_source_view view = session_source(session);
+
+            if (view.process != REX_PROCESS_RUNNING) {
+                rex_result result =
+                    finish_session_retire(daemon, session, "session abandoned", err);
+                if (result != REX_OK)
+                    return result;
+            }
+        }
+        session = next;
+    }
+    return REX_OK;
+}
+
 static rex_result process_port_events(daemon_state *daemon, rex_error *err)
 {
     rex_core *core = daemon->core;
@@ -2740,7 +2762,7 @@ static rex_result process_port_events(daemon_state *daemon, rex_error *err)
         if (result != REX_OK)
             return result;
     }
-    return REX_OK;
+    return reap_retiring_sessions(daemon, err);
 }
 
 static rex_result expire_retires(daemon_state *daemon, rex_time now, rex_error *err)
@@ -3211,15 +3233,25 @@ static rex_result poll_net(
     rex_error *err
 )
 {
-    rex_u8 buffer[16384];
     rex_size total = 0U;
 
     *got_input = REX_FALSE;
     *peer_closed = REX_FALSE;
     while (total < REVERSE_INPUT_BUDGET && !rex_yamux_input_blocked(link->mux)) {
+        rex_u8 *buffer = NULL;
+        rex_size capacity = 0U;
         rex_size got = 0U;
-        rex_result result =
-            rex_net_recv(link->net, buffer, sizeof(buffer), &got, first_timeout_ms, err);
+        rex_result result = rex_yamux_input_reserve(link->mux, &buffer, &capacity, err);
+
+        if (result == REX_ERR_AGAIN)
+            break;
+        if (result != REX_OK)
+            return result;
+        if (capacity == 0U)
+            break;
+        if (capacity > REVERSE_INPUT_BUDGET - total)
+            capacity = REVERSE_INPUT_BUDGET - total;
+        result = rex_net_recv(link->net, buffer, capacity, &got, first_timeout_ms, err);
         first_timeout_ms = 0U;
         if (result == REX_ERR_TIMEOUT)
             break;
@@ -3229,12 +3261,12 @@ static rex_result poll_net(
             *peer_closed = REX_TRUE;
             break;
         }
-        result = rex_yamux_input(link->mux, buffer, got, err);
+        result = rex_yamux_input_commit(link->mux, got, err);
         if (result != REX_OK)
             return result;
         *got_input = REX_TRUE;
         total += got;
-        if (got < sizeof(buffer))
+        if (got < capacity)
             break;
     }
     return REX_OK;
