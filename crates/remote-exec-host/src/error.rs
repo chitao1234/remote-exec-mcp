@@ -118,7 +118,7 @@ macro_rules! define_domain_error {
                 error
             }
 
-            fn new(code: RpcErrorCode, message: impl Into<String>) -> Self {
+            pub(crate) fn new(code: RpcErrorCode, message: impl Into<String>) -> Self {
                 Self {
                     code,
                     message: message.into(),
@@ -156,7 +156,6 @@ define_domain_error!(
         destination_unsupported => RpcErrorCode::TransferDestinationUnsupported,
         compression_unsupported => RpcErrorCode::TransferCompressionUnsupported,
         source_unsupported => RpcErrorCode::TransferSourceUnsupported,
-        source_missing => RpcErrorCode::TransferSourceMissing,
         limit_exceeded => RpcErrorCode::TransferLimitExceeded,
         failed => RpcErrorCode::TransferFailed,
         internal => RpcErrorCode::Internal,
@@ -169,7 +168,6 @@ define_domain_error!(
     {
         sandbox_denied => RpcErrorCode::SandboxDenied,
         invalid_detail => RpcErrorCode::InvalidDetail,
-        missing => RpcErrorCode::ImageMissing,
         not_file => RpcErrorCode::ImageNotFile,
         decode_failed => RpcErrorCode::ImageDecodeFailed,
         limit_exceeded => RpcErrorCode::ImageLimitExceeded,

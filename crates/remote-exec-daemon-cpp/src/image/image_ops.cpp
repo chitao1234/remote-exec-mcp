@@ -18,16 +18,6 @@ using remote_exec::contract::RpcErrorCode;
 
 namespace {
 
-ImageFailure missing_image_failure(const std::string& path, int code) {
-    return ImageFailure(
-               RpcErrorCode::ImageMissing,
-               "unable to locate image at `" + path + "`: No such file or directory",
-               path,
-               code
-    )
-        .with_fact("phase", "metadata");
-}
-
 ImageFailure not_file_image_failure(const std::string& path) {
     return ImageFailure(RpcErrorCode::ImageNotFile, "image path `" + path + "` is not a file", path)
         .with_fact("phase", "metadata");
@@ -42,18 +32,16 @@ ImageFailure decode_failed_image(
         .with_fact("phase", "decode");
 }
 
-[[noreturn]] void image_io_failed(const char* operation, const std::string& path) {
-    const int code = errno;
-    const auto context = std::string(operation) + " image `" + path + "`";
+[[noreturn]] void image_io_failed(const std::string& path, const char* phase, int code) {
+    const auto fallback = code == ENOENT || code == ENOTDIR ? RpcErrorCode::ImageMissing
+                                                            : RpcErrorCode::FileReadFailed;
     throw ImageFailure(
-        RpcErrorCode::Internal,
-        code
-            ? errno_error::operation_failed(context, code) + " (errno " + std::to_string(code) + ")"
-            : context + " failed without an errno value",
+        file_io_error_code(code, fallback),
+        code ? errno_error::message_from_errno(code) : std::string(),
         path,
         code
     )
-        .with_fact("phase", "read");
+        .with_fact("phase", phase);
 }
 
 void check_image_bytes(const std::string& path, std::uint64_t size) {
@@ -80,11 +68,11 @@ public:
         if (offset > size_ || count > size_ - offset)
             return false;
         if (position_ != offset && std::fseek(file_, static_cast<long>(offset), SEEK_SET) != 0)
-            image_io_failed("fseek image header", path_);
+            image_io_failed(path_, "read", errno);
         errno = 0;
         const auto received = stdio_retry::fread_some(file_, reinterpret_cast<char*>(bytes), count);
         if (std::ferror(file_))
-            image_io_failed("fread image header", path_);
+            image_io_failed(path_, "read", errno);
         position_ = offset + received;
         if (received != count)
             throw ImageFailure(
@@ -119,19 +107,7 @@ std::uint64_t require_regular_image_file(const PathAuthority& authority, const s
         return metadata.size;
     }
 
-    const int error_code = errno;
-    if (error_code == ENOENT || error_code == ENOTDIR) {
-        throw missing_image_failure(path, error_code);
-    }
-
-    throw ImageFailure(
-        RpcErrorCode::Internal,
-        "unable to access image at `" + path + "`: " + errno_error::message_from_errno(error_code)
-            + " (errno " + std::to_string(error_code) + ")",
-        path,
-        error_code
-    )
-        .with_fact("phase", "metadata");
+    image_io_failed(path, "metadata", errno);
 }
 
 std::uint32_t be16(const std::uint8_t* data) {
@@ -282,22 +258,22 @@ ImageReadResult read_image_original(const PathAuthority& authority, const std::s
     (void)require_regular_image_file(authority, path);
     ScopedFile input = authority.open_read(path);
     if (!input.valid())
-        image_io_failed("open for read", path);
+        image_io_failed(path, "open", errno);
     // Determine the length of the opened descriptor. Do not reopen the path or
     // scan the entire file before sending its declared byte range.
     if (std::fseek(input.get(), 0L, SEEK_END) != 0)
-        image_io_failed("fseek for size", path);
+        image_io_failed(path, "read", errno);
     const auto length = std::ftell(input.get());
     if (length < 0)
-        image_io_failed("ftell for size", path);
+        image_io_failed(path, "read", errno);
     if (std::fseek(input.get(), 0L, SEEK_SET) != 0)
-        image_io_failed("fseek before image header", path);
+        image_io_failed(path, "read", errno);
     check_image_bytes(path, static_cast<std::uint64_t>(length));
     ImageHeader header(input.get(), static_cast<std::uint64_t>(length), path);
     ImageReadResult result;
     result.mime_type = inspect_image(path, header);
     if (std::fseek(input.get(), 0L, SEEK_SET) != 0)
-        image_io_failed("fseek after image header", path);
+        image_io_failed(path, "read", errno);
     result.source =
         std::make_shared<RpcFileSource>(std::move(input), static_cast<std::uint64_t>(length));
     return result;

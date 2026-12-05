@@ -269,7 +269,9 @@ fn message(
             }
             _ => "The transfer stream was invalid.",
         },
-        Some(Internal) if operation == Some("image_read") && reason == Some("source_truncated") => {
+        Some(Internal | FileReadFailed)
+            if operation == Some("image_read") && reason == Some("source_truncated") =>
+        {
             "The image source ended before its declared size."
         }
         Some(Internal) if operation == Some("transcript_open") => "Could not open the transcript.",
@@ -284,7 +286,9 @@ fn message(
         Some(Internal) if reason == Some("transfer_root_plan_mismatch") => {
             "The destination root plan does not match the source roots."
         }
+        Some(FileReadFailed) if operation == Some("image_read") => "Could not read the image.",
         Some(FileReadFailed) => "Could not read the file.",
+        Some(FilePermissionDenied) => "The operating system denied filesystem access.",
         Some(FileWriteFailed)
             if details.get("phase").and_then(ExtensionValue::as_str) == Some("encode") =>
         {

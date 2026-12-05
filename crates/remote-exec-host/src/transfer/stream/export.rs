@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use remote_exec_proto::id_tlv::extensions::ExtensionValue;
+use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::transfer::{
     TRANSFER_CHUNK_BYTES, TransferCompression, TransferLimits, TransferSymlinkMode,
 };
@@ -731,22 +732,17 @@ fn mode_bits(_metadata: &std::fs::Metadata) -> Option<u32> {
 }
 
 fn map_source_error(path: &Path, error: std::io::Error) -> TransferError {
-    let failure = if error.kind() == std::io::ErrorKind::NotFound {
-        TransferError::source_missing("")
-    } else {
-        TransferError::internal("")
+    let code = match error.kind() {
+        std::io::ErrorKind::NotFound => RpcErrorCode::TransferSourceMissing,
+        std::io::ErrorKind::PermissionDenied => RpcErrorCode::FilePermissionDenied,
+        _ => RpcErrorCode::FileReadFailed,
     };
-    failure
+    TransferError::new(code, "")
         .with_io(error)
-        .with_fact(
-            "phase",
-            remote_exec_proto::id_tlv::extensions::ExtensionValue::string("source_read"),
-        )
+        .with_fact("phase", ExtensionValue::string("source_read"))
         .with_fact(
             "path",
-            remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
-                crate::host_path::display_path(path),
-            ),
+            ExtensionValue::string(crate::host_path::display_path(path)),
         )
 }
 

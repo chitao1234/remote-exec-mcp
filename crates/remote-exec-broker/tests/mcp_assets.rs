@@ -584,7 +584,8 @@ async fn view_image_does_not_publish_data_before_success_terminal() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     fixture
         .set_image_read_response(support::stub_daemon::StubImageReadResponse::PartialError(
-            DomainError::new(RpcErrorCode::Internal, "image read failed at offset 65536"),
+            DomainError::new(RpcErrorCode::FileReadFailed, "")
+                .with_details(serde_json::json!({"reason": "source_truncated", "offset": 65536})),
         ))
         .await;
     let result = fixture
@@ -596,11 +597,13 @@ async fn view_image_does_not_publish_data_before_success_terminal() {
         )
         .await;
     assert!(result.is_error);
+    let output = result.text_output();
+    assert!(output.contains("file_read_failed"), "{output}");
     assert!(
-        result
-            .text_output()
-            .contains("image read failed at offset 65536")
+        output.contains("The image source ended before its declared size."),
+        "{output}"
     );
+    assert!(output.contains("Offset 65536 bytes."), "{output}");
     assert!(
         result
             .raw_content

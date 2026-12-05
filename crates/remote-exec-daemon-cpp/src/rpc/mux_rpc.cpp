@@ -61,20 +61,14 @@ public:
             );
             const auto saved_error = errno;
             if (received != count) {
-                std::string cause = "image read `" + path_ + "` at offset "
-                                    + std::to_string(source_->length - remaining_) + ": expected "
-                                    + std::to_string(count) + " bytes, received "
-                                    + std::to_string(received);
-                if (std::ferror(source_->file.get()) && saved_error)
-                    cause += ": " + errno_error::message_from_errno(saved_error);
-                else
-                    cause += ": source ended before its declared size";
+                const bool read_failed = std::ferror(source_->file.get()) != 0;
+                const int native_code = read_failed ? saved_error : 0;
                 throw ImageFailure(
-                    RpcErrorCode::Internal,
-                    cause,
+                    file_io_error_code(native_code, RpcErrorCode::FileReadFailed),
+                    native_code ? errno_error::message_from_errno(native_code) : std::string(),
                     path_,
-                    std::ferror(source_->file.get()) ? saved_error : 0,
-                    "source_truncated",
+                    native_code,
+                    read_failed ? "" : "source_truncated",
                     source_->length - remaining_ + received,
                     true
                 )

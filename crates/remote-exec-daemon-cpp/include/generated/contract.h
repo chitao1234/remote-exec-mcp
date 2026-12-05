@@ -755,6 +755,7 @@ enum class RpcErrorCode : std::uint8_t {
     FileOldStringAmbiguous,
     FileReadFailed,
     FileWriteFailed,
+    FilePermissionDenied,
     TranscriptNotFound,
     TranscriptExists,
     Internal,
@@ -1030,6 +1031,11 @@ constexpr ErrorSpec kErrorSpecs[] = {
      "file_write_failed",
      ErrorKind::Internal,
      false},
+    {RpcErrorCode::FilePermissionDenied,
+     "FilePermissionDenied",
+     "file_permission_denied",
+     ErrorKind::PermissionDenied,
+     false},
     {RpcErrorCode::TranscriptNotFound,
      "TranscriptNotFound",
      "transcript_not_found",
@@ -1185,12 +1191,14 @@ inline const ErrorSpec* error_spec(RpcErrorCode code) {
         return &kErrorSpecs[63];
     case RpcErrorCode::FileWriteFailed:
         return &kErrorSpecs[64];
-    case RpcErrorCode::TranscriptNotFound:
+    case RpcErrorCode::FilePermissionDenied:
         return &kErrorSpecs[65];
-    case RpcErrorCode::TranscriptExists:
+    case RpcErrorCode::TranscriptNotFound:
         return &kErrorSpecs[66];
-    case RpcErrorCode::Internal:
+    case RpcErrorCode::TranscriptExists:
         return &kErrorSpecs[67];
+    case RpcErrorCode::Internal:
+        return &kErrorSpecs[68];
     }
     return nullptr;
 }

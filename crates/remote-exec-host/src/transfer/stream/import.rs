@@ -4,10 +4,11 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 use remote_exec_proto::error::Error as DomainError;
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::transfer::{
     TransferCompression, TransferFailure, TransferLimits, TransferOverwrite,
@@ -988,7 +989,7 @@ impl Writer {
                 check_cancel(&self.stop)?;
                 self.plan.changed = true;
                 fs::create_dir_all(&path)
-                    .map_err(|error| destination_path_error_at(&path, error))?;
+                    .map_err(|error| destination_write_error(&path, "destination_mkdir", error))?;
                 self.current = Some(CurrentEntry::Directory {
                     path: path.clone(),
                     mode: entry.mode,
@@ -998,7 +999,7 @@ impl Writer {
                 check_cancel(&self.stop)?;
                 self.plan.changed = true;
                 let file = fs::File::create(&path)
-                    .map_err(|error| destination_path_error_at(&path, error))?;
+                    .map_err(|error| destination_write_error(&path, "destination_open", error))?;
                 self.current = Some(CurrentEntry::File(FileEntry {
                     path: path.clone(),
                     written: 0,
@@ -1099,16 +1100,21 @@ impl Writer {
             check_cancel(&self.stop)?;
             let written = match current.file.write(remaining) {
                 Ok(written) => written,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => {
-                    return Err(TransferError::internal(format!(
-                        "unable to write destination file `{}`: {error}",
-                        current.path.display()
-                    )));
+                    return Err(destination_write_error(
+                        &current.path,
+                        "destination_write",
+                        error,
+                    ));
                 }
             };
             if written == 0 {
-                return Err(TransferError::internal("destination write returned zero"));
+                return Err(destination_write_error(
+                    &current.path,
+                    "destination_write",
+                    io::Error::from(io::ErrorKind::WriteZero),
+                ));
             }
             current.written += written as u64;
             self.bytes += written as u64;
@@ -1123,10 +1129,9 @@ impl Writer {
             TransferError::invalid_sequence("transfer entry ended without starting")
         })? {
             CurrentEntry::File(mut current) => {
-                current
-                    .file
-                    .flush()
-                    .map_err(|error| destination_path_error_at(&current.path, error))?;
+                current.file.flush().map_err(|error| {
+                    destination_write_error(&current.path, "destination_flush", error)
+                })?;
                 check_cancel(&self.stop)?;
                 set_path_mode(&current.path, current.mode)?;
             }
@@ -1355,7 +1360,8 @@ fn remove_existing(
             }
             check_cancel(stop)?;
             *changed = true;
-            return fs::remove_dir(path).map_err(|error| destination_path_error_at(path, error));
+            return fs::remove_dir(path)
+                .map_err(|error| destination_write_error(path, "destination_remove", error));
         }
     }
     check_cancel(stop)?;
@@ -1365,7 +1371,7 @@ fn remove_existing(
     } else {
         fs::remove_file(path)
     }
-    .map_err(|error| destination_path_error_at(path, error))
+    .map_err(|error| destination_write_error(path, "destination_remove", error))
 }
 
 fn remove_unwritten(
@@ -1426,12 +1432,8 @@ fn remove_unwritten_children(
 fn set_path_mode(path: &Path, mode: Option<u32>) -> Result<(), TransferError> {
     use std::os::unix::fs::PermissionsExt;
     if let Some(mode) = mode {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777)).map_err(|err| {
-            TransferError::internal(format!(
-                "unable to set destination permissions `{}`: {err}",
-                path.display()
-            ))
-        })?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
+            .map_err(|error| destination_write_error(path, "destination_mode", error))?;
     }
     Ok(())
 }
@@ -1443,12 +1445,8 @@ fn set_path_mode(_path: &Path, _mode: Option<u32>) -> Result<(), TransferError> 
 
 #[cfg(unix)]
 fn create_symlink(target: &str, path: &Path) -> Result<(), TransferError> {
-    std::os::unix::fs::symlink(target, path).map_err(|err| {
-        TransferError::internal(format!(
-            "unable to create destination symlink `{}`: {err}",
-            path.display()
-        ))
-    })
+    std::os::unix::fs::symlink(target, path)
+        .map_err(|error| destination_write_error(path, "destination_symlink", error))
 }
 
 #[cfg(not(unix))]
@@ -1457,6 +1455,21 @@ fn create_symlink(_target: &str, path: &Path) -> Result<(), TransferError> {
         "destination symlink `{}` is not supported on this host",
         path.display()
     )))
+}
+
+fn destination_write_error(path: &Path, phase: &str, error: io::Error) -> TransferError {
+    let code = match error.kind() {
+        io::ErrorKind::PermissionDenied => RpcErrorCode::FilePermissionDenied,
+        io::ErrorKind::AlreadyExists => RpcErrorCode::TransferDestinationExists,
+        _ => RpcErrorCode::FileWriteFailed,
+    };
+    TransferError::new(code, "")
+        .with_io(error)
+        .with_fact("phase", ExtensionValue::string(phase))
+        .with_fact(
+            "path",
+            ExtensionValue::string(crate::host_path::display_path(path)),
+        )
 }
 
 #[cfg(test)]
@@ -1471,7 +1484,7 @@ mod decoder_tests {
             std::io::Error::from(std::io::ErrorKind::PermissionDenied),
         );
         let error: remote_exec_proto::error::Error = error.into();
-        assert_eq!(error.code.as_str(), "internal_error");
+        assert_eq!(error.code.as_str(), "file_permission_denied");
         assert_eq!(
             error.details.get("path").and_then(|value| value.as_str()),
             Some("destination/file")

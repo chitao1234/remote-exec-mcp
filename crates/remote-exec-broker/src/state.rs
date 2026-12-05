@@ -541,7 +541,13 @@ impl BrokerState {
             )
             .into());
         }
-        Self::normalize_target_result(target.image_read(req).await)
+        let result = target.image_read(req).await.map_err(|mut failure| {
+            if let DaemonClientError::Rpc { error } = &mut failure {
+                error.operation.get_or_insert_with(|| "image_read".into());
+            }
+            failure
+        });
+        Self::normalize_target_result(result)
     }
 
     async fn view_transcript_for(

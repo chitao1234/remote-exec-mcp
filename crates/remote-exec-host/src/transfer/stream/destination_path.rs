@@ -76,6 +76,10 @@ pub(super) fn destination_path_error(error: io::Error) -> TransferError {
     let failure = match error.kind() {
         io::ErrorKind::AlreadyExists => TransferError::destination_exists(""),
         io::ErrorKind::InvalidInput => TransferError::invalid_sequence(""),
+        io::ErrorKind::PermissionDenied => TransferError::new(
+            remote_exec_proto::rpc::RpcErrorCode::FilePermissionDenied,
+            "",
+        ),
         _ => TransferError::internal(""),
     };
     failure

@@ -6,6 +6,7 @@
 #include "core/logging.h"
 #include "core/utf8_text.h"
 #include "platform/path_encoding.h"
+#include "platform/platform.h"
 #include "policy/filesystem_sandbox.h"
 #include "port_forward/port_forward_error.h"
 #include "rpc/file_request_utils.h"
@@ -37,6 +38,8 @@ template <typename Error> inline void attach_errno(Error& error, int code) {
                               : code == EACCES || code == EPERM ? "permission_denied"
                               : code == EINTR                   ? "interrupted"
                               : code == EINVAL                  ? "invalid_input"
+                              : code == ENOSPC                  ? "storage_full"
+                              : code == EROFS                   ? "read_only_filesystem"
                                                                 : "other";
     error.details.set("native_error_domain", remote_exec::id_tlv::ExtensionValue::string("errno"));
 }
@@ -95,6 +98,13 @@ inline RpcFailure rpc_failure(const std::exception_ptr& failure) {
         result.details = error.details;
         attach_error_path(result, error.path);
         attach_errno(result, error.native_code);
+        if (error.native_code && !result.details.get("native_message"))
+            result.details.set(
+                "native_message",
+                remote_exec::id_tlv::ExtensionValue::string(
+                    utf8_text::diagnostic(errno_error::message_from_errno(error.native_code))
+                )
+            );
         return result;
     } catch (const SandboxError& error) {
         auto result = rpc_failure(remote_exec::contract::RpcErrorCode::SandboxDenied, error.what());

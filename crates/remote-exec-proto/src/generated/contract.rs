@@ -772,6 +772,12 @@ pub const ERROR_SPECS: &[ErrorSpec] = &[
         retryable: false,
     },
     ErrorSpec {
+        variant: "FilePermissionDenied",
+        wire: "file_permission_denied",
+        kind: ErrorKind::PermissionDenied,
+        retryable: false,
+    },
+    ErrorSpec {
         variant: "TranscriptNotFound",
         wire: "transcript_not_found",
         kind: ErrorKind::NotFound,
@@ -862,6 +868,7 @@ pub enum RpcErrorCode {
     FileOldStringAmbiguous,
     FileReadFailed,
     FileWriteFailed,
+    FilePermissionDenied,
     TranscriptNotFound,
     TranscriptExists,
     Internal,
@@ -934,6 +941,7 @@ impl RpcErrorCode {
         Self::FileOldStringAmbiguous,
         Self::FileReadFailed,
         Self::FileWriteFailed,
+        Self::FilePermissionDenied,
         Self::TranscriptNotFound,
         Self::TranscriptExists,
         Self::Internal,
@@ -1006,9 +1014,10 @@ impl RpcErrorCode {
             Self::FileOldStringAmbiguous => &ERROR_SPECS[62],
             Self::FileReadFailed => &ERROR_SPECS[63],
             Self::FileWriteFailed => &ERROR_SPECS[64],
-            Self::TranscriptNotFound => &ERROR_SPECS[65],
-            Self::TranscriptExists => &ERROR_SPECS[66],
-            Self::Internal => &ERROR_SPECS[67],
+            Self::FilePermissionDenied => &ERROR_SPECS[65],
+            Self::TranscriptNotFound => &ERROR_SPECS[66],
+            Self::TranscriptExists => &ERROR_SPECS[67],
+            Self::Internal => &ERROR_SPECS[68],
         }
     }
 
@@ -1091,6 +1100,7 @@ impl RpcErrorCode {
             "file_old_string_ambiguous" => Some(Self::FileOldStringAmbiguous),
             "file_read_failed" => Some(Self::FileReadFailed),
             "file_write_failed" => Some(Self::FileWriteFailed),
+            "file_permission_denied" => Some(Self::FilePermissionDenied),
             "transcript_not_found" => Some(Self::TranscriptNotFound),
             "transcript_exists" => Some(Self::TranscriptExists),
             "internal_error" => Some(Self::Internal),

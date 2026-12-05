@@ -1,11 +1,21 @@
 #pragma once
 
+#include <cerrno>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
 
 #include "core/id_tlv_extensions.h"
 #include "generated/contract.h"
+
+inline remote_exec::contract::RpcErrorCode file_io_error_code(
+    int native_code,
+    remote_exec::contract::RpcErrorCode fallback
+) {
+    return native_code == EACCES || native_code == EPERM
+               ? remote_exec::contract::RpcErrorCode::FilePermissionDenied
+               : fallback;
+}
 
 class TransferFailure : public std::runtime_error {
 public:

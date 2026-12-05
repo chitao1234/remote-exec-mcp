@@ -559,6 +559,39 @@ async fn transfer_files_rejects_same_local_path_before_mutation() {
     fixture.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn transfer_source_io_failure_retains_the_native_cause() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
+    let dir = local_dir(&fixture);
+    let parent = dir.join("file");
+    std::fs::write(&parent, "not a directory").unwrap();
+    let source = parent.join("source");
+    let destination = dir.join("destination");
+    let native_code = std::fs::symlink_metadata(&source)
+        .unwrap_err()
+        .raw_os_error()
+        .unwrap();
+    let result = fixture
+        .call_tool_error_result(
+            "transfer_files",
+            transfer_payload(&source, &destination, None, false),
+        )
+        .await;
+
+    let error = &result.structured_content["error"];
+    assert_eq!(
+        error["code"],
+        "file_read_failed",
+        "{}",
+        result.text_output()
+    );
+    assert_eq!(error["details"]["phase"], "source_read");
+    assert_eq!(error["details"]["os_code"], native_code);
+    assert!(!destination.exists());
+    fixture.shutdown().await;
+}
+
 #[tokio::test]
 async fn transfer_files_rejects_public_compression_field() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;

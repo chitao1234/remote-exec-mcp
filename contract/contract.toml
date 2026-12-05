@@ -389,6 +389,11 @@ wire = "file_write_failed"
 kind = "internal"
 
 [[error]]
+variant = "FilePermissionDenied"
+wire = "file_permission_denied"
+kind = "permission_denied"
+
+[[error]]
 variant = "TranscriptNotFound"
 wire = "transcript_not_found"
 kind = "not_found"

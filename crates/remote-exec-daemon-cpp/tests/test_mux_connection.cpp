@@ -2411,7 +2411,9 @@ void test_transfer_writer_terminal_ownership() {
     try {
         full.end_entry();
     } catch (const TransferFailure& failure) {
-        close_failed = failure.code == remote_exec::contract::RpcErrorCode::Internal;
+        close_failed = failure.code == remote_exec::contract::RpcErrorCode::FileWriteFailed;
+        TEST_ASSERT_EQ((failure.native_code), (ENOSPC));
+        TEST_ASSERT_EQ((extension_string(failure.details, "phase")), ("destination_flush"));
     }
     TEST_ASSERT(close_failed);
     const auto failed = full.abort();

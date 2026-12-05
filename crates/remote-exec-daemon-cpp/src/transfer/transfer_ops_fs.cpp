@@ -82,7 +82,10 @@ void remove_existing_path_recursive(
         if (!path_utils::remove_directory(path)) {
             const int native_code = errno;
             throw TransferFailure(
-                remote_exec::contract::RpcErrorCode::Internal,
+                file_io_error_code(
+                    native_code,
+                    remote_exec::contract::RpcErrorCode::FileWriteFailed
+                ),
                 "unable to remove existing directory"
             )
                 .with_path(path)
@@ -95,7 +98,7 @@ void remove_existing_path_recursive(
     if (!path_utils::remove_path(path)) {
         const int native_code = errno;
         throw TransferFailure(
-            remote_exec::contract::RpcErrorCode::Internal,
+            file_io_error_code(native_code, remote_exec::contract::RpcErrorCode::FileWriteFailed),
             "unable to remove existing file"
         )
             .with_path(path)

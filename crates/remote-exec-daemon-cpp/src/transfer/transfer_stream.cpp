@@ -117,7 +117,7 @@ TransferFailure transfer_io_failure(
     const char* phase,
     int native_code
 ) {
-    return TransferFailure(code, message)
+    return TransferFailure(file_io_error_code(native_code, code), message)
         .with_path(path)
         .with_fact("phase", phase)
         .with_errno(native_code);
@@ -397,11 +397,13 @@ PreparedExport prepare_export(
         const std::string source =
             resolve_authorized_transfer_path(paths, open.sources[i], SANDBOX_READ);
         path_utils::PathMetadata metadata;
-        if (!path_utils::path_metadata_no_follow(source, &metadata) || !metadata.exists) {
-            const int native_code = errno;
+        const bool inspected = path_utils::path_metadata_no_follow(source, &metadata);
+        if (!inspected || !metadata.exists) {
+            const int native_code = inspected ? 0 : errno;
+            const bool missing = inspected || native_code == ENOENT;
             throw transfer_io_failure(
-                RpcErrorCode::TransferSourceMissing,
-                "transfer source path does not exist",
+                missing ? RpcErrorCode::TransferSourceMissing : RpcErrorCode::FileReadFailed,
+                "unable to inspect transfer source",
                 source,
                 "source_metadata",
                 native_code
@@ -556,7 +558,7 @@ bool ExportStream::next_entry(ExportStep* step) {
             const int native_code = errno;
             throw transfer_io_failure(
                 native_code == ENOENT ? RpcErrorCode::TransferSourceMissing
-                                      : RpcErrorCode::Internal,
+                                      : RpcErrorCode::FileReadFailed,
                 "unable to inspect transfer source",
                 path,
                 "source_metadata",
@@ -573,7 +575,7 @@ bool ExportStream::next_entry(ExportStep* step) {
                 if (!path_utils::read_symlink_target(path, &target)) {
                     const int native_code = errno;
                     throw transfer_io_failure(
-                        RpcErrorCode::Internal,
+                        RpcErrorCode::FileReadFailed,
                         "unable to read transfer source symlink",
                         path,
                         "source_readlink",
@@ -598,7 +600,7 @@ bool ExportStream::next_entry(ExportStep* step) {
                 const int native_code = errno;
                 throw transfer_io_failure(
                     native_code == ENOENT ? RpcErrorCode::TransferSourceMissing
-                                          : RpcErrorCode::Internal,
+                                          : RpcErrorCode::FileReadFailed,
                     "unable to follow transfer source",
                     path,
                     "source_metadata",
@@ -680,7 +682,7 @@ bool ExportStream::next_entry(ExportStep* step) {
             const int native_code = errno;
             throw transfer_io_failure(
                 native_code == ENOENT ? RpcErrorCode::TransferSourceMissing
-                                      : RpcErrorCode::Internal,
+                                      : RpcErrorCode::FileReadFailed,
                 "unable to open transfer source file",
                 path,
                 "source_open",
@@ -746,7 +748,7 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
                     if (std::ferror(file_)) {
                         const int native_code = errno;
                         throw transfer_io_failure(
-                            RpcErrorCode::Internal,
+                            RpcErrorCode::FileReadFailed,
                             "unable to read transfer source file",
                             entry_path_,
                             "source_read",
@@ -1103,8 +1105,8 @@ void ImportWriter::close_current(bool checked) {
     if (checked && (flush_failed || close_failed)) {
         const int native_code = flush_failed ? flush_error : close_error;
         throw transfer_io_failure(
-            RpcErrorCode::Internal,
-            "unable to close destination file",
+            RpcErrorCode::FileWriteFailed,
+            flush_failed ? "unable to flush destination file" : "unable to close destination file",
             current_path_,
             flush_failed ? "destination_flush" : "destination_close",
             native_code
@@ -1115,7 +1117,7 @@ void ImportWriter::close_current(bool checked) {
         if (!path_utils::set_path_mode(current_path_, current_mode_)) {
             const int native_code = errno;
             throw transfer_io_failure(
-                RpcErrorCode::Internal,
+                RpcErrorCode::FileWriteFailed,
                 "unable to set destination file mode",
                 current_path_,
                 "destination_mode",
@@ -1306,7 +1308,7 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
         if (current_file_ == nullptr) {
             const int native_code = errno;
             throw transfer_io_failure(
-                RpcErrorCode::Internal,
+                RpcErrorCode::FileWriteFailed,
                 "unable to create destination file",
                 path,
                 "destination_open",
@@ -1447,7 +1449,7 @@ void ImportWriter::data(ByteView bytes) {
         if (accepted == 0U || std::ferror(current_file_)) {
             const int native_code = errno;
             throw transfer_io_failure(
-                RpcErrorCode::Internal,
+                RpcErrorCode::FileWriteFailed,
                 "unable to write destination file",
                 current_path_,
                 "destination_write",
@@ -1551,7 +1553,7 @@ void ImportWriter::finalize_directories(std::size_t index, bool best_effort) {
             if (!path_utils::set_path_mode(directory.path, directory.mode.value)) {
                 const int native_code = errno;
                 const auto failure = transfer_io_failure(
-                    RpcErrorCode::Internal,
+                    RpcErrorCode::FileWriteFailed,
                     "unable to set destination directory mode",
                     directory.path,
                     "destination_mode",

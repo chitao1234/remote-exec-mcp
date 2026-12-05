@@ -1907,7 +1907,7 @@ async fn export_read_failure_after_prepare_is_a_typed_source_error() {
             Ok(_) => panic!("unreadable source emitted an unexpected event"),
         }
     };
-    assert_eq!(error.code(), RpcErrorCode::Internal);
+    assert_eq!(error.code(), RpcErrorCode::FilePermissionDenied);
     let error: remote_exec_proto::error::Error = error.into();
     assert_eq!(
         error.details.get("phase").and_then(|value| value.as_str()),
@@ -1965,7 +1965,8 @@ async fn replace_prune_failure_keeps_completed_bytes_but_does_not_commit_the_roo
         }
         let error = writer.finish().await.unwrap_err();
         std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(error.cause.kind, ErrorKind::Internal);
+        assert_eq!(error.cause.kind, ErrorKind::PermissionDenied);
+        assert_eq!(error.cause.code.as_str(), "file_permission_denied");
         assert_eq!(partial(&error).files, u64::from(write_entry));
         assert_eq!(partial(&error).bytes, if write_entry { 4 } else { 0 });
         assert_eq!(partial(&error).destination_state, DestinationState::Partial);
