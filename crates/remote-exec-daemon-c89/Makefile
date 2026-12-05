@@ -380,13 +380,13 @@ $(OS2_ENCODING_BIN): $(OS2_ENCODING_OBJS) $(SYS_LIBS)
 
 OS2_PORT_TEST_SRCS = tests/test_os2_port.c src/core/source.c src/core/time.c \
 	src/core/error.c src/core/buf.c src/core/block.c src/core/log.c \
-	src/core/crash.c src/core/mutex_os2.c src/port/os2/port_os2.c \
-	src/port/os2/encoding_os2.c
+	src/core/crash.c src/core/mutex_os2.c src/core/core.c src/core/config.c \
+	src/port/os2/fs_os2.c src/port/os2/port_os2.c src/port/os2/encoding_os2.c
 OS2_PORT_OBJS = $(patsubst %.c,$(OBJ_DIR)/os2-port/%.o,$(OS2_PORT_TEST_SRCS))
 OS2_PORT_BIN = $(BIN_DIR)/test-os2-port$(EXE)
 
 $(OS2_PORT_OBJS): $(OBJ_DIR)/os2-port/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) -DREX_OS2_TEST $<
+	$(COMPILE) -DREX_OS2_TEST -DREX_PORT_TEST $<
 
 $(OS2_PORT_BIN): $(OS2_PORT_OBJS) $(SYS_LIBS)
 	$(LINK)

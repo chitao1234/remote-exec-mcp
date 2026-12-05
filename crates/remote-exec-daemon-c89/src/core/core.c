@@ -5,6 +5,15 @@
 
 #include "rex/rex_buf.h"
 
+#if defined(REX_PORT_TEST)
+static const char *self_test_command_override;
+
+void rex_core_test_self_test_command(const char *command)
+{
+    self_test_command_override = command;
+}
+#endif
+
 const char *rex_stop_reason_name(rex_stop_reason reason)
 {
     switch (reason) {
@@ -129,7 +138,12 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
     }
     shell = (strcmp(port_name, "os2") == 0) ? "cmd.exe" : "/bin/sh";
     memset(&request, 0, sizeof(request));
+#if defined(REX_PORT_TEST)
+    request.command =
+        self_test_command_override != NULL ? self_test_command_override : "echo c89-self-test";
+#else
     request.command = "echo c89-self-test";
+#endif
     request.shell = shell;
     request.stdin_timeout_ms = 1000U;
     request.spawn_timeout_ms = 10000U;

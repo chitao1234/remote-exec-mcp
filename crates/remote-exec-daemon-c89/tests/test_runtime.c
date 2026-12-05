@@ -1354,6 +1354,56 @@ static void test_terminal_fin_on_full_queue(void)
     fixture_close(&fixture);
 }
 
+static void candidate_open(runtime_fixture *fixture, link_state *candidate);
+
+static void test_activate_rejections(void)
+{
+    runtime_fixture fixture;
+    link_state candidate;
+    rex_wire_Activate activate;
+    rex_buf body;
+    rex_error err;
+    rex_result result;
+
+    fixture_open(&fixture);
+    candidate_open(&fixture, &candidate);
+    candidate.state = REVERSE_WAIT_ACTIVATE;
+    strcpy(candidate.connection, "candidate");
+    strcpy(candidate.observed_connection, active_connection_id(&fixture.daemon.broker));
+    rex_buf_init(&body);
+
+    memset(&activate, 0, sizeof(activate));
+    activate.connection_id = str_of("other");
+    CHECK(rex_wire_Activate_write(&body, &activate, 0U, NULL) == REX_OK);
+    rex_error_clear(&err);
+    result = handle_activate(&fixture.daemon, &candidate, view_of(body.data, body.len), &err);
+    CHECK(result == REX_ERR_INVALID);
+    CHECK(strstr(err.message, "mismatch") != NULL);
+    rex_buf_clear(&body);
+
+    memset(&activate, 0, sizeof(activate));
+    activate.connection_id = str_of("candidate");
+    CHECK(rex_wire_Activate_write(&body, &activate, 0U, NULL) == REX_OK);
+    strcpy(candidate.observed_connection, "stale");
+    result = handle_activate(&fixture.daemon, &candidate, view_of(body.data, body.len), &err);
+    CHECK(result == REX_ERR_INVALID);
+    CHECK(strstr(err.message, "stale") != NULL);
+    rex_buf_clear(&body);
+
+    memset(&activate, 0, sizeof(activate));
+    activate.connection_id = str_of("candidate");
+    CHECK(rex_wire_Activate_write(&body, &activate, 0U, NULL) == REX_OK);
+    fixture.daemon.broker.candidate_link = NULL;
+    strcpy(candidate.observed_connection, active_connection_id(&fixture.daemon.broker));
+    result = handle_activate(&fixture.daemon, &candidate, view_of(body.data, body.len), &err);
+    CHECK(result == REX_ERR_INVALID);
+    CHECK(strstr(err.message, "candidate link") != NULL);
+
+    rex_buf_free(&body);
+    link_teardown(&candidate);
+    fixture_close(&fixture);
+}
+
 static void test_activate_reply_backpressure(void)
 {
     runtime_fixture fixture;
@@ -3187,6 +3237,7 @@ int main(void)
     test_source_output_after_candidate_turn();
     test_detached_source_maintenance();
     test_candidate_activated_then_disconnected();
+    test_activate_rejections();
     test_transfer_owner_cleanup();
     test_protocol_minor_negotiation();
     test_coalesced_source_failure();

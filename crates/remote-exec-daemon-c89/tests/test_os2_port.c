@@ -15,6 +15,8 @@
 #include <process.h>
 
 #include "rex/rex_block.h"
+#include "rex/rex_config.h"
+#include "rex/rex_core.h"
 #include "rex/rex_loop.h"
 #include "rex/rex_platform.h"
 #include "rex/rex_source.h"
@@ -243,8 +245,10 @@ static void test_spawn_watchdog_failure(void)
     request.spawn_timeout_ms = 1000U;
     request.source = source;
     rex_spawn_test_fail_watchdog(1);
+    rex_os2_test_fail_api(REX_OS2_TEST_FAIL_WAIT_CHILD);
     CHECK(rex_spawn(spawner, &blocks, &request, 0U, &proc, &err) == REX_ERR_IO);
     rex_spawn_test_fail_watchdog(0);
+    rex_os2_test_fail_api(REX_OS2_TEST_FAIL_NONE);
     CHECK(proc == NULL);
     if (proc != NULL)
         rex_proc_release(proc);
@@ -302,6 +306,45 @@ static void test_async_stop(void)
     rex_loop_close(loop);
 }
 
+static void test_self_test_failure(void)
+{
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
+    rex_core core;
+    rex_config config;
+    rex_error err;
+
+    rex_error_clear(&err);
+    CHECK(rex_loop_open(&loop, &err) == REX_OK);
+    CHECK(rex_spawner_open(&spawner, &err) == REX_OK);
+    rex_config_defaults(&config);
+    CHECK(rex_core_init(&core, loop, spawner, &config, &err) == REX_OK);
+    rex_core_test_self_test_command(NULL);
+    CHECK(rex_core_self_test(&core, &err) == REX_OK);
+    CHECK(core.stop_reason == REX_STOP_COMPLETED);
+
+    rex_os2_test_fail_api(REX_OS2_TEST_FAIL_EXEC_PGM);
+    CHECK(rex_core_self_test(&core, &err) != REX_OK);
+    rex_os2_test_fail_api(REX_OS2_TEST_FAIL_NONE);
+    CHECK(core.stop_reason == REX_STOP_ERROR);
+
+    rex_core_test_self_test_command("exit 7");
+    CHECK(rex_core_self_test(&core, &err) != REX_OK);
+    CHECK(core.stop_reason == REX_STOP_ERROR);
+
+    rex_core_test_self_test_command("echo no-marker");
+    CHECK(rex_core_self_test(&core, &err) != REX_OK);
+    CHECK(core.stop_reason == REX_STOP_ERROR);
+
+    rex_core_test_self_test_command("exit 0");
+    CHECK(rex_core_self_test(&core, &err) != REX_OK);
+    CHECK(core.stop_reason == REX_STOP_ERROR);
+    rex_core_test_self_test_command(NULL);
+    rex_core_shutdown(&core);
+    rex_spawner_close(spawner);
+    rex_loop_close(loop);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--spawn-helper") == 0)
@@ -313,6 +356,7 @@ int main(int argc, char **argv)
     test_open_failures();
     test_spawn_api_failures();
     test_spawn_watchdog_failure();
+    test_self_test_failure();
     test_async_stop();
     if (failures != 0) {
         fprintf(stderr, "%d OS/2 port test failure(s)\n", failures);

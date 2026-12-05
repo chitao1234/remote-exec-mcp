@@ -34,4 +34,8 @@ rex_result rex_core_init(
 void rex_core_shutdown(rex_core *core);
 rex_result rex_core_self_test(rex_core *core, rex_error *err);
 
+#if defined(REX_PORT_TEST)
+void rex_core_test_self_test_command(const char *command);
+#endif
+
 #endif
