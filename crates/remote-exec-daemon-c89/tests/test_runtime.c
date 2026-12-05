@@ -463,6 +463,143 @@ static void check_response(runtime_fixture *fixture, rex_u32 id, rex_message_kin
     CHECK(finishes == (expected == REX_MSG_ACTIVATED ? 0U : 1U));
 }
 
+static void check_error_spec(
+    runtime_fixture *fixture,
+    rex_u32 id,
+    const char *kind,
+    const char *code,
+    rex_bool retryable
+)
+{
+    rex_yamux_frame frame;
+    int found = 0;
+
+    while (rex_yamux_next_frame(fixture->link.mux, &frame)) {
+        rex_yamux_header header;
+
+        CHECK(
+            rex_yamux_decode_header(
+                frame.header,
+                sizeof(frame.header),
+                REX_YAMUX_MAX_FRAME_DATA,
+                &header
+            )
+            == REX_YAMUX_HEADER_OK
+        );
+        if (header.stream_id == id && frame.body_len != 0U) {
+            rex_message_kind message;
+            rex_view body;
+            rex_size consumed;
+            rex_wire_ErrorReply error;
+            rex_arena arena;
+
+            CHECK(
+                rex_envelope_decode(
+                    view_of(frame.body, frame.body_len),
+                    &message,
+                    &body,
+                    &consumed,
+                    NULL
+                )
+                == REX_ENVELOPE_OK
+            );
+            CHECK(message == REX_MSG_ERROR);
+            rex_arena_init(&arena);
+            CHECK(rex_wire_ErrorReply_decode(body, &error, &arena, 0U, NULL) == REX_OK);
+            CHECK(str_equal(error.kind, kind));
+            CHECK(str_equal(error.code, code));
+            CHECK(error.retryable == retryable);
+            rex_arena_reset(&arena);
+            ++found;
+        }
+        rex_yamux_frame_release(&frame);
+    }
+    CHECK(found == 1);
+}
+
+static void test_exec_error_spec(void)
+{
+    runtime_fixture fixture;
+    rex_u32 busy_id;
+    rex_u32 timeout_id;
+    rex_u32 bad_id;
+    rex_u32 unknown_id;
+    exec_stream *stream;
+
+    fixture_open(&fixture);
+    fixture.link.state = REVERSE_DONE;
+
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &busy_id, NULL) == REX_OK);
+    stream = open_stream(&fixture.link, busy_id);
+    CHECK(stream != NULL);
+    CHECK(
+        finish_stream_error(
+            &fixture.daemon,
+            &fixture.link,
+            stream,
+            "invalid_input",
+            "busy",
+            "busy",
+            NULL
+        )
+        == REX_OK
+    );
+    check_error_spec(&fixture, busy_id, "unavailable", "busy", REX_TRUE);
+
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &timeout_id, NULL) == REX_OK);
+    stream = open_stream(&fixture.link, timeout_id);
+    CHECK(stream != NULL);
+    CHECK(
+        finish_stream_error(
+            &fixture.daemon,
+            &fixture.link,
+            stream,
+            "invalid_input",
+            "request_timeout",
+            "timeout",
+            NULL
+        )
+        == REX_OK
+    );
+    check_error_spec(&fixture, timeout_id, "timeout", "request_timeout", REX_TRUE);
+
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &bad_id, NULL) == REX_OK);
+    stream = open_stream(&fixture.link, bad_id);
+    CHECK(stream != NULL);
+    CHECK(
+        finish_stream_error(
+            &fixture.daemon,
+            &fixture.link,
+            stream,
+            "unavailable",
+            "bad_request",
+            "bad request",
+            NULL
+        )
+        == REX_OK
+    );
+    check_error_spec(&fixture, bad_id, "invalid_input", "bad_request", REX_FALSE);
+
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &unknown_id, NULL) == REX_OK);
+    stream = open_stream(&fixture.link, unknown_id);
+    CHECK(stream != NULL);
+    CHECK(
+        finish_stream_error(
+            &fixture.daemon,
+            &fixture.link,
+            stream,
+            "unavailable",
+            "c89_unknown_code",
+            "unknown",
+            NULL
+        )
+        == REX_OK
+    );
+    check_error_spec(&fixture, unknown_id, "unavailable", "c89_unknown_code", REX_FALSE);
+
+    fixture_close(&fixture);
+}
+
 static void test_capture_failed_release(void)
 {
     runtime_fixture fixture;
@@ -2761,6 +2898,7 @@ int main(void)
     test_abandoned_source_late_events();
     test_cleanup_survives_detach();
     test_capture_failed_release();
+    test_exec_error_spec();
     test_transfer_stream_isolation();
     test_release_fin_then_reply_backpressure();
     test_cancelled_releases_do_not_exhaust_waiters();

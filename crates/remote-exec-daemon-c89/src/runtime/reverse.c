@@ -717,12 +717,15 @@ static rex_result finish_stream_error(
     rex_wire_ErrorReply error;
     rex_buf body;
     rex_result result;
+    const rex_error_spec *spec = rex_error_spec_by_wire(code);
 
     memset(&error, 0, sizeof(error));
-    error.kind = str_of(kind);
+    /* The generated spec is the authority for known wire codes. The caller
+       kind is only a fallback for codes the contract does not define. */
+    error.kind = str_of(spec != NULL ? rex_error_kind_name(spec->kind) : kind);
     error.code = str_of(code);
     error.message = str_of(message);
-    error.retryable = REX_FALSE;
+    error.retryable = spec != NULL ? spec->retryable : REX_FALSE;
     rex_buf_init(&body);
     result = rex_wire_ErrorReply_write(&body, &error, link->protocol_minor, err);
     if (result == REX_OK)
