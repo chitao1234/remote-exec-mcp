@@ -83,17 +83,26 @@ static int program_main(int argc, char **argv)
     if (config_path != NULL) {
         result = rex_config_load(&config, config_path, &err);
         if (result != REX_OK) {
-            fprintf(stderr, "config: %s\n", err.message);
+            rex_log_line line;
+
+            rex_log_begin(&line, REX_LOG_ERROR, "config", "load failed");
+            rex_log_str(&line, "path", config_path);
+            rex_log_str(&line, "message", err.message);
+            rex_log_flush(&line);
             return 1;
         }
     }
 
+    rex_log_set_level(config.log_level);
     result = rex_port_open(&port, &err);
     if (result != REX_OK) {
-        fprintf(stderr, "port: %s\n", err.message);
+        rex_log_line line;
+
+        rex_log_begin(&line, REX_LOG_ERROR, "port", "open failed");
+        rex_log_str(&line, "message", err.message);
+        rex_log_flush(&line);
         return 1;
     }
-    rex_port_set_log_level(port, config.log_level);
 
     result = rex_core_init(&core, port, &config, &err);
     if (result != REX_OK) {
@@ -101,7 +110,7 @@ static int program_main(int argc, char **argv)
         rex_log_begin(&line, REX_LOG_ERROR, "daemon", "core init failed");
         rex_log_result(&line, result);
         rex_log_str(&line, "message", err.message);
-        rex_log_flush(port, &line);
+        rex_log_flush(&line);
         rex_port_close(port);
         return 1;
     }
@@ -110,13 +119,13 @@ static int program_main(int argc, char **argv)
         rex_log_line line;
         rex_log_begin(&line, REX_LOG_INFO, "daemon", "starting");
         rex_log_str(&line, "target", config.target);
-        rex_log_flush(port, &line);
+        rex_log_flush(&line);
     }
     if (config.allowed_brokers_set && config.allowed_brokers[0] == '\0') {
         rex_log_line line;
         rex_log_begin(&line, REX_LOG_WARN, "config", "allowed_brokers is empty");
         rex_log_str(&line, "effect", "no broker can connect");
-        rex_log_flush(port, &line);
+        rex_log_flush(&line);
     }
 
     if (run) {
@@ -126,7 +135,7 @@ static int program_main(int argc, char **argv)
             rex_log_begin(&line, REX_LOG_ERROR, "reverse", "run failed");
             rex_log_result(&line, result);
             rex_log_str(&line, "message", err.message);
-            rex_log_flush(port, &line);
+            rex_log_flush(&line);
             core.stop_reason = REX_STOP_ERROR;
         }
     }
@@ -138,7 +147,7 @@ static int program_main(int argc, char **argv)
         rex_log_begin(&line, REX_LOG_INFO, "daemon", "stopping");
         rex_log_str(&line, "reason", rex_stop_reason_name(core.stop_reason));
         rex_log_uint(&line, "uptime_ms", (unsigned long)(rex_port_now_ms(port) - core.started_ms));
-        rex_log_flush(port, &line);
+        rex_log_flush(&line);
     }
     rex_core_shutdown(&core);
     rex_port_close(port);
@@ -156,7 +165,11 @@ int main(int argc, char **argv)
     /* Keep hard errors and exceptions in-process instead of system popups. */
     dos_error_rc = DosError(FERR_DISABLEHARDERR | FERR_DISABLEEXCEPTION);
     if (dos_error_rc != NO_ERROR) {
-        fprintf(stderr, "error: cannot disable OS/2 popups: rc=%lu\n", (unsigned long)dos_error_rc);
+        rex_log_line line;
+
+        rex_log_begin(&line, REX_LOG_ERROR, "daemon", "cannot disable OS/2 popups");
+        rex_log_apiret(&line, (unsigned long)dos_error_rc);
+        rex_log_flush(&line);
     }
     rex_crash_install(&record);
 #endif

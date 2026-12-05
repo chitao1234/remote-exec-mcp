@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200112L
 
 #include "rex/rex_mutex.h"
+#include "rex/rex_log.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -40,9 +41,18 @@ rex_result rex_mutex_init(rex_mutex **out, rex_error *err)
 
 void rex_mutex_destroy(rex_mutex *mutex)
 {
+    int rc;
+
     if (mutex == NULL)
         return;
-    pthread_mutex_destroy(&mutex->value);
+    rc = pthread_mutex_destroy(&mutex->value);
+    if (rc != 0) {
+        rex_log_line log;
+
+        rex_log_begin(&log, REX_LOG_WARN, "mutex", "destroy failed");
+        rex_log_int(&log, "code", rc);
+        rex_log_flush(&log);
+    }
     free(mutex);
 }
 
@@ -85,9 +95,18 @@ rex_result rex_condition_init(rex_condition **out, rex_error *err)
 
 void rex_condition_destroy(rex_condition *condition)
 {
+    int rc;
+
     if (condition == NULL)
         return;
-    pthread_cond_destroy(&condition->value);
+    rc = pthread_cond_destroy(&condition->value);
+    if (rc != 0) {
+        rex_log_line log;
+
+        rex_log_begin(&log, REX_LOG_WARN, "condition", "destroy failed");
+        rex_log_int(&log, "code", rc);
+        rex_log_flush(&log);
+    }
     free(condition);
 }
 

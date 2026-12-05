@@ -32,7 +32,15 @@ static char posix_error_text[160];
 static void
 log_posix_failure(const char *file, int line, const char *api, int error, unsigned long value)
 {
-    fprintf(stderr, "posix %s failed errno=%d value=%lu at %s:%d\n", api, error, value, file, line);
+    rex_log_line log;
+
+    rex_log_begin(&log, REX_LOG_WARN, "posix", "operation failed");
+    rex_log_str(&log, "api", api);
+    rex_log_errno(&log, error);
+    rex_log_uint(&log, "value", value);
+    rex_log_str(&log, "file", file);
+    rex_log_int(&log, "source_line", line);
+    rex_log_flush(&log);
 }
 
 static void posix_fail(rex_error *err, const char *stage)
@@ -43,7 +51,6 @@ static void posix_fail(rex_error *err, const char *stage)
 }
 
 struct rex_port {
-    rex_log_level level;
     rex_block_pool *blocks;
     rex_source_queue sources;
     int wake_read;
@@ -123,14 +130,15 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
     set_cloexec(port->wake_write);
     result = rex_source_queue_init(&port->sources, err);
     if (result != REX_OK) {
-        close(port->wake_read);
-        close(port->wake_write);
+        if (close(port->wake_read) != 0)
+            log_posix_failure(__FILE__, __LINE__, "close(wake_read)", errno, 0UL);
+        if (close(port->wake_write) != 0)
+            log_posix_failure(__FILE__, __LINE__, "close(wake_write)", errno, 0UL);
         free(port);
         return result;
     }
     port->wake_valid = REX_TRUE;
     port->owner_thread = pthread_self();
-    port->level = REX_LOG_INFO;
     rex_stop_flag = 0;
     if (signal(SIGTERM, stop_handler) == SIG_ERR)
         log_posix_failure(__FILE__, __LINE__, "signal(SIGTERM)", errno, 0UL);
@@ -203,12 +211,6 @@ rex_u64 rex_port_now_ms(rex_port *port)
     if (gettimeofday(&tv, NULL) != 0)
         return 0U;
     return (rex_u64)tv.tv_sec * 1000U + (rex_u64)(tv.tv_usec / 1000);
-}
-
-void rex_port_set_log_level(rex_port *port, rex_log_level level)
-{
-    if (port != NULL)
-        port->level = level;
 }
 
 void rex_port_set_block_pool(rex_port *port, rex_block_pool *pool)
@@ -736,7 +738,8 @@ static void *reader_main(void *argument)
         break;
     }
     if (proc->output_fd >= 0) {
-        close(proc->output_fd);
+        if (close(proc->output_fd) != 0)
+            log_posix_failure(__FILE__, __LINE__, "close(output_fd)", errno, 0UL);
         proc->output_fd = -1;
     }
     return NULL;
@@ -773,7 +776,8 @@ static void *writer_main(void *argument)
         }
         if (closed && batch.len == 0U) {
             if (proc->stdin_fd >= 0) {
-                close(proc->stdin_fd);
+                if (close(proc->stdin_fd) != 0)
+                    log_posix_failure(__FILE__, __LINE__, "close(stdin_fd)", errno, 0UL);
                 proc->stdin_fd = -1;
             }
             break;
@@ -1409,12 +1413,4 @@ int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)
     while (read(port->wake_read, drain, sizeof(drain)) > 0) {
     }
     return rex_port_poll_event(port, event);
-}
-
-void rex_port_log_line(rex_port *port, rex_log_level level, const char *line)
-{
-    if (port == NULL || level == REX_LOG_OFF || level > port->level)
-        return;
-    fprintf(stderr, "%s\n", (line != NULL) ? line : "");
-    fflush(stderr);
 }

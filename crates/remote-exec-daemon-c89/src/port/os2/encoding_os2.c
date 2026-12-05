@@ -1,4 +1,5 @@
 #include "rex/rex_encoding.h"
+#include "rex/rex_log.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,26 @@
 #define REX_PLAN_MAX_CODEPAGES 32U
 #define REX_POOL_PER_CODEPAGE 8U
 #define REX_POOL_TOTAL 32U
+
+static void log_uconv_failure(const char *operation, APIRET rc)
+{
+    rex_log_line log;
+
+    rex_log_begin(&log, REX_LOG_WARN, "encoding", operation);
+    rex_log_apiret(&log, (unsigned long)rc);
+    rex_log_flush(&log);
+}
+
+static void free_uconv_object(UconvObject object)
+{
+    APIRET rc;
+
+    if (object == NULL)
+        return;
+    rc = UniFreeUconvObject(object);
+    if (rc != NO_ERROR)
+        log_uconv_failure("UniFreeUconvObject failed", rc);
+}
 
 typedef struct {
     ULONG *fallbacks;
@@ -175,7 +196,7 @@ static UconvObject create_conversion_object(ULONG codepage, int *poolable)
         attributes.version = 0U;
         attributes.options = 0;
         if (UniSetUconvObject(object, &attributes) != ULS_SUCCESS) {
-            UniFreeUconvObject(object);
+            free_uconv_object(object);
             return NULL;
         }
     }
@@ -187,6 +208,7 @@ static UconvObject pool_take(ULONG codepage, int *poolable)
     rex_pool_entry *entry;
     rex_pool_entry **link;
     UconvObject object;
+    APIRET release_rc;
 
     *poolable = 0;
     if (pool_mutex_ready && DosRequestMutexSem(pool_mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
@@ -198,15 +220,21 @@ static UconvObject pool_take(ULONG codepage, int *poolable)
                 --pool_free_count;
                 object = entry->object;
                 *poolable = entry->poolable;
-                if (DosReleaseMutexSem(pool_mutex) != NO_ERROR)
+                release_rc = DosReleaseMutexSem(pool_mutex);
+                if (release_rc != NO_ERROR) {
                     pool_mutex_ready = 0;
+                    log_uconv_failure("DosReleaseMutexSem failed", release_rc);
+                }
                 free(entry);
                 return object;
             }
             link = &entry->next;
         }
-        if (DosReleaseMutexSem(pool_mutex) != NO_ERROR)
+        release_rc = DosReleaseMutexSem(pool_mutex);
+        if (release_rc != NO_ERROR) {
             pool_mutex_ready = 0;
+            log_uconv_failure("DosReleaseMutexSem failed", release_rc);
+        }
     }
     return create_conversion_object(codepage, poolable);
 }
@@ -216,15 +244,19 @@ static void pool_put(ULONG codepage, UconvObject object, int poolable)
     rex_pool_entry *entry;
     unsigned per_codepage = 0U;
     int keep = 0;
+    APIRET request_rc;
+    APIRET release_rc;
 
     if (object == NULL)
         return;
     if (!poolable || !pool_mutex_ready) {
-        (void)UniFreeUconvObject(object);
+        free_uconv_object(object);
         return;
     }
-    if (DosRequestMutexSem(pool_mutex, SEM_INDEFINITE_WAIT) != NO_ERROR) {
-        (void)UniFreeUconvObject(object);
+    request_rc = DosRequestMutexSem(pool_mutex, SEM_INDEFINITE_WAIT);
+    if (request_rc != NO_ERROR) {
+        log_uconv_failure("DosRequestMutexSem failed", request_rc);
+        free_uconv_object(object);
         return;
     }
     if (pool_free_count < REX_POOL_TOTAL) {
@@ -245,10 +277,13 @@ static void pool_put(ULONG codepage, UconvObject object, int poolable)
             }
         }
     }
-    if (DosReleaseMutexSem(pool_mutex) != NO_ERROR)
+    release_rc = DosReleaseMutexSem(pool_mutex);
+    if (release_rc != NO_ERROR) {
         pool_mutex_ready = 0;
+        log_uconv_failure("DosReleaseMutexSem failed", release_rc);
+    }
     if (!keep)
-        (void)UniFreeUconvObject(object);
+        free_uconv_object(object);
 }
 
 static ULONG *query_codepages(ULONG *count)

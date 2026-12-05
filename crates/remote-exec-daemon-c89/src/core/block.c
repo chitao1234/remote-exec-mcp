@@ -1,7 +1,17 @@
 #include "rex/rex_block.h"
+#include "rex/rex_log.h"
 
 #include <stdlib.h>
 #include <string.h>
+
+static void block_log_failure(const char *operation)
+{
+    rex_log_line log;
+
+    rex_log_begin(&log, REX_LOG_WARN, "block", "mutex operation failed");
+    rex_log_str(&log, "operation", operation);
+    rex_log_flush(&log);
+}
 
 rex_result
 rex_block_pool_init(rex_block_pool *pool, rex_size block_size, rex_u32 count, rex_error *err)
@@ -86,16 +96,20 @@ rex_block *rex_block_acquire(rex_block_pool *pool)
 
     if (pool == NULL)
         return NULL;
-    if (rex_mutex_lock(pool->mutex) != REX_OK)
+    if (rex_mutex_lock(pool->mutex) != REX_OK) {
+        block_log_failure("acquire lock");
         return NULL;
+    }
     block = pool->free_list;
     if (block != NULL) {
         pool->free_list = block->next;
         block->next = NULL;
         block->len = 0U;
     }
-    if (rex_mutex_unlock(pool->mutex) != REX_OK)
+    if (rex_mutex_unlock(pool->mutex) != REX_OK) {
+        block_log_failure("acquire unlock");
         return NULL;
+    }
     return block;
 }
 
@@ -103,13 +117,15 @@ void rex_block_release(rex_block_pool *pool, rex_block *block)
 {
     if (pool == NULL || block == NULL)
         return;
-    if (rex_mutex_lock(pool->mutex) != REX_OK)
+    if (rex_mutex_lock(pool->mutex) != REX_OK) {
+        block_log_failure("release lock");
         return;
+    }
     block->len = 0U;
     block->next = pool->free_list;
     pool->free_list = block;
     if (rex_mutex_unlock(pool->mutex) != REX_OK)
-        return;
+        block_log_failure("release unlock");
 }
 
 rex_u8 *rex_block_data(rex_block *block)

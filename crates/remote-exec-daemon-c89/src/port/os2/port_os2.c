@@ -98,7 +98,6 @@ static void stop_handler(int signal_number)
 }
 
 struct rex_port {
-    rex_log_level level;
     rex_block_pool *blocks;
     rex_source_queue sources;
     HMTX spawn_mutex;
@@ -156,17 +155,17 @@ static int os2_expected_failure(const char *api, APIRET rc)
 static void
 log_os2_failure(const char *file, int line, const char *api, APIRET rc, unsigned long value)
 {
+    rex_log_line log;
+
     if (os2_expected_failure(api, rc))
         return;
-    fprintf(
-        stderr,
-        "os2 %s failed rc=%lu value=%lu at %s:%d\n",
-        api,
-        (unsigned long)rc,
-        value,
-        file,
-        line
-    );
+    rex_log_begin(&log, REX_LOG_WARN, "os2", "operation failed");
+    rex_log_str(&log, "api", api);
+    rex_log_apiret(&log, (unsigned long)rc);
+    rex_log_uint(&log, "value", value);
+    rex_log_str(&log, "file", file);
+    rex_log_int(&log, "source_line", line);
+    rex_log_flush(&log);
 }
 
 static void kill_process_tree(PID pid)
@@ -1401,7 +1400,6 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
         return REX_ERR_IO;
     }
     port->handles_valid = REX_TRUE;
-    port->level = REX_LOG_INFO;
     rex_stop_flag = 0;
     if (signal(SIGTERM, stop_handler) == SIG_ERR)
         log_os2_failure(__FILE__, __LINE__, "signal(SIGTERM)", (APIRET)errno, 0UL);
@@ -1452,12 +1450,6 @@ rex_u64 rex_port_now_ms(rex_port *port)
             log_os2_failure(__FILE__, __LINE__, "DosQuerySysInfo", rc, 0UL);
     }
     return (rex_u64)ms;
-}
-
-void rex_port_set_log_level(rex_port *port, rex_log_level level)
-{
-    if (port != NULL)
-        port->level = level;
 }
 
 void rex_port_set_block_pool(rex_port *port, rex_block_pool *pool)
@@ -1568,7 +1560,7 @@ static void log_encoding_fallback(rex_proc *proc)
         rex_log_line line;
         rex_log_begin(&line, REX_LOG_DEBUG, "encoding", "output fallback");
         rex_log_str(&line, "to", "utf-8");
-        rex_log_flush(proc->port, &line);
+        rex_log_flush(&line);
     }
 }
 
@@ -2313,8 +2305,9 @@ static void port_log(rex_port *port, rex_log_level level, const char *message)
 {
     rex_log_line line;
 
+    REX_UNUSED(port);
     rex_log_begin(&line, level, "port", message);
-    rex_log_flush(port, &line);
+    rex_log_flush(&line);
 }
 
 static void
@@ -2322,9 +2315,10 @@ port_log_pid(rex_port *port, rex_log_level level, const char *message, unsigned 
 {
     rex_log_line line;
 
+    REX_UNUSED(port);
     rex_log_begin(&line, level, "port", message);
     rex_log_uint(&line, "pid", pid);
-    rex_log_flush(port, &line);
+    rex_log_flush(&line);
 }
 
 static void proc_release_common(rex_proc *proc, rex_bool terminate)
@@ -2407,12 +2401,4 @@ int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)
         return 0;
     DosResetEventSem(port->wake, &count);
     return rex_port_poll_event(port, event);
-}
-
-void rex_port_log_line(rex_port *port, rex_log_level level, const char *line)
-{
-    if (port == NULL || level == REX_LOG_OFF || level > port->level)
-        return;
-    fprintf(stderr, "%s\n", (line != NULL) ? line : "");
-    fflush(stderr);
 }

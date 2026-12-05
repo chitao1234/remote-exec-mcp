@@ -1,5 +1,4 @@
 #include "rex/rex_log.h"
-#include "rex/rex_port.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -14,6 +13,18 @@
 #else
 #include <sys/time.h>
 #endif
+
+static rex_log_level rex_log_current_level = REX_LOG_INFO;
+
+void rex_log_set_level(rex_log_level level)
+{
+    rex_log_current_level = level;
+}
+
+rex_log_level rex_log_get_level(void)
+{
+    return rex_log_current_level;
+}
 
 const char *rex_log_level_name(rex_log_level level)
 {
@@ -198,7 +209,7 @@ static void log_timestamp(char *out, rex_size capacity)
 #endif
 }
 
-void rex_log_flush(struct rex_port *port, rex_log_line *line)
+void rex_log_flush(rex_log_line *line)
 {
     char timestamp[40];
     char level[8];
@@ -208,7 +219,7 @@ void rex_log_flush(struct rex_port *port, rex_log_line *line)
     const char *fields;
     int length;
 
-    if (port == NULL || line == NULL || line->level == REX_LOG_OFF)
+    if (line == NULL || line->level == REX_LOG_OFF || line->level > rex_log_current_level)
         return;
     component = (line->component != NULL) ? line->component : "daemon";
     message = (line->message != NULL) ? line->message : "";
@@ -234,5 +245,6 @@ void rex_log_flush(struct rex_port *port, rex_log_line *line)
         message,
         fields
     );
-    rex_port_log_line(port, line->level, output);
+    fprintf(stderr, "%s\n", output);
+    fflush(stderr);
 }

@@ -150,7 +150,7 @@ static void fixture_open(runtime_fixture *fixture)
     config.replay_window_bytes = 4096U;
     config.max_open_sessions = 4U;
     CHECK(rex_port_open(&port, NULL) == REX_OK);
-    rex_port_set_log_level(port, REX_LOG_OFF);
+    rex_log_set_level(REX_LOG_OFF);
     CHECK(rex_core_init(&fixture->core, port, &config, NULL) == REX_OK);
     fixture->daemon.core = &fixture->core;
     fixture->daemon.broker.max_open_sessions = config.max_open_sessions;

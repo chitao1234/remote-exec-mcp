@@ -6,7 +6,6 @@
 
 struct rex_port {
     rex_u64 now_ms;
-    rex_log_level level;
     rex_block_pool *blocks;
     rex_source_queue sources;
 };
@@ -34,7 +33,6 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
         free(port);
         return result;
     }
-    port->level = REX_LOG_INFO;
     *out = port;
     return REX_OK;
 }
@@ -67,12 +65,6 @@ rex_u64 rex_port_now_ms(rex_port *port)
         return 0U;
     port->now_ms += 1U;
     return port->now_ms;
-}
-
-void rex_port_set_log_level(rex_port *port, rex_log_level level)
-{
-    if (port != NULL)
-        port->level = level;
 }
 
 void rex_port_set_block_pool(rex_port *port, rex_block_pool *pool)
@@ -165,12 +157,4 @@ int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)
 {
     REX_UNUSED(timeout_ms);
     return rex_port_poll_event(port, event);
-}
-
-void rex_port_log_line(rex_port *port, rex_log_level level, const char *line)
-{
-    if (port == NULL || level == REX_LOG_OFF || level > port->level)
-        return;
-    fprintf(stderr, "%s\n", (line != NULL) ? line : "");
-    fflush(stderr);
 }

@@ -210,7 +210,7 @@ OS2_DOSERROR_TEST_BIN = $(OS2_TEST_BIN_DIR)/c89-test-doserror.exe
 OS2_DOSERROR_PROBE_BIN = $(OS2_TEST_BIN_DIR)/c89-doserror-probe.exe
 OS2_NET_TEST_OBJ_DIR = $(BUILD_DIR)/os2-net-test/obj
 OS2_NET_TEST_CFLAGS = $(OS2_CFLAGS) -DREX_NET_TEST
-OS2_NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c src/net/net_os2.c
+OS2_NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c src/core/log.c src/net/net_os2.c
 OS2_NET_TEST_OBJS = \
 	$(patsubst %.c,$(OS2_NET_TEST_OBJ_DIR)/%.o,$(OS2_NET_TEST_SRCS))
 OS2_NET_TEST_BIN = $(OS2_TEST_BIN_DIR)/c89-test-net.exe
@@ -241,7 +241,7 @@ SUPERVISOR_HOST_TEST_BIN = $(BUILD_DIR)/test-supervisor
 
 NET_TEST_CFLAGS = \
 	-std=gnu89 $(WARN_FLAGS) -O2 -g -Iinclude $(POSIX_FEATURE_FLAGS) -pthread -DREX_NET_TEST
-NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c src/net/net_posix.c
+NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c src/core/log.c src/net/net_posix.c
 NET_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/net-test/%.o,$(NET_TEST_SRCS))
 NET_TEST_BIN = $(BUILD_DIR)/test-net
 

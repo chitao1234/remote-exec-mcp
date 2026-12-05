@@ -1,4 +1,5 @@
 #include "rex/rex_fs.h"
+#include "rex/rex_log.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -573,8 +574,14 @@ void rex_fs_close_dir(rex_fs_dir *dir)
 {
     if (dir == NULL)
         return;
-    if (dir->dir != NULL)
-        closedir(dir->dir);
+    if (dir->dir != NULL && closedir(dir->dir) != 0) {
+        rex_log_line log;
+
+        rex_log_begin(&log, REX_LOG_WARN, "fs", "closedir failed");
+        rex_log_str(&log, "path", dir->path != NULL ? dir->path : "");
+        rex_log_errno(&log, errno);
+        rex_log_flush(&log);
+    }
     free(dir->path);
     free(dir);
 }

@@ -2,6 +2,7 @@
 #include "rex/rex_buf.h"
 #include "rex/rex_fs.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -533,7 +534,33 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
             }
         }
     }
-    fclose(file);
+    if (result == REX_OK && ferror(file)) {
+        rex_log_line log;
+
+        rex_log_begin(&log, REX_LOG_ERROR, "config", "read failed");
+        rex_log_str(&log, "path", path);
+        rex_log_errno(&log, errno);
+        rex_log_flush(&log);
+        rex_error_set(err, REX_ERR_IO, "config read failed");
+        result = REX_ERR_IO;
+    }
+    if (fclose(file) != 0) {
+        rex_log_line log;
+
+        rex_log_begin(
+            &log,
+            result == REX_OK ? REX_LOG_ERROR : REX_LOG_WARN,
+            "config",
+            "close failed"
+        );
+        rex_log_str(&log, "path", path);
+        rex_log_errno(&log, errno);
+        rex_log_flush(&log);
+        if (result == REX_OK) {
+            rex_error_set(err, REX_ERR_IO, "config close failed");
+            result = REX_ERR_IO;
+        }
+    }
     if (result != REX_OK)
         return result;
     if (config->max_open_sessions == 0U || config->request_timeout_ms == 0U

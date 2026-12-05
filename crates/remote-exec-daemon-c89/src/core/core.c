@@ -77,7 +77,7 @@ static void self_test_failed(rex_core *core, rex_result result, const rex_error 
     rex_log_begin(&line, REX_LOG_ERROR, "self_test", "failed");
     rex_log_result(&line, result);
     rex_log_str(&line, "message", (err != NULL) ? err->message : "");
-    rex_log_flush(core->port, &line);
+    rex_log_flush(&line);
 }
 
 static int self_test_contains(const rex_buf *output, const char *marker)
@@ -123,7 +123,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
             rex_log_line line;
             rex_log_begin(&line, REX_LOG_INFO, "self_test", "skipped");
             rex_log_str(&line, "reason", "fake port has no spawn");
-            rex_log_flush(core->port, &line);
+            rex_log_flush(&line);
         }
         return REX_OK;
     }
@@ -179,7 +179,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
             rex_log_uint(&line, "stage", (unsigned long)view.error_stage);
             rex_log_uint(&line, "native", view.native_error);
             rex_log_uint(&line, "next_offset", (unsigned long)view.next_offset);
-            rex_log_flush(core->port, &line);
+            rex_log_flush(&line);
             rex_error_set(err, REX_ERR_IO, "self-test source reported an error");
             result = REX_ERR_IO;
             break;
@@ -223,7 +223,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
         rex_log_line line;
         core->stop_reason = REX_STOP_COMPLETED;
         rex_log_begin(&line, REX_LOG_INFO, "self_test", "passed");
-        rex_log_flush(core->port, &line);
+        rex_log_flush(&line);
     }
     rex_proc_release(proc);
     rex_source_release(source);

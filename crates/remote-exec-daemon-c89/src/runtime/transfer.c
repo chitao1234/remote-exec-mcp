@@ -7,7 +7,6 @@
 #include "rex/rex_envelope.h"
 #include "rex/rex_fs.h"
 #include "rex/rex_log.h"
-#include "rex/rex_port.h"
 #include "rex/rex_wire.h"
 
 #if defined(REX_PLATFORM_OS2)
@@ -701,7 +700,7 @@ static void rt_log_failure(
 {
     rex_log_line line;
 
-    if (transfer == NULL || transfer->io.port == NULL)
+    if (transfer == NULL)
         return;
     rex_log_begin(&line, level, "transfer", "transfer failed");
     rex_log_uint(&line, "stream", transfer->stream_id);
@@ -718,7 +717,7 @@ static void rt_log_failure(
         rex_log_str(&line, "reason", rt_fs_kind(cause->reason));
         rex_log_uint(&line, "os_code", (unsigned long)cause->native);
     }
-    rex_log_flush(transfer->io.port, &line);
+    rex_log_flush(&line);
 }
 
 static const char *rt_native_domain(const rex_fs_error *cause)
@@ -726,6 +725,15 @@ static const char *rt_native_domain(const rex_fs_error *cause)
     if (cause == NULL || cause->native == 0)
         return NULL;
     return cause->domain == REX_FS_NATIVE_OS2 ? "os2" : "errno";
+}
+
+static void rt_detail_log_failure(const char *key)
+{
+    rex_log_line log;
+
+    rex_log_begin(&log, REX_LOG_WARN, "transfer", "detail append failed");
+    rex_log_str(&log, "key", key);
+    rex_log_flush(&log);
 }
 
 /* A small, bounded extension map for error-only facts. The supplied buffer is
@@ -737,10 +745,16 @@ static void rt_detail_string(rex_buf *details, const char *key, const char *valu
     if (needed > details->cap - details->len)
         return;
     rex_uvarint_write(details, key_len, NULL);
-    rex_buf_append(details, key, key_len, NULL);
-    rex_buf_append_u8(details, 5U /* string extension */, NULL);
+    if (rex_buf_append(details, key, key_len, NULL) != REX_OK
+        || rex_buf_append_u8(details, 5U /* string extension */, NULL) != REX_OK) {
+        rt_detail_log_failure(key);
+        return;
+    }
     rex_uvarint_write(details, length, NULL);
-    rex_buf_append(details, value, length, NULL);
+    if (rex_buf_append(details, value, length, NULL) != REX_OK) {
+        rt_detail_log_failure(key);
+        return;
+    }
     ++details->data[0];
 }
 
@@ -811,6 +825,14 @@ static void rt_finish_error(rex_transfer *transfer, rex_wire_ErrorReply *error, 
         return;
     /* Preserve the main error before cleanup; cleanup diagnostics stay local. */
     result = rt_close_file(transfer, NULL);
+    if (result != REX_OK) {
+        rex_log_line log;
+
+        rex_log_begin(&log, REX_LOG_WARN, "transfer", "cleanup close failed");
+        rex_log_uint(&log, "stream", transfer->stream_id);
+        rex_log_result(&log, result);
+        rex_log_flush(&log);
+    }
     if (transfer->side == RT_SIDE_IMPORT)
         rt_import_apply_modes(transfer);
     else
@@ -2107,8 +2129,15 @@ rt_import_ensure_parent(rex_transfer *transfer, const char *path, int allow_crea
 
 static rex_result rt_import_commit_root(rex_transfer *transfer, unsigned index)
 {
-    if (index >= transfer->root_count || transfer->roots[index].side.import.path_utf8 == NULL)
+    if (index >= transfer->root_count || transfer->roots[index].side.import.path_utf8 == NULL) {
+        rex_log_line log;
+
+        rex_log_begin(&log, REX_LOG_ERROR, "transfer", "invalid root commit");
+        rex_log_uint(&log, "root", index);
+        rex_log_uint(&log, "roots", transfer->root_count);
+        rex_log_flush(&log);
         return REX_ERR_INTERNAL;
+    }
     rt_import_apply_modes(transfer);
     transfer->roots[index].side.import.committed = 1;
     return REX_OK;
@@ -2130,11 +2159,18 @@ static void rt_import_apply_modes(rex_transfer *transfer)
                    transfer->work.import.dir_modes[index].mode,
                    &fs_error
                ) != REX_OK) {
+            rex_log_line log;
+
             rt_warn(
                 transfer,
                 "transfer_directory_mode_cleanup_failed",
                 "Failed to restore a transfer destination directory mode."
             );
+            rex_log_begin(&log, REX_LOG_WARN, "transfer", "directory mode restore failed");
+            rex_log_str(&log, "path", transfer->work.import.dir_modes[index].path);
+            rex_log_str(&log, "reason", rt_fs_kind(fs_error.reason));
+            rex_log_uint(&log, "os_code", (unsigned long)fs_error.native);
+            rex_log_flush(&log);
         }
         free(transfer->work.import.dir_modes[index].path);
         transfer->work.import.dir_modes[index].path = NULL;
@@ -2991,7 +3027,18 @@ void rex_transfer_abort(rex_transfer *transfer)
 {
     if (transfer == NULL)
         return;
-    rt_close_file(transfer, NULL);
+    {
+        rex_result result = rt_close_file(transfer, NULL);
+
+        if (result != REX_OK) {
+            rex_log_line log;
+
+            rex_log_begin(&log, REX_LOG_WARN, "transfer", "abort close failed");
+            rex_log_uint(&log, "stream", transfer->stream_id);
+            rex_log_result(&log, result);
+            rex_log_flush(&log);
+        }
+    }
     if (transfer->side == RT_SIDE_EXPORT) {
         rt_close_dirs(transfer);
     } else if (transfer->side == RT_SIDE_IMPORT) {

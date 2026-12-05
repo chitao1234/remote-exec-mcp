@@ -15,6 +15,7 @@
 #include <netinet/in.h>
 #include <io.h>
 
+#include "rex/rex_log.h"
 #include "rex/rex_net.h"
 #include "rex/rex_net_test.h"
 
@@ -32,16 +33,16 @@ static char net_error_text[128];
 static void
 net_log_failure(const char *file, int line, const char *api, int code, unsigned long value)
 {
-    fprintf(
-        stderr,
-        "os2 net %s failed code=%d errno=%d value=%lu at %s:%d\n",
-        api,
-        code,
-        errno,
-        value,
-        file,
-        line
-    );
+    rex_log_line log;
+
+    rex_log_begin(&log, REX_LOG_WARN, "net", "operation failed");
+    rex_log_str(&log, "api", api);
+    rex_log_int(&log, "code", code);
+    rex_log_errno(&log, errno);
+    rex_log_uint(&log, "value", value);
+    rex_log_str(&log, "file", file);
+    rex_log_int(&log, "source_line", line);
+    rex_log_flush(&log);
 }
 
 static void net_close_fd(int fd)

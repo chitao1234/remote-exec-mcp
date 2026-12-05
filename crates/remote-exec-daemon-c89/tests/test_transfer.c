@@ -84,13 +84,6 @@ static rex_result test_chmod(const char *, rex_u32, rex_fs_error *);
 #undef rex_fs_open_write
 #undef rex_fs_chmod
 
-void rex_port_log_line(rex_port *port, rex_log_level level, const char *line)
-{
-    (void)port;
-    (void)level;
-    (void)line;
-}
-
 #define CHECK(condition) \
     do { \
         if (!(condition)) { \

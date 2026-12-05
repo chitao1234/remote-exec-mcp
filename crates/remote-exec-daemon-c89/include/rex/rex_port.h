@@ -33,7 +33,6 @@ void rex_port_close(rex_port *port);
 rex_result rex_port_self_path(char *path, rex_size capacity, rex_error *err);
 const char *rex_port_name(const rex_port *port);
 rex_u64 rex_port_now_ms(rex_port *port);
-void rex_port_set_log_level(rex_port *port, rex_log_level level);
 /* Reader scratch blocks, independent of retained output storage. */
 void rex_port_set_block_pool(rex_port *port, rex_block_pool *pool);
 rex_source_queue *rex_port_sources(rex_port *port);
@@ -67,6 +66,5 @@ void rex_proc_release(rex_proc *proc);
 
 int rex_port_poll_event(rex_port *port, rex_event *event);
 int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms);
-void rex_port_log_line(rex_port *port, rex_log_level level, const char *line);
 
 #endif

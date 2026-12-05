@@ -1,4 +1,5 @@
 #include "rex/rex_mutex.h"
+#include "rex/rex_log.h"
 
 #include <stdlib.h>
 
@@ -40,9 +41,18 @@ rex_result rex_mutex_init(rex_mutex **out, rex_error *err)
 
 void rex_mutex_destroy(rex_mutex *mutex)
 {
+    APIRET rc;
+
     if (mutex == NULL)
         return;
-    DosCloseMutexSem(mutex->value);
+    rc = DosCloseMutexSem(mutex->value);
+    if (rc != NO_ERROR) {
+        rex_log_line log;
+
+        rex_log_begin(&log, REX_LOG_WARN, "mutex", "destroy failed");
+        rex_log_apiret(&log, (unsigned long)rc);
+        rex_log_flush(&log);
+    }
     free(mutex);
 }
 
@@ -95,9 +105,18 @@ rex_result rex_condition_init(rex_condition **out, rex_error *err)
 
 void rex_condition_destroy(rex_condition *condition)
 {
+    APIRET rc;
+
     if (condition == NULL)
         return;
-    DosCloseEventSem(condition->value);
+    rc = DosCloseEventSem(condition->value);
+    if (rc != NO_ERROR) {
+        rex_log_line log;
+
+        rex_log_begin(&log, REX_LOG_WARN, "condition", "destroy failed");
+        rex_log_apiret(&log, (unsigned long)rc);
+        rex_log_flush(&log);
+    }
     free(condition);
 }
 

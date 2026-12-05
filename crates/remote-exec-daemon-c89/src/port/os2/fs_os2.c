@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "rex/rex_fs.h"
+#include "rex/rex_log.h"
 
 struct rex_fs_file {
     FILE *file;
@@ -487,10 +488,21 @@ rex_result rex_fs_readdir(
 
 void rex_fs_close_dir(rex_fs_dir *dir)
 {
+    APIRET rc;
+
     if (dir == NULL)
         return;
-    if (dir->hdir != (HDIR)0 && dir->hdir != (HDIR)0xFFFF)
-        DosFindClose(dir->hdir);
+    if (dir->hdir != (HDIR)0 && dir->hdir != (HDIR)0xFFFF) {
+        rc = DosFindClose(dir->hdir);
+        if (rc != NO_ERROR) {
+            rex_log_line log;
+
+            rex_log_begin(&log, REX_LOG_WARN, "fs", "DosFindClose failed");
+            rex_log_str(&log, "path", dir->spec != NULL ? dir->spec : "");
+            rex_log_apiret(&log, (unsigned long)rc);
+            rex_log_flush(&log);
+        }
+    }
     free(dir->spec);
     free(dir);
 }
@@ -526,6 +538,15 @@ name_equal_length(const char *left, rex_size left_length, const char *right, rex
     country.codepage = 0U;
     left_rc = DosMapCase((ULONG)left_length, &country, left_copy);
     right_rc = DosMapCase((ULONG)right_length, &country, right_copy);
+    if (left_rc != NO_ERROR || right_rc != NO_ERROR) {
+        rex_log_line log;
+
+        rex_log_begin(&log, REX_LOG_WARN, "fs", "DosMapCase failed");
+        rex_log_apiret(&log, (unsigned long)(left_rc != NO_ERROR ? left_rc : right_rc));
+        rex_log_str(&log, "left", left_copy);
+        rex_log_str(&log, "right", right_copy);
+        rex_log_flush(&log);
+    }
     equal =
         (left_rc == NO_ERROR && right_rc == NO_ERROR
          && memcmp(left_copy, right_copy, left_length) == 0);

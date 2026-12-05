@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200112L
 
+#include "rex/rex_log.h"
 #include "rex/rex_net.h"
 #include "rex/rex_net_test.h"
 
@@ -25,15 +26,15 @@ static char net_error_text[160];
 static void
 net_log_errno(const char *file, int line, const char *api, int error, unsigned long value)
 {
-    fprintf(
-        stderr,
-        "posix net %s failed errno=%d value=%lu at %s:%d\n",
-        api,
-        error,
-        value,
-        file,
-        line
-    );
+    rex_log_line log;
+
+    rex_log_begin(&log, REX_LOG_WARN, "net", "operation failed");
+    rex_log_str(&log, "api", api);
+    rex_log_errno(&log, error);
+    rex_log_uint(&log, "value", value);
+    rex_log_str(&log, "file", file);
+    rex_log_int(&log, "source_line", line);
+    rex_log_flush(&log);
 }
 
 static void net_close_fd(int fd)
