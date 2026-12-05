@@ -35,15 +35,6 @@ private:
     std::shared_future<void> ready_;
 };
 
-struct ExecSessionWarning {
-    ExecSessionWarning() {}
-    ExecSessionWarning(const std::string& code_value, const std::string& message_value)
-        : code(code_value), message(message_value) {}
-
-    std::string code;
-    std::string message;
-};
-
 class UnknownSessionError : public std::runtime_error {
 public:
     explicit UnknownSessionError(const std::string& message) : std::runtime_error(message) {}

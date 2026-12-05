@@ -408,6 +408,40 @@ variant = "Internal"
 wire = "internal_error"
 kind = "internal"
 
+# Known diagnostic values. The wire fields remain open strings.
+[warning_code]
+ApplyPatchViaExecCommand = "apply_patch_via_exec_command"
+ExecSessionLimitApproaching = "exec_session_limit_approaching"
+ExecSessionEvicted = "exec_session_evicted"
+TransferDirectoryModeCleanupFailed = "transfer_directory_mode_cleanup_failed"
+TransferSkippedUnsupportedEntry = "transfer_skipped_unsupported_entry"
+TransferSkippedSymlink = "transfer_skipped_symlink"
+TransferSourceSizeChanged = "transfer_source_size_changed"
+TransferWarningsOmitted = "transfer_warnings_omitted"
+
+[patch_failure_reason]
+InvalidHeader = "invalid_header"
+InvalidFooter = "invalid_footer"
+EmptyEnvironmentId = "empty_environment_id"
+InvalidAction = "invalid_action"
+InvalidAddLine = "invalid_add_line"
+InvalidHunkHeader = "invalid_hunk_header"
+InvalidHunkLine = "invalid_hunk_line"
+HunkNoChanges = "hunk_no_changes"
+EmptyUpdate = "empty_update"
+ContextNotFound = "context_not_found"
+HunkNotFound = "hunk_not_found"
+
+[exec_failure_phase]
+OutputRead = "output_read"
+OutputPump = "output_pump"
+OutputReaderPanic = "output_reader_panic"
+WorkerJoin = "worker_join"
+ReplayAppend = "replay_append"
+ReplayFinalize = "replay_finalize"
+OutputFinish = "output_finish"
+ProcessWait = "process_wait"
+
 
 # Live mux message identifiers, body encodings and typed payloads.
 

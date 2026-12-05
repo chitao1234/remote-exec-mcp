@@ -24,6 +24,8 @@
 #include "policy/filesystem_sandbox.h"
 #include "policy/path_authority.h"
 
+using remote_exec::contract::PatchFailureReason;
+
 namespace {
 
 #ifdef REMOTE_EXEC_CPP_TESTING
@@ -494,7 +496,7 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
     LineView current;
     bool present = input.next(&current);
     if (!present || !equals(trim_patch_whitespace(current.view()), "*** Begin Patch"))
-        throw PatchDiagnostic("invalid_header", "invalid patch header");
+        throw PatchDiagnostic(PatchFailureReason::InvalidHeader, "invalid patch header");
     const auto advance = [&]() { present = input.next(&current); };
     const auto position = [&]() { return present ? current.begin : patch_text.size(); };
     advance();
@@ -505,7 +507,10 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
         parsed.environment_id =
             owned_text(trim_patch_whitespace(suffix(environment, std::strlen(environment_marker))));
         if (parsed.environment_id.empty())
-            throw PatchDiagnostic("empty_environment_id", "patch environment ID cannot be empty");
+            throw PatchDiagnostic(
+                PatchFailureReason::EmptyEnvironmentId,
+                "patch environment ID cannot be empty"
+            );
         advance();
     }
     while (present) {
@@ -515,7 +520,7 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
             // advance() updates present by reference, including when it reaches EOF.
             // cppcheck-suppress identicalInnerCondition
             if (present)
-                throw PatchDiagnostic("invalid_footer", "invalid patch footer");
+                throw PatchDiagnostic(PatchFailureReason::InvalidFooter, "invalid patch footer");
             return parsed;
         }
         PatchAction action;
@@ -529,7 +534,7 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
             while (present && !is_structural_line(current.view())) {
                 if (!current.size || current.data[0] != '+')
                     throw PatchDiagnostic(
-                        "invalid_add_line",
+                        PatchFailureReason::InvalidAddLine,
                         "add file lines must start with +",
                         action.path
                     );
@@ -563,7 +568,7 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
                     if (!equals(header, "@@")) {
                         if (!starts_with(header, "@@ "))
                             throw PatchDiagnostic(
-                                "invalid_hunk_header",
+                                PatchFailureReason::InvalidHunkHeader,
                                 "invalid update hunk header",
                                 action.path
                             );
@@ -573,7 +578,7 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
                     advance();
                 } else if (!action.chunks.empty()) {
                     throw PatchDiagnostic(
-                        "invalid_hunk_header",
+                        PatchFailureReason::InvalidHunkHeader,
                         "invalid update hunk header",
                         action.path
                     );
@@ -608,20 +613,24 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
                 }
                 if (!chunk.old_lines.count && !chunk.new_lines.count)
                     throw PatchDiagnostic(
-                        "hunk_no_changes",
+                        PatchFailureReason::HunkNoChanges,
                         "update hunk with no changes",
                         action.path
                     );
                 action.chunks.push_back(chunk);
             }
             if (action.chunks.empty())
-                throw PatchDiagnostic("empty_update", "update file hunk is empty", action.path);
+                throw PatchDiagnostic(
+                    PatchFailureReason::EmptyUpdate,
+                    "update file hunk is empty",
+                    action.path
+                );
         } else {
-            throw PatchDiagnostic("invalid_action", "unsupported patch line");
+            throw PatchDiagnostic(PatchFailureReason::InvalidAction, "unsupported patch line");
         }
         parsed.actions.push_back(std::move(action));
     }
-    throw PatchDiagnostic("invalid_footer", "invalid patch footer");
+    throw PatchDiagnostic(PatchFailureReason::InvalidFooter, "invalid patch footer");
 }
 
 // Ranges borrow the immutable source/request. Positions are values, never
@@ -885,11 +894,11 @@ void apply_update_chunk(
     auto search_start = *frontier;
     if (chunk.has_change_context
         && !lines->find_context(chunk.change_context, search_start, &search_start))
-        throw PatchDiagnostic("context_not_found", "patch context not found");
+        throw PatchDiagnostic(PatchFailureReason::ContextNotFound, "patch context not found");
     LineSequence::Match match;
     if (chunk.old_lines.count) {
         if (!lines->find(chunk.old_lines, search_start, chunk.is_end_of_file, &match))
-            throw PatchDiagnostic("hunk_not_found", "patch removal not found");
+            throw PatchDiagnostic(PatchFailureReason::HunkNotFound, "patch removal not found");
     } else {
         match.begin =
             chunk.has_change_context && !chunk.is_end_of_file ? search_start : lines->end();

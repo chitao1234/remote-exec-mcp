@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use remote_exec_proto::id_tlv::extensions::ExtensionValue;
-use remote_exec_proto::rpc::RpcErrorCode;
+use remote_exec_proto::rpc::{RpcErrorCode, WarningCode};
 use remote_exec_proto::transfer::{
     TRANSFER_CHUNK_BYTES, TransferCompression, TransferLimits, TransferSymlinkMode,
 };
@@ -550,7 +550,7 @@ fn send_file(
     }
     if entry_bytes != size {
         counters.warnings.push(TransferWarning {
-            code: "transfer_source_size_changed".to_string(),
+            code: WarningCode::TransferSourceSizeChanged.wire_value().into(),
             message: format!(
                 "Source entry `{rel_text}` reported {size} bytes but transferred {entry_bytes} bytes."
             ),
@@ -631,7 +631,9 @@ fn send(
 fn skipped_unsupported_warning(root_path: &Path, path: &Path) -> TransferWarning {
     let display = path.strip_prefix(root_path).unwrap_or(path);
     TransferWarning {
-        code: "transfer_skipped_unsupported_entry".to_string(),
+        code: WarningCode::TransferSkippedUnsupportedEntry
+            .wire_value()
+            .into(),
         message: format!(
             "Skipped unsupported transfer source entry `{}`.",
             crate::host_path::display_path(display)
@@ -642,7 +644,7 @@ fn skipped_unsupported_warning(root_path: &Path, path: &Path) -> TransferWarning
 fn skipped_symlink_warning(root_path: &Path, path: &Path) -> TransferWarning {
     let display = path.strip_prefix(root_path).unwrap_or(path);
     TransferWarning {
-        code: "transfer_skipped_symlink".to_string(),
+        code: WarningCode::TransferSkippedSymlink.wire_value().into(),
         message: format!(
             "Skipped symlink transfer source entry `{}`.",
             crate::host_path::display_path(display)

@@ -535,7 +535,10 @@ static void assert_borrowed_patch_control_lines(const fs::path& root) {
         );
         TEST_FAIL_MESSAGE("invalid hunk header should retain its action path");
     } catch (const PatchDiagnostic& error) {
-        TEST_ASSERT_EQ((std::string(error.reason)), ("invalid_hunk_header"));
+        TEST_ASSERT_EQ(
+            (error.reason),
+            (remote_exec::contract::PatchFailureReason::InvalidHunkHeader)
+        );
         TEST_ASSERT_EQ((error.path), (fs::name_string("bad-hunk.txt")));
     }
 

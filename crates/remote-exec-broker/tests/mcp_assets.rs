@@ -268,6 +268,30 @@ async fn apply_patch_runs_against_enabled_local_target() {
 }
 
 #[tokio::test]
+async fn apply_patch_renders_the_local_parser_reason_and_path() {
+    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    let result = fixture
+        .raw_tool_result(
+            "apply_patch",
+            serde_json::json!({
+                "target": "local",
+                "input": "*** Begin Patch\n*** Add File: note.txt\nmissing prefix\n*** End Patch\n",
+                "workdir": fixture.local_workdir()
+            }),
+        )
+        .await;
+
+    assert!(result.is_error);
+    let output = result.text_output();
+    assert!(
+        output.contains("An added file line must start with `+`."),
+        "{output}"
+    );
+    assert!(output.contains("File `note.txt`."), "{output}");
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn local_relay_routes_patch_and_image_to_backing_remote() {
     let fixture =
         support::spawners::spawn_broker_with_stub_daemon_and_extra_config("local = \"builder-a\"")

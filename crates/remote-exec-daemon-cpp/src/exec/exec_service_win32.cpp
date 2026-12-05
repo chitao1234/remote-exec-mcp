@@ -111,8 +111,7 @@ void ExecService::finish_native_output(
             if (work->failure)
                 record_capture_failure(
                     session,
-                    "exec_capture",
-                    "output_finish",
+                    remote_exec::contract::ExecFailurePhase::OutputFinish,
                     exception_message(work->failure)
                 );
             maybe_complete(session);

@@ -13,6 +13,8 @@ use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
 
 use remote_exec_proto::error::Error as DomainError;
+use remote_exec_proto::generated::contract::ExecFailurePhase;
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
     CaptureFailure, ProcessExit, SourceOutcome, SourceTerminal,
@@ -449,7 +451,7 @@ impl SessionOutput {
                 .with_operation("exec_capture")
                 .with_extension(
                     "phase",
-                    remote_exec_proto::id_tlv::extensions::ExtensionValue::string("worker_join"),
+                    ExtensionValue::string(ExecFailurePhase::WorkerJoin.wire_value()),
                 ),
             )
             .await;
@@ -689,9 +691,7 @@ impl SessionOutput {
                         .with_operation("exec_capture")
                         .with_extension(
                             "phase",
-                            remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
-                                "replay_append",
-                            ),
+                            ExtensionValue::string(ExecFailurePhase::ReplayAppend.wire_value()),
                         ),
                     None,
                     &error,
@@ -774,7 +774,7 @@ pub(super) fn start_output_pump(
             .with_operation("exec_capture")
             .with_extension(
                 "phase",
-                remote_exec_proto::id_tlv::extensions::ExtensionValue::string("output_pump"),
+                ExtensionValue::string(ExecFailurePhase::OutputPump.wire_value()),
             );
             if owner.state().terminal.is_none() && !owner.inner.cancel.is_cancelled() {
                 owner.fail_capture(error).await;
@@ -845,8 +845,8 @@ async fn run_pump(
                         .with_operation("exec_capture")
                         .with_extension(
                             "phase",
-                            remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
-                                "output_finish",
+                            ExtensionValue::string(
+                                ExecFailurePhase::OutputFinish.wire_value(),
                             ),
                         ));
                         output.request_reader(ReadInterest::Abandon);
@@ -923,7 +923,7 @@ async fn run_pump(
                 .with_operation("exec_capture")
                 .with_extension(
                     "phase",
-                    remote_exec_proto::id_tlv::extensions::ExtensionValue::string("worker_join"),
+                    ExtensionValue::string(ExecFailurePhase::WorkerJoin.wire_value()),
                 ),
             )
             .await;
@@ -946,9 +946,7 @@ async fn run_pump(
                     .with_operation("exec_capture")
                     .with_extension(
                         "phase",
-                        remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
-                            "replay_finalize",
-                        ),
+                        ExtensionValue::string(ExecFailurePhase::ReplayFinalize.wire_value()),
                     ),
                 )
                 .await

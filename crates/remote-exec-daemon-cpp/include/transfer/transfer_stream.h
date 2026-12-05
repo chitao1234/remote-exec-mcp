@@ -108,11 +108,7 @@ struct ExportStep {
 
 class ExportStream {
 public:
-    ExportStream(
-        const PreparedExport& export_request,
-        const std::vector<std::string>& root_plan,
-        std::vector<TransferWarning> warnings
-    );
+    ExportStream(const PreparedExport& export_request, const std::vector<std::string>& root_plan);
     ~ExportStream();
 
     // Produce the next frame. Returns false when the transfer is complete.
@@ -130,7 +126,7 @@ private:
     std::string error_;
     PreparedExport export_request_;
     std::vector<std::string> root_plan_;
-    std::vector<TransferWarning> warnings_;
+    std::vector<remote_exec::wire::TransferWarning> warnings_;
     std::unique_ptr<transfer_glob::Matcher> matcher_;
     std::vector<std::shared_ptr<ExportDirectoryFrame>> dir_stack_;
     std::set<std::pair<unsigned long long, unsigned long long>> ancestor_inodes_;

@@ -6,11 +6,17 @@
 #include <string>
 #include <vector>
 
+#include "generated/contract.h"
+#include "generated/wire_types.h"
+
 // Diagnostics must leave room for the actual filesystem outcome in the final
 // envelope. This budget is local; it is not advertised as a transfer limit.
-template <typename Warning>
-void append_transfer_warning(std::vector<Warning>& warnings, const Warning& warning) {
-    const char* omitted_code = "transfer_warnings_omitted";
+inline void append_transfer_warning(
+    std::vector<remote_exec::wire::TransferWarning>& warnings,
+    const remote_exec::wire::TransferWarning& warning
+) {
+    const char* omitted_code =
+        wire_value(remote_exec::contract::WarningCode::TransferWarningsOmitted);
     std::uint64_t omitted = 0U;
     if (!warnings.empty() && warnings.back().code == omitted_code) {
         std::istringstream message(warnings.back().message);
@@ -25,7 +31,7 @@ void append_transfer_warning(std::vector<Warning>& warnings, const Warning& warn
             warnings.push_back(warning);
             return;
         }
-        Warning summary;
+        remote_exec::wire::TransferWarning summary;
         summary.code = omitted_code;
         warnings.push_back(summary);
     }

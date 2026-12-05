@@ -1217,5 +1217,113 @@ inline const ErrorSpec* error_spec_by_wire(const char* wire) {
     return nullptr;
 }
 
+enum class WarningCode : std::uint8_t {
+    ApplyPatchViaExecCommand,
+    ExecSessionEvicted,
+    ExecSessionLimitApproaching,
+    TransferDirectoryModeCleanupFailed,
+    TransferSkippedSymlink,
+    TransferSkippedUnsupportedEntry,
+    TransferSourceSizeChanged,
+    TransferWarningsOmitted,
+};
+
+inline const char* wire_value(WarningCode value) {
+    switch (value) {
+    case WarningCode::ApplyPatchViaExecCommand:
+        return "apply_patch_via_exec_command";
+    case WarningCode::ExecSessionEvicted:
+        return "exec_session_evicted";
+    case WarningCode::ExecSessionLimitApproaching:
+        return "exec_session_limit_approaching";
+    case WarningCode::TransferDirectoryModeCleanupFailed:
+        return "transfer_directory_mode_cleanup_failed";
+    case WarningCode::TransferSkippedSymlink:
+        return "transfer_skipped_symlink";
+    case WarningCode::TransferSkippedUnsupportedEntry:
+        return "transfer_skipped_unsupported_entry";
+    case WarningCode::TransferSourceSizeChanged:
+        return "transfer_source_size_changed";
+    case WarningCode::TransferWarningsOmitted:
+        return "transfer_warnings_omitted";
+    }
+    return "";
+}
+
+enum class PatchFailureReason : std::uint8_t {
+    ContextNotFound,
+    EmptyEnvironmentId,
+    EmptyUpdate,
+    HunkNoChanges,
+    HunkNotFound,
+    InvalidAction,
+    InvalidAddLine,
+    InvalidFooter,
+    InvalidHeader,
+    InvalidHunkHeader,
+    InvalidHunkLine,
+};
+
+inline const char* wire_value(PatchFailureReason value) {
+    switch (value) {
+    case PatchFailureReason::ContextNotFound:
+        return "context_not_found";
+    case PatchFailureReason::EmptyEnvironmentId:
+        return "empty_environment_id";
+    case PatchFailureReason::EmptyUpdate:
+        return "empty_update";
+    case PatchFailureReason::HunkNoChanges:
+        return "hunk_no_changes";
+    case PatchFailureReason::HunkNotFound:
+        return "hunk_not_found";
+    case PatchFailureReason::InvalidAction:
+        return "invalid_action";
+    case PatchFailureReason::InvalidAddLine:
+        return "invalid_add_line";
+    case PatchFailureReason::InvalidFooter:
+        return "invalid_footer";
+    case PatchFailureReason::InvalidHeader:
+        return "invalid_header";
+    case PatchFailureReason::InvalidHunkHeader:
+        return "invalid_hunk_header";
+    case PatchFailureReason::InvalidHunkLine:
+        return "invalid_hunk_line";
+    }
+    return "";
+}
+
+enum class ExecFailurePhase : std::uint8_t {
+    OutputFinish,
+    OutputPump,
+    OutputRead,
+    OutputReaderPanic,
+    ProcessWait,
+    ReplayAppend,
+    ReplayFinalize,
+    WorkerJoin,
+};
+
+inline const char* wire_value(ExecFailurePhase value) {
+    switch (value) {
+    case ExecFailurePhase::OutputFinish:
+        return "output_finish";
+    case ExecFailurePhase::OutputPump:
+        return "output_pump";
+    case ExecFailurePhase::OutputRead:
+        return "output_read";
+    case ExecFailurePhase::OutputReaderPanic:
+        return "output_reader_panic";
+    case ExecFailurePhase::ProcessWait:
+        return "process_wait";
+    case ExecFailurePhase::ReplayAppend:
+        return "replay_append";
+    case ExecFailurePhase::ReplayFinalize:
+        return "replay_finalize";
+    case ExecFailurePhase::WorkerJoin:
+        return "worker_join";
+    }
+    return "";
+}
+
 } // namespace contract
 } // namespace remote_exec

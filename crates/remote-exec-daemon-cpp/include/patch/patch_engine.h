@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "generated/contract.h"
 #include "rpc/file_request_utils.h"
 
 class PathAuthority;
@@ -43,10 +44,11 @@ private:
 
 class PatchDiagnostic : public PatchApplyPartialError {
 public:
-    PatchDiagnostic(const char* reason, const char* message)
-        : PatchApplyPartialError(message, {}), reason(reason), hunk(0U) {}
-
-    PatchDiagnostic(const char* reason, const char* message, const std::string& action_path)
+    PatchDiagnostic(
+        remote_exec::contract::PatchFailureReason reason,
+        const char* message,
+        const std::string& action_path = {}
+    )
         : PatchApplyPartialError(message, {}), reason(reason), path(action_path), hunk(0U) {}
 
     PatchDiagnostic(
@@ -57,7 +59,7 @@ public:
         : PatchApplyPartialError(failure.what(), updated_paths), reason(failure.reason), path(path),
           hunk(failure.hunk) {}
 
-    const char* reason;
+    remote_exec::contract::PatchFailureReason reason;
     std::string path;
     std::size_t hunk;
 };

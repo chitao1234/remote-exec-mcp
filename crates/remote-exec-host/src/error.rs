@@ -1,6 +1,7 @@
 use std::fmt;
 
 use remote_exec_proto::error::Error;
+use remote_exec_proto::generated::contract::PatchFailureReason;
 use remote_exec_proto::id_tlv::extensions::{ExtensionValue, Extensions};
 use remote_exec_proto::rpc::RpcErrorCode;
 
@@ -205,11 +206,11 @@ define_domain_error!(
 );
 
 impl PatchError {
-    pub(crate) fn hunk_mismatch(reason: &str, hunk: usize) -> Self {
-        let mut failure = Self::failed("patch hunk did not match the target file");
+    pub(crate) fn hunk_mismatch(reason: PatchFailureReason, hunk: usize) -> Self {
+        let mut failure = Self::failed("");
         failure
             .details
-            .insert("reason", ExtensionValue::string(reason));
+            .insert("reason", ExtensionValue::string(reason.wire_value()));
         failure
             .details
             .insert("hunk", ExtensionValue::uint(hunk as u64));

@@ -1036,7 +1036,7 @@ void test_transfer_excludes_export_and_import() {
     auto import_request = transfer_destination(destination);
     import_request.roots = prepared.roots;
     const auto import_plan = transfer_stream::prepare_import(config, paths, import_request);
-    transfer_stream::ExportStream exported(prepared, import_plan.accept.root_plan, {});
+    transfer_stream::ExportStream exported(prepared, import_plan.accept.root_plan);
     transfer_stream::ImportWriter imported(import_plan);
 
     std::set<std::string> exported_paths;
@@ -1113,7 +1113,7 @@ remote_exec::wire::TransferComplete copy_streamed_tree(
     incoming.roots = prepared.roots;
     const auto plan = transfer_stream::prepare_import(config, paths, incoming);
     transfer_stream::ImportWriter writer(plan);
-    transfer_stream::ExportStream stream(prepared, plan.accept.root_plan, {});
+    transfer_stream::ExportStream stream(prepared, plan.accept.root_plan);
     transfer_stream::ExportStep step;
     std::string error;
     for (;;) {
@@ -1435,7 +1435,8 @@ void run_transfer_content_and_completion_cases() {
     try {
         (void)failed.finish();
     } catch (const TransferFailure& failure) {
-        mode_failed = failure.code == remote_exec::contract::RpcErrorCode::Internal;
+        mode_failed = failure.code == remote_exec::contract::RpcErrorCode::FileWriteFailed;
+        TEST_ASSERT_EQ((failure.native_code), (ENOENT));
     }
     TEST_ASSERT(mode_failed);
     const auto partial = failed.abort();
@@ -1578,7 +1579,7 @@ void run_transfer_local_limit_cases() {
     remote_exec::wire::ExportOpen outgoing;
     outgoing.sources.push_back(source.string());
     const auto prepared = transfer_stream::prepare_export(config, paths, "other", outgoing);
-    transfer_stream::ExportStream exported(prepared, {"source"}, {});
+    transfer_stream::ExportStream exported(prepared, {"source"});
     transfer_stream::ExportStep step;
     std::string error;
     TEST_ASSERT(exported.next(&step, &error));
@@ -1681,7 +1682,7 @@ void run_transfer_size_hint_cases() {
     const auto receiving_plan = transfer_stream::prepare_import(config, paths, receiving);
     transfer_stream::ImportWriter receiver(receiving_plan);
     const std::vector<std::string> root_plan{receiving_plan.accept.root_plan[0]};
-    transfer_stream::ExportStream exporter(prepared, root_plan, std::vector<TransferWarning>());
+    transfer_stream::ExportStream exporter(prepared, root_plan);
     std::vector<remote_exec::wire::TransferWarning> warnings;
     transfer_stream::ExportStep step;
     std::string error;

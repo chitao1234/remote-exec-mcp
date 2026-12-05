@@ -205,18 +205,14 @@ private:
     void join_output_reader(const std::shared_ptr<ExecSession>& session);
     void record_capture_failure(
         const std::shared_ptr<ExecSession>& session,
-        const char* operation,
-        const char* phase,
+        remote_exec::contract::ExecFailurePhase phase,
         const std::string& message,
         int native_code = 0
     );
     void join_exit_waiter(const std::shared_ptr<ExecSession>& session);
     void detach_output(const std::shared_ptr<ExecSession>& session);
     void check_owner_evictions();
-    ExecRpcOutcome acknowledgement(
-        const std::shared_ptr<ExecSession>& session,
-        const std::vector<ExecSessionWarning>& warnings = {}
-    ) const;
+    ExecRpcOutcome acknowledgement(const std::shared_ptr<ExecSession>& session) const;
     ExecRpcOutcome disabled_response() const;
     ExecRpcOutcome busy_response() const;
 

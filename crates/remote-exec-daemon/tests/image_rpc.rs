@@ -613,7 +613,7 @@ allow = {allow}
 
 #[cfg(unix)]
 #[tokio::test]
-async fn image_read_reports_permission_denied_as_internal_error() {
+async fn image_read_reports_system_permission_denial() {
     if support::running_as_root() {
         return;
     }
@@ -642,6 +642,6 @@ async fn image_read_reports_permission_denied_as_internal_error() {
     restored_perms.set_mode(original_mode);
     std::fs::set_permissions(&hidden, restored_perms).unwrap();
 
-    assert_eq!(err.wire_code(), "internal_error");
+    assert_eq!(err.wire_code(), "file_permission_denied");
     assert_eq!(err.system.unwrap().kind, "permission_denied");
 }

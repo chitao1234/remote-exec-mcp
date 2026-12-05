@@ -17,11 +17,6 @@ enum class TransferOverwrite : std::uint8_t {
     Replace,
 };
 
-struct TransferWarning {
-    std::string code;
-    std::string message;
-};
-
 struct TransferLimitConfig {
     std::uint64_t max_archive_bytes;
     std::uint64_t max_entry_bytes;

@@ -15,6 +15,8 @@ use super::live::{LiveSession, new_live_session};
 use super::output_pump::{
     CAPTURE_QUEUE_CHUNKS, CaptureResult, CaptureSource, CaptureWorker, SessionWriter,
 };
+use remote_exec_proto::generated::contract::ExecFailurePhase;
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_util::panic_message;
 
 #[cfg(not(windows))]
@@ -302,7 +304,7 @@ fn capture_read_error(error: std::io::Error) -> crate::HostRpcError {
         .with_operation("exec_capture")
         .with_extension(
             "phase",
-            remote_exec_proto::id_tlv::extensions::ExtensionValue::string("output_read"),
+            ExtensionValue::string(ExecFailurePhase::OutputRead.wire_value()),
         ),
         None,
         &error,
@@ -317,7 +319,7 @@ fn capture_reader_panic(panic: &(dyn std::any::Any + Send)) -> crate::HostRpcErr
     .with_operation("exec_capture")
     .with_extension(
         "phase",
-        remote_exec_proto::id_tlv::extensions::ExtensionValue::string("output_reader_panic"),
+        ExtensionValue::string(ExecFailurePhase::OutputReaderPanic.wire_value()),
     )
 }
 

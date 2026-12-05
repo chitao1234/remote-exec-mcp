@@ -709,7 +709,7 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
                         "this daemon does not support transfer compression"
                     );
                 backend.exporter.reset(
-                    new transfer_stream::ExportStream(backend.prepared, accept.root_plan, {})
+                    new transfer_stream::ExportStream(backend.prepared, accept.root_plan)
                 );
                 needs_accept = false;
                 result.kind = TransferResult::Kind::Accepted;

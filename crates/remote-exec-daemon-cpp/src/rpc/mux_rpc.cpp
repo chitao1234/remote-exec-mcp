@@ -161,7 +161,7 @@ MuxRpc::Result make_error(
     }
     if (patch) {
         using remote_exec::id_tlv::ExtensionValue;
-        error.details.set("reason", ExtensionValue::string(patch->reason));
+        error.details.set("reason", ExtensionValue::string(wire_value(patch->reason)));
         if (!patch->path.empty())
             error.details.set("path", ExtensionValue::string(patch->path));
         if (patch->hunk)

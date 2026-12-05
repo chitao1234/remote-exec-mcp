@@ -50,6 +50,9 @@ void set_lifecycle_observer_for_testing(const std::function<void(bool)>& observe
 
 namespace {
 
+using remote_exec::contract::WarningCode;
+using remote_exec::wire::TransferWarning;
+
 const std::size_t EXPORT_CHUNK_BYTES = 256U * 1024U;
 
 void require_wire_path(const std::string& path, RpcErrorCode code) {
@@ -186,31 +189,25 @@ std::string trim_relative(const std::string& value) {
     return result;
 }
 
-void warn(
-    std::vector<TransferWarning>* warnings,
-    const std::string& code,
-    const std::string& message
-) {
-    if (warnings != nullptr) {
-        TransferWarning warning;
-        warning.code = code;
-        warning.message = utf8_text::diagnostic(message);
-        append_transfer_warning(*warnings, warning);
-    }
+void warn(std::vector<TransferWarning>& warnings, WarningCode code, const std::string& message) {
+    TransferWarning warning;
+    warning.code = wire_value(code);
+    warning.message = utf8_text::diagnostic(message);
+    append_transfer_warning(warnings, warning);
 }
 
-void add_skipped_unsupported(std::vector<TransferWarning>* warnings, const std::string& display) {
+void add_skipped_unsupported(std::vector<TransferWarning>& warnings, const std::string& display) {
     warn(
         warnings,
-        "transfer_skipped_unsupported_entry",
+        WarningCode::TransferSkippedUnsupportedEntry,
         "Skipped unsupported transfer source entry `" + display + "`."
     );
 }
 
-void add_skipped_symlink(std::vector<TransferWarning>* warnings, const std::string& display) {
+void add_skipped_symlink(std::vector<TransferWarning>& warnings, const std::string& display) {
     warn(
         warnings,
-        "transfer_skipped_symlink",
+        WarningCode::TransferSkippedSymlink,
         "Skipped symlink transfer source entry `" + display + "`."
     );
 }
@@ -298,20 +295,6 @@ remote_exec::wire::RootKind root_kind(
 
 std::string path_key(const std::string& rel) {
     return trim_relative(rel);
-}
-
-std::vector<remote_exec::wire::TransferWarning> to_wire_warnings(
-    const std::vector<TransferWarning>& warnings
-) {
-    std::vector<remote_exec::wire::TransferWarning> result;
-    result.reserve(warnings.size());
-    for (std::size_t i = 0U; i < warnings.size(); ++i) {
-        remote_exec::wire::TransferWarning warning;
-        warning.code = warnings[i].code;
-        warning.message = warnings[i].message;
-        result.push_back(warning);
-    }
-    return result;
 }
 
 bool contains_path(const std::string& parent, const std::string& child) {
@@ -459,14 +442,13 @@ struct ExportDirectoryFrame {
 
 ExportStream::ExportStream(
     const PreparedExport& export_request,
-    const std::vector<std::string>& root_plan,
-    std::vector<TransferWarning> warnings
+    const std::vector<std::string>& root_plan
 )
     : error_(), export_request_(export_request), root_plan_(root_plan),
-      warnings_(std::move(warnings)), matcher_(new transfer_glob::Matcher(export_request.exclude)),
-      dir_stack_(), ancestor_inodes_(), root_index_(0U), root_started_(false),
-      root_entry_emitted_(false), entry_phase_(EntryPhase::None), entry_path_(), file_(nullptr),
-      entry_size_hint_(0U), entry_bytes_(0U), bytes_(0U), entries_(0U),
+      matcher_(new transfer_glob::Matcher(export_request.exclude)), dir_stack_(),
+      ancestor_inodes_(), root_index_(0U), root_started_(false), root_entry_emitted_(false),
+      entry_phase_(EntryPhase::None), entry_path_(), file_(nullptr), entry_size_hint_(0U),
+      entry_bytes_(0U), bytes_(0U), entries_(0U),
       max_bytes_(export_request.limits.max_archive_bytes),
       max_entry_bytes_(export_request.limits.max_entry_bytes), pending_entries_(0U),
       complete_(false) {
@@ -498,7 +480,7 @@ bool ExportStream::begin_next_root(ExportStep* step) {
         step->complete.directories = 0U;
         step->complete.bytes = bytes_;
         step->complete.destination_state = remote_exec::wire::DestinationState::Merged;
-        step->complete.warnings = to_wire_warnings(warnings_);
+        step->complete.warnings = std::move(warnings_);
         complete_ = true;
         return true;
     }
@@ -567,7 +549,7 @@ bool ExportStream::next_entry(ExportStep* step) {
         }
         if (metadata.is_symlink) {
             if (export_request_.symlink_mode == TransferSymlinkMode::Skip) {
-                add_skipped_symlink(&warnings_, wire_relative);
+                add_skipped_symlink(warnings_, wire_relative);
                 continue;
             }
             if (export_request_.symlink_mode == TransferSymlinkMode::Preserve) {
@@ -673,7 +655,7 @@ bool ExportStream::next_entry(ExportStep* step) {
             return true;
         }
         if (!metadata.is_regular_file) {
-            add_skipped_unsupported(&warnings_, wire_relative);
+            add_skipped_unsupported(warnings_, wire_relative);
             continue;
         }
         check_stop(export_request_.stop);
@@ -759,8 +741,8 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
                     file_ = nullptr;
                     if (entry_bytes_ != entry_size_hint_) {
                         warn(
-                            &warnings_,
-                            "transfer_source_size_changed",
+                            warnings_,
+                            WarningCode::TransferSourceSizeChanged,
                             "Source entry `" + entry_path_ + "` reported "
                                 + std::to_string(entry_size_hint_) + " bytes but transferred "
                                 + std::to_string(entry_bytes_) + " bytes."
@@ -1561,10 +1543,7 @@ void ImportWriter::finalize_directories(std::size_t index, bool best_effort) {
                 );
                 if (!best_effort)
                     throw failure;
-                remote_exec::wire::TransferWarning warning;
-                warning.code = "transfer_directory_mode_cleanup_failed";
-                warning.message = failure.what();
-                append_transfer_warning(warnings_, warning);
+                warn(warnings_, WarningCode::TransferDirectoryModeCleanupFailed, failure.what());
                 pending.pop_back();
                 continue;
             }

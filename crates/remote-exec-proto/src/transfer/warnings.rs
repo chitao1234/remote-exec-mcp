@@ -1,8 +1,9 @@
+use crate::rpc::WarningCode;
 use crate::wire_contract::TransferWarning;
 
 const MAX_WARNINGS: usize = 256;
 const MESSAGE_BUDGET: usize = 64 * 1024;
-const OMITTED: &str = "transfer_warnings_omitted";
+const OMITTED: &str = WarningCode::TransferWarningsOmitted.wire_value();
 
 /// Keep diagnostics small enough to publish the filesystem outcome. This is
 /// local result formatting, not a negotiated transfer limit.

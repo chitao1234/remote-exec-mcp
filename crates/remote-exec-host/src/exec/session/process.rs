@@ -3,6 +3,8 @@
 //! reaped PID can never become the target of a later Drop/stop operation.
 
 use futures_util::FutureExt;
+use remote_exec_proto::generated::contract::ExecFailurePhase;
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_util::panic_message;
 use std::panic::AssertUnwindSafe;
 
@@ -37,7 +39,7 @@ fn wait_error(message: impl Into<String>) -> crate::HostRpcError {
         .with_operation("exec_wait")
         .with_extension(
             "phase",
-            remote_exec_proto::id_tlv::extensions::ExtensionValue::string("process_wait"),
+            ExtensionValue::string(ExecFailurePhase::ProcessWait.wire_value()),
         )
 }
 
@@ -47,7 +49,7 @@ fn wait_io_error(message: impl Into<String>, error: std::io::Error) -> crate::Ho
             .with_operation("exec_wait")
             .with_extension(
                 "phase",
-                remote_exec_proto::id_tlv::extensions::ExtensionValue::string("process_wait"),
+                ExtensionValue::string(ExecFailurePhase::ProcessWait.wire_value()),
             ),
         None,
         &error,

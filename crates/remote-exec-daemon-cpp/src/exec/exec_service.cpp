@@ -228,11 +228,12 @@ struct ExecExitNotification {
 
 void ExecService::record_capture_failure(
     const std::shared_ptr<ExecSession>& session,
-    const char* operation,
-    const char* phase,
+    remote_exec::contract::ExecFailurePhase phase,
     const std::string& message,
     int native_code
 ) {
+    using remote_exec::contract::ExecFailurePhase;
+    const char* operation = phase == ExecFailurePhase::ProcessWait ? "exec_wait" : "exec_capture";
     if (session->capture_failure) {
         REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
@@ -245,7 +246,7 @@ void ExecService::record_capture_failure(
         to_wire_error(catalog_error(remote_exec::contract::RpcErrorCode::Internal, message).error);
     error.operation.has = true;
     error.operation.value = operation;
-    error.details.set("phase", remote_exec::id_tlv::ExtensionValue::string(phase));
+    error.details.set("phase", remote_exec::id_tlv::ExtensionValue::string(wire_value(phase)));
     attach_errno(error, native_code);
     session->capture_failure =
         std::make_shared<const remote_exec::wire::ErrorReply>(std::move(error));
@@ -1465,15 +1466,13 @@ void ExecService::capture_output(const std::shared_ptr<ExecSession>& session) {
                 if (batch->failure)
                     record_capture_failure(
                         session,
-                        "exec_capture",
-                        "output_read",
+                        remote_exec::contract::ExecFailurePhase::OutputRead,
                         "read output: " + exception_message(batch->failure)
                     );
                 if (append_failure)
                     record_capture_failure(
                         session,
-                        "exec_capture",
-                        "replay_append",
+                        remote_exec::contract::ExecFailurePhase::ReplayAppend,
                         "append output: " + exception_message(append_failure)
                     );
                 stop_session(session, false);
@@ -1552,8 +1551,7 @@ void ExecService::process_exited(
     if (!result.failure.empty()) {
         record_capture_failure(
             session,
-            "exec_wait",
-            "process_wait",
+            remote_exec::contract::ExecFailurePhase::ProcessWait,
             result.failure,
             result.native_code
         );
@@ -1635,8 +1633,7 @@ void ExecService::maybe_complete(const std::shared_ptr<ExecSession>& session) {
             if (flush_failure) {
                 record_capture_failure(
                     session,
-                    "exec_capture",
-                    "replay_finalize",
+                    remote_exec::contract::ExecFailurePhase::ReplayFinalize,
                     "finalize output: " + exception_message(flush_failure)
                 );
                 remote_exec::wire::CaptureFailure failure;
@@ -1918,19 +1915,10 @@ void ExecService::cancel_all() {
     admit_starts();
 }
 
-ExecRpcOutcome ExecService::acknowledgement(
-    const std::shared_ptr<ExecSession>& session,
-    const std::vector<ExecSessionWarning>& warnings
-) const {
+ExecRpcOutcome ExecService::acknowledgement(const std::shared_ptr<ExecSession>& session) const {
     ExecRpcOutcome outcome;
     outcome.response.daemon_session_id = session->id;
     outcome.response.daemon_instance_id = daemon_instance_id_;
-    for (const auto& entry : warnings) {
-        remote_exec::wire::ExecWarning warning;
-        warning.code = entry.code;
-        warning.message = entry.message;
-        outcome.response.warnings.push_back(warning);
-    }
     return outcome;
 }
 

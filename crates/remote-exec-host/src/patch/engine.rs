@@ -1,3 +1,5 @@
+use remote_exec_proto::generated::contract::PatchFailureReason;
+
 use super::{
     lines::{LineRange, LineSequence, Position, Selection},
     matcher,
@@ -20,7 +22,9 @@ pub(super) fn apply_sequence<'a>(
                 1,
                 false,
             )
-            .ok_or_else(|| PatchError::hunk_mismatch("context_not_found", hunk_index + 1))?
+            .ok_or_else(|| {
+                PatchError::hunk_mismatch(PatchFailureReason::ContextNotFound, hunk_index + 1)
+            })?
             .begin
             .position(),
             None => frontier.clone(),
@@ -59,7 +63,9 @@ pub(super) fn apply_sequence<'a>(
             };
             (begin.clone(), begin)
         } else {
-            found.ok_or_else(|| PatchError::hunk_mismatch("hunk_not_found", hunk_index + 1))?
+            found.ok_or_else(|| {
+                PatchError::hunk_mismatch(PatchFailureReason::HunkNotFound, hunk_index + 1)
+            })?
         };
         frontier = lines.replace_span(begin, end, new);
         if old.is_empty() && hunk.change_context.is_some() && !hunk.is_end_of_file {

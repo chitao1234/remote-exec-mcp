@@ -1108,3 +1108,137 @@ impl RpcErrorCode {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarningCode {
+    ApplyPatchViaExecCommand,
+    ExecSessionEvicted,
+    ExecSessionLimitApproaching,
+    TransferDirectoryModeCleanupFailed,
+    TransferSkippedSymlink,
+    TransferSkippedUnsupportedEntry,
+    TransferSourceSizeChanged,
+    TransferWarningsOmitted,
+}
+
+impl WarningCode {
+    pub const fn wire_value(self) -> &'static str {
+        match self {
+            Self::ApplyPatchViaExecCommand => "apply_patch_via_exec_command",
+            Self::ExecSessionEvicted => "exec_session_evicted",
+            Self::ExecSessionLimitApproaching => "exec_session_limit_approaching",
+            Self::TransferDirectoryModeCleanupFailed => "transfer_directory_mode_cleanup_failed",
+            Self::TransferSkippedSymlink => "transfer_skipped_symlink",
+            Self::TransferSkippedUnsupportedEntry => "transfer_skipped_unsupported_entry",
+            Self::TransferSourceSizeChanged => "transfer_source_size_changed",
+            Self::TransferWarningsOmitted => "transfer_warnings_omitted",
+        }
+    }
+
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "apply_patch_via_exec_command" => Some(Self::ApplyPatchViaExecCommand),
+            "exec_session_evicted" => Some(Self::ExecSessionEvicted),
+            "exec_session_limit_approaching" => Some(Self::ExecSessionLimitApproaching),
+            "transfer_directory_mode_cleanup_failed" => {
+                Some(Self::TransferDirectoryModeCleanupFailed)
+            }
+            "transfer_skipped_symlink" => Some(Self::TransferSkippedSymlink),
+            "transfer_skipped_unsupported_entry" => Some(Self::TransferSkippedUnsupportedEntry),
+            "transfer_source_size_changed" => Some(Self::TransferSourceSizeChanged),
+            "transfer_warnings_omitted" => Some(Self::TransferWarningsOmitted),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchFailureReason {
+    ContextNotFound,
+    EmptyEnvironmentId,
+    EmptyUpdate,
+    HunkNoChanges,
+    HunkNotFound,
+    InvalidAction,
+    InvalidAddLine,
+    InvalidFooter,
+    InvalidHeader,
+    InvalidHunkHeader,
+    InvalidHunkLine,
+}
+
+impl PatchFailureReason {
+    pub const fn wire_value(self) -> &'static str {
+        match self {
+            Self::ContextNotFound => "context_not_found",
+            Self::EmptyEnvironmentId => "empty_environment_id",
+            Self::EmptyUpdate => "empty_update",
+            Self::HunkNoChanges => "hunk_no_changes",
+            Self::HunkNotFound => "hunk_not_found",
+            Self::InvalidAction => "invalid_action",
+            Self::InvalidAddLine => "invalid_add_line",
+            Self::InvalidFooter => "invalid_footer",
+            Self::InvalidHeader => "invalid_header",
+            Self::InvalidHunkHeader => "invalid_hunk_header",
+            Self::InvalidHunkLine => "invalid_hunk_line",
+        }
+    }
+
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "context_not_found" => Some(Self::ContextNotFound),
+            "empty_environment_id" => Some(Self::EmptyEnvironmentId),
+            "empty_update" => Some(Self::EmptyUpdate),
+            "hunk_no_changes" => Some(Self::HunkNoChanges),
+            "hunk_not_found" => Some(Self::HunkNotFound),
+            "invalid_action" => Some(Self::InvalidAction),
+            "invalid_add_line" => Some(Self::InvalidAddLine),
+            "invalid_footer" => Some(Self::InvalidFooter),
+            "invalid_header" => Some(Self::InvalidHeader),
+            "invalid_hunk_header" => Some(Self::InvalidHunkHeader),
+            "invalid_hunk_line" => Some(Self::InvalidHunkLine),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecFailurePhase {
+    OutputFinish,
+    OutputPump,
+    OutputRead,
+    OutputReaderPanic,
+    ProcessWait,
+    ReplayAppend,
+    ReplayFinalize,
+    WorkerJoin,
+}
+
+impl ExecFailurePhase {
+    pub const fn wire_value(self) -> &'static str {
+        match self {
+            Self::OutputFinish => "output_finish",
+            Self::OutputPump => "output_pump",
+            Self::OutputRead => "output_read",
+            Self::OutputReaderPanic => "output_reader_panic",
+            Self::ProcessWait => "process_wait",
+            Self::ReplayAppend => "replay_append",
+            Self::ReplayFinalize => "replay_finalize",
+            Self::WorkerJoin => "worker_join",
+        }
+    }
+
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "output_finish" => Some(Self::OutputFinish),
+            "output_pump" => Some(Self::OutputPump),
+            "output_read" => Some(Self::OutputRead),
+            "output_reader_panic" => Some(Self::OutputReaderPanic),
+            "process_wait" => Some(Self::ProcessWait),
+            "replay_append" => Some(Self::ReplayAppend),
+            "replay_finalize" => Some(Self::ReplayFinalize),
+            "worker_join" => Some(Self::WorkerJoin),
+            _ => None,
+        }
+    }
+}
