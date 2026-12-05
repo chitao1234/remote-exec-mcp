@@ -14,7 +14,11 @@ typedef enum {
        retry after capacity/readiness changes. The resource remains usable. */
     REX_ERR_AGAIN,
     REX_ERR_UNSUPPORTED,
-    REX_ERR_INTERNAL
+    REX_ERR_INTERNAL,
+    /* A graceful stop was requested. The operation did not complete; unwind
+       to the stop boundary. This is not an I/O failure and is not logged as
+       one. Output parameters still report any progress already made. */
+    REX_ERR_INTERRUPTED
 } rex_result;
 
 typedef struct {

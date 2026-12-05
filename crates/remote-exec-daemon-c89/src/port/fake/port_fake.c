@@ -20,6 +20,7 @@ struct rex_proc {
 
 static rex_u64 fake_now_ms;
 static int fake_now_frozen;
+static int fake_stop_flag;
 
 rex_result rex_loop_open(rex_loop **out, rex_error *err)
 {
@@ -147,9 +148,26 @@ rex_result rex_platform_self_path(char *path, rex_size capacity, rex_error *err)
     return REX_ERR_UNSUPPORTED;
 }
 
+rex_result rex_stop_install(rex_error *err)
+{
+    REX_UNUSED(err);
+    fake_stop_flag = 0;
+    return REX_OK;
+}
+
+void rex_stop_reset(void)
+{
+    fake_stop_flag = 0;
+}
+
+void rex_stop_request(void)
+{
+    fake_stop_flag = 1;
+}
+
 int rex_stop_requested(void)
 {
-    return 0;
+    return fake_stop_flag;
 }
 
 int rex_spawn_helper(int argc, char **argv)

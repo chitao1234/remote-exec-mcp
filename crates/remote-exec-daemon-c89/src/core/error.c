@@ -42,6 +42,8 @@ const char *rex_result_name(rex_result code)
         return "unsupported";
     case REX_ERR_INTERNAL:
         return "internal";
+    case REX_ERR_INTERRUPTED:
+        return "interrupted";
     }
     return "unknown";
 }

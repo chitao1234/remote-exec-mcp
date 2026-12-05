@@ -94,8 +94,9 @@ static char port_error_text[160];
 
 static void stop_handler(int signal_number)
 {
-    REX_UNUSED(signal_number);
     rex_stop_flag = 1;
+    /* OS/2 signal handlers are one-shot; keep the next signal graceful. */
+    (void)signal(signal_number, stop_handler);
 }
 
 struct rex_loop {
@@ -174,6 +175,37 @@ log_os2_failure(const char *file, int line, const char *api, APIRET rc, unsigned
     rex_log_str(&log, "file", file);
     rex_log_int(&log, "source_line", line);
     rex_log_flush(&log);
+}
+
+rex_result rex_stop_install(rex_error *err)
+{
+    rex_stop_flag = 0;
+    if (signal(SIGTERM, stop_handler) == SIG_ERR) {
+        log_os2_failure(__FILE__, __LINE__, "signal(SIGTERM)", (APIRET)errno, 0UL);
+        rex_error_set(err, REX_ERR_IO, "signal(SIGTERM) installation failed");
+        return REX_ERR_IO;
+    }
+    if (signal(SIGINT, stop_handler) == SIG_ERR) {
+        log_os2_failure(__FILE__, __LINE__, "signal(SIGINT)", (APIRET)errno, 0UL);
+        rex_error_set(err, REX_ERR_IO, "signal(SIGINT) installation failed");
+        return REX_ERR_IO;
+    }
+    return REX_OK;
+}
+
+void rex_stop_reset(void)
+{
+    rex_stop_flag = 0;
+}
+
+void rex_stop_request(void)
+{
+    rex_stop_flag = 1;
+}
+
+int rex_stop_requested(void)
+{
+    return rex_stop_flag != 0;
 }
 
 static void kill_process_tree(PID pid)
@@ -1404,11 +1436,6 @@ rex_result rex_loop_open(rex_loop **out, rex_error *err)
     }
     loop->handles_valid = REX_TRUE;
     loop->owner_tid = current_tid();
-    rex_stop_flag = 0;
-    if (signal(SIGTERM, stop_handler) == SIG_ERR)
-        log_os2_failure(__FILE__, __LINE__, "signal(SIGTERM)", (APIRET)errno, 0UL);
-    if (signal(SIGINT, stop_handler) == SIG_ERR)
-        log_os2_failure(__FILE__, __LINE__, "signal(SIGINT)", (APIRET)errno, 0UL);
     *out = loop;
     return REX_OK;
 }
@@ -1524,11 +1551,6 @@ void rex_loop_wake(rex_loop *loop)
 {
     if (loop != NULL && loop->handles_valid)
         post_event(loop->wake);
-}
-
-int rex_stop_requested(void)
-{
-    return rex_stop_flag != 0;
 }
 
 static rex_bool output_all_ascii(const rex_u8 *data, rex_size len)

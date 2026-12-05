@@ -42,7 +42,6 @@ rex_result rex_core_init(
     core->loop = loop;
     core->spawner = spawner;
     core->config = *config;
-    core->stop_requested = REX_FALSE;
     core->stop_reason = REX_STOP_NONE;
     rex_loop_set_reaper(loop, rex_spawner_reap, spawner);
 
@@ -68,12 +67,6 @@ void rex_core_shutdown(rex_core *core)
         return;
     rex_block_pool_free(&core->blocks);
     memset(core, 0, sizeof(*core));
-}
-
-void rex_core_request_stop(rex_core *core)
-{
-    if (core != NULL)
-        core->stop_requested = REX_TRUE;
 }
 
 static void self_test_failed(rex_core *core, rex_result result, const rex_error *err)

@@ -52,6 +52,57 @@ static void posix_fail(rex_error *err, const char *stage)
     rex_error_set(err, REX_ERR_IO, posix_error_text);
 }
 
+rex_result rex_stop_install(rex_error *err)
+{
+    struct sigaction action;
+
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = stop_handler;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    if (sigaction(SIGTERM, &action, NULL) != 0) {
+        posix_fail(err, "signal(SIGTERM) installation failed");
+        return REX_ERR_IO;
+    }
+    if (sigaction(SIGINT, &action, NULL) != 0) {
+        posix_fail(err, "signal(SIGINT) installation failed");
+        return REX_ERR_IO;
+    }
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = SIG_IGN;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    if (sigaction(SIGPIPE, &action, NULL) != 0) {
+        posix_fail(err, "signal(SIGPIPE) installation failed");
+        return REX_ERR_IO;
+    }
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    if (sigaction(SIGCHLD, &action, NULL) != 0) {
+        posix_fail(err, "signal(SIGCHLD) installation failed");
+        return REX_ERR_IO;
+    }
+    rex_stop_flag = 0;
+    return REX_OK;
+}
+
+void rex_stop_reset(void)
+{
+    rex_stop_flag = 0;
+}
+
+void rex_stop_request(void)
+{
+    rex_stop_flag = 1;
+}
+
+int rex_stop_requested(void)
+{
+    return rex_stop_flag != 0;
+}
+
 struct rex_loop {
     rex_source_queue sources;
     int wake_read;
@@ -147,15 +198,6 @@ rex_result rex_loop_open(rex_loop **out, rex_error *err)
     }
     loop->wake_valid = REX_TRUE;
     loop->owner_thread = pthread_self();
-    rex_stop_flag = 0;
-    if (signal(SIGTERM, stop_handler) == SIG_ERR)
-        log_posix_failure(__FILE__, __LINE__, "signal(SIGTERM)", errno, 0UL);
-    if (signal(SIGINT, stop_handler) == SIG_ERR)
-        log_posix_failure(__FILE__, __LINE__, "signal(SIGINT)", errno, 0UL);
-    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR)
-        log_posix_failure(__FILE__, __LINE__, "signal(SIGPIPE)", errno, 0UL);
-    if (signal(SIGCHLD, SIG_DFL) == SIG_ERR)
-        log_posix_failure(__FILE__, __LINE__, "signal(SIGCHLD)", errno, 0UL);
     *out = loop;
     return REX_OK;
 }
@@ -248,11 +290,6 @@ rex_source_queue *rex_loop_sources(rex_loop *loop)
 void rex_loop_wake(rex_loop *loop)
 {
     wake_byte(loop);
-}
-
-int rex_stop_requested(void)
-{
-    return rex_stop_flag != 0;
 }
 
 struct rex_proc {
@@ -707,12 +744,23 @@ static int write_batch(rex_proc *proc, const rex_u8 *data, rex_size len)
     return 1;
 }
 
+static void block_stop_signals(void)
+{
+    sigset_t set;
+
+    sigemptyset(&set);
+    sigaddset(&set, SIGTERM);
+    sigaddset(&set, SIGINT);
+    (void)pthread_sigmask(SIG_BLOCK, &set, NULL);
+}
+
 static void *reader_main(void *argument)
 {
     rex_proc *proc = (rex_proc *)argument;
     rex_bool finish_selected = REX_FALSE;
     rex_size finish_remaining = 0U;
 
+    block_stop_signals();
     for (;;) {
         rex_block *block = NULL;
         ssize_t count = 0;
@@ -841,6 +889,7 @@ static void *writer_main(void *argument)
 {
     rex_proc *proc = (rex_proc *)argument;
 
+    block_stop_signals();
     for (;;) {
         rex_buf batch;
         rex_bool closed;
@@ -1022,26 +1071,41 @@ static void close_fd(int *fd)
     }
 }
 
-static int read_exec_error(int fd, int *child_error, rex_u32 timeout_ms, rex_bool *timed_out)
+static rex_result read_exec_error(
+    int fd,
+    int *child_error,
+    rex_u32 timeout_ms,
+    rex_bool *has_error,
+    rex_bool *timed_out
+)
 {
     char *bytes = (char *)child_error;
     size_t offset = 0U;
     struct pollfd pfd;
+    rex_time deadline =
+        rex_time_add(rex_time_now(), rex_duration_ms(timeout_ms == 0U ? 5000U : timeout_ms));
 
+    *has_error = REX_FALSE;
     *timed_out = REX_FALSE;
     pfd.fd = fd;
     pfd.events = POLLIN;
-    pfd.revents = 0;
     for (;;) {
-        int ready = poll(&pfd, 1, (timeout_ms == 0U) ? 5000 : (int)timeout_ms);
+        int ready;
+        rex_u32 remaining;
+
+        if (rex_stop_requested())
+            return REX_ERR_INTERRUPTED;
+        remaining = rex_duration_timeout_ms(rex_time_remaining(rex_time_now(), deadline));
+        pfd.revents = 0;
+        ready = poll(&pfd, 1, (int)remaining);
         if (ready > 0)
             break;
         if (ready == 0) {
             *timed_out = REX_TRUE;
-            return 0;
+            return REX_OK;
         }
         if (errno != EINTR)
-            return -1;
+            return REX_ERR_IO;
     }
     while (offset < sizeof(*child_error)) {
         ssize_t count = read(fd, bytes + offset, sizeof(*child_error) - offset);
@@ -1049,13 +1113,17 @@ static int read_exec_error(int fd, int *child_error, rex_u32 timeout_ms, rex_boo
             offset += (size_t)count;
             continue;
         }
-        if (count < 0 && errno == EINTR)
+        if (count < 0 && errno == EINTR) {
+            if (rex_stop_requested())
+                return REX_ERR_INTERRUPTED;
             continue;
+        }
         if (count < 0)
-            return -1;
+            return REX_ERR_IO;
         break;
     }
-    return (offset == sizeof(*child_error)) ? 1 : 0;
+    *has_error = (offset == sizeof(*child_error));
+    return REX_OK;
 }
 
 rex_result rex_spawn(
@@ -1166,9 +1234,16 @@ rex_result rex_spawn(
     close_fd(&error_pipe[1]);
     {
         rex_bool timed_out = REX_FALSE;
-        int has_error =
-            read_exec_error(error_pipe[0], &child_error, req->spawn_timeout_ms, &timed_out);
-        if (has_error != 0 || timed_out) {
+        rex_bool has_error = REX_FALSE;
+        rex_result read_result = read_exec_error(
+            error_pipe[0],
+            &child_error,
+            req->spawn_timeout_ms,
+            &has_error,
+            &timed_out
+        );
+
+        if (read_result != REX_OK || has_error || timed_out) {
             int status = 0;
             close_fd(&error_pipe[0]);
             close_fd(&stdin_pipe[1]);
@@ -1183,7 +1258,11 @@ rex_result rex_spawn(
                 );
             while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
             }
-            if (has_error < 0) {
+            if (read_result == REX_ERR_INTERRUPTED) {
+                rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested");
+                return REX_ERR_INTERRUPTED;
+            }
+            if (read_result != REX_OK) {
                 rex_error_set(err, REX_ERR_IO, "exec status read failed");
                 return REX_ERR_IO;
             }
@@ -1528,16 +1607,35 @@ rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms, rex_bo
     pfd.fd = loop->wake_read;
     pfd.events = POLLIN;
     pfd.revents = 0;
-    do {
-        result = poll(&pfd, 1, (int)timeout_ms);
-    } while (result < 0 && errno == EINTR);
-    if (result < 0) {
-        log_posix_failure(__FILE__, __LINE__, "poll(loop wake)", errno, 0UL);
-        return REX_ERR_IO;
+    {
+        rex_time deadline = rex_time_add(rex_time_now(), rex_duration_ms(timeout_ms));
+
+        for (;;) {
+            rex_u32 remaining;
+
+            if (rex_stop_requested())
+                return REX_ERR_INTERRUPTED;
+            remaining = rex_duration_timeout_ms(rex_time_remaining(rex_time_now(), deadline));
+            pfd.revents = 0;
+            result = poll(&pfd, 1, (int)remaining);
+            if (result >= 0)
+                break;
+            if (errno != EINTR) {
+                log_posix_failure(__FILE__, __LINE__, "poll(loop wake)", errno, 0UL);
+                return REX_ERR_IO;
+            }
+        }
     }
     if (result == 0)
         return rex_loop_poll_event(loop, event, has_event);
-    while (read(loop->wake_read, drain, sizeof(drain)) > 0) {
+    for (;;) {
+        ssize_t count = read(loop->wake_read, drain, sizeof(drain));
+
+        if (count > 0)
+            continue;
+        if (count < 0 && errno == EINTR)
+            continue;
+        break;
     }
     return rex_loop_poll_event(loop, event, has_event);
 }

@@ -12,6 +12,12 @@
 #include "rex/rex_net.h"
 #include "rex/rex_net_test.h"
 
+/* The net test links only the network backend, not a full port. */
+int rex_stop_requested(void)
+{
+    return 0;
+}
+
 static unsigned checks;
 static unsigned failures;
 

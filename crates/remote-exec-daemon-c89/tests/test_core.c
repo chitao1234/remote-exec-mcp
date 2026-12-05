@@ -149,6 +149,25 @@ static void test_stop_reason_names(void)
     CHECK(strcmp(rex_stop_reason_name((rex_stop_reason)99), "invalid") == 0);
 }
 
+static void test_stop_state(void)
+{
+    rex_loop *loop = NULL;
+    rex_error err;
+
+    rex_error_clear(&err);
+    CHECK(rex_stop_install(&err) == REX_OK);
+    CHECK(rex_stop_requested() == 0);
+    rex_stop_request();
+    CHECK(rex_stop_requested() == 1);
+    /* Opening a loop must not reset process-global stop state. */
+    CHECK(rex_loop_open(&loop, &err) == REX_OK);
+    CHECK(rex_stop_requested() == 1);
+    rex_loop_close(loop);
+    rex_stop_reset();
+    CHECK(rex_stop_requested() == 0);
+    CHECK(strcmp(rex_result_name(REX_ERR_INTERRUPTED), "interrupted") == 0);
+}
+
 static void test_sources(void)
 {
     rex_loop *loop = NULL;
@@ -500,6 +519,7 @@ int main(void)
     test_buf_consume();
     test_build_version();
     test_stop_reason_names();
+    test_stop_state();
     test_time();
     test_sources();
     test_config();

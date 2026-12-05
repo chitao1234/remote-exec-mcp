@@ -3466,7 +3466,7 @@ static rex_result wait_backoff(daemon_state *daemon, rex_u32 delay_ms, rex_error
     rex_core *core = daemon->core;
     rex_time deadline = rex_time_add(rex_time_now(), rex_duration_ms(delay_ms));
 
-    while (!core->stop_requested && !rex_stop_requested()) {
+    while (!rex_stop_requested()) {
         rex_time now = rex_time_now();
         rex_u32 wait_ms;
         rex_event event;
@@ -3570,7 +3570,7 @@ static rex_result run_link_loop(daemon_state *daemon, link_state *link, rex_erro
         unsigned processed = 0U;
         rex_event event;
 
-        if (core->stop_requested || rex_stop_requested())
+        if (rex_stop_requested())
             return REX_OK;
         result = process_port_events(daemon, err);
         if (result != REX_OK)
@@ -3647,6 +3647,15 @@ static rex_u32 next_backoff(rex_u32 backoff)
     return backoff * 2U;
 }
 
+static rex_bool stop_result(rex_core *core, rex_result result)
+{
+    if (result == REX_ERR_INTERRUPTED) {
+        core->stop_reason = REX_STOP_SIGNAL;
+        return REX_TRUE;
+    }
+    return REX_FALSE;
+}
+
 static rex_result run_reverse(rex_core *core, rex_error *err)
 {
     daemon_state daemon;
@@ -3672,12 +3681,16 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
     link_init(&link);
 
     for (;;) {
-        if (core->stop_requested || rex_stop_requested()) {
+        if (rex_stop_requested()) {
             core->stop_reason = REX_STOP_SIGNAL;
             break;
         }
         make_connection(&daemon, &link);
         result = connect_link(&daemon, &link, err);
+        if (stop_result(core, result)) {
+            result = REX_OK;
+            break;
+        }
         if (result != REX_OK) {
             rex_log_line line;
             rex_log_begin(&line, REX_LOG_WARN, "reverse", "link attempt failed");
@@ -3688,9 +3701,13 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
             link_teardown(&link);
             daemon.broker.active_link = NULL;
             result = wait_backoff(&daemon, backoff, err);
+            if (stop_result(core, result)) {
+                result = REX_OK;
+                break;
+            }
             if (result != REX_OK)
                 break;
-            if (core->stop_requested || rex_stop_requested()) {
+            if (rex_stop_requested()) {
                 core->stop_reason = REX_STOP_SIGNAL;
                 break;
             }
@@ -3699,9 +3716,13 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
         }
         daemon.broker.active_link = &link;
         result = run_link_loop(&daemon, &link, err);
+        if (stop_result(core, result)) {
+            result = REX_OK;
+            break;
+        }
         if (link.state == REVERSE_DONE)
             backoff = REVERSE_RECONNECT_MIN_MS;
-        if (core->stop_requested || rex_stop_requested()) {
+        if (rex_stop_requested()) {
             core->stop_reason = REX_STOP_SIGNAL;
             break;
         }
@@ -3717,11 +3738,18 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
         }
         disconnect_link(&daemon, &link);
         result = wait_backoff(&daemon, backoff, err);
+        if (stop_result(core, result)) {
+            result = REX_OK;
+            break;
+        }
         if (result != REX_OK)
             break;
         backoff = next_backoff(backoff);
     }
 
+    if (stop_result(core, result)) {
+        result = REX_OK;
+    }
     if (result != REX_OK && core->stop_reason == REX_STOP_NONE) {
         rex_log_line line;
         core->stop_reason = REX_STOP_ERROR;
@@ -3736,6 +3764,9 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
     if (link.mux != NULL) {
         rex_result drain = drain_transport(&daemon, &link, 200U);
 
+        if (stop_result(core, drain)) {
+            drain = REX_OK;
+        }
         if (drain != REX_OK) {
             rex_log_line line;
 
@@ -3752,7 +3783,7 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
     return result;
 }
 
-static void
+static rex_result
 direct_process_link(daemon_state *daemon, link_state *link, rex_bool *made_progress, rex_bool *lost)
 {
     rex_bool got_input = REX_FALSE;
@@ -3776,27 +3807,32 @@ direct_process_link(daemon_state *daemon, link_state *link, rex_bool *made_progr
         *made_progress = REX_TRUE;
     if (processed == REVERSE_EVENT_BUDGET) {
         *made_progress = REX_TRUE;
-        return;
+        return REX_OK;
     }
     result = poll_net(link, 0U, &got_input, &peer_closed, &link_error);
     if (result != REX_OK)
         goto failed;
     if (peer_closed) {
         *lost = REX_TRUE;
-        return;
+        return REX_OK;
     }
     if (got_input) {
         *made_progress = REX_TRUE;
-        return;
+        return REX_OK;
     }
     result = pump_transport(daemon, link, &step_progress, &link_error);
     if (result != REX_OK)
         goto failed;
     *made_progress |= step_progress;
-    return;
+    return REX_OK;
 
 failed: {
     rex_log_line line;
+
+    if (result == REX_ERR_INTERRUPTED) {
+        *lost = REX_FALSE;
+        return REX_ERR_INTERRUPTED;
+    }
     rex_log_begin(&line, REX_LOG_WARN, "direct", "link transport failed");
     rex_log_str(&line, "connection", link->connection);
     rex_log_result(&line, result);
@@ -3804,6 +3840,7 @@ failed: {
     rex_log_flush(&line);
 }
     *lost = REX_TRUE;
+    return result;
 }
 
 static rex_result run_direct(rex_core *core, rex_error *err)
@@ -3862,7 +3899,7 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         rex_bool lost = REX_FALSE;
         rex_time now;
 
-        if (core->stop_requested || rex_stop_requested()) {
+        if (rex_stop_requested()) {
             core->stop_reason = REX_STOP_SIGNAL;
             break;
         }
@@ -3880,6 +3917,8 @@ static rex_result run_direct(rex_core *core, rex_error *err)
                     result = REX_OK;
                     break;
                 }
+                if (result == REX_ERR_INTERRUPTED)
+                    break;
                 if (result != REX_OK) {
                     rex_log_line line;
                     rex_log_begin(&line, REX_LOG_ERROR, "direct", "accept failed");
@@ -3959,7 +3998,11 @@ static rex_result run_direct(rex_core *core, rex_error *err)
 
         if (daemon.broker.active_link != NULL) {
             link_state *active = daemon.broker.active_link;
-            direct_process_link(&daemon, active, &step_progress, &lost);
+            result = direct_process_link(&daemon, active, &step_progress, &lost);
+            if (stop_result(core, result)) {
+                result = REX_OK;
+                break;
+            }
             made_progress |= step_progress;
             if (lost) {
                 rex_log_line line;
@@ -3972,7 +4015,11 @@ static rex_result run_direct(rex_core *core, rex_error *err)
 
         if (daemon.broker.candidate_link != NULL) {
             link_state *candidate = daemon.broker.candidate_link;
-            direct_process_link(&daemon, candidate, &step_progress, &lost);
+            result = direct_process_link(&daemon, candidate, &step_progress, &lost);
+            if (stop_result(core, result)) {
+                result = REX_OK;
+                break;
+            }
             made_progress |= step_progress;
             if (lost) {
                 rex_log_line line;
@@ -3997,6 +4044,8 @@ static rex_result run_direct(rex_core *core, rex_error *err)
 
                 rex_error_clear(&wait_error);
                 result = poll_net(waiting, REVERSE_WAIT_ACTIVE, &input, &closed, &wait_error);
+                if (result == REX_ERR_INTERRUPTED)
+                    break;
                 if (result != REX_OK || closed) {
                     rex_log_line line;
                     rex_log_begin(&line, REX_LOG_INFO, "direct", "link lost");
@@ -4022,6 +4071,10 @@ static rex_result run_direct(rex_core *core, rex_error *err)
                 rex_result got =
                     rex_loop_wait_event(core->loop, &event, REVERSE_WAIT_ACTIVE, &has_event);
 
+                if (got == REX_ERR_INTERRUPTED) {
+                    result = REX_OK;
+                    break;
+                }
                 if (got != REX_OK) {
                     result = got;
                     break;
@@ -4035,6 +4088,9 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         }
     }
 
+    if (stop_result(core, result)) {
+        result = REX_OK;
+    }
     if (result != REX_OK && core->stop_reason == REX_STOP_NONE) {
         rex_log_line line;
         core->stop_reason = REX_STOP_ERROR;
@@ -4052,6 +4108,9 @@ done:
     if (daemon.broker.active_link != NULL && daemon.broker.active_link->mux != NULL) {
         rex_result drain = drain_transport(&daemon, daemon.broker.active_link, 200U);
 
+        if (stop_result(core, drain)) {
+            drain = REX_OK;
+        }
         if (drain != REX_OK) {
             rex_log_line line;
 

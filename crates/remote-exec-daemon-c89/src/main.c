@@ -16,6 +16,7 @@
 #include "rex/rex_log.h"
 #include "rex/rex_runtime.h"
 #include "rex/rex_reverse.h"
+#include "rex/rex_stop.h"
 
 static void usage(const char *program)
 {
@@ -96,6 +97,16 @@ static int program_main(int argc, char **argv)
     }
 
     rex_log_set_level(config.log_level);
+    result = rex_stop_install(&err);
+    if (result != REX_OK) {
+        rex_log_line line;
+
+        rex_log_begin(&line, REX_LOG_ERROR, "daemon", "stop installation failed");
+        rex_log_result(&line, result);
+        rex_log_str(&line, "message", err.message);
+        rex_log_flush(&line);
+        return 1;
+    }
     result = rex_loop_open(&loop, &err);
     if (result != REX_OK) {
         rex_log_line line;

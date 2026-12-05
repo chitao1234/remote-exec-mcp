@@ -18,7 +18,6 @@ typedef struct {
     rex_spawner *spawner;
     rex_config config;
     rex_block_pool blocks;
-    rex_bool stop_requested;
     rex_stop_reason stop_reason;
     rex_time started;
 } rex_core;
@@ -33,7 +32,6 @@ rex_result rex_core_init(
     rex_error *err
 );
 void rex_core_shutdown(rex_core *core);
-void rex_core_request_stop(rex_core *core);
 rex_result rex_core_self_test(rex_core *core, rex_error *err);
 
 #endif

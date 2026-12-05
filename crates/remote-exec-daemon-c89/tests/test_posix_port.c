@@ -4,6 +4,8 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "rex/rex_runtime.h"
@@ -600,6 +602,49 @@ static void test_spawn_owner_guard(void)
     rex_loop_close(loop);
 }
 
+static void test_stop_interrupts_wait(void)
+{
+    int ready[2];
+    pid_t pid;
+    char byte = 'x';
+    int status = 0;
+
+    CHECK(pipe(ready) == 0);
+    pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        rex_loop *loop = NULL;
+        rex_event event;
+        rex_bool has_event = REX_FALSE;
+        rex_error err;
+        rex_result result;
+
+        close(ready[0]);
+        rex_error_clear(&err);
+        if (rex_stop_install(&err) != REX_OK)
+            _exit(10);
+        if (rex_loop_open(&loop, &err) != REX_OK)
+            _exit(11);
+        if (write(ready[1], &byte, 1) != 1)
+            _exit(12);
+        memset(&event, 0, sizeof(event));
+        result = rex_loop_wait_event(loop, &event, 5000U, &has_event);
+        rex_loop_close(loop);
+        if (result != REX_ERR_INTERRUPTED)
+            _exit(13);
+        if (!rex_stop_requested())
+            _exit(14);
+        _exit(0);
+    }
+    close(ready[1]);
+    CHECK(read(ready[0], &byte, 1) == 1);
+    close(ready[0]);
+    CHECK(kill(pid, SIGTERM) == 0);
+    CHECK(kill(pid, SIGTERM) == 0);
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void)
 {
     rex_loop *loop = NULL;
@@ -610,11 +655,21 @@ int main(void)
     action.sa_handler = SIG_DFL;
     sigemptyset(&action.sa_mask);
     CHECK(sigaction(SIGPIPE, &action, NULL) == 0);
-    CHECK(rex_loop_open(&loop, &err) == REX_OK);
+    CHECK(rex_stop_install(&err) == REX_OK);
     memset(&action, 0, sizeof(action));
     CHECK(sigaction(SIGPIPE, NULL, &action) == 0);
     CHECK(action.sa_handler == SIG_IGN);
+    /* Opening a loop must not touch process signal state. */
+    action.sa_handler = SIG_DFL;
+    CHECK(sigaction(SIGPIPE, &action, NULL) == 0);
+    CHECK(rex_loop_open(&loop, &err) == REX_OK);
+    memset(&action, 0, sizeof(action));
+    CHECK(sigaction(SIGPIPE, NULL, &action) == 0);
+    CHECK(action.sa_handler == SIG_DFL);
     rex_loop_close(loop);
+    /* Restore the process-wide SIGPIPE policy for the remaining tests. */
+    CHECK(rex_stop_install(&err) == REX_OK);
+    test_stop_interrupts_wait();
     test_capture_close_and_exit();
     test_capture_utf8_stream();
     test_source_failure_notice();

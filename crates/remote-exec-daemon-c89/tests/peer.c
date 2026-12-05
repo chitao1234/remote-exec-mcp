@@ -7522,6 +7522,10 @@ int main(int argc, char **argv)
     EXCEPTIONREGISTRATIONRECORD record;
     rex_crash_install(&record);
 #endif
+    if (rex_stop_install(NULL) != REX_OK) {
+        fprintf(stderr, "peer: stop installation failed\n");
+        return 1;
+    }
     result = program_main(argc, argv);
 #if defined(REX_PLATFORM_OS2)
     DosUnsetExceptionHandler(&record);

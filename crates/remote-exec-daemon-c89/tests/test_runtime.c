@@ -129,7 +129,7 @@ static rex_result quiet_recv(
     if (timeout_ms != 0U && wait_fixture != NULL) {
         ++net_wait_calls;
         ++wait_calls;
-        wait_fixture->core.stop_requested = REX_TRUE;
+        rex_stop_request();
     }
     /* Bound failures too: a regression must fail instead of spinning. */
     CHECK(++recv_calls < 128U);
@@ -151,7 +151,7 @@ observe_wait(rex_loop *loop, rex_event *event, rex_u32 timeout_ms, rex_bool *has
 {
     if (wait_fixture != NULL) {
         ++wait_calls;
-        wait_fixture->core.stop_requested = REX_TRUE;
+        rex_stop_request();
         *has_event = REX_FALSE;
         return REX_OK;
     }
@@ -1286,7 +1286,7 @@ static void run_until_wait(runtime_fixture *fixture)
     CHECK(run_link_loop(&fixture->daemon, &fixture->link, NULL) == REX_OK);
     CHECK(wait_calls == 1U);
     wait_fixture = NULL;
-    fixture->core.stop_requested = REX_FALSE;
+    rex_stop_reset();
 }
 
 static void captured_stream(rex_u32 id, rex_buf *data)
