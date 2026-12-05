@@ -258,6 +258,8 @@ fn render_contract_c(contract: &Contract) -> String {
     out.push_str("};\n\n");
     out.push_str("const rex_error_spec *rex_error_spec_by_wire(const char *wire)\n{\n");
     out.push_str("    rex_u32 index;\n");
+    out.push_str("    if (wire == NULL)\n");
+    out.push_str("        return NULL;\n");
     out.push_str("    for (index = 0U; index < REX_ERROR_SPEC_COUNT; ++index) {\n");
     out.push_str("        if (strcmp(kErrorSpecs[index].wire, wire) == 0)\n");
     out.push_str("            return &kErrorSpecs[index];\n");

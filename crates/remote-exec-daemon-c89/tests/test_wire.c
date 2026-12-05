@@ -995,6 +995,7 @@ static void test_generated_size_write_agreement(void)
 static void test_contract_lookup_edges(void)
 {
     CHECK(strcmp(rex_error_kind_name((rex_error_kind)99), "") == 0);
+    CHECK(rex_error_spec_by_wire(NULL) == NULL);
     CHECK(rex_error_spec_by_wire("no_such_error") == NULL);
     CHECK(strcmp(rex_message_kind_name((rex_message_kind)999), "") == 0);
     CHECK(rex_message_since_minor((rex_message_kind)999) == 0U);

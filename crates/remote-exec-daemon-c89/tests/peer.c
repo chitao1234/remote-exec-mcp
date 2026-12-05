@@ -13,6 +13,7 @@
  */
 
 #include <stdarg.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7275,6 +7276,43 @@ static const peer_case peer_cases[] = {
     {"direct rotation", test_direct_rotation}
 };
 
+static int run_stop_self(void)
+{
+    rex_loop *loop = NULL;
+    rex_error err;
+
+    rex_error_clear(&err);
+    rex_stop_reset();
+    if (rex_stop_install(&err) != REX_OK) {
+        fprintf(stderr, "stop self-test: install failed: %s\n", err.message);
+        return 1;
+    }
+    if (rex_stop_requested())
+        return 1;
+    if (raise(SIGTERM) != 0)
+        return 1;
+    if (!rex_stop_requested())
+        return 1;
+    if (raise(SIGTERM) != 0)
+        return 1;
+    if (!rex_stop_requested())
+        return 1;
+    rex_stop_reset();
+    if (rex_stop_requested())
+        return 1;
+    rex_stop_request();
+    if (rex_loop_open(&loop, &err) != REX_OK)
+        return 1;
+    if (!rex_stop_requested()) {
+        rex_loop_close(loop);
+        return 1;
+    }
+    rex_loop_close(loop);
+    rex_stop_reset();
+    printf("stop self-test passed\n");
+    return 0;
+}
+
 static int program_main(int argc, char **argv)
 {
     peer self;
@@ -7292,6 +7330,8 @@ static int program_main(int argc, char **argv)
 
     if (argc > 1 && strcmp(argv[1], "--spawn-helper") == 0)
         return rex_spawn_helper(argc, argv);
+    if (argc == 2 && strcmp(argv[1], "--stop-self") == 0)
+        return run_stop_self();
     if (argc == 3 && strcmp(argv[1], "--exit") == 0)
         return atoi(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--bytes") == 0)

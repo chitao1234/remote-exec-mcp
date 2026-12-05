@@ -99,6 +99,8 @@ static const rex_error_spec kErrorSpecs[] = {
 const rex_error_spec *rex_error_spec_by_wire(const char *wire)
 {
     rex_u32 index;
+    if (wire == NULL)
+        return NULL;
     for (index = 0U; index < REX_ERROR_SPEC_COUNT; ++index) {
         if (strcmp(kErrorSpecs[index].wire, wire) == 0)
             return &kErrorSpecs[index];

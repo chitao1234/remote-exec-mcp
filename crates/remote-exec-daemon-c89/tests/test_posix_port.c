@@ -602,7 +602,7 @@ static void test_spawn_owner_guard(void)
     rex_loop_close(loop);
 }
 
-static void test_stop_interrupts_wait(void)
+static void test_stop_interrupts_wait(int signal_number)
 {
     int ready[2];
     pid_t pid;
@@ -639,8 +639,8 @@ static void test_stop_interrupts_wait(void)
     close(ready[1]);
     CHECK(read(ready[0], &byte, 1) == 1);
     close(ready[0]);
-    CHECK(kill(pid, SIGTERM) == 0);
-    CHECK(kill(pid, SIGTERM) == 0);
+    CHECK(kill(pid, signal_number) == 0);
+    CHECK(kill(pid, signal_number) == 0);
     CHECK(waitpid(pid, &status, 0) == pid);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
@@ -657,19 +657,29 @@ int main(void)
     CHECK(sigaction(SIGPIPE, &action, NULL) == 0);
     CHECK(rex_stop_install(&err) == REX_OK);
     memset(&action, 0, sizeof(action));
+    CHECK(sigaction(SIGINT, NULL, &action) == 0);
+    CHECK(action.sa_handler != SIG_DFL && action.sa_handler != SIG_IGN);
+    memset(&action, 0, sizeof(action));
+    CHECK(sigaction(SIGCHLD, NULL, &action) == 0);
+    CHECK(action.sa_handler == SIG_DFL);
+    memset(&action, 0, sizeof(action));
     CHECK(sigaction(SIGPIPE, NULL, &action) == 0);
     CHECK(action.sa_handler == SIG_IGN);
-    /* Opening a loop must not touch process signal state. */
+    /* Opening a loop must not touch process signal state or stop state. */
     action.sa_handler = SIG_DFL;
     CHECK(sigaction(SIGPIPE, &action, NULL) == 0);
+    rex_stop_request();
     CHECK(rex_loop_open(&loop, &err) == REX_OK);
+    CHECK(rex_stop_requested());
     memset(&action, 0, sizeof(action));
     CHECK(sigaction(SIGPIPE, NULL, &action) == 0);
     CHECK(action.sa_handler == SIG_DFL);
     rex_loop_close(loop);
+    rex_stop_reset();
     /* Restore the process-wide SIGPIPE policy for the remaining tests. */
     CHECK(rex_stop_install(&err) == REX_OK);
-    test_stop_interrupts_wait();
+    test_stop_interrupts_wait(SIGTERM);
+    test_stop_interrupts_wait(SIGINT);
     test_capture_close_and_exit();
     test_capture_utf8_stream();
     test_source_failure_notice();

@@ -151,6 +151,8 @@ rex_source_open(rex_source **out, rex_loop *loop, rex_u64 token, rex_size capaci
 
 void rex_source_retain(rex_source *source)
 {
+    if (source == NULL)
+        return;
     lock_source(source->mutex);
     ++source->refs;
     unlock_source(source->mutex);
@@ -212,6 +214,8 @@ rex_source_writable(rex_source *source, rex_size maximum, rex_size *capacity, re
     rex_size available;
     rex_result result = REX_OK;
 
+    if (source == NULL || capacity == NULL)
+        return REX_ERR_INVALID;
     lock_source(source->mutex);
     available = write_capacity(source);
     if (available == 0U && source->view.capture == REX_CAPTURE_OPEN && timeout_ms != 0U) {
@@ -368,6 +372,8 @@ rex_result rex_source_submit(rex_source *source, rex_u64 offset)
 {
     rex_result result = REX_OK;
 
+    if (source == NULL)
+        return REX_ERR_INVALID;
     lock_source(source->mutex);
     if (offset > source->view.next_offset)
         result = REX_ERR_INVALID;
@@ -395,6 +401,8 @@ rex_size rex_source_read(
     rex_size length = 0U;
     rex_u64 available;
 
+    if (source == NULL || (capacity != 0U && out == NULL))
+        return 0U;
     lock_source(source->mutex);
     if (view != NULL)
         *view = source->view;

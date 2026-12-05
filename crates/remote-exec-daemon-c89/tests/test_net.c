@@ -7,16 +7,38 @@
  */
 
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 
 #include "rex/rex_net.h"
 #include "rex/rex_net_test.h"
+#include "rex/rex_platform.h"
+
+#if defined(REX_PLATFORM_POSIX)
+#include <signal.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
 
 /* The net test links only the network backend, not a full port. */
+static int net_stop_flag;
+
 int rex_stop_requested(void)
 {
-    return 0;
+    return net_stop_flag;
 }
+
+#if defined(REX_PLATFORM_POSIX)
+static void reset_stop(void)
+{
+    net_stop_flag = 0;
+}
+
+static void request_stop(void)
+{
+    net_stop_flag = 1;
+}
+#endif
 
 static unsigned checks;
 static unsigned failures;
@@ -82,11 +104,168 @@ static void test_connect_success(void)
     rex_net_close(listener);
 }
 
+#if defined(REX_PLATFORM_POSIX)
+static int make_pair(rex_net **client_out, rex_net **server_out)
+{
+    rex_net *listener = NULL;
+    rex_net *client = NULL;
+    rex_net *server = NULL;
+    rex_u16 port = 0U;
+    rex_error err;
+
+    rex_error_clear(&err);
+    if (rex_net_listen("127.0.0.1", 0U, &listener, &port, &err) != REX_OK)
+        return 0;
+    if (rex_net_connect("127.0.0.1", port, 1000U, &client, &err) != REX_OK) {
+        rex_net_close(listener);
+        return 0;
+    }
+    if (rex_net_accept(listener, 1000U, &server, &err) != REX_OK) {
+        rex_net_close(client);
+        rex_net_close(listener);
+        return 0;
+    }
+    rex_net_close(listener);
+    *client_out = client;
+    *server_out = server;
+    return 1;
+}
+
+static void test_stop_before_calls(void)
+{
+    rex_net *listener = NULL;
+    rex_net *client = NULL;
+    rex_net *server = NULL;
+    rex_u16 port = 0U;
+    rex_error err;
+    rex_result result;
+    rex_u8 byte = 0U;
+    rex_size got = 0U;
+
+    rex_error_clear(&err);
+    reset_stop();
+    rex_net_test_force_pending(1);
+    request_stop();
+    result = rex_net_connect("127.0.0.1", 1U, 100U, &client, &err);
+    check(result == REX_ERR_INTERRUPTED, "stop before connect");
+    check(client == NULL, "stop before connect output");
+    rex_net_test_force_pending(0);
+
+    reset_stop();
+    result = rex_net_listen("127.0.0.1", 0U, &listener, &port, &err);
+    check(result == REX_OK, "stop listener create");
+    if (result == REX_OK) {
+        request_stop();
+        result = rex_net_accept(listener, 100U, &server, &err);
+        check(result == REX_ERR_INTERRUPTED, "stop before accept");
+        reset_stop();
+        rex_net_close(listener);
+    }
+
+    reset_stop();
+    if (!make_pair(&client, &server))
+        return;
+    request_stop();
+    result = rex_net_recv(server, &byte, 1U, &got, 100U, &err);
+    check(result == REX_ERR_INTERRUPTED, "stop before recv");
+    result = rex_net_wait_writable(client, 100U, &err);
+    check(result == REX_ERR_INTERRUPTED, "stop before wait_writable");
+    reset_stop();
+    rex_net_close(client);
+    rex_net_close(server);
+}
+
+static void alarm_handler(int signal_number)
+{
+    (void)signal_number;
+    net_stop_flag = 1;
+}
+
+static void start_alarm(unsigned milliseconds)
+{
+    struct itimerval timer;
+
+    memset(&timer, 0, sizeof(timer));
+    timer.it_value.tv_sec = (long)(milliseconds / 1000U);
+    timer.it_value.tv_usec = (long)((milliseconds % 1000U) * 1000U);
+    (void)setitimer(ITIMER_REAL, &timer, NULL);
+}
+
+static void stop_alarm(void)
+{
+    struct itimerval timer;
+
+    memset(&timer, 0, sizeof(timer));
+    (void)setitimer(ITIMER_REAL, &timer, NULL);
+}
+
+static long elapsed_ms(const struct timeval *start, const struct timeval *end)
+{
+    return (long)(end->tv_sec - start->tv_sec) * 1000L
+           + (long)(end->tv_usec - start->tv_usec) / 1000L;
+}
+
+static void test_eintr_stop(void)
+{
+    struct sigaction action;
+    rex_net *listener = NULL;
+    rex_net *client = NULL;
+    rex_net *server = NULL;
+    rex_u16 port = 0U;
+    rex_error err;
+    rex_result result;
+    rex_u8 byte = 0U;
+    rex_size got = 0U;
+    struct timeval start;
+    struct timeval end;
+
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = alarm_handler;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    check(sigaction(SIGALRM, &action, NULL) == 0, "install SIGALRM");
+    reset_stop();
+    rex_error_clear(&err);
+
+    result = rex_net_listen("127.0.0.1", 0U, &listener, &port, &err);
+    check(result == REX_OK, "eintr listener");
+    if (result != REX_OK)
+        return;
+    gettimeofday(&start, NULL);
+    start_alarm(10U);
+    result = rex_net_accept(listener, 5000U, &client, &err);
+    stop_alarm();
+    gettimeofday(&end, NULL);
+    check(result == REX_ERR_INTERRUPTED, "accept EINTR stop");
+    check(elapsed_ms(&start, &end) < 1000L, "accept EINTR prompt");
+    reset_stop();
+    rex_net_close(listener);
+
+    if (!make_pair(&client, &server))
+        return;
+    reset_stop();
+    gettimeofday(&start, NULL);
+    start_alarm(10U);
+    result = rex_net_recv(server, &byte, 1U, &got, 5000U, &err);
+    stop_alarm();
+    gettimeofday(&end, NULL);
+    check(result == REX_ERR_INTERRUPTED, "recv EINTR stop");
+    check(elapsed_ms(&start, &end) < 1000L, "recv EINTR prompt");
+    reset_stop();
+    rex_net_close(client);
+    rex_net_close(server);
+}
+#endif
+
 int main(void)
 {
     test_connect_timeout();
     test_wait_timeout();
     test_connect_success();
+#if defined(REX_PLATFORM_POSIX)
+    test_stop_before_calls();
+    test_eintr_stop();
+#endif
     if (failures != 0U) {
         printf("%u network check(s) failed\n", failures);
         return 1;

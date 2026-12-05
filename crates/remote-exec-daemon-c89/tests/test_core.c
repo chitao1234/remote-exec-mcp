@@ -168,6 +168,51 @@ static void test_stop_state(void)
     CHECK(strcmp(rex_result_name(REX_ERR_INTERRUPTED), "interrupted") == 0);
 }
 
+static void test_source_error_paths(void)
+{
+    rex_loop *loop = NULL;
+    rex_source *source = NULL;
+    rex_source *closed = NULL;
+    rex_source_view view;
+    rex_error err;
+    rex_size written = 1U;
+    rex_size capacity = 1U;
+    static const rex_u8 euro[] = {0xE2U, 0x82U, 0xACU};
+
+    rex_error_clear(&err);
+    CHECK(rex_loop_open(&loop, &err) == REX_OK);
+    CHECK(rex_source_open(NULL, loop, 1U, 4U, &err) == REX_ERR_INVALID);
+    CHECK(rex_source_open(&source, NULL, 1U, 4U, &err) == REX_ERR_INVALID);
+    CHECK(rex_source_open(&source, loop, 1U, 0U, &err) == REX_ERR_INVALID);
+
+    CHECK(rex_source_open(&source, loop, 1U, 2U, &err) == REX_OK);
+    CHECK(rex_source_write_text(NULL, "x", 1U, &written, 0U) == REX_ERR_INVALID);
+    CHECK(rex_source_write_text(source, NULL, 1U, &written, 0U) == REX_ERR_INVALID);
+    CHECK(rex_source_write_text(source, "x", 1U, NULL, 0U) == REX_ERR_INVALID);
+    CHECK(rex_source_write_text(source, euro, sizeof(euro), &written, 0U) == REX_ERR_INVALID);
+    CHECK(rex_source_write(source, "ab", 2U, &written) == REX_OK);
+    CHECK(written == 2U);
+    CHECK(rex_source_write_text(source, "x", 1U, &written, 0U) == REX_ERR_AGAIN);
+    CHECK(rex_source_write_text(source, "x", 1U, &written, 10U) == REX_ERR_AGAIN);
+    CHECK(rex_source_writable(source, 4U, &capacity, 0U) == REX_ERR_AGAIN);
+    CHECK(capacity == 0U);
+    CHECK(rex_source_writable(NULL, 4U, &capacity, 0U) == REX_ERR_INVALID);
+    CHECK(rex_source_writable(source, 4U, NULL, 0U) == REX_ERR_INVALID);
+    CHECK(rex_source_submit(NULL, 0U) == REX_ERR_INVALID);
+    CHECK(rex_source_submit(source, 3U) == REX_ERR_INVALID);
+    CHECK(rex_source_read(NULL, 0U, NULL, 0U, &view) == 0U);
+    CHECK(rex_source_read(source, 0U, NULL, 1U, &view) == 0U);
+    rex_source_retain(NULL);
+
+    CHECK(rex_source_open(&closed, loop, 2U, 4U, &err) == REX_OK);
+    rex_source_finish(closed, REX_OK, REX_SOURCE_ERROR_NONE, 0U);
+    CHECK(rex_source_write_text(closed, "x", 1U, &written, 0U) == REX_ERR_CLOSED);
+    CHECK(rex_source_writable(closed, 4U, &capacity, 0U) == REX_ERR_CLOSED);
+    rex_source_release(source);
+    rex_source_release(closed);
+    rex_loop_close(loop);
+}
+
 static void test_sources(void)
 {
     rex_loop *loop = NULL;
@@ -522,6 +567,7 @@ int main(void)
     test_stop_state();
     test_time();
     test_sources();
+    test_source_error_paths();
     test_config();
     test_workdir_error_bounds();
     if (failures != 0) {
