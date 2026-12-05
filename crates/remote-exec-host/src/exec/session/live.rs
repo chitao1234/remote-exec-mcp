@@ -251,7 +251,6 @@ impl Drop for LiveSession {
                 }
                 output.cancel_capture();
                 output.join_capture().await;
-                output.close_process().await;
                 if let Err(error) = output.cleanup().await {
                     tracing::warn!(%error, "failed to remove unstored exec replay capture");
                 }

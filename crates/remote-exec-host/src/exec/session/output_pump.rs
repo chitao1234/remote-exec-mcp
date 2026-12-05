@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
@@ -115,19 +115,26 @@ struct Inner {
     replay_path: Option<PathBuf>,
     started_at: Instant,
     attachments: AtomicUsize,
-    creation_interests: AtomicUsize,
-    discard_requested: AtomicBool,
+    creation_pending: AtomicBool,
+    cleanup: AtomicU8,
     cancel: CancellationToken,
     control_cancel: CancellationToken,
     reader_control: Option<Box<dyn Fn(ReadInterest) + Send + Sync>>,
     process: Option<Arc<super::process::SessionProcess>>,
     writer: SessionWriter,
-    stop_job: Mutex<Option<StopJob>>,
+    stop: watch::Sender<StopState>,
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    workers: Mutex<Vec<CaptureWorker>>,
+    io_workers: Mutex<Vec<CaptureWorker>>,
     exit_worker: Mutex<Option<CaptureWorker>>,
-    stop_failed: CancellationToken,
-    cleanup_started: AtomicBool,
+}
+
+#[repr(u8)]
+enum CleanupStage {
+    Open,
+    // Close attachment admission as part of capture cancellation.
+    Discarding,
+    // The cleanup caller owns replay removal and LiveSession::drop can defer to it.
+    Cleaning,
 }
 
 // Installed before any pump task can join workers or publish a source result.
@@ -161,14 +168,15 @@ pub struct SessionCreationInterest {
 
 impl Drop for SessionCreationInterest {
     fn drop(&mut self) {
-        self.inner.creation_interests.fetch_sub(1, Ordering::AcqRel);
+        self.inner.creation_pending.store(false, Ordering::Release);
         self.inner.state.send_modify(|_| {});
     }
 }
 
-struct StopJob {
-    worker: Option<CaptureWorker>,
-    outcome: watch::Receiver<Option<Result<(), String>>>,
+enum StopState {
+    Idle,
+    Running,
+    Finished(Result<(), String>),
 }
 
 /// Physical work stays with the source until its actual completion. A cancelled
@@ -258,19 +266,17 @@ impl SessionOutput {
                 replay_path,
                 started_at: Instant::now(),
                 attachments: AtomicUsize::new(0),
-                creation_interests: AtomicUsize::new(0),
-                discard_requested: AtomicBool::new(false),
+                creation_pending: AtomicBool::new(false),
+                cleanup: AtomicU8::new(CleanupStage::Open as u8),
                 cancel: CancellationToken::new(),
                 control_cancel: CancellationToken::new(),
                 reader_control,
                 process,
                 writer,
-                stop_job: Mutex::new(None),
+                stop: watch::Sender::new(StopState::Idle),
                 pump: Mutex::new(None),
-                workers: Mutex::new(workers),
+                io_workers: Mutex::new(workers),
                 exit_worker: Mutex::new(exit_worker),
-                stop_failed: CancellationToken::new(),
-                cleanup_started: AtomicBool::new(false),
             }),
         }
     }
@@ -305,72 +311,66 @@ impl SessionOutput {
     }
 
     pub(crate) fn interrupt_process(&self) {
-        // A held lock already means another interrupt or an explicit stop
-        // owns termination. Do not delay acknowledgement on that work.
-        let Ok(mut job) = self.inner.stop_job.try_lock() else {
-            return;
-        };
-        if job.is_none() && !self.control_is_closed() {
-            *job = self.start_stop_job(true);
+        if !self.control_is_closed() {
+            self.start_stop_job(true);
         }
     }
 
-    fn start_stop_job(&self, interrupt: bool) -> Option<StopJob> {
-        let process = self.inner.process.clone()?;
-        let stop = self.inner.control_cancel.clone();
-        let (outcome, result) = watch::channel(None);
-        let worker = spawn_capture_task(async move {
-            let result = if interrupt {
-                process.interrupt(&stop).await.inspect_err(|error| {
-                    tracing::error!(error = %format!("{error:#}"), "interrupting exec process failed");
-                })
+    fn start_stop_job(&self, interrupt: bool) {
+        let Some(process) = self.inner.process.clone() else {
+            return;
+        };
+        let outcome = self.inner.stop.clone();
+        if !outcome.send_if_modified(|state| {
+            if matches!(state, StopState::Idle) {
+                *state = StopState::Running;
+                true
             } else {
-                process.stop().await
+                false
+            }
+        }) {
+            return;
+        }
+
+        // The stop task owns the process reference and publishes completion
+        // after the native stop returns, even if every request waiter has left.
+        let control = self.inner.control_cancel.clone();
+        tokio::spawn(async move {
+            let work = async move {
+                if interrupt {
+                    process.interrupt(&control).await
+                } else {
+                    process.stop().await
+                }
             };
-            outcome.send_replace(Some(result.map_err(|error| format!("{error:#}"))));
+            let result = match AssertUnwindSafe(work).catch_unwind().await {
+                Ok(result) => result.map_err(|error| format!("{error:#}")),
+                Err(panic) => Err(format!(
+                    "exec stop task panicked: {}",
+                    panic_message(panic.as_ref())
+                )),
+            };
+            if let (true, Err(error)) = (interrupt, &result) {
+                tracing::error!(%error, "interrupting exec process failed");
+            }
+            outcome.send_replace(StopState::Finished(result));
         });
-        Some(StopJob {
-            worker: Some(worker),
-            outcome: result,
-        })
     }
 
     pub async fn stop_process(&self) -> anyhow::Result<()> {
         self.request_stop();
-        let mut job = self.inner.stop_job.lock().await;
-        if job.is_none() {
-            *job = self.start_stop_job(false);
-        }
-        let Some(current) = job.as_mut() else {
+        if self.inner.process.is_none() {
             return Ok(());
-        };
-        let outcome = loop {
-            if let Some(outcome) = current.outcome.borrow().clone() {
-                break outcome;
-            }
-            if current.outcome.changed().await.is_err() {
-                let cause = match current.worker.take() {
-                    Some(mut worker) => worker.join().await.err(),
-                    None => None,
-                };
-                self.inner.stop_failed.cancel();
-                return Err(cause.unwrap_or_else(|| {
-                    anyhow::anyhow!("session stop worker ended without a result")
-                }));
-            }
-        };
-        if let Some(worker) = current.worker.as_mut() {
-            if let Err(error) = worker.join().await {
-                tracing::error!(error = %format!("{error:#}"), "exec stop worker cleanup failed after its result");
-            }
         }
-        current.worker = None;
-        match outcome {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                self.inner.stop_failed.cancel();
-                Err(anyhow::anyhow!(error))
-            }
+        self.start_stop_job(false);
+        let mut stop = self.inner.stop.subscribe();
+        let state = stop
+            .wait_for(|state| matches!(state, StopState::Finished(_)))
+            .await?;
+        match &*state {
+            StopState::Finished(Ok(())) => Ok(()),
+            StopState::Finished(Err(error)) => Err(anyhow::anyhow!("{error}")),
+            _ => unreachable!("wait_for observes a finished stop"),
         }
     }
 
@@ -380,7 +380,7 @@ impl SessionOutput {
         }
     }
 
-    pub(super) async fn close_process(&self) {
+    async fn close_process(&self) {
         if let Some(process) = &self.inner.process {
             process.close().await;
         }
@@ -390,19 +390,21 @@ impl SessionOutput {
     pub(crate) fn add_worker(&self, worker: CaptureWorker) {
         // Tests may inject a failed worker while keeping the source open.
         self.inner
-            .workers
+            .io_workers
             .try_lock()
             .expect("unpublished capture workers")
             .push(worker);
     }
 
     pub(super) fn cleanup_started(&self) -> bool {
-        self.inner.cleanup_started.load(Ordering::Acquire)
+        self.inner.cleanup.load(Ordering::Acquire) == CleanupStage::Cleaning as u8
     }
 
     pub fn cancel_capture(&self) {
         self.request_stop();
-        self.inner.discard_requested.store(true, Ordering::SeqCst);
+        self.inner
+            .cleanup
+            .fetch_max(CleanupStage::Discarding as u8, Ordering::SeqCst);
         self.inner.cancel.cancel();
         self.request_reader(ReadInterest::Abandon);
         self.inner.state.send_modify(|_| {});
@@ -461,7 +463,7 @@ impl SessionOutput {
     }
 
     async fn join_workers(&self) -> anyhow::Result<()> {
-        let mut workers = self.inner.workers.lock().await;
+        let mut workers = self.inner.io_workers.lock().await;
         let mut failure = None;
         for worker in workers.iter_mut() {
             if let Err(error) = worker.join().await {
@@ -476,9 +478,12 @@ impl SessionOutput {
         drop(workers);
         let mut exit_worker = self.inner.exit_worker.lock().await;
         if let Some(worker) = exit_worker.as_mut() {
+            let mut stop = self.inner.stop.subscribe();
+            // Observe the result even if the task failed before anyone
+            // called stop_process or the stop waiter has been cancelled.
             let joined = tokio::select! {
                 biased;
-                _ = self.inner.stop_failed.cancelled() => None,
+                _ = stop.wait_for(|state| matches!(state, StopState::Finished(Err(_)))) => None,
                 result = worker.join() => Some(result),
             };
             match joined {
@@ -516,14 +521,17 @@ impl SessionOutput {
     }
 
     pub(crate) fn creation_interest(&self) -> SessionCreationInterest {
-        self.inner.creation_interests.fetch_add(1, Ordering::AcqRel);
+        assert!(
+            !self.inner.creation_pending.swap(true, Ordering::AcqRel),
+            "one exec creator owns takeover"
+        );
         SessionCreationInterest {
             inner: self.inner.clone(),
         }
     }
 
     pub(crate) fn has_creation_interest(&self) -> bool {
-        self.inner.creation_interests.load(Ordering::Acquire) != 0
+        self.inner.creation_pending.load(Ordering::Acquire)
     }
 
     pub fn capture_error(&self) -> Option<DomainError> {
@@ -615,7 +623,7 @@ impl SessionOutput {
     /// already be gone.
     pub fn attach(&self) -> Option<SessionAttachment> {
         self.inner.attachments.fetch_add(1, Ordering::SeqCst);
-        if self.inner.discard_requested.load(Ordering::SeqCst) {
+        if self.inner.cleanup.load(Ordering::SeqCst) != CleanupStage::Open as u8 {
             if self.inner.attachments.fetch_sub(1, Ordering::SeqCst) == 1 {
                 self.inner.state.send_modify(|_| {});
             }
@@ -722,8 +730,9 @@ impl SessionOutput {
     ///
     /// The caller owns cleanup until all consumers detach and deletion is attempted.
     pub async fn cleanup(&self) -> std::io::Result<()> {
-        self.inner.cleanup_started.store(true, Ordering::Release);
-        self.inner.discard_requested.store(true, Ordering::SeqCst);
+        self.inner
+            .cleanup
+            .store(CleanupStage::Cleaning as u8, Ordering::SeqCst);
         self.wait_detached().await;
         self.inner.replay.lock().await.remove_file().await
     }
@@ -1028,6 +1037,52 @@ mod tests {
     #[test]
     fn reader_queue_slots_remain_compact() {
         assert!(std::mem::size_of::<super::CaptureResult>() <= 64);
+    }
+
+    #[tokio::test]
+    async fn stop_failure_unblocks_an_exit_join_without_a_stop_waiter() {
+        use futures_util::FutureExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let output = super::SessionOutput::open(
+            replay(root.path(), 1024),
+            None,
+            SessionWriter::Closed,
+            None,
+        );
+        let release = tokio_util::sync::CancellationToken::new();
+        let wait = release.clone();
+        let (exited, completion) = tokio::sync::oneshot::channel();
+        let mut worker_done = Box::pin(completion);
+        *output.inner.exit_worker.lock().await = Some(super::spawn_capture_task(async move {
+            wait.cancelled().await;
+            let _ = exited.send(());
+        }));
+        output.inner.stop.send_replace(super::StopState::Running);
+
+        let mut join = Box::pin(output.join_workers());
+        assert!(join.as_mut().now_or_never().is_none());
+        output
+            .inner
+            .stop
+            .send_replace(super::StopState::Finished(Err("native stop failed".into())));
+        tokio::time::timeout(Duration::from_secs(2), join)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.inner.exit_worker.lock().await.is_none());
+
+        #[cfg(unix)]
+        {
+            assert!(worker_done.as_mut().now_or_never().is_none());
+            release.cancel();
+            tokio::time::timeout(Duration::from_secs(2), worker_done)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        #[cfg(windows)]
+        assert!(worker_done.as_mut().now_or_never().unwrap().is_err());
     }
 
     #[tokio::test]
@@ -1490,14 +1545,14 @@ mod tests {
         let dir = output.replay_path().unwrap().to_path_buf();
         let cleanup_output = output.clone();
         let cleanup = tokio::spawn(async move { cleanup_output.cleanup().await });
-        while !output
-            .inner
-            .discard_requested
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        while !output.cleanup_started() {
             tokio::task::yield_now().await;
         }
         assert!(dir.exists(), "attached capture must survive cleanup");
+
+        output.cancel_capture();
+        assert!(output.cleanup_started());
+        assert!(output.attach().is_none());
 
         drop(attachment);
         tokio::time::timeout(Duration::from_secs(5), cleanup)
