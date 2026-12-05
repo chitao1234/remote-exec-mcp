@@ -4,7 +4,8 @@
   "type": "object",
   "properties": {
     "create_parent": {
-      "type": "boolean"
+      "type": "boolean",
+      "default": false
     },
     "destination": {
       "type": "object",
@@ -138,7 +139,6 @@
   },
   "additionalProperties": false,
   "required": [
-    "destination",
-    "create_parent"
+    "destination"
   ]
 }

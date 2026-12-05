@@ -71,6 +71,14 @@ async fn transfer_files_is_listed_for_mcp_clients() {
         .find(|tool| tool.name.as_ref() == "remote_transfer_files")
         .expect("transfer_files tool is listed");
     let schema = serde_json::to_value(&transfer.input_schema).unwrap();
+    assert_eq!(schema["properties"]["create_parent"]["default"], false);
+    assert!(
+        !schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field == "create_parent")
+    );
     assert_eq!(
         schema["properties"]["destination_symlink_mode"]["default"],
         "follow"
@@ -224,6 +232,35 @@ async fn transfer_files_defaults_to_merge_overwrite() {
     assert_eq!(std::fs::read_to_string(&destination).unwrap(), "new\n");
     assert_eq!(result.structured_content["replaced"], false);
     assert_eq!(result.structured_content["destination_state"], "merged");
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn transfer_files_requires_an_opt_in_to_create_missing_parents() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
+    let directory = local_dir(&fixture);
+    let source = directory.join("source.txt");
+    let parent = directory.join("missing");
+    let destination = parent.join("dest.txt");
+    std::fs::write(&source, "hello\n").unwrap();
+
+    let result = fixture
+        .call_tool_error_result(
+            "transfer_files",
+            serde_json::json!({
+                "source": { "target": "local", "path": authorized_path(&source) },
+                "destination": { "target": "local", "path": authorized_path(&destination) }
+            }),
+        )
+        .await;
+
+    assert_eq!(
+        result.structured_content["error"]["code"],
+        "transfer_parent_missing",
+        "{}",
+        result.text_output()
+    );
+    assert!(!parent.exists());
     fixture.shutdown().await;
 }
 
