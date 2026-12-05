@@ -1004,6 +1004,13 @@ static rex_result handle_transfer_open(
     }
     rex_arena_reset(&link->arena);
     if (result != REX_OK || transfer == NULL) {
+        rex_log_line log;
+
+        rex_log_begin(&log, REX_LOG_ERROR, "transfer", "open failed");
+        rex_log_uint(&log, "stream", stream->id);
+        rex_log_result(&log, result);
+        rex_log_str(&log, "message", err != NULL ? err->message : "");
+        rex_log_flush(&log);
         if (transfer != NULL)
             rex_transfer_free(transfer);
         if (result == REX_ERR_INVALID) {
