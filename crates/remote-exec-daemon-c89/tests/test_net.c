@@ -18,17 +18,20 @@
 #include <signal.h>
 #include <sys/time.h>
 #include <unistd.h>
+#elif defined(REX_PLATFORM_OS2)
+#define INCL_DOS
+#include <os2.h>
+#include <process.h>
 #endif
 
 /* The net test links only the network backend, not a full port. */
-static int net_stop_flag;
+static volatile int net_stop_flag;
 
 int rex_stop_requested(void)
 {
     return net_stop_flag;
 }
 
-#if defined(REX_PLATFORM_POSIX)
 static void reset_stop(void)
 {
     net_stop_flag = 0;
@@ -38,7 +41,6 @@ static void request_stop(void)
 {
     net_stop_flag = 1;
 }
-#endif
 
 static unsigned checks;
 static unsigned failures;
@@ -104,7 +106,6 @@ static void test_connect_success(void)
     rex_net_close(listener);
 }
 
-#if defined(REX_PLATFORM_POSIX)
 static int make_pair(rex_net **client_out, rex_net **server_out)
 {
     rex_net *listener = NULL;
@@ -175,6 +176,7 @@ static void test_stop_before_calls(void)
     rex_net_close(server);
 }
 
+#if defined(REX_PLATFORM_POSIX)
 static void alarm_handler(int signal_number)
 {
     (void)signal_number;
@@ -279,15 +281,73 @@ static void test_eintr_stop(void)
 }
 #endif
 
+#if defined(REX_PLATFORM_OS2)
+static void os2_stop_thread(void *argument)
+{
+    REX_UNUSED(argument);
+    DosSleep(50U);
+    net_stop_flag = 1;
+    _endthread();
+}
+
+static void test_os2_blocking_stop(void)
+{
+    rex_net *listener = NULL;
+    rex_net *client = NULL;
+    rex_net *server = NULL;
+    rex_u16 port = 0U;
+    rex_error err;
+    rex_result result;
+    rex_u8 byte = 0U;
+    rex_size got = 0U;
+    time_t started;
+    time_t finished;
+    int tid;
+
+    reset_stop();
+    rex_error_clear(&err);
+    if (rex_net_listen("127.0.0.1", 0U, &listener, &port, &err) != REX_OK)
+        return;
+    tid = _beginthread(os2_stop_thread, NULL, 64U * 1024U, NULL);
+    check(tid != -1, "os2 stop thread");
+    started = time(NULL);
+    result = rex_net_accept(listener, 5000U, &client, &err);
+    finished = time(NULL);
+    check(result == REX_ERR_INTERRUPTED, "os2 accept interrupted");
+    check(client == NULL, "os2 accept output");
+    check(finished - started < 3, "os2 accept prompt");
+    rex_net_close(listener);
+    if (client != NULL)
+        rex_net_close(client);
+
+    reset_stop();
+    if (!make_pair(&client, &server))
+        return;
+    reset_stop();
+    tid = _beginthread(os2_stop_thread, NULL, 64U * 1024U, NULL);
+    check(tid != -1, "os2 stop thread recv");
+    started = time(NULL);
+    result = rex_net_recv(server, &byte, 1U, &got, 5000U, &err);
+    finished = time(NULL);
+    check(result == REX_ERR_INTERRUPTED, "os2 recv interrupted");
+    check(finished - started < 3, "os2 recv prompt");
+    reset_stop();
+    rex_net_close(client);
+    rex_net_close(server);
+}
+#endif
+
 int main(void)
 {
     test_connect_timeout();
     test_wait_timeout();
     test_connect_success();
-#if defined(REX_PLATFORM_POSIX)
     test_stop_before_calls();
+#if defined(REX_PLATFORM_POSIX)
     test_send_eintr_stop();
     test_eintr_stop();
+#elif defined(REX_PLATFORM_OS2)
+    test_os2_blocking_stop();
 #endif
     if (failures != 0U) {
         printf("%u network check(s) failed\n", failures);

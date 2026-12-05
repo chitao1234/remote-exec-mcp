@@ -53,7 +53,7 @@ int main(int argc, char **argv)
 
     REX_UNUSED(argc);
     directory_of(argv[0], directory, sizeof(directory));
-    snprintf(probe, sizeof(probe), "%s\\c89-doserror-probe.exe", directory);
+    snprintf(probe, sizeof(probe), "%s\\doserror-probe.exe", directory);
     used = strlen(probe) + 1U;
     memcpy(args, probe, used);
 

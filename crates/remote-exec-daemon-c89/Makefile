@@ -1,27 +1,83 @@
+# Unified C89 daemon build.
+#
+# Platform differences are data in the toolchain block below.  Rules, suite
+# definitions, and binary names are shared.  Compatible with GNU make 3.77:
+# no eval, call, if, or order-only (|) prerequisites.
+
 TARGET ?= posix
 BUILD_DIR ?= build
-CC ?= cc
 
-CC_WEXTRA := $(shell printf 'int x;\n' | $(CC) -std=gnu89 -Wextra -Werror -x c -c -o /dev/null - >/dev/null 2>&1 && echo -Wextra)
-CC_MP := $(shell if printf 'int x;\n' | $(CC) -std=gnu89 -MP -Werror -x c -c -o /dev/null - 2>&1 | grep -q .; then :; else echo -MP; fi)
+BUILD_ROOT := $(BUILD_DIR)/$(TARGET)
+OBJ_DIR := $(BUILD_ROOT)/obj
+BIN_DIR := $(BUILD_ROOT)/bin
+GEN_DIR := $(BUILD_ROOT)/generated
+SYS_DIR := $(BUILD_ROOT)/sys
 
-WARN_FLAGS = -Wall $(CC_WEXTRA)
-DEP_FLAGS = -Wp,-MMD,$(@:.o=.d) $(CC_MP)
-POSIX_FEATURE_FLAGS = -D_GNU_SOURCE -D_POSIX_C_SOURCE=200112L
-
-REX_GENERATED_DIR = $(BUILD_DIR)/generated
-REX_BUILD_METADATA_HEADER = $(REX_GENERATED_DIR)/rex/rex_build_metadata.h
-REX_BUILD_METADATA_SCRIPT = scripts/write_build_version_header.sh
+META := $(GEN_DIR)/rex/rex_build_metadata.h
+META_SCRIPT := scripts/write_build_version_header.sh
 
 WATCOM ?= /opt/openwatcom-v2
-WCC ?= $(WATCOM)/binl64/wcc386
-WLINK ?= $(WATCOM)/binl64/wlink
+WCC = $(WATCOM)/binl64/wcc386
+WLINK = $(WATCOM)/binl64/wlink
 OS2TK ?= /opt/os2tk45
 
 export WATCOM
 export PATH := $(WATCOM)/binl64:$(WATCOM)/binl:$(PATH)
 export INCLUDE := $(WATCOM)/h
 export LIB = $(WATCOM)/lib386;$(WATCOM)/lib386/os2
+
+CC ?= cc
+WARN_FLAGS := -Wall $(shell printf 'int x;\n' | $(CC) -std=gnu89 -Wextra -Werror -x c -c -o /dev/null - >/dev/null 2>&1 && echo -Wextra)
+CC_MP := $(shell if printf 'int x;\n' | $(CC) -std=gnu89 -MP -Werror -x c -c -o /dev/null - 2>&1 | grep -q .; then :; else echo -MP; fi)
+DEP_FLAGS = -Wp,-MMD,$(@:.o=.d) $(CC_MP)
+
+OS2TK_INCLUDE := $(SYS_DIR)/os2tk-h
+
+ifneq ($(filter posix fake,$(TARGET)),)
+PLATFORM_CFLAGS = -std=gnu89 $(WARN_FLAGS) -O2 -g -I$(GEN_DIR) -Iinclude \
+	-D_GNU_SOURCE -D_POSIX_C_SOURCE=200112L -pthread
+COMPILE_LINE = $(CC) $(PLATFORM_CFLAGS) $(DEP_FLAGS) -c -o $@
+define LINK
+	@mkdir -p $(dir $@)
+	$(CC) $(PLATFORM_CFLAGS) -o $@ $^
+endef
+EXE =
+SYS_STAMP =
+SYS_LIBS =
+FS_SRCS = src/port/posix/fs_posix.c
+NET_SRCS = src/net/net_posix.c
+PORT_SRCS = src/port/posix/port_posix.c src/core/mutex_posix.c
+ENC_SRCS =
+PEER_EXTRA_CFLAGS = -DREX_PORT_TEST
+RUNNER_EXTRA_CFLAGS =
+else
+PLATFORM_CFLAGS = -bt=OS2 -q -w4 -ox -of+ -i=$(GEN_DIR) -i=include \
+	-i=$(OS2TK_INCLUDE) -i=$(WATCOM)/h -i=$(WATCOM)/h/os2 \
+	-DTCPV40HDRS -DBSD_SELECT -DINCL_NOPMAPI
+OS2_DEP_FLAGS = -ad=$(@:.o=.d) -adt=$@ -add=$< -adfs
+COMPILE_LINE = $(WCC) $(PLATFORM_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@
+define LINK
+	@mkdir -p $(dir $@)
+	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
+	@for f in $^; do case $$f in *.lib) printf 'lib %s\n' "$$f";; *) printf 'file %s\n' "$$f";; esac; done >> $@.lnk
+	@printf 'lib os2386\n' >> $@.lnk
+	$(WLINK) @$@.lnk
+endef
+EXE = .exe
+SYS_STAMP = $(OS2TK_INCLUDE)/.stamp
+SYS_LIBS = $(OS2TK)/lib/so32dll.lib $(OS2TK)/lib/tcp32dll.lib $(OS2TK)/lib/libconv.lib
+FS_SRCS = src/port/os2/fs_os2.c
+NET_SRCS = src/net/net_os2.c
+PORT_SRCS = src/port/os2/port_os2.c src/core/mutex_os2.c
+ENC_SRCS = src/port/os2/encoding_os2.c
+PEER_EXTRA_CFLAGS = -DREX_OS2_TEST
+RUNNER_EXTRA_CFLAGS = -DREX_PORT_TEST
+endif
+
+define COMPILE
+	@mkdir -p $(dir $@)
+	$(COMPILE_LINE)
+endef
 
 CORE_SRCS = \
 	src/core/source.c \
@@ -43,47 +99,16 @@ WIRE_SRCS = \
 
 MUX_SRCS = src/mux/yamux.c
 RUNTIME_SRCS = src/runtime/reverse.c src/runtime/transfer.c
-NET_POSIX_SRCS = src/net/net_posix.c
-NET_OS2_SRCS = src/net/net_os2.c
-
 COMMON_SRCS = src/main.c $(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) $(RUNTIME_SRCS)
-POSIX_BACKEND_SRCS = src/port/posix/port_posix.c src/port/posix/fs_posix.c src/core/mutex_posix.c $(NET_POSIX_SRCS)
-FAKE_BACKEND_SRCS = src/port/fake/port_fake.c src/port/posix/fs_posix.c src/core/mutex_fake.c $(NET_POSIX_SRCS)
-OS2_BACKEND_SRCS = src/port/os2/port_os2.c src/port/os2/encoding_os2.c src/port/os2/fs_os2.c src/core/mutex_os2.c $(NET_OS2_SRCS)
 
-POSIX_CFLAGS = -std=gnu89 $(WARN_FLAGS) -O2 -g -I$(REX_GENERATED_DIR) -Iinclude $(POSIX_FEATURE_FLAGS) -pthread
-POSIX_OBJS = $(patsubst %.c,$(BUILD_DIR)/posix/%.o,$(COMMON_SRCS) $(POSIX_BACKEND_SRCS))
-POSIX_BIN = $(BUILD_DIR)/remote-exec-daemon-c89
-
-FAKE_CFLAGS = -std=gnu89 $(WARN_FLAGS) -O2 -g -I$(REX_GENERATED_DIR) -Iinclude $(POSIX_FEATURE_FLAGS)
-FAKE_OBJS = $(patsubst %.c,$(BUILD_DIR)/fake/%.o,$(COMMON_SRCS) $(FAKE_BACKEND_SRCS))
-FAKE_BIN = $(BUILD_DIR)/remote-exec-daemon-c89-fake
-
-WIRE_TEST_CFLAGS = -std=gnu89 $(WARN_FLAGS) -O2 -g -I$(REX_GENERATED_DIR) -Iinclude $(POSIX_FEATURE_FLAGS) -pthread -DREX_PORT_TEST
-WIRE_TEST_SRCS = tests/test_wire.c src/core/error.c src/core/buf.c $(WIRE_SRCS)
-WIRE_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(WIRE_TEST_SRCS))
-WIRE_TEST_BIN = $(BUILD_DIR)/test-wire
-
-YAMUX_TEST_SRCS = tests/test_yamux.c src/core/error.c src/core/buf.c $(MUX_SRCS)
-YAMUX_TEST_CFLAGS = $(WIRE_TEST_CFLAGS) -DREX_YAMUX_TEST
-YAMUX_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/yamux-test/%.o,$(YAMUX_TEST_SRCS))
-YAMUX_TEST_BIN = $(BUILD_DIR)/test-yamux
-
-CORE_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(CORE_TEST_SRCS))
-CORE_TEST_BIN = $(BUILD_DIR)/test-core
-
-RUNTIME_TEST_SRCS = tests/test_runtime.c $(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) \
-	src/runtime/transfer.c $(FAKE_BACKEND_SRCS)
-RUNTIME_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(RUNTIME_TEST_SRCS))
-RUNTIME_TEST_BIN = $(BUILD_DIR)/test-runtime
-
-TRANSFER_TEST_SRCS = tests/test_transfer.c src/core/error.c src/core/buf.c \
-	src/core/log.c src/core/time.c $(WIRE_SRCS) src/port/posix/fs_posix.c
-TRANSFER_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(TRANSFER_TEST_SRCS))
-TRANSFER_TEST_BIN = $(BUILD_DIR)/test-transfer
-
-POSIX_PORT_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(POSIX_PORT_TEST_SRCS))
-POSIX_PORT_TEST_BIN = $(BUILD_DIR)/test-posix-port
+BACKEND_SRCS = $(PORT_SRCS) $(ENC_SRCS) $(FS_SRCS) $(NET_SRCS)
+DAEMON_SRCS = $(COMMON_SRCS) $(BACKEND_SRCS)
+DAEMON_NAME = remote-exec-daemon-c89
+ifeq ($(TARGET),fake)
+DAEMON_SRCS = $(COMMON_SRCS) src/port/fake/port_fake.c \
+	src/port/posix/fs_posix.c src/core/mutex_fake.c src/net/net_posix.c
+DAEMON_NAME = remote-exec-daemon-c89-fake
+endif
 
 CORE_TEST_SRCS = \
 	src/core/source.c \
@@ -96,9 +121,45 @@ CORE_TEST_SRCS = \
 	src/core/log.c \
 	src/core/config.c \
 	src/core/core.c \
-	src/port/posix/fs_posix.c \
+	$(FS_SRCS) \
 	src/wire/wire.c \
 	src/port/fake/port_fake.c
+
+RUNTIME_TEST_SRCS = tests/test_runtime.c $(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) \
+	src/runtime/transfer.c src/port/fake/port_fake.c src/core/mutex_fake.c \
+	$(FS_SRCS) $(ENC_SRCS) $(NET_SRCS)
+
+TRANSFER_TEST_SRCS = tests/test_transfer.c src/core/error.c src/core/buf.c \
+	src/core/log.c src/core/time.c $(WIRE_SRCS) $(FS_SRCS) $(ENC_SRCS)
+
+WIRE_TEST_SRCS = tests/test_wire.c src/core/error.c src/core/buf.c $(WIRE_SRCS)
+YAMUX_TEST_SRCS = tests/test_yamux.c src/core/error.c src/core/buf.c $(MUX_SRCS)
+NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c \
+	src/core/log.c $(NET_SRCS)
+
+PEER_COMMON_SRCS = \
+	src/core/source.c \
+	src/core/time.c \
+	tests/peer.c \
+	src/core/error.c \
+	src/core/buf.c \
+	src/core/block.c \
+	src/core/log.c \
+	src/core/crash.c \
+	$(WIRE_SRCS) \
+	$(MUX_SRCS)
+PEER_SRCS = $(PEER_COMMON_SRCS) $(PORT_SRCS) $(ENC_SRCS) $(FS_SRCS) $(NET_SRCS)
+
+RUNNER_COMMON_SRCS = \
+	src/core/source.c \
+	src/core/time.c \
+	tests/runner.c \
+	src/core/error.c \
+	src/core/buf.c \
+	src/core/block.c \
+	src/core/log.c \
+	src/core/crash.c
+RUNNER_SRCS = $(RUNNER_COMMON_SRCS) $(PORT_SRCS) $(ENC_SRCS) $(NET_SRCS)
 
 POSIX_PORT_TEST_SRCS = \
 	src/core/source.c \
@@ -120,148 +181,312 @@ YAMUX_PEER_SRCS = \
 	src/wire/envelope.c \
 	src/generated/contract.c \
 	src/generated/messages.c
-YAMUX_PEER_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(YAMUX_PEER_SRCS))
-YAMUX_PEER_BIN = $(BUILD_DIR)/test-yamux-peer
 
-OS2TK_INCLUDE = $(BUILD_DIR)/os2tk-h
-OS2_CFLAGS = -bt=OS2 -q -w4 -ox -of+ \
-	-i=$(REX_GENERATED_DIR) -i=include -i=$(OS2TK_INCLUDE) \
-	-i=$(WATCOM)/h -i=$(WATCOM)/h/os2 \
-	-DTCPV40HDRS -DBSD_SELECT -DINCL_NOPMAPI
-# -add keeps the source path; -adt makes the target match the .o rule.
-OS2_DEP_FLAGS = -ad=$(@:.o=.d) -adt=$@ -add=$< -adfs
-OS2_OBJS = $(patsubst %.c,$(BUILD_DIR)/os2/%.o,$(COMMON_SRCS) $(OS2_BACKEND_SRCS))
-OS2_BIN = $(BUILD_DIR)/remote-exec-daemon-c89.exe
-OS2_NET_LIBS = $(OS2TK)/lib/so32dll.lib $(OS2TK)/lib/tcp32dll.lib $(OS2TK)/lib/libconv.lib
+SUPERVISOR_SRCS = tools/supervisor/supervisor.c tools/supervisor/sup_core.c
+SUPERVISOR_PROBE_SRCS = tools/supervisor/probe_av.c
+SUPERVISOR_TEST_SRCS = tools/supervisor/test_os2.c
+SUPERVISOR_HOST_SRCS = tests/test_supervisor.c tools/supervisor/sup_core.c
 
-OS2_TEST_CFLAGS = $(OS2_CFLAGS) -DREX_PORT_TEST
-# Keep objects outside the bundle so dist targets stay incremental.
-OS2_TEST_OBJ_DIR = $(BUILD_DIR)/os2-test/obj
-OS2_TEST_BIN_DIR = $(BUILD_DIR)/os2-tests
+DAEMON_OBJS = $(patsubst %.c,$(OBJ_DIR)/daemon/%.o,$(DAEMON_SRCS))
+CORE_OBJS = $(patsubst %.c,$(OBJ_DIR)/core/%.o,$(CORE_TEST_SRCS))
+RUNTIME_OBJS = $(patsubst %.c,$(OBJ_DIR)/runtime/%.o,$(RUNTIME_TEST_SRCS))
+TRANSFER_OBJS = $(patsubst %.c,$(OBJ_DIR)/transfer/%.o,$(TRANSFER_TEST_SRCS))
+WIRE_OBJS = $(patsubst %.c,$(OBJ_DIR)/wire/%.o,$(WIRE_TEST_SRCS))
+YAMUX_OBJS = $(patsubst %.c,$(OBJ_DIR)/yamux/%.o,$(YAMUX_TEST_SRCS))
+NET_OBJS = $(patsubst %.c,$(OBJ_DIR)/net/%.o,$(NET_TEST_SRCS))
+PEER_OBJS = $(patsubst %.c,$(OBJ_DIR)/peer/%.o,$(PEER_SRCS))
+RUNNER_OBJS = $(patsubst %.c,$(OBJ_DIR)/runner/%.o,$(RUNNER_SRCS))
+POSIX_PORT_OBJS = $(patsubst %.c,$(OBJ_DIR)/posix-port/%.o,$(POSIX_PORT_TEST_SRCS))
+YAMUX_PEER_OBJS = $(patsubst %.c,$(OBJ_DIR)/yamux-peer/%.o,$(YAMUX_PEER_SRCS))
+SUPERVISOR_OBJS = $(patsubst %.c,$(OBJ_DIR)/supervisor/%.o,$(SUPERVISOR_SRCS))
+SUPERVISOR_PROBE_OBJS = $(patsubst %.c,$(OBJ_DIR)/supervisor-probe/%.o,$(SUPERVISOR_PROBE_SRCS))
+SUPERVISOR_TEST_OBJS = $(patsubst %.c,$(OBJ_DIR)/supervisor-test/%.o,$(SUPERVISOR_TEST_SRCS))
+SUPERVISOR_HOST_OBJS = $(patsubst %.c,$(BUILD_DIR)/host/obj/%.o,$(SUPERVISOR_HOST_SRCS))
 
-# Optional OS/2 supervising debugger.  It has no dependency on the daemon
-# and is not part of the daemon test bundle.
-SUPERVISOR_DIR = tools/supervisor
-# Keep objects outside the bundle so dist targets stay incremental.
-SUPERVISOR_OBJ_DIR = $(BUILD_DIR)/os2-supervisor-build/obj
-SUPERVISOR_BIN_DIR = $(BUILD_DIR)/os2-supervisor
-SUPERVISOR_SRCS = $(SUPERVISOR_DIR)/supervisor.c $(SUPERVISOR_DIR)/sup_core.c
-SUPERVISOR_OBJS = $(patsubst %.c,$(SUPERVISOR_OBJ_DIR)/%.o,$(SUPERVISOR_SRCS))
-SUPERVISOR_BIN = $(SUPERVISOR_BIN_DIR)/supervisor.exe
-SUPERVISOR_PROBE_OBJS = \
-	$(patsubst %.c,$(SUPERVISOR_OBJ_DIR)/%.o,$(SUPERVISOR_DIR)/probe_av.c)
-SUPERVISOR_PROBE_BIN = $(SUPERVISOR_BIN_DIR)/supervisor-probe.exe
-SUPERVISOR_OS2_TEST_OBJS = \
-	$(patsubst %.c,$(SUPERVISOR_OBJ_DIR)/%.o,$(SUPERVISOR_DIR)/test_os2.c)
-SUPERVISOR_OS2_TEST_BIN = $(SUPERVISOR_BIN_DIR)/supervisor-test.exe
-OS2_TEST_CORE_SRCS = \
-	src/core/source.c \
-	tests/test_core.c \
-	src/core/time.c \
-	src/core/error.c \
-	src/core/buf.c \
-	src/core/block.c \
-	src/core/mutex_fake.c \
-	src/core/log.c \
-	src/core/config.c \
-	src/core/core.c \
-	src/port/os2/fs_os2.c \
-	src/wire/wire.c \
-	src/port/fake/port_fake.c
-OS2_TEST_WIRE_SRCS = \
-	tests/test_wire.c \
-	src/core/error.c \
-	src/core/buf.c \
-	$(WIRE_SRCS)
-OS2_TEST_YAMUX_SRCS = \
-	tests/test_yamux.c \
-	src/core/error.c \
-	src/core/buf.c \
-	$(MUX_SRCS)
-OS2_YAMUX_TEST_OBJ_DIR = $(BUILD_DIR)/os2-yamux-test/obj
-OS2_YAMUX_TEST_CFLAGS = $(OS2_CFLAGS) -DREX_YAMUX_TEST
-PEER_COMMON_SRCS = \
-	src/core/source.c \
-	src/core/time.c \
-	tests/peer.c \
-	src/core/error.c \
-	src/core/buf.c \
-	src/core/block.c \
-	src/core/log.c \
-	src/core/crash.c \
-	$(WIRE_SRCS) \
-	$(MUX_SRCS)
-POSIX_PEER_SRCS = $(PEER_COMMON_SRCS) src/core/mutex_posix.c src/port/posix/port_posix.c src/port/posix/fs_posix.c $(NET_POSIX_SRCS)
-POSIX_PEER_OBJS = $(patsubst %.c,$(BUILD_DIR)/peer/%.o,$(POSIX_PEER_SRCS))
-POSIX_PEER_BIN = $(BUILD_DIR)/test-peer
-OS2_PEER_SRCS = $(PEER_COMMON_SRCS) src/core/mutex_os2.c src/port/os2/port_os2.c src/port/os2/encoding_os2.c src/port/os2/fs_os2.c $(NET_OS2_SRCS)
-OS2_PEER_OBJ_DIR = $(BUILD_DIR)/os2-peer-test/obj
-OS2_PEER_CFLAGS = $(OS2_CFLAGS) -DREX_OS2_TEST
-OS2_TEST_CORE_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_TEST_CORE_SRCS))
-OS2_TEST_WIRE_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_TEST_WIRE_SRCS))
-OS2_TEST_YAMUX_OBJS = $(patsubst %.c,$(OS2_YAMUX_TEST_OBJ_DIR)/%.o,$(OS2_TEST_YAMUX_SRCS))
-OS2_PEER_OBJS = $(patsubst %.c,$(OS2_PEER_OBJ_DIR)/%.o,$(OS2_PEER_SRCS))
-OS2_TEST_CORE_BIN = $(OS2_TEST_BIN_DIR)/c89-test-core.exe
-OS2_TEST_WIRE_BIN = $(OS2_TEST_BIN_DIR)/c89-test-wire.exe
-OS2_TEST_YAMUX_BIN = $(OS2_TEST_BIN_DIR)/c89-test-yamux.exe
-OS2_PEER_BIN = $(OS2_TEST_BIN_DIR)/c89-peer.exe
-OS2_DOSERROR_TEST_SRCS = tests/doserror_test.c
-OS2_DOSERROR_PROBE_SRCS = tests/doserror_probe.c
-OS2_DOSERROR_TEST_OBJS = \
-	$(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_DOSERROR_TEST_SRCS))
-OS2_DOSERROR_PROBE_OBJS = \
-	$(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_DOSERROR_PROBE_SRCS))
-OS2_DOSERROR_TEST_BIN = $(OS2_TEST_BIN_DIR)/c89-test-doserror.exe
-OS2_DOSERROR_PROBE_BIN = $(OS2_TEST_BIN_DIR)/c89-doserror-probe.exe
-OS2_NET_TEST_OBJ_DIR = $(BUILD_DIR)/os2-net-test/obj
-OS2_NET_TEST_CFLAGS = $(OS2_CFLAGS) -DREX_NET_TEST
-OS2_NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c src/core/log.c src/net/net_os2.c
-OS2_NET_TEST_OBJS = \
-	$(patsubst %.c,$(OS2_NET_TEST_OBJ_DIR)/%.o,$(OS2_NET_TEST_SRCS))
-OS2_NET_TEST_BIN = $(OS2_TEST_BIN_DIR)/c89-test-net.exe
-OS2_RUNTIME_TEST_OBJ_DIR = $(BUILD_DIR)/os2-runtime-test/obj
-OS2_RUNTIME_TEST_CFLAGS = $(OS2_TEST_CFLAGS)
-OS2_RUNTIME_TEST_SRCS = tests/test_runtime.c $(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) \
-	src/runtime/transfer.c src/port/fake/port_fake.c src/core/mutex_fake.c \
-	src/port/os2/fs_os2.c src/port/os2/encoding_os2.c $(NET_OS2_SRCS)
-OS2_RUNTIME_TEST_OBJS = \
-	$(patsubst %.c,$(OS2_RUNTIME_TEST_OBJ_DIR)/%.o,$(OS2_RUNTIME_TEST_SRCS))
-OS2_RUNTIME_TEST_BIN = $(OS2_TEST_BIN_DIR)/c89-test-runtime.exe
-OS2_TEST_BINS = $(OS2_TEST_CORE_BIN) $(OS2_TEST_WIRE_BIN) $(OS2_TEST_YAMUX_BIN) $(OS2_PEER_BIN) $(OS2_RUNTIME_TEST_BIN) $(OS2_DOSERROR_TEST_BIN) $(OS2_DOSERROR_PROBE_BIN) $(OS2_NET_TEST_BIN)
+DAEMON_BIN = $(BIN_DIR)/$(DAEMON_NAME)$(EXE)
+CORE_BIN = $(BIN_DIR)/test-core$(EXE)
+RUNTIME_BIN = $(BIN_DIR)/test-runtime$(EXE)
+TRANSFER_BIN = $(BIN_DIR)/test-transfer$(EXE)
+WIRE_BIN = $(BIN_DIR)/test-wire$(EXE)
+YAMUX_BIN = $(BIN_DIR)/test-yamux$(EXE)
+NET_BIN = $(BIN_DIR)/test-net$(EXE)
+PEER_BIN = $(BIN_DIR)/test-peer$(EXE)
+RUNNER_BIN = $(BIN_DIR)/run-tests$(EXE)
+POSIX_PORT_BIN = $(BIN_DIR)/test-posix-port$(EXE)
+YAMUX_PEER_BIN = $(BIN_DIR)/test-yamux-peer$(EXE)
+SUPERVISOR_BIN = $(BIN_DIR)/supervisor$(EXE)
+SUPERVISOR_PROBE_BIN = $(BIN_DIR)/supervisor-probe$(EXE)
+SUPERVISOR_TEST_BIN = $(BIN_DIR)/supervisor-test$(EXE)
+SUPERVISOR_HOST_BIN = $(BUILD_DIR)/host/bin/test-supervisor
 
-RUNNER_SRCS = \
-	src/core/source.c \
-	src/core/time.c \
-	tests/runner.c \
-	src/core/error.c \
-	src/core/buf.c \
-	src/core/block.c \
-	src/core/log.c \
-	src/core/crash.c
-POSIX_RUNNER_SRCS = $(RUNNER_SRCS) src/core/mutex_posix.c src/port/posix/port_posix.c $(NET_POSIX_SRCS)
-POSIX_RUNNER_OBJS = $(patsubst %.c,$(BUILD_DIR)/runner/%.o,$(POSIX_RUNNER_SRCS))
-POSIX_RUNNER_BIN = $(BUILD_DIR)/run-tests
-OS2_RUNNER_SRCS = $(RUNNER_SRCS) src/core/mutex_os2.c src/port/os2/port_os2.c src/port/os2/encoding_os2.c $(NET_OS2_SRCS)
-OS2_RUNNER_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_RUNNER_SRCS))
-OS2_RUNNER_BIN = $(OS2_TEST_BIN_DIR)/run-tests.exe
-POSIX_TEST_MANIFEST = $(BUILD_DIR)/tests.txt
+TEST_BINS = $(CORE_BIN) $(RUNTIME_BIN) $(TRANSFER_BIN) $(WIRE_BIN) \
+	$(YAMUX_BIN) $(NET_BIN) $(PEER_BIN)
+ifneq ($(TARGET),os2)
+TEST_BINS += $(POSIX_PORT_BIN)
+else
+TEST_BINS += $(DOSERROR_BIN) $(DOSERROR_PROBE_BIN)
+endif
 
-SUPERVISOR_HOST_CFLAGS = \
-	-std=gnu89 $(WARN_FLAGS) -O2 -g -I$(SUPERVISOR_DIR)
-SUPERVISOR_HOST_TEST_SRCS = tests/test_supervisor.c $(SUPERVISOR_DIR)/sup_core.c
-SUPERVISOR_HOST_TEST_OBJS = \
-	$(patsubst %.c,$(BUILD_DIR)/test/supervisor/%.o,$(SUPERVISOR_HOST_TEST_SRCS))
-SUPERVISOR_HOST_TEST_BIN = $(BUILD_DIR)/test-supervisor
+ifneq ($(TARGET),os2)
+MANIFEST_SRC = tests/posix-tests.txt
+else
+MANIFEST_SRC = tests/os2/tests.txt
+endif
+MANIFEST = $(BIN_DIR)/tests.txt
+TEST_CONFIG = $(BIN_DIR)/daemon-c89.example.ini
 
-NET_TEST_CFLAGS = \
-	-std=gnu89 $(WARN_FLAGS) -O2 -g -Iinclude $(POSIX_FEATURE_FLAGS) -pthread -DREX_NET_TEST
-NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c src/core/log.c src/net/net_posix.c
-NET_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/net-test/%.o,$(NET_TEST_SRCS))
-NET_TEST_BIN = $(BUILD_DIR)/test-net
+DIST_OS2_DIR = $(BUILD_DIR)/os2-tests
+SUPERVISOR_DIST_DIR = $(BUILD_DIR)/os2-supervisor
 
-.PHONY: all posix fake os2 os2-tests dist-os2-tests test test-core test-posix-port test-wire test-yamux test-yamux-peer test-peer test-fake clean supervisor supervisor-test dist-os2-supervisor test-supervisor test-net force-build-version format format-check
+.PHONY: all posix os2 fake test all-tests build-tests test-core test-runtime \
+	test-transfer test-posix-port test-wire test-yamux test-net test-peer \
+	test-yamux-peer test-fake test-supervisor supervisor supervisor-test \
+	build-supervisor build-supervisor-test dist-os2-tests dist-os2-supervisor \
+	os2-tests format format-check clean force-build-version \
+	run-core run-runtime run-transfer run-posix-port run-wire run-yamux \
+	run-net run-peer build-yamux-peer
 
-all: $(TARGET)
+all: $(DAEMON_BIN)
+
+posix os2 fake:
+	$(MAKE) TARGET=$@ all
+
+$(META): $(META_SCRIPT) force-build-version
+	@mkdir -p $(dir $@)
+	-@sh $(META_SCRIPT) "$@"
+
+force-build-version:
+
+ifeq ($(TARGET),os2)
+$(SYS_STAMP):
+	@rm -rf $(OS2TK_INCLUDE)
+	@mkdir -p $(OS2TK_INCLUDE)
+	@cp -R $(OS2TK)/h/. $(OS2TK_INCLUDE)/
+	@find $(OS2TK_INCLUDE) -type f -name '*.h' -exec sed -i -e '/^[[:space:]]*#[[:space:]]*include/s@\\@/@g' {} +
+	@touch $@
+endif
+
+$(DAEMON_OBJS): $(OBJ_DIR)/daemon/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) $<
+
+$(DAEMON_BIN): $(DAEMON_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(CORE_OBJS): $(OBJ_DIR)/core/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) -DREX_PORT_TEST $<
+
+$(CORE_BIN): $(CORE_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(RUNTIME_OBJS): $(OBJ_DIR)/runtime/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) -DREX_PORT_TEST $<
+
+$(RUNTIME_BIN): $(RUNTIME_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(TRANSFER_OBJS): $(OBJ_DIR)/transfer/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) -DREX_PORT_TEST $<
+
+$(TRANSFER_BIN): $(TRANSFER_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(WIRE_OBJS): $(OBJ_DIR)/wire/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) -DREX_PORT_TEST $<
+
+$(WIRE_BIN): $(WIRE_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(YAMUX_OBJS): $(OBJ_DIR)/yamux/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) -DREX_YAMUX_TEST $<
+
+$(YAMUX_BIN): $(YAMUX_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(NET_OBJS): $(OBJ_DIR)/net/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) -DREX_NET_TEST $<
+
+$(NET_BIN): $(NET_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(PEER_OBJS): $(OBJ_DIR)/peer/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) $(PEER_EXTRA_CFLAGS) $<
+
+$(PEER_BIN): $(PEER_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(RUNNER_OBJS): $(OBJ_DIR)/runner/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) $(RUNNER_EXTRA_CFLAGS) $<
+
+$(RUNNER_BIN): $(RUNNER_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+ifneq ($(TARGET),os2)
+$(POSIX_PORT_OBJS): $(OBJ_DIR)/posix-port/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) -DREX_PORT_TEST $<
+
+$(POSIX_PORT_BIN): $(POSIX_PORT_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(YAMUX_PEER_OBJS): $(OBJ_DIR)/yamux-peer/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) -DREX_PORT_TEST $<
+
+$(YAMUX_PEER_BIN): $(YAMUX_PEER_OBJS) $(SYS_LIBS)
+	$(LINK)
+endif
+
+ifeq ($(TARGET),os2)
+DOSERROR_TEST_SRCS = tests/doserror_test.c
+DOSERROR_PROBE_SRCS = tests/doserror_probe.c
+DOSERROR_OBJS = $(patsubst %.c,$(OBJ_DIR)/doserror/%.o,$(DOSERROR_TEST_SRCS))
+DOSERROR_PROBE_OBJS = $(patsubst %.c,$(OBJ_DIR)/doserror-probe/%.o,$(DOSERROR_PROBE_SRCS))
+DOSERROR_BIN = $(BIN_DIR)/test-doserror$(EXE)
+DOSERROR_PROBE_BIN = $(BIN_DIR)/doserror-probe$(EXE)
+
+$(DOSERROR_OBJS): $(OBJ_DIR)/doserror/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) -DREX_PORT_TEST $<
+
+$(DOSERROR_BIN): $(DOSERROR_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(DOSERROR_PROBE_OBJS): $(OBJ_DIR)/doserror-probe/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) $<
+
+$(DOSERROR_PROBE_BIN): $(DOSERROR_PROBE_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(SUPERVISOR_OBJS): $(OBJ_DIR)/supervisor/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) $<
+
+$(SUPERVISOR_BIN): $(SUPERVISOR_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(SUPERVISOR_PROBE_OBJS): $(OBJ_DIR)/supervisor-probe/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) $<
+
+$(SUPERVISOR_PROBE_BIN): $(SUPERVISOR_PROBE_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(SUPERVISOR_TEST_OBJS): $(OBJ_DIR)/supervisor-test/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) $<
+
+$(SUPERVISOR_TEST_BIN): $(SUPERVISOR_TEST_OBJS) $(SYS_LIBS)
+	$(LINK)
+endif
+
+$(SUPERVISOR_HOST_OBJS): $(BUILD_DIR)/host/obj/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) -std=gnu89 $(WARN_FLAGS) -O2 -g -Itools/supervisor $(DEP_FLAGS) -c -o $@ $<
+
+$(SUPERVISOR_HOST_BIN): $(SUPERVISOR_HOST_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) -std=gnu89 $(WARN_FLAGS) -O2 -g -Itools/supervisor -o $@ $^
+
+$(MANIFEST): $(MANIFEST_SRC)
+	@mkdir -p $(dir $@)
+	@cp $< $@
+
+$(TEST_CONFIG): config/daemon-c89.example.ini
+	@mkdir -p $(dir $@)
+	@cp $< $@
+
+all-tests: $(DAEMON_BIN) $(TEST_BINS) $(RUNNER_BIN) $(MANIFEST) $(TEST_CONFIG)
+	$(RUNNER_BIN)
+
+build-tests: $(TEST_BINS) $(RUNNER_BIN) $(MANIFEST)
+
+test:
+	$(MAKE) TARGET=posix all-tests
+
+test-core:
+	$(MAKE) TARGET=posix run-core
+
+run-core: $(CORE_BIN) $(RUNNER_BIN) $(MANIFEST)
+	$(RUNNER_BIN) core
+
+test-runtime:
+	$(MAKE) TARGET=posix run-runtime
+
+run-runtime: $(RUNTIME_BIN)
+	$(RUNTIME_BIN)
+
+test-transfer:
+	$(MAKE) TARGET=posix run-transfer
+
+run-transfer: $(TRANSFER_BIN)
+	$(TRANSFER_BIN)
+
+test-posix-port:
+	$(MAKE) TARGET=posix run-posix-port
+
+run-posix-port: $(POSIX_PORT_BIN) $(RUNNER_BIN) $(MANIFEST)
+	$(RUNNER_BIN) posix-port
+
+test-wire:
+	$(MAKE) TARGET=posix run-wire
+
+run-wire: $(WIRE_BIN) $(RUNNER_BIN) $(MANIFEST)
+	$(RUNNER_BIN) wire
+
+test-yamux:
+	$(MAKE) TARGET=posix run-yamux
+
+run-yamux: $(YAMUX_BIN) $(RUNNER_BIN) $(MANIFEST)
+	$(RUNNER_BIN) yamux
+
+test-net:
+	$(MAKE) TARGET=posix run-net
+
+run-net: $(NET_BIN)
+	$(NET_BIN)
+
+test-peer:
+	$(MAKE) TARGET=posix run-peer
+
+run-peer: $(DAEMON_BIN) $(PEER_BIN) $(RUNNER_BIN) $(MANIFEST)
+	$(RUNNER_BIN) peer
+
+test-yamux-peer:
+	$(MAKE) TARGET=posix build-yamux-peer
+
+build-yamux-peer: $(YAMUX_PEER_BIN)
+
+test-fake:
+	$(MAKE) TARGET=fake all
+	$(BUILD_DIR)/fake/bin/remote-exec-daemon-c89-fake --self-test config/daemon-c89.example.ini
+
+test-supervisor: $(SUPERVISOR_HOST_BIN)
+	$(SUPERVISOR_HOST_BIN)
+
+os2-tests:
+	$(MAKE) TARGET=os2 build-tests
+
+supervisor:
+	$(MAKE) TARGET=os2 build-supervisor
+
+build-supervisor: $(SUPERVISOR_BIN)
+
+supervisor-test:
+	$(MAKE) TARGET=os2 build-supervisor-test
+
+build-supervisor-test: $(SUPERVISOR_PROBE_BIN) $(SUPERVISOR_TEST_BIN)
+
+dist-os2-tests:
+	$(MAKE) TARGET=os2 all build-tests
+	@mkdir -p $(DIST_OS2_DIR)
+	@rm -f $(DIST_OS2_DIR)/*.lnk $(DIST_OS2_DIR)/run-tests.cmd $(DIST_OS2_DIR)/README.txt
+	@cp $(BUILD_DIR)/os2/bin/*.exe $(DIST_OS2_DIR)/
+	@cp tests/os2/tests.txt $(DIST_OS2_DIR)/tests.txt
+	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=test-peer.exe\nrunner=run-tests.exe\ndoserror_test=test-doserror.exe\ndoserror_probe=doserror-probe.exe\nnet_test=test-net.exe\ntests=tests.txt\n' > $(DIST_OS2_DIR)/manifest.txt
+
+dist-os2-supervisor:
+	$(MAKE) TARGET=os2 build-supervisor build-supervisor-test
+	@mkdir -p $(SUPERVISOR_DIST_DIR)
+	@rm -f $(SUPERVISOR_DIST_DIR)/*.lnk
+	@cp tools/supervisor/README.md $(SUPERVISOR_DIST_DIR)/README.md
+	@cp $(BUILD_DIR)/os2/bin/supervisor.exe $(SUPERVISOR_DIST_DIR)/
+	@cp $(BUILD_DIR)/os2/bin/supervisor-probe.exe $(SUPERVISOR_DIST_DIR)/
+	@cp $(BUILD_DIR)/os2/bin/supervisor-test.exe $(SUPERVISOR_DIST_DIR)/
+	@printf 'bundle=c89-os2-supervisor\nsupervisor=supervisor.exe\nprobe=supervisor-probe.exe\ntest=supervisor-test.exe\n' > $(SUPERVISOR_DIST_DIR)/manifest.txt
 
 format:
 	sh scripts/clang_format.sh format
@@ -269,287 +494,10 @@ format:
 format-check:
 	sh scripts/clang_format.sh check
 
-force-build-version:
+clean:
+	rm -rf $(BUILD_DIR)
 
-$(REX_BUILD_METADATA_HEADER): $(REX_BUILD_METADATA_SCRIPT) force-build-version
-	@mkdir -p $(dir $@)
-	-@sh $(REX_BUILD_METADATA_SCRIPT) "$@"
-
-posix: $(POSIX_BIN)
-fake: $(FAKE_BIN)
-os2: $(OS2_BIN)
-
-os2-tests: $(OS2_TEST_BINS) $(OS2_RUNNER_BIN)
-
-dist-os2-tests: os2 os2-tests
-	@mkdir -p $(OS2_TEST_BIN_DIR)
-	@rm -f $(OS2_TEST_BIN_DIR)/*.lnk $(OS2_TEST_BIN_DIR)/run-tests.cmd $(OS2_TEST_BIN_DIR)/README.txt
-	@cp $(OS2_BIN) $(OS2_TEST_BIN_DIR)/remote-exec-daemon-c89.exe
-	@cp tests/os2/tests.txt $(OS2_TEST_BIN_DIR)/tests.txt
-	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=c89-peer.exe\nrunner=run-tests.exe\ndoserror_test=c89-test-doserror.exe\ndoserror_probe=c89-doserror-probe.exe\nnet_test=c89-test-net.exe\ntests=tests.txt\n' > $(OS2_TEST_BIN_DIR)/manifest.txt
-
-# Supervisor is a separate debug tool: its own build, bundle and tests.
-supervisor: $(SUPERVISOR_BIN)
-
-supervisor-test: $(SUPERVISOR_PROBE_BIN) $(SUPERVISOR_OS2_TEST_BIN)
-
-dist-os2-supervisor: supervisor supervisor-test
-	@mkdir -p $(SUPERVISOR_BIN_DIR)
-	@rm -f $(SUPERVISOR_BIN_DIR)/*.lnk
-	@cp $(SUPERVISOR_DIR)/README.md $(SUPERVISOR_BIN_DIR)/README.md
-	@printf 'bundle=c89-os2-supervisor\nsupervisor=supervisor.exe\nprobe=supervisor-probe.exe\ntest=supervisor-test.exe\n' > $(SUPERVISOR_BIN_DIR)/manifest.txt
-
-
-$(POSIX_BIN): $(POSIX_OBJS)
-	$(CC) $(POSIX_CFLAGS) -o $@ $(POSIX_OBJS)
-
-$(BUILD_DIR)/posix/%.o: %.c $(REX_BUILD_METADATA_HEADER)
-	@mkdir -p $(dir $@)
-	$(CC) $(POSIX_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
-
-$(FAKE_BIN): $(FAKE_OBJS)
-	$(CC) $(FAKE_CFLAGS) -o $@ $(FAKE_OBJS)
-
-$(BUILD_DIR)/fake/%.o: %.c $(REX_BUILD_METADATA_HEADER)
-	@mkdir -p $(dir $@)
-	$(CC) $(FAKE_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
-
-$(OS2TK_INCLUDE)/.stamp:
-	@rm -rf $(OS2TK_INCLUDE)
-	@mkdir -p $(OS2TK_INCLUDE)
-	@cp -R $(OS2TK)/h/. $(OS2TK_INCLUDE)/
-	@find $(OS2TK_INCLUDE) -type f -name '*.h' -exec sed -i -e '/^[[:space:]]*#[[:space:]]*include/s@\\@/@g' {} +
-	@touch $@
-
-$(OS2_BIN): $(OS2_OBJS) $(OS2_NET_LIBS)
-	@mkdir -p $(BUILD_DIR)/os2
-	@printf 'system os2v2\nname %s\n' '$@' > $(BUILD_DIR)/os2/link.lnk
-	@for f in $(OS2_OBJS); do printf 'file %s\n' "$$f" >> $(BUILD_DIR)/os2/link.lnk; done
-	@for f in $(OS2_NET_LIBS); do printf 'lib %s\n' "$$f" >> $(BUILD_DIR)/os2/link.lnk; done
-	@printf 'lib os2386\n' >> $(BUILD_DIR)/os2/link.lnk
-	$(WLINK) @$(BUILD_DIR)/os2/link.lnk
-
-$(BUILD_DIR)/os2/%.o: %.c $(OS2TK_INCLUDE)/.stamp $(REX_BUILD_METADATA_HEADER)
-	@mkdir -p $(dir $@)
-	$(WCC) $(OS2_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
-
-$(OS2_TEST_OBJ_DIR)/%.o: %.c $(OS2TK_INCLUDE)/.stamp $(REX_BUILD_METADATA_HEADER)
-	@mkdir -p $(dir $@)
-	$(WCC) $(OS2_TEST_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
-
-$(SUPERVISOR_OBJ_DIR)/%.o: %.c $(OS2TK_INCLUDE)/.stamp
-	@mkdir -p $(dir $@)
-	$(WCC) $(OS2_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
-
-$(SUPERVISOR_BIN): $(SUPERVISOR_OBJS)
-	@mkdir -p $(dir $@)
-	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
-	@for f in $(SUPERVISOR_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
-	@printf 'lib os2386\n' >> $@.lnk
-	$(WLINK) @$@.lnk
-
-$(SUPERVISOR_PROBE_BIN): $(SUPERVISOR_PROBE_OBJS)
-	@mkdir -p $(dir $@)
-	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
-	@for f in $(SUPERVISOR_PROBE_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
-	@printf 'lib os2386\n' >> $@.lnk
-	$(WLINK) @$@.lnk
-
-$(SUPERVISOR_OS2_TEST_BIN): $(SUPERVISOR_OS2_TEST_OBJS)
-	@mkdir -p $(dir $@)
-	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
-	@for f in $(SUPERVISOR_OS2_TEST_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
-	@printf 'lib os2386\n' >> $@.lnk
-	$(WLINK) @$@.lnk
-
-$(BUILD_DIR)/test/supervisor/%.o: %.c
-	@mkdir -p $(dir $@)
-	$(CC) $(SUPERVISOR_HOST_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
-
-$(SUPERVISOR_HOST_TEST_BIN): $(SUPERVISOR_HOST_TEST_OBJS)
-	$(CC) $(SUPERVISOR_HOST_CFLAGS) -o $@ $(SUPERVISOR_HOST_TEST_OBJS)
-
-$(BUILD_DIR)/net-test/%.o: %.c
-	@mkdir -p $(dir $@)
-	$(CC) $(NET_TEST_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
-
-$(NET_TEST_BIN): $(NET_TEST_OBJS)
-	$(CC) $(NET_TEST_CFLAGS) -o $@ $(NET_TEST_OBJS)
-
-test-supervisor: $(SUPERVISOR_HOST_TEST_BIN)
-	./$(SUPERVISOR_HOST_TEST_BIN)
-
-test-net: $(NET_TEST_BIN)
-	./$(NET_TEST_BIN)
-
-$(OS2_TEST_CORE_BIN): $(OS2_TEST_CORE_OBJS)
-	@mkdir -p $(dir $@)
-	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
-	@for f in $(OS2_TEST_CORE_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
-	@printf 'lib os2386\n' >> $@.lnk
-	$(WLINK) @$@.lnk
-
-$(OS2_TEST_WIRE_BIN): $(OS2_TEST_WIRE_OBJS)
-	@mkdir -p $(dir $@)
-	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
-	@for f in $(OS2_TEST_WIRE_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
-	@printf 'lib os2386\n' >> $@.lnk
-	$(WLINK) @$@.lnk
-
-$(OS2_RUNTIME_TEST_OBJ_DIR)/%.o: %.c $(OS2TK_INCLUDE)/.stamp $(REX_BUILD_METADATA_HEADER)
-	@mkdir -p $(dir $@)
-	$(WCC) $(OS2_RUNTIME_TEST_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
-
-$(OS2_RUNTIME_TEST_BIN): $(OS2_RUNTIME_TEST_OBJS) $(OS2_NET_LIBS)
-	@mkdir -p $(dir $@)
-	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
-	@for f in $(OS2_RUNTIME_TEST_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
-	@for f in $(OS2_NET_LIBS); do printf 'lib %s\n' "$$f" >> $@.lnk; done
-	@printf 'lib os2386\n' >> $@.lnk
-	$(WLINK) @$@.lnk
-
-$(OS2_YAMUX_TEST_OBJ_DIR)/%.o: %.c $(OS2TK_INCLUDE)/.stamp
-	@mkdir -p $(dir $@)
-	$(WCC) $(OS2_YAMUX_TEST_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
-
-$(OS2_TEST_YAMUX_BIN): $(OS2_TEST_YAMUX_OBJS)
-	@mkdir -p $(dir $@)
-	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
-	@for f in $(OS2_TEST_YAMUX_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
-	@printf 'lib os2386\n' >> $@.lnk
-	$(WLINK) @$@.lnk
-
-$(OS2_PEER_OBJ_DIR)/%.o: %.c $(OS2TK_INCLUDE)/.stamp
-	@mkdir -p $(dir $@)
-	$(WCC) $(OS2_PEER_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
-
-$(OS2_PEER_BIN): $(OS2_PEER_OBJS) $(OS2_NET_LIBS)
-	@mkdir -p $(dir $@)
-	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
-	@for f in $(OS2_PEER_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
-	@for f in $(OS2_NET_LIBS); do printf 'lib %s\n' "$$f" >> $@.lnk; done
-	@printf 'lib os2386\n' >> $@.lnk
-	$(WLINK) @$@.lnk
-
-$(OS2_DOSERROR_TEST_BIN): $(OS2_DOSERROR_TEST_OBJS)
-	@mkdir -p $(dir $@)
-	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
-	@for f in $(OS2_DOSERROR_TEST_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
-	@printf 'lib os2386\n' >> $@.lnk
-	$(WLINK) @$@.lnk
-
-$(OS2_DOSERROR_PROBE_BIN): $(OS2_DOSERROR_PROBE_OBJS)
-	@mkdir -p $(dir $@)
-	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
-	@for f in $(OS2_DOSERROR_PROBE_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
-	@printf 'lib os2386\n' >> $@.lnk
-	$(WLINK) @$@.lnk
-
-$(OS2_NET_TEST_OBJ_DIR)/%.o: %.c $(OS2TK_INCLUDE)/.stamp
-	@mkdir -p $(dir $@)
-	$(WCC) $(OS2_NET_TEST_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
-
-$(OS2_NET_TEST_BIN): $(OS2_NET_TEST_OBJS) $(OS2_NET_LIBS)
-	@mkdir -p $(dir $@)
-	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
-	@for f in $(OS2_NET_TEST_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
-	@for f in $(OS2_NET_LIBS); do printf 'lib %s\n' "$$f" >> $@.lnk; done
-	@printf 'lib os2386\n' >> $@.lnk
-	$(WLINK) @$@.lnk
-
-$(POSIX_PEER_BIN): $(POSIX_PEER_OBJS)
-	$(CC) $(POSIX_CFLAGS) -o $@ $(POSIX_PEER_OBJS)
-
-$(OS2_RUNNER_BIN): $(OS2_RUNNER_OBJS) $(OS2_NET_LIBS)
-	@mkdir -p $(dir $@)
-	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
-	@for f in $(OS2_RUNNER_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
-	@for f in $(OS2_NET_LIBS); do printf 'lib %s\n' "$$f" >> $@.lnk; done
-	@printf 'lib os2386\n' >> $@.lnk
-	$(WLINK) @$@.lnk
-
-$(POSIX_RUNNER_BIN): $(POSIX_RUNNER_OBJS)
-	$(CC) $(POSIX_CFLAGS) -o $@ $(POSIX_RUNNER_OBJS)
-
-$(BUILD_DIR)/runner/%.o: %.c
-	@mkdir -p $(dir $@)
-	$(CC) $(POSIX_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
-
-$(POSIX_TEST_MANIFEST): tests/posix-tests.txt
-	@mkdir -p $(dir $@)
-	@cp $< $@
-
-$(BUILD_DIR)/peer/%.o: %.c
-	@mkdir -p $(dir $@)
-	$(CC) $(POSIX_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
-
-test: $(POSIX_BIN) $(CORE_TEST_BIN) $(RUNTIME_TEST_BIN) $(TRANSFER_TEST_BIN) $(POSIX_PORT_TEST_BIN) $(WIRE_TEST_BIN) $(YAMUX_TEST_BIN) $(POSIX_PEER_BIN) $(POSIX_RUNNER_BIN) $(NET_TEST_BIN) $(POSIX_TEST_MANIFEST)
-	./$(POSIX_RUNNER_BIN)
-
-test-core: $(CORE_TEST_BIN) $(POSIX_RUNNER_BIN) $(POSIX_TEST_MANIFEST)
-	./$(POSIX_RUNNER_BIN) core
-
-test-posix-port: $(POSIX_PORT_TEST_BIN) $(POSIX_RUNNER_BIN) $(POSIX_TEST_MANIFEST)
-	./$(POSIX_RUNNER_BIN) posix-port
-
-$(CORE_TEST_BIN): $(CORE_TEST_OBJS)
-	$(CC) $(WIRE_TEST_CFLAGS) -o $@ $(CORE_TEST_OBJS)
-
-$(RUNTIME_TEST_BIN): $(RUNTIME_TEST_OBJS)
-	$(CC) $(WIRE_TEST_CFLAGS) -o $@ $(RUNTIME_TEST_OBJS)
-
-.PHONY: test-runtime
-test-runtime: $(RUNTIME_TEST_BIN)
-	./$(RUNTIME_TEST_BIN)
-
-$(TRANSFER_TEST_BIN): $(TRANSFER_TEST_OBJS)
-	$(CC) $(WIRE_TEST_CFLAGS) -o $@ $(TRANSFER_TEST_OBJS)
-
-.PHONY: test-transfer
-test-transfer: $(TRANSFER_TEST_BIN)
-	./$(TRANSFER_TEST_BIN)
-
-$(POSIX_PORT_TEST_BIN): $(POSIX_PORT_TEST_OBJS)
-	$(CC) $(WIRE_TEST_CFLAGS) -o $@ $(POSIX_PORT_TEST_OBJS)
-
-test-wire: $(WIRE_TEST_BIN) $(POSIX_RUNNER_BIN) $(POSIX_TEST_MANIFEST)
-	./$(POSIX_RUNNER_BIN) wire
-
-test-yamux: $(YAMUX_TEST_BIN) $(POSIX_RUNNER_BIN) $(POSIX_TEST_MANIFEST)
-	./$(POSIX_RUNNER_BIN) yamux
-
-test-peer: posix $(POSIX_PEER_BIN) $(POSIX_RUNNER_BIN) $(POSIX_TEST_MANIFEST)
-	./$(POSIX_RUNNER_BIN) peer
-
-test-yamux-peer: $(YAMUX_PEER_BIN)
-
-$(YAMUX_PEER_BIN): $(YAMUX_PEER_OBJS)
-	$(CC) $(WIRE_TEST_CFLAGS) -o $@ $(YAMUX_PEER_OBJS)
-
-$(WIRE_TEST_BIN): $(WIRE_TEST_OBJS)
-	$(CC) $(WIRE_TEST_CFLAGS) -o $@ $(WIRE_TEST_OBJS)
-
-$(YAMUX_TEST_BIN): $(YAMUX_TEST_OBJS)
-	$(CC) $(YAMUX_TEST_CFLAGS) -o $@ $(YAMUX_TEST_OBJS)
-
-$(BUILD_DIR)/yamux-test/%.o: %.c
-	@mkdir -p $(dir $@)
-	$(CC) $(YAMUX_TEST_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
-
-$(BUILD_DIR)/test/%.o: %.c $(REX_BUILD_METADATA_HEADER)
-	@mkdir -p $(dir $@)
-	$(CC) $(WIRE_TEST_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
-
-test-fake: fake
-	./$(FAKE_BIN) --self-test config/daemon-c89.example.ini
-
-# Generated by POSIX dependency flags and Watcom -ad.  Reading them here makes header
-# edits rebuild every object that includes the header, so struct layout changes
-# cannot leave stale objects behind.
-REX_DEPS := $(shell find $(BUILD_DIR) -name '*.d' 2>/dev/null)
+REX_DEPS := $(shell find $(BUILD_ROOT) -name '*.d' 2>/dev/null)
 ifneq ($(strip $(REX_DEPS)),)
 include $(REX_DEPS)
 endif
-
-clean:
-	rm -rf $(BUILD_DIR)

@@ -18,6 +18,7 @@
 #include "rex/rex_log.h"
 #include "rex/rex_net.h"
 #include "rex/rex_net_test.h"
+#include "rex/rex_stop.h"
 
 struct rex_net {
     int fd;
@@ -88,32 +89,57 @@ static rex_u16 net_swap16(rex_u16 value)
     return (rex_u16)((rex_u16)(value << 8U) | (rex_u16)(value >> 8U));
 }
 
-/* 1 = ready, 0 = timeout, -1 = error. */
-static int wait_fd(int fd, int writable, rex_u32 timeout_ms, rex_error *err)
-{
-    fd_set set;
-    struct timeval timeout;
-    int result;
+/* OS/2 select has no self-pipe wakeup. Wait in slices so a stop request
+   issued by another thread or a signal handler is observed promptly. */
+#define REX_OS2_NET_WAIT_SLICE 100U
 
-    FD_ZERO(&set);
-    FD_SET(fd, &set);
-    timeout.tv_sec = (long)(timeout_ms / 1000U);
-    timeout.tv_usec = (long)((timeout_ms % 1000U) * 1000U);
-    if (writable)
-        result = select(fd + 1, NULL, &set, NULL, &timeout);
-    else
-        result = select(fd + 1, &set, NULL, NULL, &timeout);
-    if (result > 0)
-        return 1;
-    if (result == 0)
-        return 0;
-    {
-        int code = sock_errno();
-        if (code == SOCEINTR)
-            return wait_fd(fd, writable, timeout_ms, err);
-        net_fail(err, "socket select failed", code);
+static rex_u32 net_slice(rex_u32 remaining)
+{
+    return remaining > REX_OS2_NET_WAIT_SLICE ? REX_OS2_NET_WAIT_SLICE : remaining;
+}
+
+/* Waits for readiness or timeout. A stop request returns REX_ERR_INTERRUPTED;
+   the timeout is measured from the original call, not restarted on EINTR. */
+static rex_result wait_fd(int fd, int writable, rex_u32 timeout_ms, int *ready, rex_error *err)
+{
+    rex_u32 remaining = timeout_ms;
+
+    *ready = 0;
+    for (;;) {
+        fd_set set;
+        struct timeval timeout;
+        rex_u32 slice;
+        int result;
+
+        if (rex_stop_requested()) {
+            rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested");
+            return REX_ERR_INTERRUPTED;
+        }
+        slice = net_slice(remaining);
+        FD_ZERO(&set);
+        FD_SET(fd, &set);
+        timeout.tv_sec = (long)(slice / 1000U);
+        timeout.tv_usec = (long)((slice % 1000U) * 1000U);
+        if (writable)
+            result = select(fd + 1, NULL, &set, NULL, &timeout);
+        else
+            result = select(fd + 1, &set, NULL, NULL, &timeout);
+        if (result > 0) {
+            *ready = 1;
+            return REX_OK;
+        }
+        if (result == 0) {
+            if (remaining <= slice)
+                return REX_OK;
+            remaining -= slice;
+            continue;
+        }
+        if (sock_errno() != SOCEINTR) {
+            net_fail(err, "socket select failed", sock_errno());
+            return REX_ERR_IO;
+        }
+        /* A signal interrupted the wait; the next iteration checks stop. */
     }
-    return -1;
 }
 
 #if defined(REX_NET_TEST)
@@ -135,12 +161,13 @@ int rex_net_test_wait_timeout(rex_u32 timeout_ms)
     rex_net *listener = NULL;
     rex_u16 port = 0U;
     rex_error err;
-    int ready;
+    int ready = 0;
 
     rex_error_clear(&err);
     if (rex_net_listen("127.0.0.1", 0U, &listener, &port, &err) != REX_OK)
         return 0;
-    ready = wait_fd(listener->fd, 0, timeout_ms, &err);
+    if (wait_fd(listener->fd, 0, timeout_ms, &ready, &err) != REX_OK)
+        ready = 1;
     rex_net_close(listener);
     return ready == 0;
 }
@@ -215,22 +242,26 @@ rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **ou
         }
         if (pending) {
             int ready;
+            rex_result waited;
 #if defined(REX_NET_TEST)
-            if (net_test_force_timeout)
+            if (net_test_force_timeout) {
                 ready = 0;
-            else
+                waited = REX_OK;
+            } else
 #endif
-                ready = wait_fd(fd, 1, timeout_ms, err);
+            {
+                waited = wait_fd(fd, 1, timeout_ms, &ready, err);
+            }
+            if (waited != REX_OK) {
+                net_close_fd(fd);
+                free(net);
+                return waited;
+            }
             if (ready == 0) {
                 net_close_fd(fd);
                 free(net);
                 rex_error_set(err, REX_ERR_TIMEOUT, "socket connect timed out");
                 return REX_ERR_TIMEOUT;
-            }
-            if (ready < 0) {
-                net_close_fd(fd);
-                free(net);
-                return REX_ERR_IO;
             }
             length = (int)sizeof(error);
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&error, &length) != 0 || error != 0) {
@@ -347,23 +378,28 @@ rex_result rex_net_accept(rex_net *listener, rex_u32 timeout_ms, rex_net **out, 
     int length;
     int fd;
     int ready;
+    rex_result waited;
 
     if (listener == NULL || out == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid net accept");
         return REX_ERR_INVALID;
     }
-    ready = wait_fd(listener->fd, 0, timeout_ms, err);
+    waited = wait_fd(listener->fd, 0, timeout_ms, &ready, err);
+    if (waited != REX_OK)
+        return waited;
     if (ready == 0) {
         rex_error_set(err, REX_ERR_TIMEOUT, "socket accept timed out");
         return REX_ERR_TIMEOUT;
     }
-    if (ready < 0)
-        return REX_ERR_IO;
     length = (int)sizeof(address);
     for (;;) {
         fd = accept(listener->fd, (struct sockaddr *)&address, &length);
         if (fd >= 0 || sock_errno() != SOCEINTR)
             break;
+        if (rex_stop_requested()) {
+            rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested");
+            return REX_ERR_INTERRUPTED;
+        }
     }
     if (fd < 0) {
         net_fail(err, "socket accept failed", sock_errno());
@@ -398,18 +434,19 @@ rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err)
 rex_result rex_net_wait_writable(rex_net *net, rex_u32 timeout_ms, rex_error *err)
 {
     int ready;
+    rex_result waited;
 
     if (net == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid net socket");
         return REX_ERR_INVALID;
     }
-    ready = wait_fd(net->fd, 1, timeout_ms, err);
+    waited = wait_fd(net->fd, 1, timeout_ms, &ready, err);
+    if (waited != REX_OK)
+        return waited;
     if (ready == 0) {
         rex_error_set(err, REX_ERR_TIMEOUT, "socket send timed out");
         return REX_ERR_TIMEOUT;
     }
-    if (ready < 0)
-        return REX_ERR_IO;
     return REX_OK;
 }
 
@@ -431,6 +468,10 @@ rex_net_send_partial(rex_net *net, const void *data, rex_size len, rex_size *sen
     for (;;) {
         int code;
 
+        if (rex_stop_requested()) {
+            rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested");
+            return REX_ERR_INTERRUPTED;
+        }
         written = send(net->fd, (char *)data, (int)len, 0);
         if (written >= 0)
             break;
@@ -465,6 +506,10 @@ rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_er
         rex_size chunk = len - offset;
         int written;
 
+        if (rex_stop_requested()) {
+            rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested");
+            return REX_ERR_INTERRUPTED;
+        }
         if (chunk > REX_OS2_SEND_CHUNK)
             chunk = REX_OS2_SEND_CHUNK;
         written = send(net->fd, (char *)bytes + offset, (int)chunk, 0);
@@ -501,20 +546,28 @@ rex_result rex_net_recv(
         rex_error_set(err, REX_ERR_INVALID, "invalid net recv");
         return REX_ERR_INVALID;
     }
-    {
-        int ready = wait_fd(net->fd, 0, timeout_ms, err);
+    for (;;) {
+        int ready;
+        rex_result waited = wait_fd(net->fd, 0, timeout_ms, &ready, err);
+        int code;
+
+        if (waited != REX_OK)
+            return waited;
         if (ready == 0) {
             rex_error_set(err, REX_ERR_TIMEOUT, "socket receive timed out");
             return REX_ERR_TIMEOUT;
         }
-        if (ready < 0)
-            return REX_ERR_IO;
-    }
-    count = recv(net->fd, (char *)data, (int)capacity, 0);
-    if (count < 0) {
-        int code = sock_errno();
-        if (code == SOCEINTR)
-            return rex_net_recv(net, data, capacity, got, timeout_ms, err);
+        count = recv(net->fd, (char *)data, (int)capacity, 0);
+        if (count >= 0)
+            break;
+        code = sock_errno();
+        if (code == SOCEINTR) {
+            if (rex_stop_requested()) {
+                rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested");
+                return REX_ERR_INTERRUPTED;
+            }
+            continue;
+        }
         if (code == SOCEWOULDBLOCK)
             return REX_ERR_TIMEOUT;
         net_fail(err, "socket recv failed", code);

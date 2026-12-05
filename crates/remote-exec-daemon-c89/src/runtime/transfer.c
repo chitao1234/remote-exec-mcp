@@ -478,8 +478,8 @@ static int rt_reserved_name(const char *name)
     if (strcmp(stem, "CON") == 0 || strcmp(stem, "PRN") == 0 || strcmp(stem, "AUX") == 0
         || strcmp(stem, "NUL") == 0)
         return 1;
-    if ((strncmp(stem, "COM", 3U) == 0 || strncmp(stem, "LPT", 3U) == 0) && stem[3] >= '1'
-        && stem[3] <= '9' && stem[4] == '\0')
+    if (index == 4U && (strncmp(stem, "COM", 3U) == 0 || strncmp(stem, "LPT", 3U) == 0)
+        && stem[3] >= '1' && stem[3] <= '9' && (name[index] == '\0' || name[index] == '.'))
         return 1;
 #else
     REX_UNUSED(name);

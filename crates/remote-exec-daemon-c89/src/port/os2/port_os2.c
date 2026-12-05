@@ -2509,6 +2509,7 @@ rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms, rex_bo
     APIRET rc;
     ULONG count;
     rex_result polled;
+    rex_u32 remaining = timeout_ms;
 
     if (has_event != NULL)
         *has_event = REX_FALSE;
@@ -2516,18 +2517,34 @@ rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms, rex_bo
         rex_log_fatal_error("loop", "invalid wait arguments");
         return REX_ERR_INVALID;
     }
-    polled = rex_loop_poll_event(loop, event, has_event);
-    if (polled != REX_OK || *has_event)
-        return polled;
-    if (timeout_ms == 0U)
-        return REX_OK;
-    rc = DosWaitEventSem(loop->wake, (ULONG)timeout_ms);
-    if (rc == ERROR_TIMEOUT)
-        return REX_OK;
-    if (rc != NO_ERROR) {
+    for (;;) {
+        rex_u32 slice;
+
+        if (rex_stop_requested())
+            return REX_ERR_INTERRUPTED;
+        polled = rex_loop_poll_event(loop, event, has_event);
+        if (polled != REX_OK || *has_event)
+            return polled;
+        if (remaining == 0U)
+            return REX_OK;
+        slice = remaining > REX_OS2_WAIT_SLICE ? REX_OS2_WAIT_SLICE : remaining;
+        rc = DosWaitEventSem(loop->wake, (ULONG)slice);
+        if (rc == NO_ERROR) {
+            DosResetEventSem(loop->wake, &count);
+            continue;
+        }
+        if (rc == ERROR_TIMEOUT) {
+            if (remaining <= slice)
+                return REX_OK;
+            remaining -= slice;
+            continue;
+        }
+        if (rc == ERROR_INTERRUPT) {
+            if (rex_stop_requested())
+                return REX_ERR_INTERRUPTED;
+            continue;
+        }
         log_os2_failure(__FILE__, __LINE__, "DosWaitEventSem", rc, 0UL);
         return REX_ERR_IO;
     }
-    DosResetEventSem(loop->wake, &count);
-    return rex_loop_poll_event(loop, event, has_event);
 }

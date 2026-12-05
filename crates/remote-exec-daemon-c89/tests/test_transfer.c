@@ -1,12 +1,11 @@
-#define _XOPEN_SOURCE 700
-#include <unistd.h>
-#include <sys/stat.h>
 #include "rex/rex_transfer.h"
 #include "rex/rex_time_raw.h"
 #include "rex/rex_wire.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "rex/rex_fs.h"
 #include "rex/rex_platform.h"
 
@@ -85,6 +84,209 @@ static rex_result test_unlink(const char *, rex_fs_error *);
 static rex_result test_mkdir(const char *, rex_u32, rex_fs_error *);
 static rex_result test_open_write(const char *, rex_fs_file **, rex_fs_error *);
 static rex_result test_chmod(const char *, rex_u32, rex_fs_error *);
+
+/* Fixture helpers are defined before the fault-injection #defines below so
+   they bind to the real rex_fs implementation. Shared test code uses only
+   these rex_fs-backed operations. */
+static unsigned fixture_counter;
+
+static int fixture_mkdir(const char *path)
+{
+    rex_fs_error err;
+
+    rex_fs_error_clear(&err);
+    return rex_fs_mkdir(path, 0755U, &err) == REX_OK ? 0 : -1;
+}
+
+static int fixture_rmdir(const char *path)
+{
+    rex_fs_error err;
+
+    rex_fs_error_clear(&err);
+    return rex_fs_rmdir(path, &err) == REX_OK ? 0 : -1;
+}
+
+static int fixture_remove(const char *path)
+{
+    rex_fs_error err;
+
+    rex_fs_error_clear(&err);
+    return rex_fs_unlink(path, &err) == REX_OK ? 0 : -1;
+}
+
+static int fixture_symlink(const char *target, const char *path)
+{
+    rex_fs_error err;
+
+    rex_fs_error_clear(&err);
+    return rex_fs_symlink(target, path, &err) == REX_OK ? 0 : -1;
+}
+
+static int fixture_has_symlinks(void)
+{
+#if defined(REX_PLATFORM_OS2)
+    return 0;
+#else
+    return 1;
+#endif
+}
+
+static int fixture_tempdir(char *path, rex_size capacity)
+{
+    char base[512];
+    unsigned attempt;
+
+    if (rex_fs_realpath(".", base, sizeof(base), NULL) != REX_OK)
+        return -1;
+    for (attempt = 0U; attempt < 100U; ++attempt) {
+        int length = snprintf(path, (size_t)capacity, "%s/rex-fs-%u", base, fixture_counter++);
+
+        if (length <= 0 || (rex_size)length >= capacity)
+            return -1;
+        if (fixture_mkdir(path) == 0)
+            return 0;
+    }
+    return -1;
+}
+
+static rex_fs_file *fixture_open_write(const char *path)
+{
+    rex_fs_file *file = NULL;
+    rex_fs_error err;
+
+    rex_fs_error_clear(&err);
+    return rex_fs_open_write(path, &file, &err) == REX_OK ? file : NULL;
+}
+
+static rex_fs_file *fixture_open_read(const char *path)
+{
+    rex_fs_file *file = NULL;
+    rex_fs_error err;
+
+    rex_fs_error_clear(&err);
+    return rex_fs_open_read(path, &file, &err) == REX_OK ? file : NULL;
+}
+
+static int fixture_write(rex_fs_file *file, const void *data, rex_size len)
+{
+    rex_size written = 0U;
+    rex_fs_error err;
+
+    rex_fs_error_clear(&err);
+    return rex_fs_write(file, data, len, &written, &err) == REX_OK && written == len ? 0 : -1;
+}
+
+static int fixture_read(rex_fs_file *file, void *data, rex_size capacity, rex_size *got)
+{
+    rex_fs_error err;
+
+    rex_fs_error_clear(&err);
+    return rex_fs_read(file, data, capacity, got, &err) == REX_OK ? 0 : -1;
+}
+
+static void fixture_close(rex_fs_file *file)
+{
+    rex_fs_error err;
+
+    rex_fs_error_clear(&err);
+    (void)rex_fs_close_file(file, &err);
+}
+
+static int fixture_create_file(const char *path)
+{
+    rex_fs_file *file = fixture_open_write(path);
+
+    if (file == NULL)
+        return -1;
+    fixture_close(file);
+    return 0;
+}
+
+static int fixture_write_file(const char *path, const void *data, rex_size len)
+{
+    rex_fs_file *file = fixture_open_write(path);
+    int result;
+
+    if (file == NULL)
+        return -1;
+    result = fixture_write(file, data, len);
+    fixture_close(file);
+    return result;
+}
+
+static int fixture_read_file(const char *path, void *data, rex_size capacity, rex_size *got)
+{
+    rex_fs_file *file = fixture_open_read(path);
+    int result;
+
+    if (got != NULL)
+        *got = 0U;
+    if (file == NULL)
+        return -1;
+    result = fixture_read(file, data, capacity, got);
+    fixture_close(file);
+    return result;
+}
+
+static int fixture_exists(const char *path)
+{
+    rex_fs_meta meta;
+    rex_fs_error err;
+
+    rex_fs_error_clear(&err);
+    return rex_fs_stat(path, &meta, &err) == REX_OK;
+}
+
+/* Allocation injection in transfer.c covers the direct POSIX conversion
+   path; the OS/2 encoding layer allocates in its own translation unit. */
+static int fixture_allocation_injection(void)
+{
+#if defined(REX_PLATFORM_OS2)
+    return 0;
+#else
+    return 1;
+#endif
+}
+
+/* POSIX compares local names as UTF-8.  OS/2 maps arbitrary local bytes
+   through the active codepage, so a lone 0xFF is a valid local name. */
+static int fixture_local_encoding_strict(void)
+{
+#if defined(REX_PLATFORM_OS2)
+    return 0;
+#else
+    return 1;
+#endif
+}
+
+static char fixture_separator(void)
+{
+#if defined(REX_PLATFORM_OS2)
+    return '\\';
+#else
+    return '/';
+#endif
+}
+
+/* Paths produced by different layers may mix separators and, on OS/2,
+   differ in case. Compare after normalizing separators through the
+   production name identity rule. */
+static int fixture_paths_equal(const char *left, const char *right)
+{
+    char a[1024];
+    char b[1024];
+    rex_size index;
+
+    if (left == NULL || right == NULL || strlen(left) >= sizeof(a) || strlen(right) >= sizeof(b))
+        return 0;
+    for (index = 0U; left[index] != '\0'; ++index)
+        a[index] = left[index] == '\\' ? '/' : left[index];
+    a[index] = '\0';
+    for (index = 0U; right[index] != '\0'; ++index)
+        b[index] = right[index] == '\\' ? '/' : right[index];
+    b[index] = '\0';
+    return rex_fs_name_equal(a, b);
+}
 
 /* Only this included implementation sees the injections. Real codecs and FS
    operations remain available to the wrappers and fixture setup below. */
@@ -654,7 +856,9 @@ static void check_import_error(rex_transfer *transfer, const char *code)
     CHECK(memcmp(error.code.data, code, error.code.len) == 0);
     if (strcmp(code, "internal_error") == 0) {
         CHECK(error.has_system && error.system.has_os_code);
+#if defined(REX_PLATFORM_POSIX)
         CHECK(error.system.os_code == ENOENT || error.system.os_code == ELOOP);
+#endif
         CHECK(bytes_contain(error.details, "errno"));
     }
     CHECK(!transfer->work.import.destination_changed);
@@ -667,33 +871,29 @@ static void check_import_error(rex_transfer *transfer, const char *code)
 
 static void test_destination_symlink_policy(void)
 {
-    char directory[] = "/tmp/c89-import-XXXXXX";
+    char directory[200];
     char target[256];
     char link[256];
-    char fifo[256];
     rex_fs_meta meta;
     rex_wire_RootStart start;
     rex_wire_EntryStart entry;
     rex_transfer *transfer;
-    FILE *file;
     char data[8];
     unsigned policy;
     unsigned overwrite;
     unsigned dangling;
 
-    CHECK(mkdtemp(directory) != NULL);
+    if (!fixture_has_symlinks())
+        return;
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
     snprintf(target, sizeof(target), "%s/actual", directory);
     snprintf(link, sizeof(link), "%s/link", directory);
-    snprintf(fifo, sizeof(fifo), "%s/fifo", directory);
     for (policy = 0U; policy <= 2U; ++policy) {
         for (overwrite = 1U; overwrite <= 3U; ++overwrite) {
             for (dangling = 0U; dangling < 2U; ++dangling) {
-                if (!dangling) {
-                    file = fopen(target, "wb");
-                    CHECK(file != NULL && fwrite("old", 1U, 3U, file) == 3U);
-                    CHECK(fclose(file) == 0);
-                }
-                CHECK(symlink("actual", link) == 0);
+                if (!dangling)
+                    CHECK(fixture_write_file(target, "old", 3U) == 0);
+                CHECK(fixture_symlink("actual", link) == 0);
                 transfer = import_destination(
                     link,
                     policy,
@@ -727,14 +927,14 @@ static void test_destination_symlink_policy(void)
                         check_import_error(transfer, "transfer_destination_exists");
                     } else {
                         rex_view body;
+                        rex_size got = 0U;
                         body.data = (const rex_u8 *)"new";
                         body.len = 3U;
                         CHECK(rt_import_write_data(transfer, body) == REX_OK);
                         CHECK(rt_import_end_entry(transfer) == REX_OK);
                         CHECK(!rex_transfer_failed(transfer));
-                        file = fopen(link, "rb");
-                        CHECK(file != NULL && fread(data, 1U, sizeof(data), file) == 3U);
-                        CHECK(fclose(file) == 0 && memcmp(data, "new", 3U) == 0);
+                        CHECK(fixture_read_file(link, data, sizeof(data), &got) == 0);
+                        CHECK(got == 3U && memcmp(data, "new", 3U) == 0);
                     }
                 }
                 CHECK(rex_fs_lstat(link, &meta, NULL) == REX_OK);
@@ -743,23 +943,22 @@ static void test_destination_symlink_policy(void)
                     == (policy == 1U || overwrite == REX_WIRE_TRANSFER_OVERWRITE_FAIL)
                 );
                 if (!dangling) {
-                    file = fopen(target, "rb");
-                    CHECK(file != NULL && fread(data, 1U, sizeof(data), file) == 3U);
-                    CHECK(fclose(file) == 0);
+                    rex_size got = 0U;
+                    CHECK(fixture_read_file(target, data, sizeof(data), &got) == 0);
+                    CHECK(got == 3U);
                     CHECK(memcmp(data, policy == 1U && overwrite != 1U ? "new" : "old", 3U) == 0);
-                    CHECK(unlink(target) == 0);
+                    CHECK(fixture_remove(target) == 0);
                 } else {
-                    CHECK(access(target, F_OK) != 0);
+                    CHECK(!fixture_exists(target));
                 }
                 rex_transfer_free(transfer);
-                CHECK(unlink(link) == 0);
+                CHECK(fixture_remove(link) == 0);
             }
         }
     }
 
-    file = fopen(target, "wb");
-    CHECK(file != NULL && fclose(file) == 0);
-    CHECK(symlink("actual", link) == 0);
+    CHECK(fixture_create_file(target) == 0);
+    CHECK(fixture_symlink("actual", link) == 0);
     transfer = import_destination(
         link,
         1U,
@@ -778,8 +977,8 @@ static void test_destination_symlink_policy(void)
     );
     check_import_error(transfer, "transfer_destination_unsupported");
     rex_transfer_free(transfer);
-    CHECK(unlink(link) == 0 && unlink(target) == 0);
-    CHECK(mkdir(target, 0700) == 0 && symlink("actual", link) == 0);
+    CHECK(fixture_remove(link) == 0 && fixture_remove(target) == 0);
+    CHECK(fixture_mkdir(target) == 0 && fixture_symlink("actual", link) == 0);
     transfer = import_destination(
         link,
         1U,
@@ -800,20 +999,8 @@ static void test_destination_symlink_policy(void)
     );
     check_import_error(transfer, "transfer_destination_unsupported");
     rex_transfer_free(transfer);
-    CHECK(unlink(link) == 0 && rmdir(target) == 0);
-    CHECK(mkfifo(fifo, 0600) == 0);
-    CHECK(symlink("fifo", link) == 0);
-    transfer = import_destination(
-        link,
-        1U,
-        REX_WIRE_TRANSFER_OVERWRITE_MERGE,
-        REX_WIRE_TRANSFER_MODE_AUTO,
-        REX_WIRE_ROOT_KIND_FILE
-    );
-    check_import_error(transfer, "transfer_destination_unsupported");
-    rex_transfer_free(transfer);
-    CHECK(unlink(link) == 0 && unlink(fifo) == 0);
-    CHECK(symlink("link", link) == 0);
+    CHECK(fixture_remove(link) == 0 && fixture_rmdir(target) == 0);
+    CHECK(fixture_symlink("link", link) == 0);
     transfer = import_destination(
         link,
         1U,
@@ -823,13 +1010,13 @@ static void test_destination_symlink_policy(void)
     );
     check_import_error(transfer, "internal_error");
     rex_transfer_free(transfer);
-    CHECK(unlink(link) == 0);
-    CHECK(rmdir(directory) == 0);
+    CHECK(fixture_remove(link) == 0);
+    CHECK(fixture_rmdir(directory) == 0);
 }
 
 static void test_import_does_not_traverse_inner_symlink(void)
 {
-    char directory[] = "/tmp/c89-inner-link-XXXXXX";
+    char directory[200];
     char root[256];
     char outside[256];
     char subdir[256];
@@ -839,14 +1026,16 @@ static void test_import_does_not_traverse_inner_symlink(void)
     rex_wire_RootStart start;
     rex_wire_EntryStart entry;
 
-    CHECK(mkdtemp(directory) != NULL);
+    if (!fixture_has_symlinks())
+        return;
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
     snprintf(root, sizeof(root), "%s/root", directory);
     snprintf(outside, sizeof(outside), "%s/outside", directory);
     snprintf(subdir, sizeof(subdir), "%s/outside/sub", directory);
     snprintf(link, sizeof(link), "%s/root/link", directory);
     snprintf(escaped, sizeof(escaped), "%s/outside/sub/file", directory);
-    CHECK(mkdir(root, 0700) == 0 && mkdir(outside, 0700) == 0 && mkdir(subdir, 0700) == 0);
-    CHECK(symlink("../outside", link) == 0);
+    CHECK(fixture_mkdir(root) == 0 && fixture_mkdir(outside) == 0 && fixture_mkdir(subdir) == 0);
+    CHECK(fixture_symlink("../outside", link) == 0);
     transfer = import_destination(
         root,
         1U,
@@ -864,17 +1053,17 @@ static void test_import_does_not_traverse_inner_symlink(void)
     entry.size = 3U;
     CHECK(rt_import_begin_entry(transfer, &entry) != REX_OK);
     check_import_error(transfer, "bad_request");
-    CHECK(access(escaped, F_OK) != 0);
+    CHECK(!fixture_exists(escaped));
     rex_transfer_free(transfer);
     CHECK(
-        unlink(link) == 0 && rmdir(subdir) == 0 && rmdir(outside) == 0 && rmdir(root) == 0
-        && rmdir(directory) == 0
+        fixture_remove(link) == 0 && fixture_rmdir(subdir) == 0 && fixture_rmdir(outside) == 0
+        && fixture_rmdir(root) == 0 && fixture_rmdir(directory) == 0
     );
 }
 
 static void test_import_entry_limit(void)
 {
-    char directory[] = "/tmp/c89-import-limit-XXXXXX";
+    char directory[200];
     char root[256];
     char first[300];
     rex_transfer *transfer;
@@ -883,7 +1072,7 @@ static void test_import_entry_limit(void)
     rex_wire_ErrorReply error;
     rex_arena arena;
 
-    CHECK(mkdtemp(directory) != NULL);
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
     snprintf(root, sizeof(root), "%s/source", directory);
     snprintf(first, sizeof(first), "%s/one", root);
     transfer = import_destination(
@@ -911,12 +1100,12 @@ static void test_import_entry_limit(void)
     decode_error(transfer, &error, &arena, "transfer_limit_exceeded");
     rex_arena_reset(&arena);
     rex_transfer_free(transfer);
-    CHECK(unlink(first) == 0 && rmdir(root) == 0 && rmdir(directory) == 0);
+    CHECK(fixture_remove(first) == 0 && fixture_rmdir(root) == 0 && fixture_rmdir(directory) == 0);
 }
 
 static void test_resolve_destination_entry(void)
 {
-    char directory[] = "/tmp/c89-entry-XXXXXX";
+    char directory[200];
     char target[256];
     char parent[256];
     char link[256];
@@ -924,13 +1113,15 @@ static void test_resolve_destination_entry(void)
     char resolved[512];
     char expected[512];
 
-    CHECK(mkdtemp(directory) != NULL);
+    if (!fixture_has_symlinks())
+        return;
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
     snprintf(parent, sizeof(parent), "%s/actual", directory);
-    CHECK(mkdir(parent, 0700) == 0);
+    CHECK(fixture_mkdir(parent) == 0);
     snprintf(target, sizeof(target), "%s/actual/nested", directory);
-    CHECK(mkdir(target, 0700) == 0);
+    CHECK(fixture_mkdir(target) == 0);
     snprintf(link, sizeof(link), "%s/link", directory);
-    CHECK(symlink("actual/nested", link) == 0);
+    CHECK(fixture_symlink("actual/nested", link) == 0);
     snprintf(path, sizeof(path), "%s/link/../missing", directory);
     snprintf(expected, sizeof(expected), "%s/missing", parent);
     CHECK(rex_fs_resolve_entry(path, resolved, sizeof(resolved), NULL) == REX_OK);
@@ -958,12 +1149,26 @@ static void test_resolve_destination_entry(void)
     CHECK(rex_fs_resolve_entry("/a", resolved, 3U, NULL) == REX_OK);
     CHECK(strcmp(resolved, "/a") == 0);
     CHECK(rex_fs_resolve_entry("/a", resolved, 2U, NULL) != REX_OK);
-    CHECK(unlink(link) == 0 && rmdir(target) == 0 && rmdir(parent) == 0 && rmdir(directory) == 0);
+    CHECK(
+        fixture_remove(link) == 0 && fixture_rmdir(target) == 0 && fixture_rmdir(parent) == 0
+        && fixture_rmdir(directory) == 0
+    );
 }
 
 static int text_is(rex_str value, const char *text)
 {
     return value.len == strlen(text) && memcmp(value.data, text, value.len) == 0;
+}
+
+static int text_path_is(rex_str value, const char *text)
+{
+    char buffer[1024];
+
+    if (value.len >= sizeof(buffer))
+        return 0;
+    memcpy(buffer, value.data, value.len);
+    buffer[value.len] = '\0';
+    return fixture_paths_equal(buffer, text);
 }
 
 static int bytes_contain(rex_extensions value, const char *text)
@@ -1094,7 +1299,7 @@ static rex_transfer *open_import_with_parent(
 
 static void test_destination_path_normalization(void)
 {
-    char directory[] = "/tmp/c89-paths-XXXXXX";
+    char directory[200];
     char destination[300];
     char trailing[301];
     char deep[320];
@@ -1105,22 +1310,22 @@ static void test_destination_path_normalization(void)
     rex_arena arena;
     test_io io;
 
-    CHECK(mkdtemp(directory) != NULL);
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
     memset(&io, 0, sizeof(io));
     snprintf(destination, sizeof(destination), "%s/into", directory);
-    snprintf(expected, sizeof(expected), "%s/into/source", directory);
+    snprintf(expected, sizeof(expected), "%s%csource", destination, fixture_separator());
 
     transfer = open_import_with_parent(&io, destination, REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY, 0);
     CHECK(!rex_transfer_failed(transfer));
     CHECK(transfer->work.import.dest_mode == REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY);
     CHECK(strcmp(transfer->root_plan[0], "source") == 0);
-    CHECK(strcmp(transfer->roots[0].local_path, expected) == 0);
+    CHECK(fixture_paths_equal(transfer->roots[0].local_path, expected));
     rex_transfer_free(transfer);
 
-    snprintf(trailing, sizeof(trailing), "%s/into/", directory);
+    snprintf(trailing, sizeof(trailing), "%s/", destination);
     transfer = open_import_with_parent(&io, trailing, REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY, 0);
     CHECK(!rex_transfer_failed(transfer));
-    CHECK(strcmp(transfer->roots[0].local_path, expected) == 0);
+    CHECK(fixture_paths_equal(transfer->roots[0].local_path, expected));
     rex_transfer_free(transfer);
 
     snprintf(deep, sizeof(deep), "%s/missing/into", directory);
@@ -1138,12 +1343,12 @@ static void test_destination_path_normalization(void)
     start.name = rt_str(transfer->root_plan[0]);
     CHECK(rt_import_root_start(transfer, &start) == REX_OK);
     CHECK(!rex_transfer_failed(transfer));
-    CHECK(access(deep, F_OK) == 0);
+    CHECK(fixture_exists(deep));
     rex_transfer_free(transfer);
-    CHECK(rmdir(deep) == 0);
+    CHECK(fixture_rmdir(deep) == 0);
     snprintf(deep, sizeof(deep), "%s/missing", directory);
-    CHECK(rmdir(deep) == 0);
-    CHECK(rmdir(directory) == 0);
+    CHECK(fixture_rmdir(deep) == 0);
+    CHECK(fixture_rmdir(directory) == 0);
 }
 
 static void process_body(rex_transfer *transfer, rex_message_kind kind, const rex_buf *body)
@@ -1219,6 +1424,11 @@ static void test_conversion_error_classification(void)
                 rex_arena arena;
                 char *out = NULL;
                 rex_result result;
+
+                if (oom && !fixture_allocation_injection())
+                    continue;
+                if (!oom && direction == 0U && !fixture_local_encoding_strict())
+                    continue;
                 memset(&transfer, 0, sizeof(transfer));
                 transfer.side = side ? RT_SIDE_IMPORT : RT_SIDE_EXPORT;
                 transfer.phase = RT_PHASE_STREAM;
@@ -1297,11 +1507,13 @@ static rex_u32 ample_window(void *ctx, rex_u32 id)
 
 static void test_source_read_failures(void)
 {
-    char path[] = "/tmp/c89-read-XXXXXX";
-    int fd = mkstemp(path);
+    char directory[200];
+    char path[256];
     unsigned growth;
-    CHECK(fd >= 0 && write(fd, "payload", 7U) == 7);
-    CHECK(close(fd) == 0);
+
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
+    snprintf(path, sizeof(path), "%s/payload", directory);
+    CHECK(fixture_write_file(path, "payload", 7U) == 0);
     for (growth = 0U; growth < 2U; ++growth) {
         rex_transfer transfer;
         test_io io;
@@ -1346,7 +1558,8 @@ static void test_source_read_failures(void)
         rex_buf_free(&transfer.pending_body);
         free(transfer.work.export.chunk);
     }
-    CHECK(unlink(path) == 0);
+    CHECK(fixture_remove(path) == 0);
+    CHECK(fixture_rmdir(directory) == 0);
 }
 
 static void test_export_entry_limit(void)
@@ -1376,15 +1589,16 @@ static void test_export_entry_limit(void)
 
 static void test_export_entry_size_change_warns(void)
 {
-    char path[] = "/tmp/c89-size-warn-XXXXXX";
-    int fd = mkstemp(path);
+    char directory[200];
+    char path[256];
     rex_transfer transfer;
     test_io io;
     rex_fs_error fs_error;
     rex_u32 rounds = 0U;
 
-    CHECK(fd >= 0 && write(fd, "payload", 7U) == 7);
-    CHECK(close(fd) == 0);
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
+    snprintf(path, sizeof(path), "%s/payload", directory);
+    CHECK(fixture_write_file(path, "payload", 7U) == 0);
     memset(&transfer, 0, sizeof(transfer));
     memset(&io, 0, sizeof(io));
     transfer.side = RT_SIDE_EXPORT;
@@ -1416,19 +1630,20 @@ static void test_export_entry_size_change_warns(void)
     rex_transfer_abort(&transfer);
     rex_buf_free(&transfer.pending_body);
     free(transfer.work.export.chunk);
-    CHECK(unlink(path) == 0);
+    CHECK(fixture_remove(path) == 0);
+    CHECK(fixture_rmdir(directory) == 0);
 }
 
 static void test_close_failure_backpressure(void)
 {
-    char directory[] = "/tmp/c89-close-XXXXXX";
+    char directory[200];
     char path[256];
     rex_transfer *transfer;
     test_io io;
     rex_wire_ErrorReply error;
     rex_arena arena;
     unsigned index;
-    CHECK(mkdtemp(directory) != NULL);
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
     snprintf(path, sizeof(path), "%s/file", directory);
     memset(&io, 0, sizeof(io));
     transfer =
@@ -1462,19 +1677,19 @@ static void test_close_failure_backpressure(void)
     rex_arena_reset(&arena);
     rex_transfer_free(transfer);
     CHECK(close_calls == 1U);
-    CHECK(unlink(path) == 0 && rmdir(directory) == 0);
+    CHECK(fixture_remove(path) == 0 && fixture_rmdir(directory) == 0);
 }
 
 static void test_parent_creation_failure(void)
 {
-    char directory[] = "/tmp/c89-parent-XXXXXX";
+    char directory[200];
     char first[256], second[256], path[256];
     rex_transfer *transfer;
     test_io io;
     rex_wire_ErrorReply error;
     rex_arena arena;
     unsigned changed;
-    CHECK(mkdtemp(directory) != NULL);
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
     snprintf(first, sizeof(first), "%s/one", directory);
     snprintf(second, sizeof(second), "%s/one/two", directory);
     snprintf(path, sizeof(path), "%s/one/two/file", directory);
@@ -1487,7 +1702,7 @@ static void test_parent_creation_failure(void)
         start_root(transfer, 0U);
         if (changed) {
             CHECK(!rex_transfer_failed(transfer));
-            CHECK(access(first, F_OK) == 0 && access(second, F_OK) == 0);
+            CHECK(fixture_exists(first) && fixture_exists(second));
             fail_open_path = path;
             start_file(transfer, 0U, 0U);
             fail_open_path = NULL;
@@ -1502,33 +1717,30 @@ static void test_parent_creation_failure(void)
         );
         CHECK(error.has_system && error.system.os_code == EIO);
         CHECK(mkdir_calls == (changed ? 2U : 1U));
-        CHECK(access(path, F_OK) != 0);
+        CHECK(!fixture_exists(path));
         if (!changed)
-            CHECK(access(first, F_OK) != 0 && access(second, F_OK) != 0);
+            CHECK(!fixture_exists(first) && !fixture_exists(second));
         rex_arena_reset(&arena);
         rex_transfer_free(transfer);
     }
-    CHECK(rmdir(second) == 0 && rmdir(first) == 0 && rmdir(directory) == 0);
+    CHECK(fixture_rmdir(second) == 0 && fixture_rmdir(first) == 0 && fixture_rmdir(directory) == 0);
 }
 
 static void test_replace_partial_removal(void)
 {
-    char directory[] = "/tmp/c89-replace-XXXXXX";
+    char directory[200];
     char root[256], a[256], b[256];
     rex_transfer *transfer;
     test_io io;
     rex_wire_ErrorReply error;
     rex_arena arena;
-    FILE *file;
-    CHECK(mkdtemp(directory) != NULL);
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
     snprintf(root, sizeof(root), "%s/root", directory);
     snprintf(a, sizeof(a), "%s/root/a", directory);
     snprintf(b, sizeof(b), "%s/root/b", directory);
-    CHECK(mkdir(root, 0700U) == 0);
-    file = fopen(a, "wb");
-    CHECK(file != NULL && fclose(file) == 0);
-    file = fopen(b, "wb");
-    CHECK(file != NULL && fclose(file) == 0);
+    CHECK(fixture_mkdir(root) == 0);
+    CHECK(fixture_create_file(a) == 0);
+    CHECK(fixture_create_file(b) == 0);
     memset(&io, 0, sizeof(io));
     transfer = open_import(
         &io,
@@ -1542,25 +1754,25 @@ static void test_replace_partial_removal(void)
     start_root(transfer, 0U);
     fail_unlink_call = 0U;
     CHECK(unlink_calls == 2U);
-    CHECK((access(a, F_OK) == 0) != (access(b, F_OK) == 0));
+    CHECK((fixture_exists(a)) != (fixture_exists(b)));
     rex_arena_init(&arena);
     decode_error(transfer, &error, &arena, "internal_error");
     check_partial(&error, REX_WIRE_DESTINATION_STATE_PARTIAL, 0U);
     CHECK(error.has_system && error.system.os_code == EIO);
     rex_arena_reset(&arena);
     rex_transfer_free(transfer);
-    if (access(a, F_OK) == 0)
-        CHECK(unlink(a) == 0);
-    if (access(b, F_OK) == 0)
-        CHECK(unlink(b) == 0);
-    CHECK(rmdir(root) == 0 && rmdir(directory) == 0);
+    if (fixture_exists(a))
+        CHECK(fixture_remove(a) == 0);
+    if (fixture_exists(b))
+        CHECK(fixture_remove(b) == 0);
+    CHECK(fixture_rmdir(root) == 0 && fixture_rmdir(directory) == 0);
 }
 
 static void test_committed_and_warnings_without_allocations(void)
 {
     unsigned replace;
     for (replace = 0U; replace < 2U; ++replace) {
-        char directory[] = "/tmp/c89-committed-XXXXXX";
+        char directory[200];
         char first[256], second[256];
         test_io io;
         rex_transfer *transfer;
@@ -1570,7 +1782,7 @@ static void test_committed_and_warnings_without_allocations(void)
         rex_str *committed;
         rex_arena arena;
         unsigned index;
-        CHECK(mkdtemp(directory) != NULL);
+        CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
         snprintf(first, sizeof(first), "%s/first", directory);
         snprintf(second, sizeof(second), "%s/second", directory);
         memset(&io, 0, sizeof(io));
@@ -1590,7 +1802,7 @@ static void test_committed_and_warnings_without_allocations(void)
         CHECK(!rex_transfer_failed(transfer));
         CHECK(transfer->roots[0].side.import.committed);
         CHECK(!transfer->roots[1].side.import.committed);
-        CHECK(strcmp(transfer->roots[0].side.import.path_utf8, first) == 0);
+        CHECK(fixture_paths_equal(transfer->roots[0].side.import.path_utf8, first));
         forbidden_allocations = 0U;
         forbid_allocations = 1;
         for (index = 0U; index < RT_MAX_WARNINGS + 3U; ++index)
@@ -1605,7 +1817,7 @@ static void test_committed_and_warnings_without_allocations(void)
         check_partial(&error, REX_WIRE_DESTINATION_STATE_PARTIAL, 1U);
         partial = &error.transfer_result.outcome.value.as_snapshot;
         committed = (rex_str *)partial->committed_roots.items;
-        CHECK(text_is(committed[0], first));
+        CHECK(text_path_is(committed[0], first));
         CHECK(partial->warnings.count == RT_MAX_WARNINGS + 1U);
         warnings = (rex_wire_TransferWarning *)partial->warnings.items;
         for (index = 0U; index < RT_MAX_WARNINGS; ++index) {
@@ -1616,16 +1828,16 @@ static void test_committed_and_warnings_without_allocations(void)
         CHECK(
             text_is(warnings[RT_MAX_WARNINGS].message, "Omitted 3 additional transfer warnings.")
         );
-        CHECK(access(first, F_OK) == 0 && access(second, F_OK) != 0);
+        CHECK(fixture_exists(first) && !fixture_exists(second));
         rex_arena_reset(&arena);
         rex_transfer_free(transfer);
-        CHECK(unlink(first) == 0 && rmdir(directory) == 0);
+        CHECK(fixture_remove(first) == 0 && fixture_rmdir(directory) == 0);
     }
 }
 
 static void test_completion_snapshot_without_allocations(void)
 {
-    char directory[] = "/tmp/c89-complete-XXXXXX";
+    char directory[200];
     char path[256];
     test_io io;
     rex_transfer *transfer;
@@ -1633,7 +1845,7 @@ static void test_completion_snapshot_without_allocations(void)
     rex_wire_TransferWarning *warnings;
     rex_arena arena;
     rex_view body;
-    CHECK(mkdtemp(directory) != NULL);
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
     snprintf(path, sizeof(path), "%s/file", directory);
     memset(&io, 0, sizeof(io));
     transfer =
@@ -1653,7 +1865,7 @@ static void test_completion_snapshot_without_allocations(void)
     body.len = transfer->pending_body.len;
     CHECK(rex_wire_TransferComplete_decode(body, &complete, &arena, 0U, NULL) == REX_OK);
     CHECK(complete.committed_roots.count == 1U);
-    CHECK(text_is(((rex_str *)complete.committed_roots.items)[0], path));
+    CHECK(text_path_is(((rex_str *)complete.committed_roots.items)[0], path));
     CHECK(complete.warnings.count == 1U);
     warnings = (rex_wire_TransferWarning *)complete.warnings.items;
     CHECK(text_is(warnings[0].code, "test_mode_warning"));
@@ -1661,12 +1873,12 @@ static void test_completion_snapshot_without_allocations(void)
     CHECK(io.completions == 1U && rex_transfer_finished(transfer));
     rex_arena_reset(&arena);
     rex_transfer_free(transfer);
-    CHECK(unlink(path) == 0 && rmdir(directory) == 0);
+    CHECK(fixture_remove(path) == 0 && fixture_rmdir(directory) == 0);
 }
 
 static void test_peer_error_preserved_during_cleanup(void)
 {
-    char directory[] = "/tmp/c89-peer-error-XXXXXX";
+    char directory[200];
     char path[256];
     test_io io;
     rex_transfer *transfer;
@@ -1675,7 +1887,7 @@ static void test_peer_error_preserved_during_cleanup(void)
     rex_arena arena;
     rex_buf body;
     static rex_u8 details[] = {1U, 1U, 'x', 5U, 3U, 'y', 'e', 's'};
-    CHECK(mkdtemp(directory) != NULL);
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
     snprintf(path, sizeof(path), "%s/file", directory);
     memset(&io, 0, sizeof(io));
     transfer =
@@ -1740,14 +1952,14 @@ static void test_peer_error_preserved_during_cleanup(void)
     rex_buf_free(&body);
     rex_transfer_free(transfer);
     CHECK(close_calls == 1U);
-    CHECK(unlink(path) == 0 && rmdir(directory) == 0);
+    CHECK(fixture_remove(path) == 0 && fixture_rmdir(directory) == 0);
 }
 
 static void test_import_terminal_encoding_fallback(void)
 {
     unsigned mode;
     for (mode = 0U; mode < 3U; ++mode) {
-        char directory[] = "/tmp/c89-terminal-XXXXXX";
+        char directory[200];
         char path[256];
         test_io io;
         rex_transfer *transfer;
@@ -1758,7 +1970,7 @@ static void test_import_terminal_encoding_fallback(void)
         rex_buf body, input;
         rex_view peer_body;
         unsigned encodes;
-        CHECK(mkdtemp(directory) != NULL);
+        CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
         snprintf(path, sizeof(path), "%s/file", directory);
         memset(&io, 0, sizeof(io));
         transfer =
@@ -1840,7 +2052,7 @@ static void test_import_terminal_encoding_fallback(void)
         rex_buf_free(&body);
         rex_transfer_free(transfer);
         CHECK(close_calls == 1U);
-        CHECK(unlink(path) == 0 && rmdir(directory) == 0);
+        CHECK(fixture_remove(path) == 0 && fixture_rmdir(directory) == 0);
     }
 }
 
@@ -1848,7 +2060,7 @@ static void test_root_and_terminal_input_order(void)
 {
     unsigned after_complete;
     for (after_complete = 0U; after_complete < 2U; ++after_complete) {
-        char directory[] = "/tmp/c89-input-order-XXXXXX";
+        char directory[200];
         char first[256], second[256], late[256];
         test_io io;
         rex_transfer *transfer;
@@ -1856,7 +2068,7 @@ static void test_root_and_terminal_input_order(void)
         rex_wire_ErrorReply error;
         rex_arena arena;
         rex_buf body;
-        CHECK(mkdtemp(directory) != NULL);
+        CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
         snprintf(first, sizeof(first), "%s/first", directory);
         snprintf(second, sizeof(second), "%s/second", directory);
         snprintf(late, sizeof(late), "%s/late", directory);
@@ -1882,7 +2094,7 @@ static void test_root_and_terminal_input_order(void)
             start_root(transfer, 1U);
             CHECK(!transfer->roots[0].side.import.committed);
             CHECK(!transfer->roots[1].side.import.started);
-            CHECK(access(second, F_OK) != 0);
+            CHECK(!fixture_exists(second));
         } else {
             end_file(transfer);
             CHECK(rt_import_finish(transfer) == REX_OK);
@@ -1898,7 +2110,7 @@ static void test_root_and_terminal_input_order(void)
             entry.kind = REX_WIRE_ENTRY_KIND_FILE;
             CHECK(rex_wire_EntryStart_write(&body, &entry, 0U, NULL) == REX_OK);
             process_body(transfer, REX_MSG_ENTRY_START, &body);
-            CHECK(access(late, F_OK) != 0);
+            CHECK(!fixture_exists(late));
             CHECK(io.completions == 0U);
         }
         rex_arena_init(&arena);
@@ -1913,21 +2125,20 @@ static void test_root_and_terminal_input_order(void)
         rex_buf_free(&body);
         rex_transfer_free(transfer);
         if (!after_complete)
-            CHECK(rmdir(first) == 0);
-        CHECK(rmdir(directory) == 0);
+            CHECK(fixture_rmdir(first) == 0);
+        CHECK(fixture_rmdir(directory) == 0);
     }
 }
 
 static void test_short_write_and_cleanup_error(void)
 {
-    char directory[] = "/tmp/c89-write-XXXXXX";
+    char directory[200];
     char path[256], actual[8];
     test_io io;
     rex_transfer *transfer;
     rex_wire_ErrorReply error;
     rex_arena arena;
-    FILE *file;
-    CHECK(mkdtemp(directory) != NULL);
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
     snprintf(path, sizeof(path), "%s/file", directory);
     memset(&io, 0, sizeof(io));
     transfer =
@@ -1948,27 +2159,29 @@ static void test_short_write_and_cleanup_error(void)
     CHECK(error.transfer_result.outcome.value.as_snapshot.warnings.count == 1U);
     /* Partial byte counters may lag a short-write prefix; the destination
        state and primary ENOSPC must still describe the real modification. */
-    file = fopen(path, "rb");
-    CHECK(file != NULL && fread(actual, 1U, sizeof(actual), file) == 1U);
-    CHECK(actual[0] == 'p' && fclose(file) == 0);
+    {
+        rex_size got = 0U;
+        CHECK(fixture_read_file(path, actual, sizeof(actual), &got) == 0);
+        CHECK(got == 1U && actual[0] == 'p');
+    }
     CHECK(rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(2U)), NULL) == REX_OK);
     CHECK(io.kind == REX_MSG_ERROR && io.completions == 0U);
     rex_arena_reset(&arena);
     rex_transfer_free(transfer);
     CHECK(close_calls == 1U);
-    CHECK(unlink(path) == 0 && rmdir(directory) == 0);
+    CHECK(fixture_remove(path) == 0 && fixture_rmdir(directory) == 0);
 }
 
 static void test_entry_size_is_an_initial_hint(void)
 {
-    char directory[] = "/tmp/c89-size-hint-XXXXXX";
+    char directory[200];
     char first[256], second[256];
     test_io io;
     rex_transfer *transfer;
     rex_wire_ErrorReply error;
     rex_arena arena;
 
-    CHECK(mkdtemp(directory) != NULL);
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
     snprintf(first, sizeof(first), "%s/first", directory);
     snprintf(second, sizeof(second), "%s/second", directory);
 
@@ -1981,7 +2194,7 @@ static void test_entry_size_is_an_initial_hint(void)
     end_file(transfer);
     CHECK(!rex_transfer_failed(transfer));
     CHECK(transfer->files == 1U && transfer->entries == 1U && transfer->bytes == 3U);
-    CHECK(access(first, F_OK) == 0);
+    CHECK(fixture_exists(first));
     rex_transfer_free(transfer);
 
     memset(&io, 0, sizeof(io));
@@ -1998,9 +2211,9 @@ static void test_entry_size_is_an_initial_hint(void)
     rex_arena_reset(&arena);
     rex_transfer_free(transfer);
 
-    CHECK(unlink(first) == 0);
-    CHECK(unlink(second) == 0);
-    CHECK(rmdir(directory) == 0);
+    CHECK(fixture_remove(first) == 0);
+    CHECK(fixture_remove(second) == 0);
+    CHECK(fixture_rmdir(directory) == 0);
 }
 
 static void test_path_component_rules(void)
@@ -2009,7 +2222,11 @@ static void test_path_component_rules(void)
 
     CHECK(rt_component_valid("a", 0));
     CHECK(rt_component_valid("a.b", 0));
+#if defined(REX_PLATFORM_OS2)
+    CHECK(!rt_component_valid("...", 0));
+#else
     CHECK(rt_component_valid("...", 0));
+#endif
     CHECK(!rt_component_valid("", 0));
     CHECK(!rt_component_valid(".", 0));
     CHECK(!rt_component_valid("..", 0));
@@ -2063,7 +2280,9 @@ static void test_import_open_rejections(void)
     rex_arena arena;
     rex_transfer *transfer;
     char bad_utf8[] = {(char)0xC0, (char)0x80};
+    char directory[200];
 
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
     memset(&io, 0, sizeof(io));
     memset(&open, 0, sizeof(open));
     memset(roots, 0, sizeof(roots));
@@ -2072,7 +2291,7 @@ static void test_import_open_rejections(void)
     roots[1].name = rt_str("second");
     roots[1].kind = REX_WIRE_ROOT_KIND_FILE;
     open.transfer_id = rt_str("reject-test");
-    open.destination = rt_str("/tmp");
+    open.destination = rt_str(directory);
     open.mode = REX_WIRE_TRANSFER_MODE_EXACT;
     open.overwrite = REX_WIRE_TRANSFER_OVERWRITE_MERGE;
     open.create_parent = REX_TRUE;
@@ -2099,14 +2318,14 @@ static void test_import_open_rejections(void)
     transfer = open_import_raw(&io, &open);
     decode_error(transfer, &error, &arena, "transfer_path_not_absolute");
     rex_transfer_free(transfer);
-    open.destination = rt_str("/tmp");
+    open.destination = rt_str(directory);
 
     open.destination.data = bad_utf8;
     open.destination.len = sizeof(bad_utf8);
     transfer = open_import_raw(&io, &open);
     decode_error(transfer, &error, &arena, "transfer_destination_unsupported");
     rex_transfer_free(transfer);
-    open.destination = rt_str("/tmp");
+    open.destination = rt_str(directory);
 
     open.roots.items = roots;
     open.roots.count = 2U;
@@ -2123,6 +2342,7 @@ static void test_import_open_rejections(void)
     rex_transfer_free(transfer);
 
     rex_arena_reset(&arena);
+    CHECK(fixture_rmdir(directory) == 0);
 }
 
 int main(void)

@@ -1,12 +1,13 @@
 # OS/2 test list for run-tests: name command
 self-test remote-exec-daemon-c89.exe --self-test
-core  c89-test-core.exe
-runtime c89-test-runtime.exe
-wire  c89-test-wire.exe
-yamux c89-test-yamux.exe
-peer  c89-peer.exe
-direct c89-peer.exe --direct
-stop  c89-peer.exe --stop-self
-fault c89-peer.exe --fault-self
-doserror c89-test-doserror.exe
-net c89-test-net.exe
+core  test-core.exe
+runtime test-runtime.exe
+transfer test-transfer.exe
+wire  test-wire.exe
+yamux test-yamux.exe
+peer  test-peer.exe
+direct test-peer.exe --direct
+stop  test-peer.exe --stop-self
+fault test-peer.exe --fault-self
+doserror test-doserror.exe
+net test-net.exe
