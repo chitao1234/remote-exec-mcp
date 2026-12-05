@@ -6,6 +6,7 @@
 #include "rex/rex_config.h"
 #include "rex/rex_core.h"
 #include "rex/rex_fs.h"
+#include "rex/rex_log.h"
 #include "rex/rex_platform.h"
 #include "rex/rex_runtime.h"
 #include "rex/rex_time_raw.h"
@@ -147,6 +148,121 @@ static void test_buf_consume(void)
     rex_buf_free(&buf);
 }
 
+static void test_buf_edges(void)
+{
+    rex_buf buf;
+    char one[1];
+    char truncated[4];
+
+    rex_buf_init(&buf);
+    CHECK(rex_buf_reserve(NULL, 0U, NULL) == REX_ERR_INVALID);
+    CHECK(rex_buf_reserve(&buf, 0U, NULL) == REX_OK);
+    CHECK(rex_buf_append(&buf, NULL, 0U, NULL) == REX_OK);
+    CHECK(rex_buf_append(NULL, NULL, 0U, NULL) == REX_ERR_INVALID);
+    CHECK(rex_buf_append(&buf, NULL, 1U, NULL) == REX_ERR_INVALID);
+    CHECK(rex_buf_append(&buf, "a", 1U, NULL) == REX_OK);
+    CHECK(rex_buf_append(&buf, "x", REX_SIZE_MAX, NULL) == REX_ERR_NOMEM);
+    CHECK(buf.len == 1U && buf.data[0] == 'a');
+    CHECK(rex_buf_append_u8(&buf, 0x5AU, NULL) == REX_OK);
+    rex_buf_consume(&buf, REX_SIZE_MAX);
+    CHECK(buf.len == 0U && buf.data == buf.base);
+    rex_buf_clear(&buf);
+    rex_buf_clear(NULL);
+    rex_buf_consume(NULL, 1U);
+    rex_buf_free(NULL);
+
+    one[0] = 'x';
+    CHECK(rex_strlcpy(one, "abc", 0U) == 3U);
+    CHECK(one[0] == 'x');
+    CHECK(rex_strlcpy(truncated, "abcdef", sizeof(truncated)) == 6U);
+    CHECK(strcmp(truncated, "abc") == 0);
+    CHECK(rex_strlcpy(truncated, NULL, sizeof(truncated)) == 0U);
+    CHECK(truncated[0] == '\0');
+    rex_buf_free(&buf);
+}
+
+static void test_result_names_and_error_edges(void)
+{
+    static const char *const names[] = {
+        "ok",
+        "invalid",
+        "no-memory",
+        "io",
+        "timeout",
+        "closed",
+        "again",
+        "unsupported",
+        "internal",
+        "interrupted"
+    };
+    unsigned index;
+    rex_error error;
+
+    for (index = 0U; index < REX_ARRAY_SIZE(names); ++index)
+        CHECK(strcmp(rex_result_name((rex_result)index), names[index]) == 0);
+    CHECK(strcmp(rex_result_name((rex_result)-1), "unknown") == 0);
+    CHECK(strcmp(rex_result_name((rex_result)99), "unknown") == 0);
+    rex_error_clear(&error);
+    CHECK(error.code == REX_OK && error.message[0] == '\0');
+    rex_error_clear(NULL);
+    rex_error_set(&error, REX_ERR_TIMEOUT, NULL);
+    CHECK(error.code == REX_ERR_TIMEOUT);
+    CHECK(strcmp(error.message, "timeout") == 0);
+    rex_error_set(NULL, REX_ERR_IO, "ignored");
+    rex_error_set(&error, REX_ERR_INVALID, "");
+    CHECK(error.code == REX_ERR_INVALID && error.message[0] == '\0');
+}
+
+static void test_log_level_and_fields(void)
+{
+    static const char *const names[] = {"off", "error", "warn", "info", "debug", "trace"};
+    rex_log_line line;
+    rex_log_level level;
+    unsigned index;
+    char oversized[sizeof(line.data) + 1U];
+
+    for (index = 0U; index < REX_ARRAY_SIZE(names); ++index) {
+        level = (rex_log_level)99;
+        CHECK(rex_log_level_parse(names[index], &level));
+        CHECK(level == (rex_log_level)index);
+        CHECK(strcmp(rex_log_level_name(level), names[index]) == 0);
+    }
+    CHECK(!rex_log_level_parse(NULL, &level));
+    CHECK(!rex_log_level_parse("INFO", &level));
+    CHECK(!rex_log_level_parse("unknown", &level));
+    CHECK(!rex_log_level_parse("info", NULL));
+    CHECK(strcmp(rex_log_level_name((rex_log_level)99), "unknown") == 0);
+    level = rex_log_get_level();
+    rex_log_set_level(REX_LOG_DEBUG);
+    CHECK(rex_log_get_level() == REX_LOG_DEBUG);
+    rex_log_set_level(level);
+
+    rex_log_begin(&line, REX_LOG_INFO, "core", "sample");
+    rex_log_str(&line, "text", "value");
+    rex_log_uint(&line, "unsigned", 42UL);
+    rex_log_int(&line, "signed", -7L);
+    rex_log_result(&line, REX_ERR_AGAIN);
+    rex_log_errno(&line, 5);
+    rex_log_apiret(&line, 123UL);
+    CHECK(!line.failed);
+    CHECK(
+        strcmp(line.data, " text=`value` unsigned=42 signed=-7 result=`again` errno=5 apiret=123")
+        == 0
+    );
+    memset(oversized, 'x', sizeof(oversized));
+    rex_log_str(&line, "overflow", oversized);
+    CHECK(line.failed);
+    rex_log_str(&line, "ignored", "after-overflow");
+    CHECK(strstr(line.data, "after-overflow") == NULL);
+    rex_log_begin(NULL, REX_LOG_INFO, "core", "ignored");
+    rex_log_str(NULL, "key", "value");
+    rex_log_uint(NULL, "key", 1UL);
+    rex_log_int(NULL, "key", 1L);
+    rex_log_result(NULL, REX_OK);
+    rex_log_errno(NULL, 0);
+    rex_log_apiret(NULL, 0UL);
+}
+
 static void test_build_version(void)
 {
     CHECK(REX_BUILD_VERSION[0] != '\0');
@@ -199,6 +315,16 @@ static void test_time(void)
         rex_time_ms(rex_time_extend_u32(0x0FFFFFFFU, &last, &epoch))
         == REX_U64_C(0x100000000) + 0x0FFFFFFFU
     );
+    CHECK(
+        rex_time_ms(rex_time_sub(rex_time_from_ms(1U), rex_duration_ms(2U)))
+        == REX_U64_C(0xFFFFFFFFFFFFFFFF)
+    );
+    start = rex_time_from_ms(REX_U64_C(0xFFFFFFFFFFFFFFFF) - 2U);
+    deadline = rex_time_add(start, rex_duration_ms(4U));
+    CHECK(rex_time_ms(deadline) == 1U);
+    CHECK(rex_time_before(start, deadline));
+    CHECK(!rex_time_reached(start, deadline));
+    CHECK(rex_time_reached(rex_time_from_ms(2U), deadline));
 }
 
 static void test_stop_reason_names(void)
@@ -860,6 +986,9 @@ int main(void)
     test_arena();
     test_buf_reuse();
     test_buf_consume();
+    test_buf_edges();
+    test_result_names_and_error_edges();
+    test_log_level_and_fields();
     test_build_version();
     test_stop_reason_names();
     test_stop_state();

@@ -10,7 +10,6 @@
 
 - `rex_config_load`：`ferror`、`fclose` 失败、数值键为 0、带引号值、511 字节无换行边界。
 - `rex_core_self_test`：fake 跳过、source/spawn/wait 失败、超时、缺 marker/EOF/exit、非零退出。
-- `rex_result_name`：其余枚举与越界。
 
 ### net / port / stop
 
