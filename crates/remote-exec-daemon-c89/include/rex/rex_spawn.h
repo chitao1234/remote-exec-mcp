@@ -54,6 +54,14 @@ int rex_spawn_helper(int argc, char **argv);
 void rex_spawn_test_fail_watchdog(int enabled);
 void rex_os2_test_fail_loop_event(int enabled);
 void rex_os2_test_fail_spawner_mutex(int enabled);
+#define REX_OS2_TEST_FAIL_NONE 0
+#define REX_OS2_TEST_FAIL_EXEC_PGM 1
+#define REX_OS2_TEST_FAIL_CREATE_PIPE 2
+#define REX_OS2_TEST_FAIL_READ 3
+#define REX_OS2_TEST_FAIL_WRITE 4
+#define REX_OS2_TEST_FAIL_WAIT_CHILD 5
+#define REX_OS2_TEST_FAIL_THREAD 6
+void rex_os2_test_fail_api(int which);
 #endif
 
 #if defined(REX_PORT_TEST)

@@ -529,6 +529,17 @@ static void check_error_spec(
             CHECK(message == REX_MSG_ERROR);
             rex_arena_init(&arena);
             CHECK(rex_wire_ErrorReply_decode(body, &error, &arena, 0U, NULL) == REX_OK);
+            if (!str_equal(error.kind, kind) || !str_equal(error.code, code))
+                fprintf(
+                    stderr,
+                    "error spec mismatch: kind=[%.*s] code=[%.*s] want kind=[%s] code=[%s]\n",
+                    (int)error.kind.len,
+                    error.kind.data,
+                    (int)error.code.len,
+                    error.code.data,
+                    kind,
+                    code
+                );
             CHECK(str_equal(error.kind, kind));
             CHECK(str_equal(error.code, code));
             CHECK(error.retryable == retryable);
@@ -620,6 +631,142 @@ static void test_exec_error_spec(void)
     );
     check_error_spec(&fixture, unknown_id, "unavailable", "c89_unknown_code", REX_FALSE);
 
+    fixture_close(&fixture);
+}
+
+static void test_exec_control_rejections(void)
+{
+    runtime_fixture fixture;
+    rex_wire_ExecOpen open;
+    rex_wire_ExecStop stop;
+    rex_wire_ExecWriteStart start;
+    rex_buf body;
+    rex_arena arena;
+    exec_stream *stream;
+    rex_u32 id;
+    static const rex_u8 invalid[] = {0xFFU};
+
+    fixture_open(&fixture);
+    rex_buf_init(&body);
+    rex_arena_init(&arena);
+
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+    rex_yamux_discard_output(fixture.link.mux);
+    stream = open_stream(&fixture.link, id);
+    CHECK(stream != NULL);
+    CHECK(
+        handle_exec_open(
+            &fixture.daemon,
+            &fixture.link,
+            stream,
+            view_of(invalid, sizeof(invalid)),
+            NULL
+        )
+        == REX_OK
+    );
+    check_error_spec(&fixture, id, "invalid_input", "bad_request", REX_FALSE);
+
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+    rex_yamux_discard_output(fixture.link.mux);
+    stream = open_stream(&fixture.link, id);
+    CHECK(stream != NULL);
+    memset(&open, 0, sizeof(open));
+    open.kind = REX_WIRE_EXEC_OPEN_KIND_RESUME;
+    open.value.as_resume.daemon_session_id = str_of("missing");
+    open.value.as_resume.from_offset = 0U;
+    CHECK(rex_wire_ExecOpen_write(&body, &open, 0U, NULL) == REX_OK);
+    CHECK(
+        handle_exec_open(&fixture.daemon, &fixture.link, stream, view_of(body.data, body.len), NULL)
+        == REX_OK
+    );
+    check_error_spec(&fixture, id, "not_found", "unknown_session", REX_FALSE);
+    rex_buf_clear(&body);
+
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+    rex_yamux_discard_output(fixture.link.mux);
+    stream = open_stream(&fixture.link, id);
+    CHECK(stream != NULL);
+    CHECK(
+        handle_exec_stop(
+            &fixture.daemon,
+            &fixture.link,
+            stream,
+            view_of(invalid, sizeof(invalid)),
+            NULL
+        )
+        == REX_OK
+    );
+    check_error_spec(&fixture, id, "invalid_input", "bad_request", REX_FALSE);
+
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+    rex_yamux_discard_output(fixture.link.mux);
+    stream = open_stream(&fixture.link, id);
+    CHECK(stream != NULL);
+    memset(&stop, 0, sizeof(stop));
+    stop.daemon_session_id = str_of("missing");
+    stop.cause = REX_WIRE_EXEC_CLOSE_CAUSE_STOPPED;
+    CHECK(rex_wire_ExecStop_write(&body, &stop, 0U, NULL) == REX_OK);
+    CHECK(
+        handle_exec_stop(&fixture.daemon, &fixture.link, stream, view_of(body.data, body.len), NULL)
+        == REX_OK
+    );
+    check_error_spec(&fixture, id, "not_found", "unknown_session", REX_FALSE);
+    rex_buf_clear(&body);
+
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+    rex_yamux_discard_output(fixture.link.mux);
+    stream = open_stream(&fixture.link, id);
+    CHECK(stream != NULL);
+    CHECK(
+        handle_exec_release(
+            &fixture.daemon,
+            &fixture.link,
+            stream,
+            view_of(invalid, sizeof(invalid)),
+            NULL
+        )
+        == REX_OK
+    );
+    check_error_spec(&fixture, id, "invalid_input", "bad_request", REX_FALSE);
+
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+    rex_yamux_discard_output(fixture.link.mux);
+    stream = open_stream(&fixture.link, id);
+    CHECK(stream != NULL);
+    CHECK(
+        handle_exec_write_start(
+            &fixture.daemon,
+            &fixture.link,
+            stream,
+            view_of(invalid, sizeof(invalid)),
+            NULL
+        )
+        == REX_OK
+    );
+    check_error_spec(&fixture, id, "invalid_input", "bad_request", REX_FALSE);
+
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+    rex_yamux_discard_output(fixture.link.mux);
+    stream = open_stream(&fixture.link, id);
+    CHECK(stream != NULL);
+    memset(&start, 0, sizeof(start));
+    start.daemon_session_id = str_of("missing");
+    CHECK(rex_wire_ExecWriteStart_write(&body, &start, 0U, NULL) == REX_OK);
+    CHECK(
+        handle_exec_write_start(
+            &fixture.daemon,
+            &fixture.link,
+            stream,
+            view_of(body.data, body.len),
+            NULL
+        )
+        == REX_OK
+    );
+    check_error_spec(&fixture, id, "not_found", "unknown_session", REX_FALSE);
+    rex_buf_clear(&body);
+
+    rex_buf_free(&body);
+    rex_arena_reset(&arena);
     fixture_close(&fixture);
 }
 
@@ -3014,6 +3161,7 @@ int main(void)
     test_cleanup_survives_detach();
     test_capture_failed_release();
     test_exec_error_spec();
+    test_exec_control_rejections();
     test_transfer_stream_isolation();
     test_release_fin_then_reply_backpressure();
     test_cancelled_releases_do_not_exhaust_waiters();

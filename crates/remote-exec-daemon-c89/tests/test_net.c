@@ -132,6 +132,157 @@ static int make_pair(rex_net **client_out, rex_net **server_out)
     return 1;
 }
 
+static void test_accept_timeout(void)
+{
+    rex_net *listener = NULL;
+    rex_net *client = NULL;
+    rex_u16 port = 0U;
+    rex_error err;
+    rex_result result;
+
+    rex_error_clear(&err);
+    result = rex_net_listen("127.0.0.1", 0U, &listener, &port, &err);
+    check(result == REX_OK, "accept timeout listener");
+    if (result != REX_OK)
+        return;
+    result = rex_net_accept(listener, 100U, &client, &err);
+    check(result == REX_ERR_TIMEOUT, "accept timeout result");
+    check(client == NULL, "accept timeout output");
+    rex_net_close(listener);
+}
+
+static void test_recv_timeout(void)
+{
+    rex_net *client = NULL;
+    rex_net *server = NULL;
+    rex_error err;
+    rex_result result;
+    rex_u8 byte = 0U;
+    rex_size got = 0U;
+
+    if (!make_pair(&client, &server))
+        return;
+    rex_error_clear(&err);
+    result = rex_net_recv(server, &byte, 1U, &got, 100U, &err);
+    check(result == REX_ERR_TIMEOUT, "recv timeout result");
+    check(got == 0U, "recv timeout output");
+    rex_net_close(client);
+    rex_net_close(server);
+}
+
+static void test_send_receive(void)
+{
+    rex_net *client = NULL;
+    rex_net *server = NULL;
+    rex_error err;
+    rex_result result;
+    char data[4];
+    rex_size got = 0U;
+
+    if (!make_pair(&client, &server))
+        return;
+    rex_error_clear(&err);
+    result = rex_net_send_all(client, "abc", 3U, &err);
+    check(result == REX_OK, "send all");
+    result = rex_net_recv(server, data, sizeof(data), &got, 1000U, &err);
+    check(result == REX_OK, "recv after send");
+    check(got == 3U && memcmp(data, "abc", 3U) == 0, "recv payload");
+    rex_net_close(client);
+    rex_net_close(server);
+}
+
+static void test_wait_writable(void)
+{
+    rex_net *client = NULL;
+    rex_net *server = NULL;
+    rex_error err;
+
+    if (!make_pair(&client, &server))
+        return;
+    rex_error_clear(&err);
+    check(rex_net_wait_writable(client, 1000U, &err) == REX_OK, "wait writable");
+    rex_net_close(client);
+    rex_net_close(server);
+}
+
+static void test_set_nonblocking(void)
+{
+    rex_net *client = NULL;
+    rex_net *server = NULL;
+    rex_error err;
+
+    if (!make_pair(&client, &server))
+        return;
+    rex_error_clear(&err);
+    check(rex_net_set_nonblocking(client, &err) == REX_OK, "set nonblocking");
+    rex_net_close(client);
+    rex_net_close(server);
+}
+
+static void test_stop_before_send(void)
+{
+    rex_net *client = NULL;
+    rex_net *server = NULL;
+    rex_error err;
+    rex_result result;
+    rex_size sent = 0U;
+
+    if (!make_pair(&client, &server))
+        return;
+    rex_error_clear(&err);
+    reset_stop();
+    request_stop();
+    result = rex_net_send_partial(client, "x", 1U, &sent, &err);
+    check(result == REX_ERR_INTERRUPTED, "stop before send_partial");
+    check(sent == 0U, "stop before send_partial output");
+    result = rex_net_send_all(client, "x", 1U, &err);
+    check(result == REX_ERR_INTERRUPTED, "stop before send_all");
+    reset_stop();
+    rex_net_close(client);
+    rex_net_close(server);
+}
+
+static void test_recv_closed(void)
+{
+    rex_net *client = NULL;
+    rex_net *server = NULL;
+    rex_error err;
+    rex_result result;
+    rex_u8 byte = 0U;
+    rex_size got = 1U;
+
+    if (!make_pair(&client, &server))
+        return;
+    rex_net_close(client);
+    rex_error_clear(&err);
+    result = rex_net_recv(server, &byte, 1U, &got, 1000U, &err);
+    check(result == REX_OK, "recv closed result");
+    check(got == 0U, "recv closed output");
+    rex_net_close(server);
+}
+
+static void test_invalid_host(void)
+{
+    rex_net *net = NULL;
+    rex_u16 port = 0U;
+    rex_error err;
+
+    rex_error_clear(&err);
+    check(
+        rex_net_listen("not-an-ip", 0U, &net, &port, &err) == REX_ERR_INVALID,
+        "invalid listen host"
+    );
+    check(
+        rex_net_connect("not-an-ip", 1U, 10U, &net, &err) == REX_ERR_INVALID,
+        "invalid connect host"
+    );
+}
+
+static void test_close_null(void)
+{
+    rex_net_close(NULL);
+}
+
 static void test_stop_before_calls(void)
 {
     rex_net *listener = NULL;
@@ -342,6 +493,15 @@ int main(void)
     test_connect_timeout();
     test_wait_timeout();
     test_connect_success();
+    test_accept_timeout();
+    test_recv_timeout();
+    test_send_receive();
+    test_wait_writable();
+    test_set_nonblocking();
+    test_stop_before_send();
+    test_recv_closed();
+    test_invalid_host();
+    test_close_null();
     test_stop_before_calls();
 #if defined(REX_PLATFORM_POSIX)
     test_send_eintr_stop();

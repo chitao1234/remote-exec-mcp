@@ -430,6 +430,14 @@ rex_result rex_fs_opendir(const char *path, rex_fs_dir **out, rex_fs_error *err)
         return REX_ERR_INVALID;
     }
     *out = NULL;
+    {
+        rex_fs_meta meta;
+
+        if (rex_fs_stat(path, &meta, err) == REX_OK && meta.kind != REX_FS_KIND_DIRECTORY) {
+            fs_error_set(err, REX_FS_REASON_NOT_DIRECTORY, REX_FS_NATIVE_NONE, 0);
+            return REX_ERR_IO;
+        }
+    }
     length = strlen(path);
     capacity = length + 3U;
     dir = (rex_fs_dir *)calloc(1U, sizeof(*dir));

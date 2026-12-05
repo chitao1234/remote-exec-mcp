@@ -10,4 +10,8 @@ direct test-peer.exe --direct
 stop  test-peer.exe --stop-self
 fault test-peer.exe --fault-self
 doserror test-doserror.exe
+os2-fs test-os2-fs.exe
+os2-encoding test-os2-encoding.exe
+os2-port test-os2-port.exe
+os2-errors test-os2-errors.exe
 net test-net.exe

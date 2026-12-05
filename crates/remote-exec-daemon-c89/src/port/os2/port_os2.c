@@ -62,6 +62,7 @@ void rex_spawn_test_fail_watchdog(int enabled)
 
 static int test_fail_loop_event;
 static int test_fail_spawner_mutex;
+static int test_fail_api;
 
 void rex_os2_test_fail_loop_event(int enabled)
 {
@@ -71,6 +72,11 @@ void rex_os2_test_fail_loop_event(int enabled)
 void rex_os2_test_fail_spawner_mutex(int enabled)
 {
     test_fail_spawner_mutex = enabled;
+}
+
+void rex_os2_test_fail_api(int which)
+{
+    test_fail_api = which;
 }
 #endif
 
@@ -406,7 +412,18 @@ static void reap_pid(PID pid)
         return;
     memset(&result_codes, 0, sizeof(result_codes));
     {
-        APIRET rc = DosWaitChild(DCWA_PROCESS, DCWW_WAIT, &result_codes, &waited, pid);
+        APIRET rc;
+
+#if defined(REX_OS2_TEST)
+        if (test_fail_api == REX_OS2_TEST_FAIL_WAIT_CHILD)
+            rc = ERROR_INVALID_HANDLE;
+        else
+#endif
+        {
+            do {
+                rc = DosWaitChild(DCWA_PROCESS, DCWW_WAIT, &result_codes, &waited, pid);
+            } while (rc == ERROR_INTERRUPT);
+        }
         if (rc != NO_ERROR)
             log_os2_failure(__FILE__, __LINE__, "DosWaitChild", rc, (unsigned long)pid);
     }
@@ -489,7 +506,15 @@ static rex_bool read_exact(HFILE handle, void *data, ULONG len)
 
     while (offset < len) {
         ULONG got = 0U;
-        APIRET rc = DosRead(handle, bytes + offset, len - offset, &got);
+        APIRET rc;
+
+#if defined(REX_OS2_TEST)
+        if (test_fail_api == REX_OS2_TEST_FAIL_READ)
+            return REX_FALSE;
+#endif
+        do {
+            rc = DosRead(handle, bytes + offset, len - offset, &got);
+        } while (rc == ERROR_INTERRUPT);
         if (rc != NO_ERROR || got == 0U)
             return REX_FALSE;
         offset += got;
@@ -504,7 +529,15 @@ static rex_bool write_exact(HFILE handle, const void *data, ULONG len)
 
     while (offset < len) {
         ULONG written = 0U;
-        APIRET rc = DosWrite(handle, (void *)(bytes + offset), len - offset, &written);
+        APIRET rc;
+
+#if defined(REX_OS2_TEST)
+        if (test_fail_api == REX_OS2_TEST_FAIL_WRITE)
+            return REX_FALSE;
+#endif
+        do {
+            rc = DosWrite(handle, (void *)(bytes + offset), len - offset, &written);
+        } while (rc == ERROR_INTERRUPT);
         if (rc != NO_ERROR || written == 0U)
             return REX_FALSE;
         offset += written;
@@ -786,7 +819,12 @@ int rex_spawn_helper(int argc, char **argv)
     rc = DosGetInfoBlocks(&tib, &pib);
     if (rc == NO_ERROR)
         child_env = build_child_environment(pib);
-    rc = DosExecPgm(NULL, 0, EXEC_ASYNCRESULT, child_command, child_env, &child_codes, shell);
+#if defined(REX_OS2_TEST)
+    if (test_fail_api == REX_OS2_TEST_FAIL_EXEC_PGM)
+        rc = ERROR_NOT_ENOUGH_MEMORY;
+    else
+#endif
+        rc = DosExecPgm(NULL, 0, EXEC_ASYNCRESULT, child_command, child_env, &child_codes, shell);
     free(child_env);
     free(child_command);
     free(payload);
@@ -862,7 +900,12 @@ static int start_spawn_watch(spawn_watch *watch, PID pid, HEV *done, int *tid, U
     watch->timeout_ms = timeout_ms;
     watch->finished = 0;
     watch->timed_out = 0;
-    *tid = _beginthread(spawn_watchdog, NULL, REX_OS2_THREAD_STACK, watch);
+#if defined(REX_OS2_TEST)
+    if (test_fail_api == REX_OS2_TEST_FAIL_THREAD)
+        *tid = -1;
+    else
+#endif
+        *tid = _beginthread(spawn_watchdog, NULL, REX_OS2_THREAD_STACK, watch);
     if (*tid == -1) {
         close_event(*done);
         *done = 0;
@@ -1020,15 +1063,20 @@ static rex_result create_named_pipe(
     int tid;
     int client_tid;
 
-    rc = DosCreateNPipe(
-        (char *)name,
-        &server,
-        access | NP_NOINHERIT,
-        NP_WAIT | NP_TYPE_BYTE | NP_READMODE_BYTE | 1U,
-        buffer_size,
-        buffer_size,
-        0UL
-    );
+#if defined(REX_OS2_TEST)
+    if (test_fail_api == REX_OS2_TEST_FAIL_CREATE_PIPE)
+        rc = ERROR_NOT_ENOUGH_MEMORY;
+    else
+#endif
+        rc = DosCreateNPipe(
+            (char *)name,
+            &server,
+            access | NP_NOINHERIT,
+            NP_WAIT | NP_TYPE_BYTE | NP_READMODE_BYTE | 1U,
+            buffer_size,
+            buffer_size,
+            0UL
+        );
     if (rc != NO_ERROR) {
         snprintf(
             port_error_text,
@@ -1294,15 +1342,20 @@ static rex_result spawn_helper(
         rex_error_set(err, REX_ERR_IO, "cannot query the daemon environment");
         goto done;
     }
-    rc = DosExecPgm(
-        object,
-        (LONG)sizeof(object),
-        EXEC_ASYNCRESULT,
-        arguments,
-        pib->pib_pchenv,
-        &result_codes,
-        module
-    );
+#if defined(REX_OS2_TEST)
+    if (test_fail_api == REX_OS2_TEST_FAIL_EXEC_PGM)
+        rc = ERROR_NOT_ENOUGH_MEMORY;
+    else
+#endif
+        rc = DosExecPgm(
+            object,
+            (LONG)sizeof(object),
+            EXEC_ASYNCRESULT,
+            arguments,
+            pib->pib_pchenv,
+            &result_codes,
+            module
+        );
     if (rc != NO_ERROR) {
         snprintf(
             spawn_error_text,

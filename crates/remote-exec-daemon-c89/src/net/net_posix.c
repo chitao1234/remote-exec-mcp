@@ -419,6 +419,10 @@ rex_net_send_partial(rex_net *net, const void *data, rex_size len, rex_size *sen
     if (len == 0U)
         return REX_OK;
     for (;;) {
+        if (rex_stop_requested()) {
+            rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested");
+            return REX_ERR_INTERRUPTED;
+        }
 #if defined(REX_NET_TEST)
         if (net_test_force_send_eintr) {
             errno = EINTR;
@@ -462,6 +466,10 @@ rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_er
     }
     while (offset < len) {
         ssize_t written;
+        if (rex_stop_requested()) {
+            rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested");
+            return REX_ERR_INTERRUPTED;
+        }
 #if defined(REX_NET_TEST)
         if (net_test_force_send_eintr) {
             errno = EINTR;
