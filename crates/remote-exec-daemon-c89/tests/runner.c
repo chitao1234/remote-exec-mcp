@@ -442,7 +442,8 @@ static void run_one(
     deadline = rex_time_add(start, rex_duration_ms(RUNNER_TIMEOUT_MS));
     for (;;) {
         rex_time now = rex_time_now();
-        int got;
+        rex_bool has_event = REX_FALSE;
+        rex_result waited;
 
         result = capture_log(source, &cursor, &log, &view, 64U * 1024U);
         if (result != REX_OK) {
@@ -490,9 +491,9 @@ static void run_one(
 
         if (cursor < view.next_offset)
             continue;
-        got = rex_loop_wait_event(loop, &event, RUNNER_POLL_MS);
-        if (got < 0) {
-            outcome->error = REX_ERR_IO;
+        waited = rex_loop_wait_event(loop, &event, RUNNER_POLL_MS, &has_event);
+        if (waited != REX_OK) {
+            outcome->error = waited;
             break;
         }
     }

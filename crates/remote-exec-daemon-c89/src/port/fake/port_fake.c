@@ -69,17 +69,22 @@ void rex_loop_wake(rex_loop *loop)
     REX_UNUSED(loop);
 }
 
-int rex_loop_poll_event(rex_loop *loop, rex_event *event)
+rex_result rex_loop_poll_event(rex_loop *loop, rex_event *event, rex_bool *has_event)
 {
-    if (loop == NULL || event == NULL)
-        return -1;
-    return rex_source_queue_poll(&loop->sources, &event->source, &event->token);
+    if (has_event != NULL)
+        *has_event = REX_FALSE;
+    if (loop == NULL || event == NULL || has_event == NULL)
+        return REX_ERR_INVALID;
+    if (rex_source_queue_poll(&loop->sources, &event->source, &event->token))
+        *has_event = REX_TRUE;
+    return REX_OK;
 }
 
-int rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms)
+rex_result
+rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms, rex_bool *has_event)
 {
     REX_UNUSED(timeout_ms);
-    return rex_loop_poll_event(loop, event);
+    return rex_loop_poll_event(loop, event, has_event);
 }
 
 rex_result rex_spawner_open(rex_spawner **out, rex_error *err)

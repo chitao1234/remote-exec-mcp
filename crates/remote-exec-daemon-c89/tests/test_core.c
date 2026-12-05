@@ -161,6 +161,7 @@ static void test_sources(void)
     rex_size written = 0U;
     rex_size available = 0U;
     char bytes[16];
+    rex_bool has_event;
     unsigned index;
 
     CHECK(rex_loop_open(&loop, &err) == REX_OK);
@@ -182,9 +183,9 @@ static void test_sources(void)
     CHECK(written == 6U);
     rex_source_finish(source, REX_ERR_IO, REX_SOURCE_ERROR_READ, 23UL);
     rex_source_exited(source, 17, 0, REX_OK, 0UL);
-    CHECK(rex_loop_wait_event(loop, &event, 0U) == 1);
+    CHECK(rex_loop_wait_event(loop, &event, 0U, &has_event) == REX_OK && has_event);
     CHECK(event.source == source && event.token == 7U);
-    CHECK(rex_loop_poll_event(loop, &event) == 0);
+    CHECK(rex_loop_poll_event(loop, &event, &has_event) == REX_OK && !has_event);
     CHECK(rex_source_read(source, 0U, bytes, sizeof(bytes), &view) == 6U);
     CHECK(memcmp(bytes, "prefix", 6U) == 0);
     CHECK(view.next_offset == 6U && view.earliest_offset == 0U);
@@ -221,9 +222,9 @@ static void test_sources(void)
     CHECK(rex_source_read(other, 4U, bytes, sizeof(bytes), &view) == 8U);
     CHECK(memcmp(bytes, "efghijkl", 8U) == 0);
     CHECK(view.earliest_offset == 4U && view.next_offset == 12U);
-    CHECK(rex_loop_poll_event(loop, &event) == 1);
+    CHECK(rex_loop_poll_event(loop, &event, &has_event) == REX_OK && has_event);
     CHECK(event.source == other && event.token == 9U);
-    CHECK(rex_loop_poll_event(loop, &event) == 0);
+    CHECK(rex_loop_poll_event(loop, &event, &has_event) == REX_OK && !has_event);
 
     /* Repeated updates coalesce per source, and a polled source can queue
        its next update without retaining an old event allocation. */
@@ -238,11 +239,11 @@ static void test_sources(void)
     rex_source_exited(queued, 0, 0, REX_OK, 0UL);
     rex_source_finish(other, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
     rex_source_exited(other, 0, 0, REX_OK, 0UL);
-    CHECK(rex_loop_poll_event(loop, &event) == 1);
+    CHECK(rex_loop_poll_event(loop, &event, &has_event) == REX_OK && has_event);
     CHECK(event.source == other && event.token == 9U);
-    CHECK(rex_loop_poll_event(loop, &event) == 1);
+    CHECK(rex_loop_poll_event(loop, &event, &has_event) == REX_OK && has_event);
     CHECK(event.source == queued && event.token == 11U);
-    CHECK(rex_loop_poll_event(loop, &event) == 0);
+    CHECK(rex_loop_poll_event(loop, &event, &has_event) == REX_OK && !has_event);
     (void)rex_source_read(other, 0U, NULL, 0U, &view);
     CHECK(view.capture == REX_CAPTURE_EOF && view.process == REX_PROCESS_EXITED);
     rex_source_release(source);

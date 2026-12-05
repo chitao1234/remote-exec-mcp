@@ -2726,12 +2726,13 @@ static rex_result process_port_events(daemon_state *daemon, rex_error *err)
 
     memset(&event, 0, sizeof(event));
     while (count < REVERSE_PORT_BUDGET) {
-        int polled = rex_loop_poll_event(core->loop, &event);
+        rex_bool has_event = REX_FALSE;
+        rex_result polled = rex_loop_poll_event(core->loop, &event, &has_event);
         rex_result result;
 
-        if (polled < 0)
-            return REX_ERR_INVALID;
-        if (polled == 0)
+        if (polled != REX_OK)
+            return polled;
+        if (!has_event)
             break;
         result = handle_port_event(daemon, &event, err);
         memset(&event, 0, sizeof(event));
@@ -3281,7 +3282,7 @@ static int link_needs_input(daemon_state *daemon, link_state *link)
     return 0;
 }
 
-static void drain_transport(daemon_state *daemon, link_state *link, rex_u32 timeout_ms)
+static rex_result drain_transport(daemon_state *daemon, link_state *link, rex_u32 timeout_ms)
 {
     rex_time deadline = rex_time_add(rex_time_now(), rex_duration_ms(timeout_ms));
     rex_error drain_error;
@@ -3292,19 +3293,24 @@ static void drain_transport(daemon_state *daemon, link_state *link, rex_u32 time
         rex_bool progress;
         rex_result result = pump_transport(daemon, link, &progress, &drain_error);
         if (result != REX_OK)
-            break;
+            return result;
         if (!progress && link->tx.len == link->tx_offset)
             break;
         memset(&event, 0, sizeof(event));
         {
-            int got = rex_loop_wait_event(daemon->core->loop, &event, 1U);
+            rex_bool has_event = REX_FALSE;
 
-            if (got < 0)
-                break;
-            if (got != 0 && handle_port_event(daemon, &event, &drain_error) != REX_OK)
-                break;
+            result = rex_loop_wait_event(daemon->core->loop, &event, 1U, &has_event);
+            if (result != REX_OK)
+                return result;
+            if (has_event) {
+                result = handle_port_event(daemon, &event, &drain_error);
+                if (result != REX_OK)
+                    return result;
+            }
         }
     }
+    return REX_OK;
 }
 
 static void shutdown_sessions(daemon_state *daemon)
@@ -3448,11 +3454,12 @@ static rex_result wait_backoff(daemon_state *daemon, rex_u32 delay_ms, rex_error
         );
         memset(&event, 0, sizeof(event));
         {
-            int got = rex_loop_wait_event(core->loop, &event, wait_ms);
+            rex_bool has_event = REX_FALSE;
+            rex_result got = rex_loop_wait_event(core->loop, &event, wait_ms, &has_event);
 
-            if (got < 0)
-                return REX_ERR_INVALID;
-            if (got != 0) {
+            if (got != REX_OK)
+                return got;
+            if (has_event) {
                 result = handle_port_event(daemon, &event, err);
                 if (result != REX_OK)
                     return result;
@@ -3586,11 +3593,13 @@ static rex_result run_link_loop(daemon_state *daemon, link_state *link, rex_erro
         }
         memset(&event, 0, sizeof(event));
         {
-            int got = rex_loop_wait_event(core->loop, &event, wait_timeout_ms(daemon, link));
+            rex_bool has_event = REX_FALSE;
+            rex_result got =
+                rex_loop_wait_event(core->loop, &event, wait_timeout_ms(daemon, link), &has_event);
 
-            if (got < 0)
-                return REX_ERR_INVALID;
-            if (got != 0) {
+            if (got != REX_OK)
+                return got;
+            if (has_event) {
                 result = handle_port_event(daemon, &event, err);
                 if (result != REX_OK)
                     return result;
@@ -3692,8 +3701,19 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
     if (core->stop_reason == REX_STOP_NONE)
         core->stop_reason = REX_STOP_SHUTDOWN;
 
-    if (link.mux != NULL)
-        drain_transport(&daemon, &link, 200U);
+    if (link.mux != NULL) {
+        rex_result drain = drain_transport(&daemon, &link, 200U);
+
+        if (drain != REX_OK) {
+            rex_log_line line;
+
+            rex_log_begin(&line, REX_LOG_WARN, "reverse", "drain failed");
+            rex_log_result(&line, drain);
+            rex_log_flush(&line);
+            if (result == REX_OK)
+                result = drain;
+        }
+    }
     shutdown_sessions(&daemon);
     link_teardown(&link);
     free(daemon.send_buffer);
@@ -3966,13 +3986,15 @@ static rex_result run_direct(rex_core *core, rex_error *err)
 
             memset(&event, 0, sizeof(event));
             {
-                int got = rex_loop_wait_event(core->loop, &event, REVERSE_WAIT_ACTIVE);
+                rex_bool has_event = REX_FALSE;
+                rex_result got =
+                    rex_loop_wait_event(core->loop, &event, REVERSE_WAIT_ACTIVE, &has_event);
 
-                if (got < 0) {
-                    result = REX_ERR_INVALID;
+                if (got != REX_OK) {
+                    result = got;
                     break;
                 }
-                if (got != 0) {
+                if (has_event) {
                     result = handle_port_event(&daemon, &event, err);
                     if (result != REX_OK)
                         break;
@@ -3995,8 +4017,19 @@ static rex_result run_direct(rex_core *core, rex_error *err)
 done:
     if (listener != NULL)
         rex_net_close(listener);
-    if (daemon.broker.active_link != NULL && daemon.broker.active_link->mux != NULL)
-        drain_transport(&daemon, daemon.broker.active_link, 200U);
+    if (daemon.broker.active_link != NULL && daemon.broker.active_link->mux != NULL) {
+        rex_result drain = drain_transport(&daemon, daemon.broker.active_link, 200U);
+
+        if (drain != REX_OK) {
+            rex_log_line line;
+
+            rex_log_begin(&line, REX_LOG_WARN, "direct", "drain failed");
+            rex_log_result(&line, drain);
+            rex_log_flush(&line);
+            if (result == REX_OK)
+                result = drain;
+        }
+    }
     shutdown_sessions(&daemon);
     link_teardown(&links[0]);
     link_teardown(&links[1]);

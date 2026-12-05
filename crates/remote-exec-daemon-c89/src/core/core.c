@@ -154,7 +154,8 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
     deadline = rex_time_add(rex_time_now(), rex_duration_ms(10000U));
     for (;;) {
         rex_size copied;
-        int got;
+        rex_result got;
+        rex_bool has_event = REX_FALSE;
 
         do {
             copied = rex_source_read(source, cursor, scratch, sizeof(scratch), &view);
@@ -201,8 +202,8 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
             result = REX_ERR_TIMEOUT;
             break;
         }
-        got = rex_loop_wait_event(core->loop, &event, 100U);
-        if (got < 0) {
+        got = rex_loop_wait_event(core->loop, &event, 100U, &has_event);
+        if (got != REX_OK) {
             rex_error_set(err, REX_ERR_IO, "self-test event wait failed");
             result = REX_ERR_IO;
             break;

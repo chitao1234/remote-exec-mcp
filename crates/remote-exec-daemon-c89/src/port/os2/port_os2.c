@@ -2435,41 +2435,49 @@ void rex_proc_release_retired(rex_proc *proc)
     proc_release_common(proc, REX_FALSE);
 }
 
-int rex_loop_poll_event(rex_loop *loop, rex_event *event)
+rex_result rex_loop_poll_event(rex_loop *loop, rex_event *event, rex_bool *has_event)
 {
-    if (loop == NULL || event == NULL) {
+    if (has_event != NULL)
+        *has_event = REX_FALSE;
+    if (loop == NULL || event == NULL || has_event == NULL) {
         rex_log_fatal_error("loop", "invalid poll arguments");
-        return -1;
+        return REX_ERR_INVALID;
     }
     if (loop->owner_tid != 0 && current_tid() != loop->owner_tid) {
         rex_log_fatal_error("loop", "poll from non-owner thread");
-        return -1;
+        return REX_ERR_INVALID;
     }
-    return rex_source_queue_poll(&loop->sources, &event->source, &event->token);
+    if (rex_source_queue_poll(&loop->sources, &event->source, &event->token)) {
+        *has_event = REX_TRUE;
+    }
+    return REX_OK;
 }
 
-int rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms)
+rex_result
+rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms, rex_bool *has_event)
 {
     APIRET rc;
     ULONG count;
-    int polled;
+    rex_result polled;
 
-    if (loop == NULL || event == NULL) {
+    if (has_event != NULL)
+        *has_event = REX_FALSE;
+    if (loop == NULL || event == NULL || has_event == NULL) {
         rex_log_fatal_error("loop", "invalid wait arguments");
-        return -1;
+        return REX_ERR_INVALID;
     }
-    polled = rex_loop_poll_event(loop, event);
-    if (polled != 0)
+    polled = rex_loop_poll_event(loop, event, has_event);
+    if (polled != REX_OK || *has_event)
         return polled;
     if (timeout_ms == 0U)
-        return 0;
+        return REX_OK;
     rc = DosWaitEventSem(loop->wake, (ULONG)timeout_ms);
     if (rc == ERROR_TIMEOUT)
-        return 0;
+        return REX_OK;
     if (rc != NO_ERROR) {
         log_os2_failure(__FILE__, __LINE__, "DosWaitEventSem", rc, 0UL);
-        return -1;
+        return REX_ERR_IO;
     }
     DosResetEventSem(loop->wake, &count);
-    return rex_loop_poll_event(loop, event);
+    return rex_loop_poll_event(loop, event, has_event);
 }

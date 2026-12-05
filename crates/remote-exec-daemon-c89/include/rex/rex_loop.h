@@ -18,14 +18,16 @@ typedef struct {
 typedef int (*rex_loop_reaper_fn)(void *ctx);
 
 /* Poll, wait, and reaper calls must run on the loop owner thread. A call from
-   another thread is a contract violation: it is logged and returns -1. */
+   another thread is a contract violation: it is logged and returns
+   REX_ERR_INVALID. Success sets *has_event and returns REX_OK. */
 rex_result rex_loop_open(rex_loop **out, rex_error *err);
 void rex_loop_close(rex_loop *loop);
 void rex_loop_set_reaper(rex_loop *loop, rex_loop_reaper_fn reaper, void *ctx);
 rex_source_queue *rex_loop_sources(rex_loop *loop);
 void rex_loop_wake(rex_loop *loop);
-int rex_loop_poll_event(rex_loop *loop, rex_event *event);
-int rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms);
+rex_result rex_loop_poll_event(rex_loop *loop, rex_event *event, rex_bool *has_event);
+rex_result
+rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms, rex_bool *has_event);
 
 const char *rex_platform_name(void);
 rex_result rex_platform_self_path(char *path, rex_size capacity, rex_error *err);

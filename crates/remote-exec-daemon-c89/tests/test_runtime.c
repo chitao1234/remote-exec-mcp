@@ -14,7 +14,7 @@ static void count_interrupt(rex_proc *proc);
 static rex_result capture_send(rex_net *, const void *, rex_size, rex_size *, rex_error *);
 static rex_result quiet_recv(rex_net *, void *, rex_size, rex_size *, rex_u32, rex_error *);
 static rex_result test_wait_writable(rex_net *, rex_u32, rex_error *);
-static int observe_wait(rex_loop *, rex_event *, rex_u32);
+static rex_result observe_wait(rex_loop *, rex_event *, rex_u32, rex_bool *);
 #define rex_proc_kill count_kill
 #define rex_proc_release_retired count_retired
 #define rex_proc_interrupt count_interrupt
@@ -125,14 +125,16 @@ static rex_result test_wait_writable(rex_net *net, rex_u32 timeout_ms, rex_error
     return REX_ERR_TIMEOUT;
 }
 
-static int observe_wait(rex_loop *loop, rex_event *event, rex_u32 timeout_ms)
+static rex_result
+observe_wait(rex_loop *loop, rex_event *event, rex_u32 timeout_ms, rex_bool *has_event)
 {
     if (wait_fixture != NULL) {
         ++wait_calls;
         wait_fixture->core.stop_requested = REX_TRUE;
-        return 0;
+        *has_event = REX_FALSE;
+        return REX_OK;
     }
-    return rex_loop_wait_event(loop, event, timeout_ms);
+    return rex_loop_wait_event(loop, event, timeout_ms, has_event);
 }
 
 static void fixture_open(runtime_fixture *fixture)
@@ -2756,6 +2758,7 @@ static void test_shutdown_releases_source_ownership(void)
     rex_source *retained[2];
     rex_source_view view;
     rex_event event;
+    rex_bool has_event;
     unsigned index;
 
     fixture_open(&fixture);
@@ -2777,7 +2780,7 @@ static void test_shutdown_releases_source_ownership(void)
     }
     /* Dropping the test's last retained refs must unlink every queued notice.
        A leaked session ref would leave a source discoverable in this queue. */
-    CHECK(rex_loop_poll_event(fixture.core.loop, &event) == 0);
+    CHECK(rex_loop_poll_event(fixture.core.loop, &event, &has_event) == REX_OK && !has_event);
     fixture_close(&fixture);
 }
 

@@ -98,10 +98,11 @@ static void test_capture_close_and_exit(void)
         if (rex_time_reached(rex_time_now(), deadline))
             break;
         {
-            int got = rex_loop_wait_event(loop, &event, 100U);
+            rex_bool has_event = REX_FALSE;
+            rex_result got = rex_loop_wait_event(loop, &event, 100U, &has_event);
 
-            CHECK(got >= 0);
-            if (got > 0)
+            CHECK(got == REX_OK);
+            if (has_event)
                 CHECK(event.source == source && event.token == 1U);
         }
     }
@@ -187,7 +188,12 @@ static void test_capture_utf8_stream(void)
                 break;
             if (captured == sizeof(output) || rex_time_reached(rex_time_now(), deadline))
                 break;
-            (void)rex_loop_wait_event(loop, &event, 10U);
+            {
+                rex_bool has_event = REX_FALSE;
+
+                if (rex_loop_wait_event(loop, &event, 10U, &has_event) != REX_OK)
+                    break;
+            }
         }
         CHECK(view.capture == REX_CAPTURE_EOF && view.process == REX_PROCESS_EXITED);
         CHECK(view.result == REX_OK && view.exit_code == 0);
@@ -216,7 +222,7 @@ static void test_source_failure_notice(void)
     char prefix[16];
     int started;
     int barrier_ready;
-    int got = 0;
+    rex_bool got = REX_FALSE;
     rex_time deadline;
 
     CHECK(rex_loop_open(&loop, &error) == REX_OK);
@@ -229,7 +235,11 @@ static void test_source_failure_notice(void)
     }
     CHECK(rex_source_write(source, "accepted-prefix", 15U, &written) == REX_OK);
     CHECK(written == 15U);
-    CHECK(rex_loop_poll_event(loop, &event) == 1);
+    {
+        rex_bool has_event = REX_FALSE;
+
+        CHECK(rex_loop_poll_event(loop, &event, &has_event) == REX_OK && has_event);
+    }
     context.source = source;
     barrier_ready = pthread_barrier_init(&context.barrier, NULL, 2) == 0;
     CHECK(barrier_ready);
@@ -246,9 +256,16 @@ static void test_source_failure_notice(void)
            become observable within the deadline. */
         pthread_barrier_wait(&context.barrier);
         deadline = rex_time_add(rex_time_now(), rex_duration_ms(1000U));
-        while (!got && rex_time_before(rex_time_now(), deadline))
-            got = rex_loop_wait_event(loop, &event, 20U);
-        CHECK(got == 1);
+        while (!got && rex_time_before(rex_time_now(), deadline)) {
+            rex_bool has_event = REX_FALSE;
+            rex_result wait_result = rex_loop_wait_event(loop, &event, 20U, &has_event);
+
+            CHECK(wait_result == REX_OK);
+            if (wait_result != REX_OK)
+                break;
+            got = has_event;
+        }
+        CHECK(got);
         CHECK(event.source == source && event.token == 42U);
         CHECK(pthread_join(thread, NULL) == 0);
         CHECK(pthread_barrier_destroy(&context.barrier) == 0);
@@ -464,7 +481,8 @@ static void test_detached_stdin_release(void)
 
 typedef struct {
     rex_loop *loop;
-    int result;
+    rex_result result;
+    rex_bool has_event;
 } poll_probe;
 
 static void *poll_probe_worker(void *argument)
@@ -472,7 +490,7 @@ static void *poll_probe_worker(void *argument)
     poll_probe *probe = (poll_probe *)argument;
     rex_event event;
 
-    probe->result = rex_loop_poll_event(probe->loop, &event);
+    probe->result = rex_loop_poll_event(probe->loop, &event, &probe->has_event);
     return NULL;
 }
 
@@ -501,6 +519,7 @@ static void test_loop_owner_guard(void)
     rex_source *source = NULL;
     rex_error error;
     rex_event event;
+    rex_bool has_event;
     pthread_t thread;
     poll_probe probe;
     rex_size written = 0U;
@@ -516,12 +535,14 @@ static void test_loop_owner_guard(void)
     }
     CHECK(rex_source_write(source, "x", 1U, &written) == REX_OK && written == 1U);
     probe.loop = loop;
-    probe.result = 0;
+    probe.result = REX_OK;
+    probe.has_event = REX_FALSE;
     CHECK(pthread_create(&thread, NULL, poll_probe_worker, &probe) == 0);
     CHECK(pthread_join(thread, NULL) == 0);
-    CHECK(probe.result == -1);
+    CHECK(probe.result == REX_ERR_INVALID);
+    CHECK(!probe.has_event);
     /* The non-owner call must not consume the queued event. */
-    CHECK(rex_loop_poll_event(loop, &event) == 1);
+    CHECK(rex_loop_poll_event(loop, &event, &has_event) == REX_OK && has_event);
     rex_source_release(source);
     rex_loop_close(loop);
 }

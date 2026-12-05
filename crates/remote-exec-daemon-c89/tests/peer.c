@@ -458,6 +458,30 @@ static rex_u64 elapsed_ms(rex_time start, rex_time now)
     return rex_duration_value(rex_time_since(start, now));
 }
 
+static int peer_loop_poll(peer *self, rex_loop *loop, rex_event *event)
+{
+    rex_bool has_event = REX_FALSE;
+    rex_result result = rex_loop_poll_event(loop, event, &has_event);
+
+    if (result != REX_OK) {
+        failf_at(self, __FILE__, __LINE__, "loop poll failed: %s", rex_result_name(result));
+        return -1;
+    }
+    return has_event ? 1 : 0;
+}
+
+static int peer_loop_wait(peer *self, rex_loop *loop, rex_event *event, rex_u32 timeout_ms)
+{
+    rex_bool has_event = REX_FALSE;
+    rex_result result = rex_loop_wait_event(loop, event, timeout_ms, &has_event);
+
+    if (result != REX_OK) {
+        failf_at(self, __FILE__, __LINE__, "loop wait failed: %s", rex_result_name(result));
+        return -1;
+    }
+    return has_event ? 1 : 0;
+}
+
 static void append_log(peer *self, const rex_u8 *data, rex_size len)
 {
     if (data == NULL || len == 0U)
@@ -518,7 +542,7 @@ static void drain_port(peer *self)
     if (self->loop == NULL)
         return;
     for (;;) {
-        int polled = rex_loop_poll_event(self->loop, &event);
+        int polled = peer_loop_poll(self, self->loop, &event);
 
         if (polled <= 0)
             break;
@@ -1197,7 +1221,7 @@ static void peer_sleep(peer *self, rex_u32 ms)
             step = 50U;
 
         memset(&event, 0, sizeof(event));
-        (void)rex_loop_wait_event(self->loop, &event, step);
+        (void)peer_loop_wait(self, self->loop, &event, step);
         drain_port(self);
     }
 }
@@ -6183,7 +6207,7 @@ static void test_release_after_worker_exit(peer *self)
         return;
     }
     for (index = 0U; index < 100U && !exited; ++index) {
-        (void)rex_loop_wait_event(loop, &event, 100U);
+        (void)peer_loop_wait(self, loop, &event, 100U);
         (void)rex_source_read(source, 0U, NULL, 0U, &view);
         exited = view.process == REX_PROCESS_EXITED;
     }
@@ -6629,7 +6653,7 @@ static void test_native_capture_window(peer *self)
                        space. Only the later submission of received can. */
                     (void)rex_source_submit(source, 0U);
                     while (rex_time_before(rex_time_now(), blocked_until) && valid) {
-                        (void)rex_loop_wait_event(loop, &event, 5U);
+                        (void)peer_loop_wait(self, loop, &event, 5U);
                         (void)rex_source_read(source, received, NULL, 0U, &view);
                         valid = native_capture_state(self, &view, &eof, &exited);
                         if (view.next_offset != received || eof) {
@@ -6646,7 +6670,7 @@ static void test_native_capture_window(peer *self)
             if (eof && exited && received == view.next_offset)
                 break;
             if (copied == 0U)
-                (void)rex_loop_wait_event(loop, &event, 20U);
+                (void)peer_loop_wait(self, loop, &event, 20U);
         }
         (void)CHECK_INT(self, "capture window exact bytes", total, (long)received);
         (void)CHECK_INT(self, "capture window output pattern", 1, valid);
@@ -6824,7 +6848,7 @@ static void test_native_capture_encoding_window(peer *self)
 
                     (void)rex_source_submit(source, output.len - window);
                     while (rex_time_before(rex_time_now(), blocked_until) && valid) {
-                        (void)rex_loop_wait_event(loop, &event, 5U);
+                        (void)peer_loop_wait(self, loop, &event, 5U);
                         (void)rex_source_read(source, output.len, NULL, 0U, &view);
                         valid = native_capture_state(self, &view, &eof, &exited);
                         if (view.next_offset != output.len || eof) {
@@ -6843,7 +6867,7 @@ static void test_native_capture_encoding_window(peer *self)
         if (eof && exited && output.len == view.next_offset)
             break;
         if (length == 0U)
-            (void)rex_loop_wait_event(loop, &event, 20U);
+            (void)peer_loop_wait(self, loop, &event, 20U);
     }
     (void)CHECK_INT(self, "encoded capture checked exhausted windows", 3, blocked_windows);
     (void)CHECK_INT(self, "encoded capture exact size", (long)expected.len, (long)output.len);
@@ -6959,12 +6983,12 @@ static void test_native_capture_release_exhausted(peer *self)
                 valid = 0;
             }
             if (copied == 0U)
-                (void)rex_loop_wait_event(loop, &event, 20U);
+                (void)peer_loop_wait(self, loop, &event, 20U);
         }
         (void)CHECK_INT(self, "release capture exhausted exact credit", window, (long)received);
         deadline = after_ms(rex_time_now(), 50U);
         while (rex_time_before(rex_time_now(), deadline) && valid) {
-            (void)rex_loop_wait_event(loop, &event, 5U);
+            (void)peer_loop_wait(self, loop, &event, 5U);
             (void)rex_source_read(source, received, NULL, 0U, &view);
             if (view.next_offset != received || view.capture != REX_CAPTURE_OPEN) {
                 FAIL(self, "release capture advanced while credit was exhausted");
@@ -7048,7 +7072,7 @@ static void test_native_pipe_identity(peer *self)
             copied = rex_source_read(sources[slot], 0U, prefix, sizeof(prefix), &view);
             if (copied == sizeof(prefix) || view.capture != REX_CAPTURE_OPEN)
                 break;
-            (void)rex_loop_wait_event(loops[slot], &event, 20U);
+            (void)peer_loop_wait(self, loops[slot], &event, 20U);
         } while (rex_time_before(rex_time_now(), deadline));
         if (!CHECK_INT(self, "pipe identity child holds output client", sizeof(prefix), copied))
             break;
@@ -7126,7 +7150,7 @@ static void test_capture_failure_notice(peer *self)
         }
         rex_source_finish(source, REX_ERR_IO, REX_SOURCE_ERROR_READ, 23UL);
         rex_source_exited(source, 49, 0, REX_OK, 0UL);
-        (void)CHECK_INT(self, "failure ready notice", 1, rex_loop_wait_event(loop, &event, 100U));
+        (void)CHECK_INT(self, "failure ready notice", 1, peer_loop_wait(self, loop, &event, 100U));
         (void)CHECK_INT(
             self,
             "failure notice identity",
@@ -7135,7 +7159,7 @@ static void test_capture_failure_notice(peer *self)
         );
         (
             void
-        )CHECK_INT(self, "failure and exit notice coalesce", 0, rex_loop_poll_event(loop, &event));
+        )CHECK_INT(self, "failure and exit notice coalesce", 0, peer_loop_poll(self, loop, &event));
         (void)CHECK_INT(
             self,
             "failure retained prefix",
