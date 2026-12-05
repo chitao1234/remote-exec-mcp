@@ -14,20 +14,18 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::ForwardRecordPermit;
-use crate::daemon_client::{DaemonClientError, DaemonLinkSlot};
+use crate::daemon_client::{DaemonClientError, DaemonIdentityDirectory, DaemonInstance};
 use crate::daemon_link::DaemonLink;
 
 const MAX_IN_FLIGHT: usize = 16;
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 
 type Completion = Option<Result<(), DomainError>>;
-type Identity = (String, String);
-type Key = (Identity, ForwardId);
+type Key = (DaemonInstance, ForwardId);
 type Attempt = BoxFuture<'static, (CleanupWork, Result<(), DaemonClientError>)>;
 
 pub(crate) struct CleanupWork {
-    pub(crate) daemon_id: String,
-    pub(crate) daemon_instance_id: String,
+    pub(crate) instance: DaemonInstance,
     pub(crate) forward_id: ForwardId,
     // The public record and its target cleanup entries share one admission permit.
     pub(crate) record: Arc<ForwardRecordPermit>,
@@ -35,29 +33,25 @@ pub(crate) struct CleanupWork {
 }
 
 impl CleanupWork {
-    fn identity(&self) -> Identity {
-        (self.daemon_id.clone(), self.daemon_instance_id.clone())
-    }
-
     fn unconfirmed(&self, message: impl Into<String>) -> DomainError {
         DomainError::new(RpcErrorCode::ForwardCleanupUnconfirmed, message)
-            .with_instance_id(&self.daemon_instance_id)
+            .with_instance_id(&self.instance.instance_id)
             .with_extension(
                 "daemon_id",
                 remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
-                    self.daemon_id.clone(),
+                    self.instance.daemon_id.clone(),
                 ),
             )
     }
 
     fn key(&self) -> Key {
-        (self.identity(), self.forward_id.clone())
+        (self.instance.clone(), self.forward_id.clone())
     }
 }
 
 #[derive(Default)]
 struct Pending {
-    waiting: HashMap<Identity, VecDeque<CleanupWork>>,
+    waiting: HashMap<DaemonInstance, VecDeque<CleanupWork>>,
     completions: HashMap<Key, watch::Sender<Completion>>,
 }
 
@@ -147,7 +141,7 @@ impl Queue {
         {
             pending
                 .waiting
-                .entry(work.identity())
+                .entry(work.instance.clone())
                 .or_default()
                 .push_back(work);
         }
@@ -168,7 +162,7 @@ impl ForwardCleanupHandle {
     pub(crate) fn submit(&self, work: CleanupWork) -> watch::Receiver<Completion> {
         let mut state = self.queue.pending.lock().unwrap_or_else(|p| p.into_inner());
         let Some(pending) = state.as_mut() else {
-            return watch::channel(Some(Err(owner_ended(&work.identity())))).1;
+            return watch::channel(Some(Err(owner_ended(&work.instance)))).1;
         };
         let key = work.key();
         if let Some(completion) = pending.completions.get(&key) {
@@ -178,7 +172,7 @@ impl ForwardCleanupHandle {
         pending.completions.insert(key, completion);
         pending
             .waiting
-            .entry(work.identity())
+            .entry(work.instance.clone())
             .or_default()
             .push_back(work);
         self.queue.wake.notify_one();
@@ -186,11 +180,11 @@ impl ForwardCleanupHandle {
     }
 
     pub(crate) fn remote(
-        slot: DaemonLinkSlot,
+        directory: DaemonIdentityDirectory,
         cancel: CancellationToken,
     ) -> (Self, ForwardCleanupWorker) {
-        let changes = slot.subscribe();
-        Self::new(CleanupSource::Remote { slot, changes }, cancel)
+        let changes = directory.subscribe();
+        Self::new(CleanupSource::Remote { directory, changes }, cancel)
     }
 
     pub(crate) fn local(
@@ -226,8 +220,8 @@ impl ForwardCleanupHandle {
 
 enum CleanupSource {
     Remote {
-        slot: DaemonLinkSlot,
-        changes: watch::Receiver<crate::daemon_client::ConnectionSnapshot>,
+        directory: DaemonIdentityDirectory,
+        changes: watch::Receiver<()>,
     },
     Local {
         link: Weak<DaemonLink>,
@@ -236,10 +230,10 @@ enum CleanupSource {
 }
 
 impl CleanupSource {
-    fn snapshot(&self) -> (Option<Identity>, Option<Arc<DaemonLink>>) {
+    fn snapshot(&self, daemon_id: &str) -> (Option<DaemonInstance>, Option<Arc<DaemonLink>>) {
         let (info, link) = match self {
-            Self::Remote { slot, .. } => {
-                let snapshot = slot.snapshot();
+            Self::Remote { directory, .. } => {
+                let snapshot = directory.connection(daemon_id);
                 (snapshot.last_info, snapshot.link)
             }
             Self::Local { link, .. } => {
@@ -248,7 +242,7 @@ impl CleanupSource {
             }
         };
         (
-            info.map(|info| (info.daemon_id.clone(), info.daemon_instance_id.clone())),
+            info.as_deref().map(DaemonInstance::from),
             link.filter(|link| !link.is_closed()),
         )
     }
@@ -278,36 +272,41 @@ impl ForwardCleanupWorker {
             if retry_at.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                 retry_at = None;
             }
-            let (identity, link) = self.source.snapshot();
-            if let Some(identity) = &identity {
-                self.confirm_previous_instances(identity);
-            }
             let expires_at = self.queue.expire_waiting();
-            if retry_at.is_none() {
-                if let (Some(identity), Some(link)) = (identity, link) {
-                    self.start_attempts(&identity, &link, &mut attempts);
+            let waiting = self.waiting_instances();
+            let has_waiting = !waiting.is_empty();
+            for identity in waiting {
+                let (current, link) = self.source.snapshot(&identity.daemon_id);
+                if current
+                    .as_ref()
+                    .is_some_and(|current| identity.superseded_by(current))
+                {
+                    self.confirm_retired(&identity);
+                } else if retry_at.is_none() && current.as_ref() == Some(&identity) {
+                    if let Some(link) = link {
+                        self.start_attempts(&identity, &link, &mut attempts);
+                    }
                 }
             }
             // Never retain a disconnected or replaced connection while waiting.
             tokio::select! {
                 _ = self.cancel.cancelled() => break,
-                changed = self.source.changed() => if !changed { break },
+                changed = self.source.changed(), if has_waiting => if !changed { break },
                 _ = self.queue.wake.notified() => {},
                 result = attempts.next(), if !attempts.is_empty() => {
                     if let Some((work, result)) = result {
                         match result {
                             Ok(()) => self.queue.complete(work, Ok(())),
                             Err(error) => {
-                                let (current, _) = self.source.snapshot();
-                                if current.is_some_and(|(daemon, instance)| daemon == work.daemon_id
-                                    && instance != work.daemon_instance_id)
+                                let (current, _) = self.source.snapshot(&work.instance.daemon_id);
+                                if current.as_ref().is_some_and(|current| work.instance.superseded_by(current))
                                 {
                                     self.queue.complete(work, Ok(()));
                                     continue;
                                 }
                                 tracing::debug!(
-                                    daemon_id = work.daemon_id,
-                                    instance_id = work.daemon_instance_id,
+                                    daemon_id = work.instance.daemon_id,
+                                    instance_id = work.instance.instance_id,
                                     forward_id = work.forward_id.as_str(),
                                     %error,
                                     "remote forward release attempt failed"
@@ -338,25 +337,26 @@ impl ForwardCleanupWorker {
         // unconfirmed results for both queued and in-flight work.
     }
 
-    fn confirm_previous_instances(&self, current: &Identity) {
-        let retired = {
-            let mut state = self.queue.pending.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(pending) = state.as_mut() else {
-                return;
-            };
-            let identities: Vec<_> = pending
-                .waiting
-                .keys()
-                .filter(|identity| identity.0 == current.0 && identity.1 != current.1)
-                .cloned()
-                .collect();
-            identities
-                .into_iter()
-                .filter_map(|identity| pending.waiting.remove(&identity))
-                .collect::<Vec<_>>()
-        };
-        for waiting in retired {
-            for work in waiting {
+    fn waiting_instances(&self) -> Vec<DaemonInstance> {
+        self.queue
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|pending| pending.waiting.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn confirm_retired(&self, instance: &DaemonInstance) {
+        let retired = self
+            .queue
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+            .and_then(|pending| pending.waiting.remove(instance));
+        if let Some(retired) = retired {
+            for work in retired {
                 self.queue.complete(work, Ok(()));
             }
         }
@@ -364,7 +364,7 @@ impl ForwardCleanupWorker {
 
     fn start_attempts(
         &self,
-        identity: &Identity,
+        identity: &DaemonInstance,
         link: &Arc<DaemonLink>,
         attempts: &mut FuturesUnordered<Attempt>,
     ) {
@@ -402,15 +402,15 @@ impl Drop for ForwardCleanupWorker {
     }
 }
 
-fn owner_ended(identity: &Identity) -> DomainError {
+fn owner_ended(identity: &DaemonInstance) -> DomainError {
     DomainError::new(
         RpcErrorCode::ForwardCleanupUnconfirmed,
         "target ended before remote forward removal was confirmed",
     )
-    .with_instance_id(&identity.1)
+    .with_instance_id(&identity.instance_id)
     .with_extension(
         "daemon_id",
-        remote_exec_proto::id_tlv::extensions::ExtensionValue::string(identity.0.clone()),
+        remote_exec_proto::id_tlv::extensions::ExtensionValue::string(identity.daemon_id.clone()),
     )
 }
 
@@ -425,8 +425,10 @@ mod tests {
 
     fn work(id: &str, record: Arc<ForwardRecordPermit>) -> CleanupWork {
         CleanupWork {
-            daemon_id: crate::daemon_link::test_identity_id("test"),
-            daemon_instance_id: format!("inst_{}", "01".repeat(16)),
+            instance: DaemonInstance::new(
+                crate::daemon_link::test_identity_id("test"),
+                format!("inst_{}", "01".repeat(16)),
+            ),
             forward_id: ForwardId::new(id),
             record,
             deadline: tokio::time::Instant::now() + super::super::FORWARD_CLOSE_TIMEOUT,
@@ -515,19 +517,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cleanup_follows_the_original_daemon_after_its_target_is_rebound() {
+        use crate::daemon_link::health_tests::peer_link_as;
+        let (foreign, _foreign_peer, mut foreign_streams, _foreign_gate) =
+            peer_link_as("other-daemon", true).await;
+        let (original, _peer, mut streams, _gate) = peer_link().await;
+        let directory = DaemonIdentityDirectory::default();
+        let first = directory.target("first");
+        let second = directory.target("second");
+        first.bind_local(foreign).unwrap();
+        let cancel = CancellationToken::new();
+        let (cleanup, worker) = ForwardCleanupHandle::remote(directory, cancel.clone());
+        let mut done = cleanup.submit(work("moved", ForwardRecordPermit::test_permit()));
+        let worker = tokio::spawn(worker.run());
+        second.bind_local(original).unwrap();
+        let mut stream = tokio::time::timeout(Duration::from_secs(3), streams.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read_frame(&mut stream).await.unwrap().0,
+            MessageKind::ForwardRemove
+        );
+        acknowledge(&mut stream, "moved").await;
+        completion(&mut done).await.unwrap();
+        assert!(matches!(
+            foreign_streams.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        cancel.cancel();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn waiting_for_reconnect_leaves_only_the_remaining_close_budget_for_remove() {
         let (link, _peer, mut inbound, _gate) = peer_link().await;
         link.initialize_metadata("test", None, None).unwrap();
         tokio::time::pause();
         let cancel = CancellationToken::new();
-        let slot = DaemonLinkSlot::default();
-        let (handle, worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
+        let directory = DaemonIdentityDirectory::default();
+        let target = directory.target("test");
+        let (handle, worker) = ForwardCleanupHandle::remote(directory, cancel.clone());
         let request = work("reconnected", ForwardRecordPermit::test_permit());
         let deadline = request.deadline;
         let mut done = handle.submit(request);
         let task = tokio::spawn(worker.run());
         tokio::time::advance(Duration::from_secs(25)).await;
-        slot.install(link.clone());
+        target.bind_local(link.clone()).unwrap();
         let mut stream = inbound.recv().await.unwrap();
         read_frame(&mut stream).await.unwrap();
         tokio::time::advance(Duration::from_secs(5)).await;
@@ -553,9 +589,10 @@ mod tests {
             async {
                 let (link, _peer, mut inbound, _gate) = peer_link().await;
                 link.initialize_metadata("test", None, None).unwrap();
-                let slot = DaemonLinkSlot::default();
+                let directory = DaemonIdentityDirectory::default();
+                let target = directory.target("test");
                 let cancel = CancellationToken::new();
-                let (handle, worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
+                let (handle, worker) = ForwardCleanupHandle::remote(directory, cancel.clone());
                 let task = tokio::spawn(worker.run());
                 let record = ForwardRecordPermit::test_permit();
                 let retained = Arc::downgrade(&record);
@@ -564,7 +601,7 @@ mod tests {
                 let mut second = handle.submit(work("one", record.clone()));
                 drop(record);
                 assert!(retained.upgrade().is_some());
-                slot.install(link.clone());
+                target.bind_local(link.clone()).unwrap();
                 let mut stream = inbound.recv().await.unwrap();
                 let (kind, body) = read_frame(&mut stream).await.unwrap();
                 assert_eq!(kind, MessageKind::ForwardRemove);
@@ -600,7 +637,7 @@ mod tests {
     async fn disconnected_cleanup_expires_and_returns_the_permit() {
         let cancel = CancellationToken::new();
         let (handle, worker) =
-            ForwardCleanupHandle::remote(DaemonLinkSlot::default(), cancel.clone());
+            ForwardCleanupHandle::remote(DaemonIdentityDirectory::default(), cancel.clone());
         let record = ForwardRecordPermit::test_permit();
         let retained = Arc::downgrade(&record);
         let mut request = work("offline", record.clone());
@@ -671,19 +708,20 @@ mod tests {
             async {
                 let (link, _peer, mut inbound, _gate) = peer_link().await;
                 link.initialize_metadata("test", None, None).unwrap();
-                let slot = DaemonLinkSlot::default();
+                let directory = DaemonIdentityDirectory::default();
+                let target = directory.target("test");
                 let cancel = CancellationToken::new();
-                let (handle, worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
+                let (handle, worker) = ForwardCleanupHandle::remote(directory, cancel.clone());
                 let record = ForwardRecordPermit::test_permit();
                 let retained = Arc::downgrade(&record);
                 let mut foreign = work("foreign", record);
-                foreign.daemon_id = "00000000-0000-4000-8000-0000000000a2".into();
+                foreign.instance.daemon_id = "00000000-0000-4000-8000-0000000000a2".into();
                 let mut foreign_done = handle.submit(foreign);
                 let mut retired = work("retired", ForwardRecordPermit::test_permit());
-                retired.daemon_instance_id = "old-instance".into();
+                retired.instance.instance_id = "old-instance".into();
                 let mut retired_done = handle.submit(retired);
                 let task = tokio::spawn(worker.run());
-                slot.install(link);
+                target.bind_local(link).unwrap();
                 completion(&mut retired_done).await.unwrap();
                 assert!(foreign_done.borrow().is_none());
                 assert!(retained.upgrade().is_some());
@@ -744,8 +782,10 @@ mod tests {
 
     #[test]
     fn worker_drop_before_start_reports_unconfirmed_and_releases_permit() {
-        let (handle, worker) =
-            ForwardCleanupHandle::remote(DaemonLinkSlot::default(), CancellationToken::new());
+        let (handle, worker) = ForwardCleanupHandle::remote(
+            DaemonIdentityDirectory::default(),
+            CancellationToken::new(),
+        );
         let record = ForwardRecordPermit::test_permit();
         let retained = Arc::downgrade(&record);
         let done = handle.submit(work("queued", record));

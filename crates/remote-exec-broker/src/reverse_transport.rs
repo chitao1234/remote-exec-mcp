@@ -26,7 +26,6 @@ type BoxIo = Box<dyn ReverseIo>;
 
 struct ReverseTarget {
     listener: String,
-    mux_link: crate::daemon_client::DaemonLinkSlot,
     config: crate::config::TargetConfig,
     identity: crate::daemon_client::TargetIdentityBinding,
 }
@@ -117,24 +116,6 @@ impl AsyncWrite for AdmittedIo {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct ReverseTargetConnection {
-    mux_link: crate::daemon_client::DaemonLinkSlot,
-}
-
-impl ReverseTargetConnection {
-    #[cfg(test)]
-    pub(crate) fn from_test_link(link: Arc<crate::daemon_link::DaemonLink>) -> Self {
-        let mux_link = crate::daemon_client::DaemonLinkSlot::default();
-        mux_link.install(link);
-        Self { mux_link }
-    }
-
-    pub(crate) fn mux_link(&self) -> crate::daemon_client::DaemonLinkSlot {
-        self.mux_link.clone()
-    }
-}
-
 impl ReverseTransportManager {
     pub(crate) async fn start(
         config: &BrokerConfig,
@@ -171,7 +152,6 @@ impl ReverseTransportManager {
                 name.to_owned(),
                 ReverseTarget {
                     listener: listener.to_owned(),
-                    mux_link: crate::daemon_client::DaemonLinkSlot::default(),
                     config: config.targets[name].clone(),
                     identity: bindings[name].clone(),
                 },
@@ -210,7 +190,7 @@ impl ReverseTransportManager {
             .inner
             .targets
             .values()
-            .filter_map(|target| target.mux_link.close_current())
+            .filter_map(|target| target.identity.slot().close_current())
             .collect();
         for link in links {
             link.wait_closed().await;
@@ -221,13 +201,8 @@ impl ReverseTransportManager {
         }
     }
 
-    pub(crate) fn target_connection(&self, target: &str) -> Option<ReverseTargetConnection> {
-        self.inner
-            .targets
-            .get(target)
-            .map(|target| ReverseTargetConnection {
-                mux_link: target.mux_link.clone(),
-            })
+    pub(crate) fn has_target(&self, target: &str) -> bool {
+        self.inner.targets.contains_key(target)
     }
 }
 
@@ -486,7 +461,7 @@ async fn accept_reverse_io(
     )
     .await?;
     let io: remote_exec_mux::BoxedIo = Box::new(io);
-    let mut link = crate::daemon_link::DaemonLink::connect_io_until(
+    let link = crate::daemon_link::DaemonLink::connect_io_until(
         &registration.target,
         io,
         &inner.broker_id,
@@ -503,10 +478,7 @@ async fn accept_reverse_io(
     }
     link.initialize(&registration.target, &target.config)
         .await?;
-    let claim = target.identity.claim(link.daemon_id())?;
-    link.activate().await?;
-    claim.commit();
-    target.mux_link.install(Arc::new(link));
+    target.identity.activate(link).await?;
     tracing::info!(%listener, target = %registration.target, "reverse mux connection established");
     Ok(())
 }
@@ -667,7 +639,7 @@ mod tests {
         .await
         .unwrap();
         control.shutdown().await.unwrap();
-        let slot = &manager.inner.targets["reverse-target"].mux_link;
+        let slot = manager.inner.targets["reverse-target"].identity.slot();
         let mut installed = slot.subscribe();
         while installed.borrow_and_update().link.is_none() {
             installed.changed().await.unwrap();
@@ -780,17 +752,17 @@ mod tests {
     async fn truncated_reverse_registration_never_acknowledges_or_installs_a_link() {
         let (_, wire) = registration_wire();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let slot = crate::daemon_client::DaemonLinkSlot::default();
+        let identity =
+            crate::daemon_client::DaemonIdentityDirectory::default().target("reverse-target");
+        let slot = identity.slot();
         let config = toml::from_str("base_url = \"reverse://reverse-target\"").unwrap();
         let inner = Arc::new(ReverseTransportInner {
             targets: BTreeMap::from([(
                 "reverse-target".into(),
                 ReverseTarget {
                     listener: "default".into(),
-                    mux_link: slot.clone(),
                     config,
-                    identity: crate::daemon_client::DaemonIdentityDirectory::default()
-                        .target("reverse-target"),
+                    identity,
                 },
             )]),
             broker_id: "broker-test".into(),
@@ -833,16 +805,16 @@ mod tests {
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         peer.write_all(&wire[..wire.len() - 1]).await.unwrap();
-        let slot = crate::daemon_client::DaemonLinkSlot::default();
+        let identity =
+            crate::daemon_client::DaemonIdentityDirectory::default().target("reverse-target");
+        let slot = identity.slot();
         let inner = Arc::new(ReverseTransportInner {
             targets: BTreeMap::from([(
                 "reverse-target".into(),
                 ReverseTarget {
                     listener: "default".into(),
-                    mux_link: slot.clone(),
                     config: toml::from_str("base_url = \"reverse://reverse-target\"").unwrap(),
-                    identity: crate::daemon_client::DaemonIdentityDirectory::default()
-                        .target("reverse-target"),
+                    identity,
                 },
             )]),
             broker_id: "broker-test".into(),

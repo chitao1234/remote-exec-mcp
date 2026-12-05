@@ -35,7 +35,7 @@ async fn accepted_write_retains_the_directory_lock_after_the_store_is_dropped() 
         .await
         .unwrap();
     let mut gate = pause_next_write(&store);
-    let mut update = Box::pin(store.rebind_target(&record.session_id, "new-target"));
+    let mut update = Box::pin(store.set_intent(&record.session_id, ExecCloseCause::Stopped));
     assert!(update.as_mut().now_or_never().is_none());
     gate.entered().await;
     drop(update);
@@ -51,27 +51,37 @@ async fn accepted_write_retains_the_directory_lock_after_the_store_is_dropped() 
     .expect("accepted write must finish and release the directory lock");
     let _new_owner = StateLock::acquire(root.path()).unwrap();
     let saved = decode_store(&std::fs::read(root.path().join(STORE_FILE_NAME)).unwrap()).unwrap();
-    assert_eq!(saved.sessions[&record.session_id].target, "new-target");
+    assert_eq!(
+        saved.sessions[&record.session_id].intent,
+        Some(ExecCloseCause::Stopped)
+    );
 }
 
 #[tokio::test]
 async fn saved_snapshot_only_releases_waiters_for_its_own_generation() {
     let (_dir, store, record) = store().await;
     let mut first_write = pause_next_write(&store);
-    let mut first = Box::pin(store.rebind_target(&record.session_id, "first"));
+    let mut first = Box::pin(store.set_intent(&record.session_id, ExecCloseCause::Stopped));
     assert!(first.as_mut().now_or_never().is_none());
     first_write.entered().await;
 
-    let mut second = Box::pin(store.rebind_target(&record.session_id, "second"));
+    let mut second = Box::pin(store.complete(&record.session_id, 0, completion()));
     assert!(second.as_mut().now_or_never().is_none());
     let mut second_write = pause_next_write(&store);
     drop(first_write);
     second_write.entered().await;
     first.await.unwrap();
     assert!(second.as_mut().now_or_never().is_none());
-    assert_eq!(store.snapshot(&record.session_id).unwrap().target, "second");
+    assert_eq!(
+        store.snapshot(&record.session_id).unwrap().completion,
+        Some(completion())
+    );
     let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap()).unwrap();
-    assert_eq!(saved.sessions[&record.session_id].target, "first");
+    assert_eq!(
+        saved.sessions[&record.session_id].intent,
+        Some(ExecCloseCause::Stopped)
+    );
+    assert!(saved.sessions[&record.session_id].completion.is_none());
     drop(second_write);
     second.await.unwrap();
     store.shutdown().await.unwrap();
@@ -199,7 +209,7 @@ async fn timed_out_insertion_does_not_cancel_the_writer_or_its_deletion() {
 async fn cleanup_does_not_wait_for_io_but_shutdown_joins_the_final_checkpoint() {
     let (_dir, store, record) = store().await;
     let mut gate = pause_next_write(&store);
-    let mut update = Box::pin(store.rebind_target(&record.session_id, "before-cleanup"));
+    let mut update = Box::pin(store.set_intent(&record.session_id, ExecCloseCause::Stopped));
     assert!(update.as_mut().now_or_never().is_none());
     gate.entered().await;
     assert!(
@@ -283,7 +293,7 @@ async fn structural_update_preempts_delivery_debounce_without_postponing_it() {
     store.capture(&record.session_id, 10);
     store.publish_delivered(&record.session_id, 5, false);
     let mut gate = pause_next_write(&store);
-    let mut update = Box::pin(store.rebind_target(&record.session_id, "immediate"));
+    let mut update = Box::pin(store.set_intent(&record.session_id, ExecCloseCause::Stopped));
     assert!(update.as_mut().now_or_never().is_none());
     // If structural writes inherited the delivery timer this would time out.
     tokio::time::timeout(Duration::from_millis(500), gate.entered())
@@ -306,7 +316,7 @@ async fn shutdown_bypasses_retry_backoff_and_reports_a_failed_final_save() {
     std::fs::create_dir(store.path.as_ref()).unwrap();
     assert!(
         store
-            .rebind_target(&record.session_id, "retained")
+            .set_intent(&record.session_id, ExecCloseCause::Stopped)
             .await
             .is_err()
     );
@@ -317,7 +327,7 @@ async fn shutdown_bypasses_retry_backoff_and_reports_a_failed_final_save() {
     drop(gate);
     assert!(shutdown.await.is_err());
     assert_eq!(
-        store.snapshot(&record.session_id).unwrap().target,
-        "retained"
+        store.snapshot(&record.session_id).unwrap().intent,
+        Some(ExecCloseCause::Stopped)
     );
 }

@@ -71,6 +71,12 @@ pub struct SessionRecord {
 }
 
 impl SessionRecord {
+    pub(crate) fn daemon_instance(&self) -> crate::daemon_client::DaemonInstance {
+        crate::daemon_client::DaemonInstance::new(
+            self.daemon_id.clone(),
+            self.daemon_instance_id.clone(),
+        )
+    }
     pub(crate) fn release_mode(&self) -> ExecReleaseMode {
         match &self.completion {
             Some(BrokerCompletion::Captured(SourceTerminal {
@@ -644,19 +650,6 @@ impl SessionStore {
         })
         .await
     }
-    pub(crate) async fn rebind_target(&self, id: &str, target: &str) -> anyhow::Result<()> {
-        self.update_if_changed(|file| {
-            let Some(record) = file.sessions.get_mut(id) else {
-                return Ok(((), false));
-            };
-            if record.target == target {
-                return Ok(((), false));
-            }
-            record.target = target.to_owned();
-            Ok(((), true))
-        })
-        .await
-    }
     #[cfg(test)]
     pub(crate) async fn set_intent(&self, id: &str, cause: ExecCloseCause) -> anyhow::Result<()> {
         self.update_if_changed(|file| {
@@ -800,24 +793,6 @@ impl SessionStore {
             .sessions
             .values()
             .any(|record| record.intent.is_some())
-    }
-    pub(crate) async fn records_for_daemon_instance(
-        &self,
-        daemon: &str,
-        instance: &str,
-    ) -> Vec<SessionRecord> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .sessions
-            .values()
-            .filter(|record| {
-                record.completion.is_none()
-                    && record.daemon_id == daemon
-                    && record.daemon_instance_id == instance
-            })
-            .cloned()
-            .collect()
     }
     #[cfg(test)]
     pub async fn set_delivered_offset(&self, id: &str, offset: u64) -> anyhow::Result<()> {
@@ -1418,11 +1393,6 @@ mod tests {
             .set_intent("unknown", ExecCloseCause::Abandoned)
             .await
             .unwrap();
-        store
-            .rebind_target(&record.session_id, &record.target)
-            .await
-            .unwrap();
-        store.rebind_target("unknown", "another").await.unwrap();
         store.remove("unknown").await.unwrap();
         assert_eq!(
             store.snapshot(&record.session_id).unwrap().intent,
@@ -1502,21 +1472,24 @@ mod tests {
         store.capture(&record.session_id, 42);
         store.publish_delivered(&record.session_id, 21, false);
         // Include a different structural field, not a progress-field whitelist.
-        let rebind = store.rebind_target(&record.session_id, "renamed-target");
-        tokio::pin!(rebind);
-        assert!(futures_util::FutureExt::now_or_never(rebind.as_mut()).is_none());
+        let finish = store.complete(&record.session_id, 42, completion());
+        tokio::pin!(finish);
+        assert!(futures_util::FutureExt::now_or_never(finish.as_mut()).is_none());
         drop(gate);
         persisting.await.unwrap();
-        rebind.await.unwrap();
+        finish.await.unwrap();
         let snapshot = store.snapshot(&record.session_id).unwrap();
         assert_eq!(snapshot.last_used_order, order);
         assert_eq!(store.inner.lock().unwrap().next_use_order, order);
         assert_eq!(snapshot.captured_through, 42);
         assert_eq!(snapshot.delivery, SessionDelivery::Pending(21));
-        assert_eq!(snapshot.target, "renamed-target");
+        assert_eq!(snapshot.completion, Some(completion()));
         store.shutdown().await.unwrap();
         let file = decode_store(&std::fs::read(store.path.as_ref()).unwrap()).unwrap();
-        assert_eq!(file.sessions[&record.session_id].target, "renamed-target");
+        assert_eq!(
+            file.sessions[&record.session_id].completion,
+            Some(completion())
+        );
         assert_eq!(
             file.sessions[&record.session_id].delivery,
             SessionDelivery::Pending(21)

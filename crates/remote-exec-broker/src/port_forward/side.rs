@@ -1,28 +1,17 @@
 use std::sync::Arc;
 
 use crate::TargetHandle;
+use crate::daemon_client::DaemonInstance;
+use crate::target::InstanceConnection;
 use remote_exec_proto::port_forward::ForwardId;
 
 use super::{CleanupWork, ForwardCleanupHandle, ForwardRecordPermit};
 
 #[derive(Clone)]
-pub(super) struct SideOwner {
-    pub(super) name: String,
-    pub(super) daemon_instance_id: String,
-}
-
-impl SideOwner {
-    pub(super) fn matches(&self, name: &str, instance: &str) -> bool {
-        self.name == name && self.daemon_instance_id == instance
-    }
-}
-
-#[derive(Clone)]
 pub struct SideHandle {
     name: String,
     handle: TargetHandle,
-    daemon_instance_id: String,
-    daemon_id: String,
+    instance: DaemonInstance,
 }
 
 pub(super) enum SideWatch {
@@ -42,9 +31,7 @@ impl SideWatch {
 
 impl SideHandle {
     pub(super) fn same_owner(&self, other: &Self) -> bool {
-        self.name == other.name
-            && self.daemon_id == other.daemon_id
-            && self.daemon_instance_id == other.daemon_instance_id
+        self.instance == other.instance
     }
 
     pub(super) fn cleanup_handle(&self) -> ForwardCleanupHandle {
@@ -58,8 +45,7 @@ impl SideHandle {
         deadline: tokio::time::Instant,
     ) -> CleanupWork {
         CleanupWork {
-            daemon_id: self.daemon_id.clone(),
-            daemon_instance_id: self.daemon_instance_id.clone(),
+            instance: self.instance.clone(),
             forward_id,
             record,
             deadline,
@@ -75,13 +61,16 @@ impl SideHandle {
         Self {
             name,
             handle,
-            daemon_instance_id,
-            daemon_id,
+            instance: DaemonInstance::new(daemon_id, daemon_instance_id),
         }
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(super) fn instance(&self) -> &DaemonInstance {
+        &self.instance
     }
 
     pub(super) fn setup_timeout(&self) -> std::time::Duration {
@@ -93,13 +82,6 @@ impl SideHandle {
                     .request_timeout()
                     .min(std::time::Duration::from_secs(10))
             })
-    }
-
-    pub(super) fn owner(&self) -> SideOwner {
-        SideOwner {
-            name: self.name.clone(),
-            daemon_instance_id: self.daemon_instance_id.clone(),
-        }
     }
 
     pub(super) fn watch(&self) -> SideWatch {
@@ -115,10 +97,8 @@ impl SideHandle {
         }
     }
 
-    pub(super) async fn instance_changed(&self) -> bool {
-        self.handle.cached_daemon_info().await.is_some_and(|info| {
-            info.daemon_instance_id != self.daemon_instance_id || info.daemon_id != self.daemon_id
-        })
+    pub(super) fn instance_connection(&self) -> InstanceConnection {
+        self.handle.instance_connection(&self.instance)
     }
 
     pub(super) fn validate_link(
@@ -126,9 +106,7 @@ impl SideHandle {
         link: &crate::daemon_link::DaemonLink,
     ) -> anyhow::Result<()> {
         let info = link.cached_info();
-        let matches =
-            info.daemon_id == self.daemon_id && info.daemon_instance_id == self.daemon_instance_id;
-        if matches {
+        if self.instance.matches(&info) {
             return Ok(());
         }
         Err(remote_exec_proto::error::Error::new(
@@ -136,7 +114,7 @@ impl SideHandle {
             "forward link does not belong to its original daemon instance",
         )
         .with_target(&self.name)
-        .with_instance_id(&self.daemon_instance_id)
+        .with_instance_id(&self.instance.instance_id)
         .into())
     }
 

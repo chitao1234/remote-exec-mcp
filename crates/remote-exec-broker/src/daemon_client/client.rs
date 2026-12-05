@@ -12,7 +12,6 @@ use tokio_util::sync::CancellationToken;
 use super::{ConnectionSnapshot, DaemonClientError, DaemonLinkSlot};
 use crate::config::{LivenessConfig, TargetConfig};
 use crate::port_forward::ForwardCleanupHandle;
-use crate::reverse_transport::ReverseTargetConnection;
 use crate::target::CachedTargetHealthStatus;
 
 struct ConnectionLifetime {
@@ -54,7 +53,7 @@ impl DaemonClient {
     pub(crate) fn new(
         target_name: impl Into<String>,
         config: &TargetConfig,
-        reverse_connection: Option<ReverseTargetConnection>,
+        reverse: bool,
         broker_id: &str,
         liveness: LivenessConfig,
         identity: super::TargetIdentityBinding,
@@ -66,11 +65,7 @@ impl DaemonClient {
             "https:// support requires the remote-exec-broker `broker-tls` Cargo feature"
         );
         crate::install_crypto_provider()?;
-        let reverse = reverse_connection.is_some();
-        let slot = reverse_connection
-            .as_ref()
-            .map(|connection| connection.mux_link())
-            .unwrap_or_default();
+        let slot = identity.slot();
         let cancel = CancellationToken::new();
         let task = if reverse {
             spawn_reverse_link_supervisor(
@@ -90,7 +85,8 @@ impl DaemonClient {
                 identity.clone(),
             )
         };
-        let (cleanup, cleanup_worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
+        let (cleanup, cleanup_worker) =
+            ForwardCleanupHandle::remote(identity.directory(), cancel.clone());
         let cleanup_task = tokio::spawn(cleanup_worker.run());
         Ok(Self {
             link: slot.clone(),
@@ -222,35 +218,18 @@ impl DaemonClient {
             ))
         })
     }
-    pub(crate) async fn open_transcript_sink(
+    pub(crate) fn rotate_connection_if_idle(
         &self,
-        public_session_id: &str,
-        mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
-        from_offset: u64,
-        gaps_from_offset: u64,
-    ) -> Result<
-        Option<(
-            remote_exec_mux::MuxStream,
-            remote_exec_proto::wire_contract::TranscriptOpenResult,
-        )>,
-        DaemonClientError,
-    > {
-        let link = self.rpc_link()?;
-        if link.supports_transcript_sink() {
-            link.open_transcript_sink(public_session_id, mode, from_offset, gaps_from_offset)
-                .await
-        } else {
-            Ok(None)
-        }
-    }
-    pub(crate) fn rotate_connection_if_idle(&self, min_age: Duration) -> bool {
+        min_age: Duration,
+        forward_involves: impl FnOnce(&super::DaemonInstance) -> bool,
+    ) -> bool {
         if self.reverse {
             return false;
         }
         let Some(link) = self.daemon_link() else {
             return false;
         };
-        if link.age() < min_age || !link.is_idle() {
+        if link.age() < min_age || !link.is_idle() || forward_involves(&link.info().into()) {
             return false;
         }
         link.request_rotation();
@@ -342,8 +321,6 @@ fn spawn_forward_reconnect(
                 .await
                 {
                     Ok(link) => {
-                        let link = Arc::new(link);
-                        slot.install(link.clone());
                         backoff = Duration::from_millis(200);
                         supervise_link(&slot, &link, &target_name, liveness).await;
                         backoff
@@ -478,7 +455,7 @@ mod tests {
         DaemonClient::new(
             "pending",
             &config,
-            None,
+            false,
             "broker",
             LivenessConfig::default(),
             super::super::DaemonIdentityDirectory::default().target("pending"),
@@ -595,7 +572,10 @@ mod tests {
         let slot = DaemonLinkSlot::default();
         slot.install(old.clone());
         let cancel = CancellationToken::new();
-        let (cleanup, _worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
+        let (cleanup, _worker) = ForwardCleanupHandle::remote(
+            super::super::DaemonIdentityDirectory::default(),
+            cancel.clone(),
+        );
         let client = DaemonClient {
             link: slot.clone(),
             reverse: true,

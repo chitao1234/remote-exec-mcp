@@ -19,26 +19,6 @@ trait TargetBackendClient: Send + Sync {
     fn forward_cleanup_handle(&self) -> ForwardCleanupHandle;
     fn shutdown(&self) -> BoxFuture<'_, ()>;
 
-    fn open_transcript_sink<'a>(
-        &'a self,
-        public_session_id: &'a str,
-        mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
-        from_offset: u64,
-        gaps_from_offset: u64,
-    ) -> BoxFuture<
-        'a,
-        Result<
-            Option<(
-                remote_exec_mux::MuxStream,
-                remote_exec_proto::wire_contract::TranscriptOpenResult,
-            )>,
-            DaemonClientError,
-        >,
-    > {
-        let _ = (public_session_id, mode, from_offset, gaps_from_offset);
-        Box::pin(async { Ok(None) })
-    }
-
     fn patch_apply(
         &self,
         req: PatchApplyRequest,
@@ -97,30 +77,6 @@ impl TargetBackend {
         }
     }
 
-    pub(crate) async fn open_transcript_sink(
-        &self,
-        public_session_id: &str,
-        mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
-        from_offset: u64,
-        gaps_from_offset: u64,
-    ) -> Result<
-        Option<(
-            remote_exec_mux::MuxStream,
-            remote_exec_proto::wire_contract::TranscriptOpenResult,
-        )>,
-        DaemonClientError,
-    > {
-        self.client
-            .open_transcript_sink(public_session_id, mode, from_offset, gaps_from_offset)
-            .await
-    }
-
-    pub(crate) fn rotate_connection_if_idle(&self, min_age: std::time::Duration) -> bool {
-        self.client
-            .remote_client()
-            .is_some_and(|client| client.rotate_connection_if_idle(min_age))
-    }
-
     pub(crate) async fn patch_apply(
         &self,
         req: PatchApplyRequest,
@@ -173,31 +129,6 @@ impl TargetBackendClient for DaemonClient {
 
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(DaemonClient::shutdown(self))
-    }
-
-    fn open_transcript_sink<'a>(
-        &'a self,
-        public_session_id: &'a str,
-        mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
-        from_offset: u64,
-        gaps_from_offset: u64,
-    ) -> BoxFuture<
-        'a,
-        Result<
-            Option<(
-                remote_exec_mux::MuxStream,
-                remote_exec_proto::wire_contract::TranscriptOpenResult,
-            )>,
-            DaemonClientError,
-        >,
-    > {
-        Box::pin(DaemonClient::open_transcript_sink(
-            self,
-            public_session_id,
-            mode,
-            from_offset,
-            gaps_from_offset,
-        ))
     }
 
     fn patch_apply(

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -17,7 +16,7 @@ use crate::{
     session_store::{
         SessionDelivery, SessionRecord, SessionReservation, SessionStore, TranscriptEndpoint,
     },
-    target::{TargetHandle, VerifiedTarget},
+    target::{DaemonEndpoint, InstanceConnection, TargetHandle, TargetRoutes, VerifiedTarget},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +41,7 @@ pub(crate) struct BrokerStateInit {
     pub(crate) sessions: SessionStore,
     pub(crate) state_lock: Arc<remote_exec_host::state_lock::StateLock>,
     pub(crate) port_forwards: port_forward::PortForwardStore,
-    pub(crate) targets: BTreeMap<String, TargetHandle>,
+    pub(crate) routes: TargetRoutes,
     pub(crate) reverse_transport: Option<crate::reverse_transport::ReverseTransportManager>,
 }
 
@@ -67,7 +66,7 @@ pub struct BrokerState {
     pub(crate) _state_lock: Arc<remote_exec_host::state_lock::StateLock>,
     pub(crate) port_forwards: port_forward::PortForwardStore,
     non_resumable_operations: Arc<AtomicUsize>,
-    targets: BTreeMap<String, TargetHandle>,
+    routes: Arc<TargetRoutes>,
     _reverse_transport: Option<crate::reverse_transport::ReverseTransportManager>,
 }
 
@@ -98,19 +97,6 @@ pub(crate) struct StartedExecStream {
     pub(crate) yield_policy: remote_exec_proto::wire_contract::ExecYieldPolicy,
 }
 
-enum DaemonEndpoint<'a> {
-    Configured {
-        name: &'a str,
-        target: &'a TargetHandle,
-    },
-    Verified {
-        name: String,
-        target: VerifiedTarget<'a>,
-    },
-    AwaitingIdentity(Vec<(&'a str, &'a TargetHandle)>),
-    Removed,
-}
-
 pub(crate) struct ExecMappingReservation {
     slot: SessionReservation,
     pub(crate) evicted_session_ids: Vec<String>,
@@ -139,7 +125,7 @@ impl BrokerState {
             _state_lock: init.state_lock,
             port_forwards: init.port_forwards,
             non_resumable_operations: Arc::new(AtomicUsize::new(0)),
-            targets: init.targets,
+            routes: Arc::new(init.routes),
             _reverse_transport: init.reverse_transport,
         };
         state.restore_exec_retirements();
@@ -174,7 +160,7 @@ impl BrokerState {
     }
 
     pub(crate) fn configured_target_count(&self) -> usize {
-        self.targets.len()
+        self.routes.targets.len()
     }
 
     pub(crate) async fn shutdown_connections(&self) {
@@ -193,6 +179,7 @@ impl BrokerState {
             transcripts.shutdown().await;
         }
         let backends: Vec<_> = self
+            .routes
             .targets
             .values()
             .map(|target| target.backend())
@@ -300,19 +287,20 @@ impl BrokerState {
         if self.non_resumable_operations.load(Ordering::Acquire) > 0 {
             return;
         }
-        for (name, handle) in &self.targets {
-            if self.port_forwards.has_forward_involving(name).await {
-                continue;
-            }
-            if handle.rotate_connection_if_idle(min_age) {
+        for (name, handle) in &self.routes.targets {
+            if handle.backend().remote_client().is_some_and(|client| {
+                client.rotate_connection_if_idle(min_age, |instance| {
+                    self.port_forwards.has_forward_involving(instance)
+                })
+            }) {
                 tracing::info!(target = %name, "broker mux connection rotation requested");
             }
         }
     }
 
     pub(crate) async fn target_status_snapshots(&self) -> Vec<TargetStatusSnapshot> {
-        let mut snapshots = Vec::with_capacity(self.targets.len());
-        for (name, handle) in &self.targets {
+        let mut snapshots = Vec::with_capacity(self.routes.targets.len());
+        for (name, handle) in &self.routes.targets {
             let status = handle.cached_status().await;
             snapshots.push(TargetStatusSnapshot {
                 name: name.clone(),
@@ -359,10 +347,14 @@ impl BrokerState {
             .sessions
             .records()
             .into_iter()
-            .filter(|record| target.is_none_or(|target| record.target == target))
+            .map(|record| (self.session_target_name(&record), record))
+            .filter(|(name, _)| target.is_none_or(|target| name.as_ref() == target))
             .collect::<Vec<_>>();
-        records.sort_by_key(|record| std::cmp::Reverse(record.last_used_order));
-        records.iter().map(admin_session).collect()
+        records.sort_by_key(|(_, record)| std::cmp::Reverse(record.last_used_order));
+        records
+            .into_iter()
+            .map(|(name, record)| admin_session(&record, &name))
+            .collect()
     }
 
     pub(crate) fn admin_session(
@@ -371,7 +363,7 @@ impl BrokerState {
     ) -> Result<crate::admin::AdminSession, Error> {
         self.sessions
             .resolve_session(session_id)
-            .map(|record| admin_session(&record))
+            .map(|record| admin_session(&record, &self.session_target_name(&record)))
     }
 
     pub(crate) async fn admin_stop_session(
@@ -393,35 +385,9 @@ impl BrokerState {
         Ok(crate::admin::AdminStopResult { session_id, status })
     }
 
-    pub(crate) fn connection_watchers(
-        &self,
-    ) -> Vec<(
-        String,
-        tokio::sync::watch::Receiver<crate::daemon_client::ConnectionSnapshot>,
-    )> {
-        self.targets
-            .iter()
-            .filter_map(|(name, target)| {
-                target
-                    .backend()
-                    .remote_client()
-                    .map(|client| (name.clone(), client.subscribe_connection()))
-            })
-            .collect()
-    }
-    pub(crate) async fn retire_previous_instance(&self, name: &str, previous: &str) {
-        self.invalidate_target_exec_sessions(name, previous).await;
-        if let Err(error) = self
-            .port_forwards
-            .close_target_instance(name, previous, "target daemon instance changed")
-            .await
-        {
-            tracing::warn!(target = name, %error, "failed to close forwards from previous daemon instance");
-        }
-    }
-
     fn configured_target(&self, name: &str) -> anyhow::Result<&TargetHandle> {
-        self.targets
+        self.routes
+            .targets
             .get(name)
             .with_context(|| format!("unknown target `{name}`"))
     }
@@ -434,15 +400,23 @@ impl BrokerState {
         result.map_err(DaemonClientError::into_anyhow)
     }
 
-    pub(crate) async fn exec_yield_policy(
+    pub(crate) fn session_target_name(&self, record: &SessionRecord) -> Arc<str> {
+        self.routes
+            .identities
+            .target_for(&record.daemon_id)
+            .unwrap_or_else(|| Arc::from(record.target.as_str()))
+    }
+
+    pub(crate) fn exec_yield_policy(
         &self,
-        target: &str,
-    ) -> anyhow::Result<remote_exec_proto::wire_contract::ExecYieldPolicy> {
-        self.configured_target(target)?
-            .cached_daemon_info()
-            .await
+        record: &SessionRecord,
+    ) -> remote_exec_proto::wire_contract::ExecYieldPolicy {
+        self.routes
+            .bound(&record.daemon_id)
+            .and_then(|(_, target)| target.cached_daemon_info())
+            .filter(|info| info.daemon_id == record.daemon_id)
             .map(|info| info.exec_yield_policy)
-            .ok_or_else(|| anyhow::anyhow!("target `{target}` metadata is unavailable"))
+            .unwrap_or_else(|| remote_exec_host::config::YieldTimeConfig::default().into())
     }
 
     pub(crate) async fn record_exec_use(
@@ -454,10 +428,10 @@ impl BrokerState {
         let record = self
             .sessions
             .record_for_request(session_id, wants_control)?;
-        crate::request_context::set_current_target(&record.target);
+        crate::request_context::set_current_target(self.session_target_name(&record).as_ref());
         if let Some(target) = requested_target {
             let handle = self.configured_target(target)?;
-            let daemon_id = if let Some(info) = handle.cached_daemon_info().await {
+            let daemon_id = if let Some(info) = handle.cached_daemon_info() {
                 info.daemon_id.clone()
             } else {
                 handle.resolve_ready().await?.info().daemon_id.clone()
@@ -476,27 +450,22 @@ impl BrokerState {
         if record.completion.is_some() {
             return Ok(());
         }
-        if let Some(name) = self.target_for_daemon_id(&record.daemon_id).await {
-            if let Ok(target) = self.configured_target(&name) {
-                let backend = target.backend();
-                let identity = (record.daemon_id.clone(), record.daemon_instance_id.clone());
-                let id = record.daemon_session_id.clone();
-                self.spawn_owned_work(async move {
-                    if let Ok(link) = crate::exec_transcripts::bound_exec_link(&backend, &identity)
-                    {
-                        let _ = link
-                            .exec_write(
-                                &ExecWriteRequest {
-                                    daemon_session_id: id,
-                                    chars: String::new(),
-                                    pty_size: None,
-                                },
-                                crate::exec_transcripts::exec_request_timeout(&backend),
-                            )
-                            .await;
-                    }
-                })?;
-            }
+        if let InstanceConnection::Connected(link, timeout) =
+            self.routes.instance_connection(&record.daemon_instance())
+        {
+            let id = record.daemon_session_id.clone();
+            self.spawn_owned_work(async move {
+                let _ = link
+                    .exec_write(
+                        &ExecWriteRequest {
+                            daemon_session_id: id,
+                            chars: String::new(),
+                            pty_size: None,
+                        },
+                        timeout,
+                    )
+                    .await;
+            })?;
         }
         Ok(())
     }
@@ -555,13 +524,16 @@ impl BrokerState {
         match &record.transcript_endpoint {
             TranscriptEndpoint::Daemon { daemon_id } => {
                 let (_, local) = self
-                    .ready_target_for_daemon(daemon_id)
+                    .routes
+                    .resolve(daemon_id)
                     .await?
                     .context("transcript endpoint daemon is not configured")?;
                 if local.info().supports_transcript_sink {
                     Ok(crate::exec_transcripts::ViewTranscript::Remote(
                         transcripts.remote_sink(
-                            local.backend(),
+                            self.routes.identities.clone(),
+                            daemon_id.clone(),
+                            local.handle().request_timeout(),
                             record.session_id.clone(),
                             record.delivery.through_offset(),
                         )?,
@@ -578,114 +550,15 @@ impl BrokerState {
         }
     }
 
-    /// Resolve the unique configured target for a stable daemon principal.
-    pub(crate) async fn target_for_daemon_id(&self, daemon_id: &str) -> Option<String> {
-        match self.classify_daemon_endpoint(daemon_id).await {
-            DaemonEndpoint::Configured { name, .. } => Some(name.to_owned()),
-            DaemonEndpoint::AwaitingIdentity(_) | DaemonEndpoint::Removed => None,
-            DaemonEndpoint::Verified { .. } => unreachable!("classification is cache-only"),
-        }
-    }
-
-    /// Classify an identity using only already-cached facts. Configured daemon
-    /// identities win over unverified candidates; an unverified candidate is
-    /// never evidence that a saved endpoint was removed.
-    async fn classify_daemon_endpoint<'a>(&'a self, daemon_id: &str) -> DaemonEndpoint<'a> {
-        let mut candidates = Vec::new();
-        for (name, target) in &self.targets {
-            match target.cached_daemon_info().await {
-                Some(info) if info.daemon_id == daemon_id => {
-                    return DaemonEndpoint::Configured { name, target };
-                }
-                None if target.could_resolve_daemon(daemon_id) => {
-                    candidates.push((name.as_str(), target));
-                }
-                _ => {}
-            }
-        }
-        if candidates.is_empty() {
-            DaemonEndpoint::Removed
-        } else {
-            DaemonEndpoint::AwaitingIdentity(candidates)
-        }
-    }
-
-    /// Resolve a cached classification. Unknown candidates are observed
-    /// concurrently and the matching identity releases the caller immediately;
-    /// unrelated slow endpoints do not form another startup barrier.
-    async fn resolve_daemon_endpoint<'a>(
-        &'a self,
-        daemon_id: &str,
-        endpoint: DaemonEndpoint<'a>,
-    ) -> anyhow::Result<DaemonEndpoint<'a>> {
-        use futures_util::{StreamExt, stream::FuturesUnordered};
-        match endpoint {
-            DaemonEndpoint::Configured { name, .. } => {
-                let target = self.verified_target(name).await?;
-                anyhow::ensure!(
-                    target.info().daemon_id == daemon_id,
-                    "daemon binding changed while connecting"
-                );
-                Ok(DaemonEndpoint::Verified {
-                    name: name.to_owned(),
-                    target,
-                })
-            }
-            DaemonEndpoint::AwaitingIdentity(candidates) => {
-                let pending = FuturesUnordered::new();
-                for (name, target) in candidates {
-                    pending.push(async move { (name, target.resolve_ready().await) });
-                }
-                tokio::pin!(pending);
-                let mut unavailable = None;
-                while let Some((name, resolved)) = pending.next().await {
-                    match resolved {
-                        Ok(target) if target.info().daemon_id == daemon_id => {
-                            return Ok(DaemonEndpoint::Verified {
-                                name: name.to_owned(),
-                                target,
-                            });
-                        }
-                        Ok(_) => {}
-                        Err(error) => unavailable = Some(error),
-                    }
-                }
-                if let Some(error) = unavailable {
-                    return Err(error.context(
-                        "saved daemon identity is not verified yet; recovery remains pending",
-                    ));
-                }
-                Ok(DaemonEndpoint::Removed)
-            }
-            endpoint @ (DaemonEndpoint::Verified { .. } | DaemonEndpoint::Removed) => Ok(endpoint),
-        }
-    }
-
-    /// Resolve a saved principal during cold startup.
-    async fn ready_target_for_daemon(
-        &self,
-        daemon_id: &str,
-    ) -> anyhow::Result<Option<(String, VerifiedTarget<'_>)>> {
-        match self
-            .resolve_daemon_endpoint(daemon_id, self.classify_daemon_endpoint(daemon_id).await)
-            .await?
-        {
-            DaemonEndpoint::Verified { name, target } => Ok(Some((name, target))),
-            DaemonEndpoint::Removed => Ok(None),
-            DaemonEndpoint::Configured { .. } | DaemonEndpoint::AwaitingIdentity(_) => {
-                unreachable!("resolution returns only verified or removed endpoints")
-            }
-        }
-    }
-
     /// None means that the verified daemon has a new instance. Unavailable or
     /// unverified endpoints remain errors so a later request can recover them.
     async fn resolve_session_target(
         &self,
         record: &SessionRecord,
-    ) -> anyhow::Result<Option<(String, VerifiedTarget<'_>)>> {
+    ) -> anyhow::Result<Option<(Arc<str>, VerifiedTarget<'_>)>> {
         let (name, target) = self
-            .ready_target_for_daemon(&record.daemon_id)
+            .routes
+            .resolve(&record.daemon_id)
             .await?
             .with_context(|| {
                 format!(
@@ -693,16 +566,7 @@ impl BrokerState {
                     record.session_id, record.daemon_id
                 )
             })?;
-        let info = target.info();
-        let (daemon_id, daemon_instance_id) = (&info.daemon_id, &info.daemon_instance_id);
-        if daemon_id != &record.daemon_id {
-            anyhow::bail!(
-                "session `{}` daemon binding changed from `{}` to `{daemon_id}`",
-                record.session_id,
-                record.daemon_id
-            );
-        }
-        if daemon_instance_id != &record.daemon_instance_id {
+        if !record.daemon_instance().matches(target.info()) {
             return Ok(None);
         }
         Ok(Some((name, target)))
@@ -882,7 +746,6 @@ impl BrokerState {
             "exec creation was cancelled"
         );
         let admission = self.reserve_exec_mapping(&startup_cancel).await?;
-        let backend = target.backend();
         let starting = tokio::select! {
             biased;
             _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
@@ -904,13 +767,13 @@ impl BrokerState {
         };
         if startup_cancel.is_cancelled() {
             drop(pending);
-            self.abandon_exec_start(&record, view, backend).await;
+            self.abandon_exec_start(&record, view).await;
             anyhow::bail!("exec creation was cancelled");
         }
         let accepting = tokio::select! {
             biased;
             _ = startup_cancel.cancelled() => {
-                self.abandon_exec_start(&record, view, backend).await;
+                self.abandon_exec_start(&record, view).await;
                 anyhow::bail!("exec creation was cancelled");
             }
             result = pending.accept() => result,
@@ -921,7 +784,7 @@ impl BrokerState {
                 // ACK0 may have reached the daemon. Keep the known ID and the
                 // owner until explicit cleanup finishes; caller cancellation
                 // cannot interrupt this continuation.
-                self.abandon_exec_start(&record, view, backend).await;
+                self.abandon_exec_start(&record, view).await;
                 return Err(error.into_anyhow());
             }
         };
@@ -934,8 +797,8 @@ impl BrokerState {
         );
         let runtime = crate::exec_transcripts::ExecRuntimeStart {
             view: view.clone(),
-            backend: Some(backend),
-            daemon_identity: (record.daemon_id, record.daemon_instance_id),
+            routes: Some(self.routes.clone()),
+            daemon_identity: record.daemon_instance(),
             daemon_session_id: record.daemon_session_id,
             stream: Some(stream),
             startup_cancel: Some(startup_cancel),
@@ -968,7 +831,6 @@ impl BrokerState {
         &self,
         record: &SessionRecord,
         view: Arc<crate::exec_transcripts::ExecView>,
-        backend: crate::target::TargetBackend,
     ) {
         let Some(transcripts) = &self.exec_transcripts else {
             return;
@@ -977,8 +839,8 @@ impl BrokerState {
         cancel.cancel();
         let runtime = crate::exec_transcripts::ExecRuntimeStart {
             view,
-            backend: Some(backend),
-            daemon_identity: (record.daemon_id.clone(), record.daemon_instance_id.clone()),
+            routes: Some(self.routes.clone()),
+            daemon_identity: record.daemon_instance(),
             daemon_session_id: record.daemon_session_id.clone(),
             stream: None,
             startup_cancel: Some(cancel),
@@ -1036,7 +898,7 @@ impl BrokerState {
         // This runs only when creating/recovering an observer, not on ordinary
         // writes. Restore from current committed progress, since the request's
         // routing snapshot may predate delivery or completion.
-        let mut record = self
+        let record = self
             .sessions
             .snapshot(&record.session_id)
             .ok_or_else(|| unavailable("execution session was removed before observer recovery"))?;
@@ -1044,48 +906,19 @@ impl BrokerState {
             .exec_transcripts
             .as_ref()
             .ok_or_else(|| unavailable("exec transcript recovery is unavailable"))?;
-        let endpoint = self.classify_daemon_endpoint(&record.daemon_id).await;
-        let endpoint = match (record.completion.is_none(), endpoint) {
-            (true, endpoint @ DaemonEndpoint::AwaitingIdentity(_)) => self
-                .resolve_daemon_endpoint(&record.daemon_id, endpoint)
+        let configured = match self.routes.classify(&record.daemon_id) {
+            DaemonEndpoint::Removed => false,
+            DaemonEndpoint::AwaitingIdentity(_) if record.completion.is_none() => self
+                .routes
+                .resolve(&record.daemon_id)
                 .await
                 .map_err(|error| {
                     unavailable(&format!("execution endpoint is unavailable: {error:#}"))
-                })?,
-            (_, endpoint) => endpoint,
+                })?
+                .is_some(),
+            _ => true,
         };
-        let (target_name, backend) = match endpoint {
-            DaemonEndpoint::Configured { name, target } => {
-                (Some(name.to_owned()), Some(target.backend()))
-            }
-            DaemonEndpoint::Verified { name, target } => (Some(name), Some(target.backend())),
-            DaemonEndpoint::AwaitingIdentity(candidates) if record.completion.is_some() => {
-                match candidates
-                    .into_iter()
-                    .find(|(name, _)| *name == record.target)
-                {
-                    Some((name, target)) => (Some(name.to_owned()), Some(target.backend())),
-                    None => (None, None),
-                }
-            }
-            DaemonEndpoint::AwaitingIdentity(_) => {
-                return Err(unavailable(
-                    "execution endpoint identity is not verified yet; recovery remains pending",
-                ));
-            }
-            DaemonEndpoint::Removed => (None, None),
-        };
-        if let Some(name) = target_name {
-            if record.target != name {
-                self.sessions
-                    .rebind_target(&record.session_id, &name)
-                    .await
-                    .map_err(|error| {
-                        unavailable(&format!("cannot update recovered exec target: {error:#}"))
-                    })?;
-                record.target = name;
-            }
-        }
+        let routes = configured.then(|| self.routes.clone());
         let transcript = self.view_transcript_for(&record).await.map_err(|error| {
             unavailable(&format!("exec archive endpoint is unavailable: {error:#}"))
         })?;
@@ -1097,13 +930,13 @@ impl BrokerState {
                     error,
                     record.clone(),
                     self.sessions.clone(),
-                    backend.clone(),
+                    routes.clone(),
                 )
             })?;
         Ok(crate::exec_transcripts::ExecRuntimeStart {
             view,
-            backend,
-            daemon_identity: (record.daemon_id, record.daemon_instance_id),
+            routes,
+            daemon_identity: record.daemon_instance(),
             daemon_session_id: record.daemon_session_id,
             stream: None,
             startup_cancel: None,
@@ -1120,7 +953,7 @@ impl BrokerState {
         let Some((target_name, target)) = self.resolve_session_target(record).await? else {
             return Err(Error::new(RpcErrorCode::ExecSessionLost, "").into());
         };
-        crate::request_context::set_current_target(target_name.as_str());
+        crate::request_context::set_current_target(target_name.as_ref());
         // The binding was resolved once by the caller. Only mutable authority
         // needs rechecking after endpoint recovery; the snapshot is not a lease.
         self.sessions.check_use(&record.session_id, true)?;
@@ -1193,30 +1026,6 @@ impl BrokerState {
         Self::normalize_target_result(target.file_edit(req).await)
     }
 
-    pub(crate) async fn invalidate_target_exec_sessions(
-        &self,
-        target: &str,
-        daemon_instance_id: &str,
-    ) -> usize {
-        let daemon_id = self.configured_target(target).ok();
-        let Some(daemon_id) = daemon_id else {
-            return 0;
-        };
-        let Some(info) = daemon_id.cached_daemon_info().await else {
-            return 0;
-        };
-        let records = self
-            .sessions
-            .records_for_daemon_instance(&info.daemon_id, daemon_instance_id)
-            .await;
-        // The output owner resolves the verified source change and commits its
-        // single result. Watchers only ensure a persisted mapping has that owner.
-        for record in &records {
-            let _ = self.exec_view_inner(&record.session_id, true).await;
-        }
-        records.len()
-    }
-
     pub(crate) async fn transfer_endpoint(
         &self,
         name: &str,
@@ -1256,7 +1065,7 @@ impl BrokerState {
     }
 }
 
-fn admin_session(record: &crate::session_store::SessionRecord) -> crate::admin::AdminSession {
+fn admin_session(record: &SessionRecord, target: &str) -> crate::admin::AdminSession {
     use remote_exec_proto::wire_contract::{BrokerCompletion, ProcessExit, SourceOutcome};
 
     let (state, exit_code) = if let Some(completion) = &record.completion {
@@ -1281,7 +1090,7 @@ fn admin_session(record: &crate::session_store::SessionRecord) -> crate::admin::
 
     crate::admin::AdminSession {
         session_id: record.session_id.clone(),
-        target: record.target.clone(),
+        target: target.to_owned(),
         daemon_id: record.daemon_id.clone(),
         state,
         captured_through: record.captured_through,
@@ -1314,9 +1123,8 @@ mod recovery_tests {
     async fn stdin_checks_the_saved_daemon_and_current_exec_capability_before_dispatch() {
         use crate::{
             config::TargetConfig,
-            daemon_client::{DaemonClient, DaemonIdentityDirectory},
+            daemon_client::DaemonClient,
             daemon_link::health_tests::peer_link_with_exec_support,
-            reverse_transport::ReverseTargetConnection,
             target::{TargetBackend, TargetHandle},
         };
         use remote_exec_proto::{error::Error, rpc::RpcErrorCode};
@@ -1332,16 +1140,14 @@ mod recovery_tests {
         let (link, _peer, mut inbound, _gate) = peer_link_with_exec_support(false).await;
         let info = link.cached_info();
         let config: TargetConfig = toml::from_str(r#"base_url = "reverse""#).unwrap();
-        let client = DaemonClient::new(
-            "test",
-            &config,
-            Some(ReverseTargetConnection::from_test_link(link)),
-            "broker",
-            Default::default(),
-            DaemonIdentityDirectory::default().target("test"),
-        )
+        let client = DaemonClient::new("test", &config, true, "broker", Default::default(), {
+            let binding = state.routes.identities.target("test");
+            binding.bind_local(link).unwrap();
+            binding
+        })
         .unwrap();
-        state.targets.insert(
+        let routes = std::sync::Arc::get_mut(&mut state.routes).unwrap();
+        routes.targets.insert(
             "test".into(),
             TargetHandle::unavailable(TargetBackend::remote(client), None),
         );
@@ -1599,7 +1405,17 @@ mod recovery_tests {
         producer_entered.cancelled().await;
         let transcripts = state.exec_transcripts.as_ref().unwrap().clone();
         let sink = transcripts
-            .remote_sink(state.targets["local"].backend(), "idle-archive".into(), 0)
+            .remote_sink(
+                state.routes.identities.clone(),
+                state.routes.targets["local"]
+                    .cached_daemon_info()
+                    .unwrap()
+                    .daemon_id
+                    .clone(),
+                state.routes.targets["local"].request_timeout(),
+                "idle-archive".into(),
+                0,
+            )
             .unwrap();
         let sink_error = sink.open().await.unwrap_err();
         let sink_error = sink_error
@@ -1677,12 +1493,57 @@ mod recovery_tests {
                 .unwrap();
             assert!(
                 matches!(
-                    state.classify_daemon_endpoint("missing-daemon").await,
+                    state.routes.classify("missing-daemon"),
                     super::DaemonEndpoint::AwaitingIdentity(_)
                 ) == expected.is_none()
             );
             state.shutdown_connections().await;
         }
+    }
+
+    #[tokio::test]
+    async fn admin_sessions_use_the_current_target_without_rewriting_the_saved_name() {
+        use crate::daemon_link::health_tests::peer_link;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config: BrokerConfig = serde_json::from_value(serde_json::json!({
+            "broker_id": "a30fbd32-9e0a-48ab-a42a-90cdf032596e",
+            "state_dir": dir.path().join("state"),
+        }))
+        .unwrap();
+        let state = crate::build_state(config.into_validated().unwrap())
+            .await
+            .unwrap();
+        let (link, _peer, _streams, _gate) = peer_link().await;
+        let instance = crate::daemon_client::DaemonInstance::from(link.info());
+        let record = state
+            .sessions
+            .insert_new(
+                "old-name".into(),
+                instance.daemon_id,
+                "private".into(),
+                instance.instance_id,
+                TranscriptEndpoint::EmbeddedLocal,
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.admin_sessions(Some("old-name")).len(), 1);
+        let binding = state.routes.identities.target("new-name");
+        binding.bind_local(link).unwrap();
+        assert!(state.admin_sessions(Some("old-name")).is_empty());
+        assert_eq!(
+            state.admin_sessions(Some("new-name"))[0].session_id,
+            record.session_id
+        );
+        assert_eq!(
+            state.admin_session(&record.session_id).unwrap().target,
+            "new-name"
+        );
+        assert_eq!(
+            state.sessions.snapshot(&record.session_id).unwrap().target,
+            "old-name"
+        );
+        state.shutdown_connections().await;
     }
 
     #[tokio::test]

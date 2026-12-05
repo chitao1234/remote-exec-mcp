@@ -154,7 +154,7 @@ async fn write_stdin_inner(
     }
     let acknowledged_at = Instant::now();
     if view.is_running() {
-        let policy = state.exec_yield_policy(&view.target).await?;
+        let policy = state.exec_yield_policy(&record);
         let bucket = if had_input {
             policy.write_stdin_input
         } else {
@@ -170,7 +170,7 @@ async fn write_stdin_inner(
     let running = fetch.running;
     let exit_code = fetch.exit_code;
     let output = push_output(
-        view.target.clone(),
+        state.session_target_name(&record).to_string(),
         Some(&record.session_id),
         fetch,
         warnings,

@@ -148,7 +148,7 @@ mod tests {
                 remote_exec_host::state_lock::StateLock::acquire(root.path()).unwrap(),
             ),
             port_forwards: crate::port_forward::PortForwardStore::default(),
-            targets: Default::default(),
+            routes: Default::default(),
             reverse_transport: None,
         });
 

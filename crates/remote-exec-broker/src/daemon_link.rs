@@ -285,7 +285,7 @@ impl DaemonLink {
         target_name: &str,
         config: &TargetConfig,
         broker_id: &str,
-    ) -> Result<Self, DaemonClientError> {
+    ) -> Result<Arc<Self>, DaemonClientError> {
         let directory = crate::daemon_client::DaemonIdentityDirectory::default();
         Self::connect_bound(
             target_name,
@@ -303,7 +303,7 @@ impl DaemonLink {
         broker_id: &str,
         identity: &crate::daemon_client::TargetIdentityBinding,
         diagnostics: &mut ReconnectLog,
-    ) -> Result<Self, DaemonClientError> {
+    ) -> Result<Arc<Self>, DaemonClientError> {
         let mut last_error = None;
         for (index, address) in std::iter::once(config.base_url.as_str())
             .chain(config.alternative_addresses.iter().map(String::as_str))
@@ -373,19 +373,16 @@ impl DaemonLink {
         broker_id: &str,
         address: &str,
         identity: &crate::daemon_client::TargetIdentityBinding,
-    ) -> Result<Self, DaemonClientError> {
+    ) -> Result<Arc<Self>, DaemonClientError> {
         let deadline = tokio::time::Instant::now()
             + config.timeouts.connect_timeout()
             + config.timeouts.startup_probe_timeout();
         tokio::time::timeout_at(deadline, async {
             let io = connect_transport(config, address).await?;
-            let mut link =
-                Self::connect_io_owned(target_name, io, broker_id, deadline, Some(identity))
-                    .await?;
+            let link = Self::connect_io_owned(target_name, io, broker_id, deadline, Some(identity))
+                .await?;
             link.initialize(target_name, config).await?;
-            let claim = identity.claim(&link.info.daemon_id)?;
-            link.activate().await?;
-            claim.commit();
+            let link = identity.activate(link).await?;
             identity.activate_candidate();
             Ok(link)
         })
@@ -2105,6 +2102,8 @@ mod tests {
         )
         .await
         .unwrap();
+        let daemon_id = first.daemon_id().to_owned();
+        assert_eq!(directory.target_for(&daemon_id).as_deref(), Some("first"));
         let rejected = DaemonLink::connect_bound(
             "second",
             &config,
@@ -2125,6 +2124,9 @@ mod tests {
             Ok(_) => panic!("two targets cannot activate the same daemon"),
         }
         first.ping().await.unwrap();
+        first_binding.slot().close_current();
+        assert_eq!(directory.target_for(&daemon_id).as_deref(), Some("first"));
+        assert!(directory.connection(&daemon_id).link.is_none());
         drop(first);
         assert!(
             DaemonLink::connect_bound(
@@ -2505,7 +2507,9 @@ pub(crate) mod health_tests {
         }
     }
 
-    async fn peer_candidate() -> (
+    async fn peer_candidate(
+        daemon: &str,
+    ) -> (
         DaemonLink,
         MuxHandle,
         mpsc::Receiver<MuxStream>,
@@ -2528,10 +2532,10 @@ pub(crate) mod health_tests {
             &mut control,
             &Welcome {
                 protocol_minor: MIN_PROTOCOL_MINOR,
-                daemon_id: test_identity_id("test"),
+                daemon_id: test_identity_id(daemon),
                 instance_id: remote_exec_proto::wire_contract::InstanceId([1; 16]),
                 connection_id: "test".into(),
-                metadata: test_metadata("test", &format!("inst_{}", hex_id(&[1; 16]))),
+                metadata: test_metadata(daemon, &format!("inst_{}", hex_id(&[1; 16]))),
             },
         )
         .await
@@ -2582,7 +2586,7 @@ pub(crate) mod health_tests {
         mpsc::Receiver<MuxStream>,
         Arc<PauseGate>,
     ) {
-        peer_link_with_exec_support(true).await
+        peer_link_as("test", true).await
     }
 
     pub(crate) async fn peer_link_with_exec_support(
@@ -2593,7 +2597,19 @@ pub(crate) mod health_tests {
         mpsc::Receiver<MuxStream>,
         Arc<PauseGate>,
     ) {
-        let (mut link, handle, inbound, gate, mut control) = peer_candidate().await;
+        peer_link_as("test", supports_exec).await
+    }
+
+    pub(crate) async fn peer_link_as(
+        daemon: &str,
+        supports_exec: bool,
+    ) -> (
+        Arc<DaemonLink>,
+        MuxHandle,
+        mpsc::Receiver<MuxStream>,
+        Arc<PauseGate>,
+    ) {
+        let (mut link, handle, inbound, gate, mut control) = peer_candidate(daemon).await;
         Arc::make_mut(&mut link.info).capabilities.supports_exec = supports_exec;
         let activation = tokio::spawn(async move {
             link.activate().await.unwrap();
@@ -2628,7 +2644,7 @@ pub(crate) mod health_tests {
             ("id", "daemon activated another candidate connection"),
             ("silence", "daemon activation timed out"),
         ] {
-            let (mut candidate, peer, _inbound, _gate, mut control) = peer_candidate().await;
+            let (mut candidate, peer, _inbound, _gate, mut control) = peer_candidate("test").await;
             if reply == "silence" {
                 candidate.activation.as_mut().unwrap().1 =
                     tokio::time::Instant::now() + Duration::from_millis(500);

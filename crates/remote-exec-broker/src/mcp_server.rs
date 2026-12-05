@@ -514,7 +514,7 @@ mod tool_router_contract_tests {
                 remote_exec_host::state_lock::StateLock::acquire(root.path()).unwrap(),
             ),
             port_forwards: Default::default(),
-            targets: Default::default(),
+            routes: Default::default(),
             reverse_transport: None,
         });
         let router = BrokerServer::shared_tool_router(&state);
@@ -556,7 +556,7 @@ mod tool_router_contract_tests {
                 remote_exec_host::state_lock::StateLock::acquire(root.path()).unwrap(),
             ),
             port_forwards: Default::default(),
-            targets: Default::default(),
+            routes: Default::default(),
             reverse_transport: None,
         });
         let router = BrokerServer::shared_tool_router(&state);

@@ -12,8 +12,8 @@ use remote_exec_proto::rpc::RpcErrorCode;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::side::SideOwner;
 use super::{BrokerPortForwardLimits, FORWARD_CLOSE_TIMEOUT, SideHandle};
+use crate::daemon_client::DaemonInstance;
 
 const FINISHED_RETENTION: Duration = Duration::from_secs(60);
 
@@ -61,9 +61,9 @@ struct RuntimeData {
     forward_id: ForwardId,
     listen_side: String,
     connect_side: String,
+    listen_instance: DaemonInstance,
+    connect_instance: DaemonInstance,
     spec: ForwardPortSpec,
-    listen_owner: SideOwner,
-    connect_owner: SideOwner,
     state: RuntimeState,
     cancel: CancellationToken,
     completion: watch::Sender<bool>,
@@ -287,7 +287,7 @@ impl PortForwardStore {
         state.retain(|_, runtime| !matches!(runtime_lock(runtime).state, RuntimeState::Finished { expires_at: Some(deadline), .. } if deadline <= now));
     }
 
-    pub async fn has_forward_involving(&self, target: &str) -> bool {
+    pub(crate) fn has_forward_involving(&self, instance: &DaemonInstance) -> bool {
         self.state
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -295,7 +295,8 @@ impl PortForwardStore {
             .any(|runtime| {
                 let runtime = runtime_lock(runtime);
                 runtime.is_live()
-                    && (runtime.listen_side == target || runtime.connect_side == target)
+                    && (&runtime.listen_instance == instance
+                        || &runtime.connect_instance == instance)
             })
     }
 
@@ -356,9 +357,9 @@ impl PortForwardStore {
                 forward_id: forward_id.clone(),
                 listen_side: listen_side.name().to_owned(),
                 connect_side: connect_side.name().to_owned(),
+                listen_instance: listen_side.instance().clone(),
+                connect_instance: connect_side.instance().clone(),
                 spec: spec.clone(),
-                listen_owner: listen_side.owner(),
-                connect_owner: connect_side.owner(),
                 state: RuntimeState::Reserved,
                 cancel: cancel.clone(),
                 completion: watch::channel(false).0,
@@ -655,39 +656,6 @@ impl PortForwardStore {
                 .collect()
         };
         let _ = self.wait_closed(completions).await;
-    }
-
-    pub async fn close_target_instance(
-        &self,
-        target: &str,
-        instance: &str,
-        reason: &str,
-    ) -> anyhow::Result<Vec<ForwardPortEntry>> {
-        let ids = {
-            let state = self
-                .state
-                .read()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let ids = state
-                .iter()
-                .filter(|(_, runtime)| {
-                    let runtime = runtime_lock(runtime);
-                    runtime.is_live()
-                        && (runtime.listen_owner.matches(target, instance)
-                            || runtime.connect_owner.matches(target, instance))
-                })
-                .map(|(id, _)| id.clone())
-                .collect::<Vec<_>>();
-            for id in &ids {
-                runtime_lock(state.get(id).unwrap()).begin_close(FinishReason::Failed(
-                    DomainError::new(RpcErrorCode::DaemonUnavailable, reason)
-                        .with_target(target)
-                        .with_instance_id(instance),
-                ));
-            }
-            ids
-        };
-        self.close(&ids).await
     }
 
     pub(super) fn release_active_tcp_stream(&self, id: &str) {

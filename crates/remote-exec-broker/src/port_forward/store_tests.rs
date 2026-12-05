@@ -9,6 +9,10 @@ fn all() -> PortForwardFilter {
     }
 }
 
+fn listen_instance() -> DaemonInstance {
+    DaemonInstance::new("listen-daemon".into(), "listen-instance".into())
+}
+
 fn add(store: &PortForwardStore, name: &str, state: RuntimeState) -> ForwardId {
     let id = ForwardId::new(name);
     let finished = matches!(state, RuntimeState::Finished { .. });
@@ -19,18 +23,15 @@ fn add(store: &PortForwardStore, name: &str, state: RuntimeState) -> ForwardId {
             forward_id: id.clone(),
             listen_side: "listen".into(),
             connect_side: "connect".into(),
+            listen_instance: listen_instance(),
+            connect_instance: DaemonInstance::new(
+                "connect-daemon".into(),
+                "connect-instance".into(),
+            ),
             spec: ForwardPortSpec {
                 listen_endpoint: "127.0.0.1:1234".into(),
                 connect_endpoint: "127.0.0.1:5678".into(),
                 protocol: ForwardPortProtocol::Tcp,
-            },
-            listen_owner: SideOwner {
-                name: "listen".into(),
-                daemon_instance_id: "instance".into(),
-            },
-            connect_owner: SideOwner {
-                name: "connect".into(),
-                daemon_instance_id: "instance".into(),
             },
             state,
             cancel: CancellationToken::new(),
@@ -142,7 +143,7 @@ async fn unstarted_reservations_are_hidden_and_drop_without_history() {
     let id = add(&store, "reserved", RuntimeState::Reserved);
     let guard = reservation(&store, &id);
     assert!(store.list(&all()).await.is_empty());
-    assert!(!store.has_forward_involving("listen").await);
+    assert!(!store.has_forward_involving(&listen_instance()));
     assert!(store.close(&[id.clone()]).await.is_err());
     assert!(runtime_lock(&guard.runtime).occupies_open_slot());
     drop(guard);
@@ -250,7 +251,7 @@ async fn closing_observation_does_not_start_finished_retention_or_expire_live_wo
     // An accepted old Closing snapshot cannot retroactively observe Finished.
     store.handoff(&closing).accept();
     assert_eq!(expiry(&store, &id), None);
-    assert!(!store.has_forward_involving("listen").await);
+    assert!(!store.has_forward_involving(&listen_instance()));
 }
 
 #[tokio::test]
@@ -450,7 +451,7 @@ async fn unconfirmed_cleanup_finishes_once_and_preserves_original_failure() {
         } else {
             assert!(terminal[0].error.is_none());
         }
-        assert!(!store.has_forward_involving("listen").await);
+        assert!(!store.has_forward_involving(&listen_instance()));
         store.finished(&id, None);
         let repeated = store.close(&[id]).await.unwrap();
         assert_eq!(

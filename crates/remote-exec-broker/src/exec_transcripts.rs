@@ -1,8 +1,8 @@
 //! Broker exec ownership. SessionRecord is the only result/delivery/intent authority.
-use crate::daemon_client::DaemonClientError;
+use crate::daemon_client::{DaemonClientError, DaemonInstance};
 use crate::exec_stream::{ExecEvent, ExecStream};
 use crate::session_store::{SessionRecord, SessionStore};
-use crate::target::TargetBackend;
+use crate::target::{InstanceConnection, TargetRoutes};
 use crate::transcript_sink::RemoteTranscriptSink;
 use futures_util::FutureExt;
 use remote_exec_host::exec::transcript_store::{
@@ -267,7 +267,6 @@ pub(crate) struct ExecFetch {
 }
 pub(crate) struct ExecView {
     pub(crate) public_session_id: String,
-    pub(crate) target: String,
     sessions: SessionStore,
     transcript: ViewTranscript,
     transcript_path: Option<String>,
@@ -1133,8 +1132,8 @@ impl Drop for Inner {
 
 pub(crate) struct ExecRuntimeStart {
     pub(crate) view: Arc<ExecView>,
-    pub(crate) backend: Option<TargetBackend>,
-    pub(crate) daemon_identity: (String, String),
+    pub(crate) routes: Option<Arc<TargetRoutes>>,
+    pub(crate) daemon_identity: DaemonInstance,
     pub(crate) daemon_session_id: String,
     pub(crate) stream: Option<ExecStream>,
     pub(crate) startup_cancel: Option<CancellationToken>,
@@ -1151,7 +1150,7 @@ pub(crate) struct ExecInitializationFailure {
 struct FailedArchiveRecovery {
     record: SessionRecord,
     sessions: SessionStore,
-    backend: Option<TargetBackend>,
+    routes: Option<Arc<TargetRoutes>>,
     failure: ArchiveFailure,
 }
 
@@ -1167,7 +1166,7 @@ impl ExecInitializationFailure {
         error: anyhow::Error,
         record: SessionRecord,
         sessions: SessionStore,
-        backend: Option<TargetBackend>,
+        routes: Option<Arc<TargetRoutes>>,
     ) -> Self {
         match error.downcast::<ArchiveFailure>() {
             Ok(failure) => Self {
@@ -1175,7 +1174,7 @@ impl ExecInitializationFailure {
                 cleanup: Some(Box::new(FailedArchiveRecovery {
                     record,
                     sessions,
-                    backend,
+                    routes,
                     failure,
                 })),
             },
@@ -1255,11 +1254,19 @@ impl ExecTranscripts {
 
     pub(crate) fn remote_sink(
         &self,
-        backend: TargetBackend,
+        directory: crate::daemon_client::DaemonIdentityDirectory,
+        daemon_id: String,
+        timeout: Duration,
         session_id: String,
         gaps_from_offset: u64,
     ) -> Result<RemoteTranscriptSink, DomainError> {
-        let (sink, manager) = RemoteTranscriptSink::start(backend, session_id, gaps_from_offset);
+        let (sink, manager) = RemoteTranscriptSink::start(
+            directory,
+            daemon_id,
+            timeout,
+            session_id,
+            gaps_from_offset,
+        );
         if !self.inner.spawn_work(manager) {
             return Err(DomainError::new(
                 RpcErrorCode::DaemonUnavailable,
@@ -1460,7 +1467,6 @@ impl ExecTranscripts {
         }
         let view = Arc::new(ExecView {
             public_session_id: record.session_id.clone(),
-            target: record.target.clone(),
             sessions,
             transcript,
             transcript_path: opened.path,
@@ -1524,10 +1530,10 @@ impl ExecTranscripts {
                     .catch_unwind()
                     .await;
                 if let Ok(Ok(mut runtime)) = initialized {
-                    if runtime.backend.is_none() {
+                    if runtime.routes.is_none() {
                         Box::pin(finish_removed_endpoint(
                             &runtime.view,
-                            &runtime.daemon_identity.0,
+                            &runtime.daemon_identity.daemon_id,
                             &runtime.sessions,
                         ))
                         .await;
@@ -1537,7 +1543,7 @@ impl ExecTranscripts {
                     loop {
                         let recovery = ExecRuntimeStart {
                             view: runtime.view.clone(),
-                            backend: runtime.backend.clone(),
+                            routes: runtime.routes.clone(),
                             daemon_identity: runtime.daemon_identity.clone(),
                             daemon_session_id: runtime.daemon_session_id.clone(),
                             stream: None,
@@ -1643,7 +1649,7 @@ async fn finish_failed_archive_recovery(failed: FailedArchiveRecovery) {
     let FailedArchiveRecovery {
         record,
         sessions,
-        backend,
+        routes,
         failure,
     } = failed;
     let deadline = sessions
@@ -1653,10 +1659,10 @@ async fn finish_failed_archive_recovery(failed: FailedArchiveRecovery) {
     let mode = sessions
         .release_mode(&record.session_id)
         .unwrap_or_else(|| record.release_mode());
-    if let Some(backend) = backend {
+    if let Some(routes) = routes {
         release_source(
-            &backend,
-            &(record.daemon_id, record.daemon_instance_id),
+            &routes,
+            &record.daemon_instance(),
             &record.daemon_session_id,
             mode,
             deadline,
@@ -1715,25 +1721,25 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
 async fn capture_and_release(runtime: ExecRuntimeStart) -> bool {
     let ExecRuntimeStart {
         view,
-        backend,
+        routes,
         daemon_identity,
         daemon_session_id,
         mut stream,
         startup_cancel,
         sessions,
     } = runtime;
-    if backend.is_none() && sessions.is_running(&view.public_session_id) {
+    if routes.is_none() && sessions.is_running(&view.public_session_id) {
         Box::pin(finish_removed_endpoint(
             &view,
-            &daemon_identity.0,
+            &daemon_identity.daemon_id,
             &sessions,
         ))
         .await;
     }
-    if let Some(backend) = &backend {
+    if let Some(routes) = &routes {
         let abandon_capture = CancellationToken::new();
         let capture = relay_loop(
-            backend.clone(),
+            routes,
             view.clone(),
             daemon_identity.clone(),
             daemon_session_id.clone(),
@@ -1760,7 +1766,7 @@ async fn capture_and_release(runtime: ExecRuntimeStart) -> bool {
                 cause,
             };
             let result = cleanup_rpc(
-                backend,
+                routes,
                 &daemon_identity,
                 deadline.unwrap_or_else(cleanup_deadline),
                 &view.cancel,
@@ -1819,7 +1825,7 @@ async fn capture_and_release(runtime: ExecRuntimeStart) -> bool {
             return false;
         };
         release_source(
-            backend,
+            routes,
             &daemon_identity,
             &daemon_session_id,
             mode,
@@ -1832,50 +1838,9 @@ async fn capture_and_release(runtime: ExecRuntimeStart) -> bool {
     true
 }
 
-pub(crate) fn bound_exec_link(
-    backend: &TargetBackend,
-    identity: &(String, String),
-) -> Result<Arc<crate::daemon_link::DaemonLink>, DaemonClientError> {
-    let link = backend.daemon_link().ok_or_else(|| {
-        DaemonClientError::Transport(anyhow::anyhow!("execution endpoint is reconnecting"))
-    })?;
-    let info = link.cached_info();
-    if info.daemon_id != identity.0 {
-        return Err(DaemonClientError::Transport(anyhow::anyhow!(
-            "execution endpoint selects another daemon principal"
-        )));
-    }
-    if info.daemon_instance_id != identity.1 {
-        return Err(DaemonClientError::Rpc {
-            error: DomainError::new(
-                RpcErrorCode::UnknownSession,
-                "execution daemon instance changed",
-            ),
-        });
-    }
-    Ok(link)
-}
-pub(crate) fn exec_request_timeout(backend: &TargetBackend) -> Duration {
-    backend.remote_client().map_or_else(
-        || Duration::from_millis(remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS),
-        crate::daemon_client::DaemonClient::request_timeout,
-    )
-}
-async fn bound_exec_attach(
-    backend: &TargetBackend,
-    identity: &(String, String),
-    resume: &ExecResume,
-) -> Result<ExecStream, DaemonClientError> {
-    let link = bound_exec_link(backend, identity)?;
-    tokio::time::timeout(exec_request_timeout(backend), link.attach_exec(resume))
-        .await
-        .map_err(|_| {
-            DaemonClientError::RequestTimeout(anyhow::anyhow!("exec open initialization timed out"))
-        })?
-}
 async fn release_source(
-    backend: &TargetBackend,
-    identity: &(String, String),
+    routes: &TargetRoutes,
+    identity: &DaemonInstance,
     id: &str,
     mode: ExecReleaseMode,
     deadline: tokio::time::Instant,
@@ -1885,7 +1850,7 @@ async fn release_source(
         daemon_session_id: id.to_owned(),
         mode,
     };
-    let result = cleanup_rpc(backend, identity, deadline, cancel, |link, timeout| {
+    let result = cleanup_rpc(routes, identity, deadline, cancel, |link, timeout| {
         let request = &request;
         async move { link.exec_release(request, timeout).await }
     })
@@ -1896,8 +1861,8 @@ async fn release_source(
 }
 
 async fn cleanup_rpc<T, F>(
-    backend: &TargetBackend,
-    identity: &(String, String),
+    routes: &TargetRoutes,
+    identity: &DaemonInstance,
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
     rpc: impl Fn(Arc<crate::daemon_link::DaemonLink>, Duration) -> F,
@@ -1907,23 +1872,21 @@ where
 {
     let retry = async {
         let mut backoff = RELAY_MIN_BACKOFF;
-        let mut connections = backend
-            .remote_client()
-            .map(|client| client.subscribe_connection());
+        let mut changes = routes.identities.subscribe();
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             anyhow::ensure!(!remaining.is_zero(), "exec cleanup deadline elapsed");
-            let previous = connections
-                .as_mut()
-                .and_then(|changes| changes.borrow_and_update().link.clone());
-            let result = match bound_exec_link(backend, identity) {
-                Ok(link) => rpc(link, remaining.min(exec_request_timeout(backend))).await,
-                // bound_exec_link only creates this error for a verified new
-                // instance of the same principal. RPC errors go through result below.
-                Err(error) if error.is_rpc_error_code(RpcErrorCode::UnknownSession) => {
-                    return Ok(());
+            changes.borrow_and_update();
+            let result = match routes.instance_connection(identity) {
+                InstanceConnection::Connected(link, timeout) => {
+                    rpc(link, remaining.min(timeout)).await
                 }
-                Err(error) => Err(error),
+                InstanceConnection::Restarted => return Ok(()),
+                InstanceConnection::Rebound | InstanceConnection::Unavailable => {
+                    Err(DaemonClientError::Transport(anyhow::anyhow!(
+                        "execution endpoint is reconnecting"
+                    )))
+                }
             };
             match result {
                 Ok(_) => return Ok(()),
@@ -1935,7 +1898,7 @@ where
                 }
             }
             tokio::select! {
-                _ = exec_connection_changed(&mut connections, &previous) => {},
+                _ = changes.changed() => {},
                 _ = tokio::time::sleep(backoff) => {},
             }
             backoff = (backoff * 2).min(RELAY_MAX_BACKOFF);
@@ -1948,47 +1911,30 @@ where
     }
 }
 
-async fn exec_connection_changed(
-    changes: &mut Option<tokio::sync::watch::Receiver<crate::daemon_client::ConnectionSnapshot>>,
-    previous: &Option<Arc<crate::daemon_link::DaemonLink>>,
-) {
-    let Some(changes) = changes else {
-        return std::future::pending().await;
-    };
-    loop {
-        let current = changes.borrow_and_update().link.clone();
-        let same = match (&current, previous) {
-            (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same {
-            return;
-        }
-        if changes.changed().await.is_err() {
-            return std::future::pending().await;
-        }
-    }
+async fn attach_exec(
+    link: &crate::daemon_link::DaemonLink,
+    resume: &ExecResume,
+    timeout: Duration,
+) -> Result<ExecStream, DaemonClientError> {
+    tokio::time::timeout(timeout, link.attach_exec(resume))
+        .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!("exec open initialization timed out"))
+        })?
 }
 
 async fn relay_loop(
-    backend: TargetBackend,
+    routes: &TargetRoutes,
     view: Arc<ExecView>,
-    identity: (String, String),
+    identity: DaemonInstance,
     id: String,
     mut stream: Option<ExecStream>,
     abandon: CancellationToken,
 ) {
     let mut backoff = RELAY_MIN_BACKOFF;
-    let mut connections = backend
-        .remote_client()
-        .map(|client| client.subscribe_connection());
+    let mut changes = routes.identities.subscribe();
     loop {
-        // Subscribe before trying the link, so readiness during the attempt
-        // cannot be missed. Health changes on the same link retain backoff.
-        let previous = connections
-            .as_mut()
-            .and_then(|changes| changes.borrow_and_update().link.clone());
+        changes.borrow_and_update();
         if view.sessions.has_completion(&view.public_session_id) {
             return;
         }
@@ -2017,49 +1963,50 @@ async fn relay_loop(
             daemon_session_id: id.clone(),
             from_offset: view.received(),
         };
-        let attaching = bound_exec_attach(&backend, &identity, &resume);
-        let opened = tokio::select! {
-            _ = abandon.cancelled() => { finish_abandoned_capture(&view).await; return; },
-            opened = attaching => opened,
-        };
-        match opened {
-            Ok(next) => {
-                stream = Some(next);
-                backoff = RELAY_MIN_BACKOFF;
-            }
-            Err(error) if error.is_rpc_error_code(RpcErrorCode::UnknownSession) => {
-                let reason = if backend
-                    .daemon_link()
-                    .map(|link| link.cached_info())
-                    .is_some_and(|info| {
-                        info.daemon_id == identity.0 && info.daemon_instance_id != identity.1
-                    }) {
-                    ExecLossReason::DaemonRestarted
-                } else {
-                    ExecLossReason::SourceGone
+        let loss = match routes.instance_connection(&identity) {
+            InstanceConnection::Connected(link, timeout) => {
+                let opened = tokio::select! {
+                    _ = abandon.cancelled() => { finish_abandoned_capture(&view).await; return; },
+                    result = attach_exec(&link, &resume, timeout) => result,
                 };
-                if let Err(error) = view.mark_lost(reason).await {
+                match opened {
+                    Ok(next) => {
+                        stream = Some(next);
+                        backoff = RELAY_MIN_BACKOFF;
+                        continue;
+                    }
+                    Err(error) if error.is_rpc_error_code(RpcErrorCode::UnknownSession) => {
+                        Some(ExecLossReason::SourceGone)
+                    }
+                    Err(error) => {
+                        tracing::debug!(error = %format_args!("{error:#}"), "exec open remains recoverable");
+                        None
+                    }
+                }
+            }
+            InstanceConnection::Restarted => Some(ExecLossReason::DaemonRestarted),
+            InstanceConnection::Rebound | InstanceConnection::Unavailable => None,
+        };
+        if let Some(reason) = loss {
+            match view.mark_lost(reason).await {
+                Ok(()) => return,
+                Err(error) => {
                     if let Some(failed) = error.downcast_ref::<ArchiveFailure>() {
                         preserve_archive_failure(&view.sessions, &view.public_session_id, failed)
                             .await;
                         return;
                     }
-                    tracing::warn!(error = %format_args!("{error:#}"),"preserving lost exec outcome");
-                } else {
-                    return;
+                    tracing::warn!(error = %format_args!("{error:#}"), "preserving lost exec outcome");
                 }
-            }
-            Err(error) => {
-                tracing::debug!(error = %format_args!("{error:#}"),"exec open remains recoverable");
-                tokio::select! {
-                    _ = view.cancel.cancelled() => return,
-                    _ = abandon.cancelled() => {},
-                    _ = exec_connection_changed(&mut connections, &previous) => {},
-                    _ = tokio::time::sleep(backoff) => {},
-                }
-                backoff = (backoff * 2).min(RELAY_MAX_BACKOFF);
             }
         }
+        tokio::select! {
+            _ = view.cancel.cancelled() => return,
+            _ = abandon.cancelled() => {},
+            _ = changes.changed() => {},
+            _ = tokio::time::sleep(backoff) => {},
+        }
+        backoff = (backoff * 2).min(RELAY_MAX_BACKOFF);
     }
 }
 async fn finish_abandoned_capture(view: &ExecView) {
@@ -2870,34 +2817,124 @@ mod tests {
         }
     }
 
+    fn test_exec_routes(
+        link: Arc<crate::daemon_link::DaemonLink>,
+        request_ms: u64,
+    ) -> TargetRoutes {
+        let identities = crate::daemon_client::DaemonIdentityDirectory::default();
+        let binding = identities.target("test");
+        binding.bind_local(link.clone()).unwrap();
+        let backend = crate::transcript_sink::tests::test_backend(binding.clone(), request_ms);
+        TargetRoutes {
+            identities,
+            targets: std::collections::BTreeMap::from([(
+                "test".into(),
+                crate::TargetHandle::unavailable(backend, None),
+            )]),
+            _local_binding: Some(binding),
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_observer_resumes_its_source_on_the_new_target() {
+        use crate::daemon_link::health_tests::{peer_link, peer_link_as};
+        use crate::transcript_sink::tests::test_backend;
+        use remote_exec_proto::generated::contract::MessageKind;
+        use remote_exec_proto::generated::messages::message as msg;
+
+        let (_root, _transcripts, view, _sessions) = context().await;
+        view.append(0, "saved").await.unwrap();
+        let (original, _original_peer, _original_streams, _original_gate) = peer_link().await;
+        let identity = DaemonInstance::from(original.info());
+        let identities = crate::daemon_client::DaemonIdentityDirectory::default();
+        let old_target = identities.target("old");
+        old_target.bind_local(original).unwrap();
+        let (foreign, _foreign_peer, mut foreign_streams, _foreign_gate) =
+            peer_link_as("foreign", true).await;
+        old_target.bind_local(foreign).unwrap();
+        let new_target = identities.target("new");
+        let old_backend = test_backend(old_target, 2000);
+        let new_backend = test_backend(new_target.clone(), 2000);
+        let routes = TargetRoutes {
+            identities,
+            targets: std::collections::BTreeMap::from([
+                (
+                    "old".into(),
+                    crate::TargetHandle::unavailable(old_backend.clone(), None),
+                ),
+                (
+                    "new".into(),
+                    crate::TargetHandle::unavailable(new_backend.clone(), None),
+                ),
+            ]),
+            _local_binding: None,
+        };
+        let relay = tokio::spawn(async move {
+            relay_loop(
+                &routes,
+                view,
+                identity,
+                "saved-source".into(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        });
+        let (restored, _peer, mut streams, _gate) = peer_link().await;
+        new_target.bind_local(restored).unwrap();
+        let mut stream = tokio::time::timeout(Duration::from_secs(3), streams.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (kind, body) = remote_exec_mux::read_frame(&mut stream).await.unwrap();
+        assert_eq!(kind, MessageKind::ExecOpen);
+        let request = remote_exec_proto::message_codec::decode::<msg::ExecOpen>(
+            &body,
+            stream.protocol_minor(),
+        )
+        .unwrap();
+        let ExecOpen::Resume(resume) = request else {
+            panic!("expected a resume")
+        };
+        assert_eq!(resume.daemon_session_id, "saved-source");
+        assert_eq!(resume.from_offset, 5);
+        assert!(matches!(
+            foreign_streams.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        relay.abort();
+        assert!(relay.await.unwrap_err().is_cancelled());
+        old_backend.shutdown().await;
+        new_backend.shutdown().await;
+    }
+
     #[tokio::test]
     async fn exec_attachment_rejects_a_foreign_principal_and_times_out_a_silent_peer() {
         use remote_exec_proto::generated::contract::MessageKind;
         let (link, _peer, mut inbound, _gate) = crate::daemon_link::health_tests::peer_link().await;
         let info = link.cached_info();
-        let backend = crate::transcript_sink::tests::test_backend(link, 200);
+        let routes = test_exec_routes(link, 200);
         let resume = ExecResume {
             daemon_session_id: "saved-source".into(),
             from_offset: 3,
         };
-        let foreign = ("another-daemon".into(), info.daemon_instance_id.clone());
-        let Err(error) = bound_exec_attach(&backend, &foreign, &resume).await else {
-            panic!("foreign principal accepted a resume");
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("selects another daemon principal"),
-            "{error}"
-        );
+        let foreign = DaemonInstance::new("another-daemon".into(), info.daemon_instance_id.clone());
+        assert!(matches!(
+            routes.instance_connection(&foreign),
+            InstanceConnection::Unavailable
+        ));
         assert!(matches!(
             inbound.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
 
-        let identity = (info.daemon_id.clone(), info.daemon_instance_id.clone());
+        let identity = DaemonInstance::from(info.as_ref());
+        let InstanceConnection::Connected(link, timeout) = routes.instance_connection(&identity)
+        else {
+            panic!("verified source should resolve");
+        };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(bound_exec_attach(&backend, &identity, &resume), async {
+            tokio::join!(attach_exec(&link, &resume, timeout), async {
                 let mut peer = inbound.recv().await.unwrap();
                 assert_eq!(
                     remote_exec_mux::read_frame(&mut peer).await.unwrap().0,
@@ -2909,7 +2946,7 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(result, Err(DaemonClientError::RequestTimeout(_))));
-        backend.shutdown().await;
+        routes.targets["test"].backend().shutdown().await;
     }
 
     #[tokio::test]
@@ -2919,8 +2956,8 @@ mod tests {
 
         let (link, _peer, mut inbound, _gate) = crate::daemon_link::health_tests::peer_link().await;
         let info = link.cached_info();
-        let identity = (info.daemon_id.clone(), info.daemon_instance_id.clone());
-        let backend = crate::transcript_sink::tests::test_backend(link, 5000);
+        let identity = DaemonInstance::from(info.as_ref());
+        let routes = test_exec_routes(link, 5000);
         let cancel = CancellationToken::new();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
         let request = ExecStop {
@@ -2928,14 +2965,14 @@ mod tests {
             cause: ExecCloseCause::CapacityEvicted,
         };
         let rpc = async {
-            cleanup_rpc(&backend, &identity, deadline, &cancel, |link, timeout| {
+            cleanup_rpc(&routes, &identity, deadline, &cancel, |link, timeout| {
                 let request = &request;
                 async move { link.exec_stop(request, timeout).await }
             })
             .await
             .unwrap();
             release_source(
-                &backend,
+                &routes,
                 &identity,
                 "source",
                 ExecReleaseMode::Abandon(ExecCloseCause::CapacityEvicted),
@@ -2968,7 +3005,7 @@ mod tests {
         })
         .await
         .unwrap();
-        backend.shutdown().await;
+        routes.targets["test"].backend().shutdown().await;
     }
 
     #[tokio::test]
@@ -3455,8 +3492,8 @@ mod tests {
             .unwrap();
         let runtime = ExecRuntimeStart {
             view: resumed.clone(),
-            backend: None,
-            daemon_identity: (record.daemon_id, record.daemon_instance_id),
+            routes: None,
+            daemon_identity: record.daemon_instance(),
             daemon_session_id: record.daemon_session_id,
             stream: None,
             startup_cancel: None,
@@ -3492,8 +3529,8 @@ mod tests {
         let record = sessions.snapshot(&view.public_session_id).unwrap();
         let task = tokio::spawn(run_runtime(ExecRuntimeStart {
             view: view.clone(),
-            backend: None,
-            daemon_identity: (record.daemon_id, record.daemon_instance_id),
+            routes: None,
+            daemon_identity: record.daemon_instance(),
             daemon_session_id: record.daemon_session_id,
             stream: None,
             startup_cancel: None,
@@ -3699,8 +3736,8 @@ mod tests {
             .unwrap();
         let runtime = ExecRuntimeStart {
             view: view.clone(),
-            backend: None,
-            daemon_identity: ("daemon-a".into(), "instance".into()),
+            routes: None,
+            daemon_identity: DaemonInstance::new("daemon-a".into(), "instance".into()),
             daemon_session_id: "private".into(),
             stream: None,
             startup_cancel: None,

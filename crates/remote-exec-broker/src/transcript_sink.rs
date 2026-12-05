@@ -17,7 +17,7 @@ use remote_exec_proto::wire_contract::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::target::TargetBackend;
+use crate::daemon_client::DaemonIdentityDirectory;
 
 pub(crate) const SINK_QUEUE: usize = 32;
 
@@ -126,21 +126,25 @@ enum SinkRequest {
 impl RemoteTranscriptSink {
     /// The exec owner runs and joins the returned manager future.
     pub(crate) fn start(
-        backend: TargetBackend,
+        directory: DaemonIdentityDirectory,
+        daemon_id: String,
+        request_timeout: Duration,
         public_session_id: String,
         gaps_from_offset: u64,
     ) -> (Self, impl Future<Output = ()> + Send + 'static) {
         let (requests, receiver) = mpsc::channel(SINK_QUEUE);
-        let request_timeout = backend.remote_client().map_or_else(
-            || Duration::from_millis(remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS),
-            crate::daemon_client::DaemonClient::request_timeout,
-        );
         (
             Self {
                 requests,
                 request_timeout,
             },
-            run(receiver, backend, public_session_id, gaps_from_offset),
+            run(
+                receiver,
+                directory,
+                daemon_id,
+                public_session_id,
+                gaps_from_offset,
+            ),
         )
     }
 
@@ -255,7 +259,8 @@ impl RemoteTranscriptSink {
 }
 
 struct Manager {
-    backend: TargetBackend,
+    directory: DaemonIdentityDirectory,
+    daemon_id: String,
     public_session_id: String,
     abort: Option<remote_exec_mux::StreamAbortGuard>,
     stream: Option<MuxStream>,
@@ -265,12 +270,14 @@ struct Manager {
 
 async fn run(
     mut requests: mpsc::Receiver<SinkRequest>,
-    backend: TargetBackend,
+    directory: DaemonIdentityDirectory,
+    daemon_id: String,
     public_session_id: String,
     gaps_from_offset: u64,
 ) {
     let mut manager = Manager {
-        backend,
+        directory,
+        daemon_id,
         public_session_id,
         stream: None,
         abort: None,
@@ -523,8 +530,12 @@ async fn open_with_mode(
         return Ok(location.clone());
     }
     let gaps_from_offset = manager.gaps_from_offset.unwrap_or_default();
-    let opened = manager
-        .backend
+    let link = manager
+        .directory
+        .connection(&manager.daemon_id)
+        .link
+        .ok_or_else(|| sink_failure(RpcErrorCode::DaemonUnavailable, "open", "unavailable"))?;
+    let opened = link
         .open_transcript_sink(
             &manager.public_session_id,
             mode,
@@ -791,8 +802,8 @@ fn location_from(result: &TranscriptOpenResult) -> TranscriptLocation {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::target::TargetBackend;
     use remote_exec_proto::wire_contract::{TranscriptAck, TranscriptOpen};
-    use std::sync::Arc;
 
     async fn open_test_archive(
         inbound: &mut mpsc::Receiver<MuxStream>,
@@ -833,10 +844,18 @@ pub(crate) mod tests {
         mpsc::Receiver<MuxStream>,
     ) {
         let (link, peer, inbound, _gate) = crate::daemon_link::health_tests::peer_link().await;
-        let backend = test_backend(link, 3_000);
-        let (mut sink, manager) =
-            RemoteTranscriptSink::start(backend.clone(), session_id.into(), 0);
-        sink.request_timeout = Duration::from_secs(3);
+        let directory = DaemonIdentityDirectory::default();
+        let binding = directory.target("test");
+        let daemon_id = link.daemon_id().to_owned();
+        binding.bind_local(link).unwrap();
+        let backend = test_backend(binding, 3_000);
+        let (sink, manager) = RemoteTranscriptSink::start(
+            directory,
+            daemon_id,
+            Duration::from_secs(3),
+            session_id.into(),
+            0,
+        );
         let manager = tokio::spawn(async move {
             manager.await;
             drop(peer);
@@ -845,7 +864,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_backend(
-        link: Arc<crate::daemon_link::DaemonLink>,
+        binding: crate::daemon_client::TargetIdentityBinding,
         request_ms: u64,
     ) -> TargetBackend {
         let mut config: crate::config::TargetConfig =
@@ -854,10 +873,10 @@ pub(crate) mod tests {
         let client = crate::daemon_client::DaemonClient::new(
             "test",
             &config,
-            Some(crate::reverse_transport::ReverseTargetConnection::from_test_link(link)),
+            true,
             "broker",
             Default::default(),
-            crate::daemon_client::DaemonIdentityDirectory::default().target("test"),
+            binding,
         )
         .unwrap();
         TargetBackend::remote(client)
@@ -870,6 +889,52 @@ pub(crate) mod tests {
         mpsc::Receiver<MuxStream>,
     ) {
         test_sink_for("test-archive").await
+    }
+
+    #[tokio::test]
+    async fn archive_reopen_follows_its_daemon_and_never_uses_a_replacement_principal() {
+        use crate::daemon_link::health_tests::{peer_link, peer_link_as};
+
+        let directory = DaemonIdentityDirectory::default();
+        let old_target = directory.target("old");
+        let new_target = directory.target("new");
+        let (old, _old_peer, _old_streams, _old_gate) = peer_link().await;
+        let daemon_id = old.daemon_id().to_owned();
+        old_target.bind_local(old).unwrap();
+        let (foreign, _foreign_peer, mut foreign_streams, _foreign_gate) =
+            peer_link_as("foreign", true).await;
+        old_target.bind_local(foreign).unwrap();
+
+        let (sink, worker) = RemoteTranscriptSink::start(
+            directory,
+            daemon_id,
+            Duration::from_secs(3),
+            "test-archive".into(),
+            0,
+        );
+        let worker = tokio::spawn(worker);
+        let error = sink.open().await.unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<remote_exec_proto::error::Error>()
+                .unwrap()
+                .wire_code(),
+            "unavailable"
+        );
+        assert!(matches!(
+            foreign_streams.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let (replacement, _peer, mut streams, _gate) = peer_link().await;
+        new_target.bind_local(replacement).unwrap();
+        let (result, _stream) = tokio::join!(
+            sink.open(),
+            open_test_archive(&mut streams, TranscriptOpenMode::Resume, 0, 3),
+        );
+        assert_eq!(result.unwrap().received_offset, 3);
+        drop(sink);
+        worker.await.unwrap();
     }
 
     #[tokio::test]
@@ -1168,20 +1233,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn later_appends_are_sent_before_the_first_receipt_and_a_read_is_a_barrier() {
-        let root = tempfile::tempdir().unwrap();
-        let mut local: crate::config::LocalTargetConfig =
-            toml::from_str("default_workdir = \".\"").unwrap();
-        local.exec_replay.dir = root.path().join("replay");
-        let backend = TargetBackend::local(
-            crate::local::backend::LocalDaemonClient::new(
-                "00000000-0000-4000-8000-0000000000a2",
-                &local,
-                None,
-                false,
-            )
-            .await
-            .unwrap(),
-        );
         let (left, right) = tokio::io::duplex(128);
         let (client, _client_inbound, _) =
             remote_exec_mux::start_client(Box::new(left), yamux::Config::default());
@@ -1221,7 +1272,8 @@ pub(crate) mod tests {
             .unwrap();
         let runner = tokio::spawn(async move {
             let mut manager = Manager {
-                backend,
+                directory: DaemonIdentityDirectory::default(),
+                daemon_id: "test-daemon".into(),
                 public_session_id: "pipeline".into(),
                 abort: Some(stream.abort_guard()),
                 stream: Some(stream),
@@ -1264,7 +1316,6 @@ pub(crate) mod tests {
                 manager.stream.is_none(),
                 "cancelling an unconfirmed append resets its stream"
             );
-            manager.backend.shutdown().await;
         });
         // A small transport exercises partial writes while responses are read
         // by the same owner. The peer deliberately sends no first-block ACK.

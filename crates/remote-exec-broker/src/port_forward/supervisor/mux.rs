@@ -27,6 +27,8 @@ use super::super::BrokerPortForwardLimits;
 use super::super::side::SideHandle;
 use super::super::store::{FinishReason, OpenForwardReservation, PortForwardStore, RelayBinding};
 
+use crate::target::InstanceConnection;
+
 const RECONNECT_RETRY: Duration = Duration::from_millis(500);
 
 /// A UDP pair is usable only once both actual data streams exist. It is moved
@@ -174,10 +176,9 @@ pub(super) async fn open_mux_forward(
                     ),
                 );
                 loop {
-                    let Some(listen) = wait_for_link(&listen_side, &cancel).await? else {
-                        return Ok(());
-                    };
-                    let Some(connect) = wait_for_link(&connect_side, &cancel).await? else {
+                    let Some(RelayBinding { listen, connect }) =
+                        wait_for_links(&listen_side, &connect_side, &cancel).await?
+                    else {
                         return Ok(());
                     };
                     match prepare_pair(
@@ -370,10 +371,6 @@ async fn register_pair(
     cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(!cancel.is_cancelled(), "forward setup was cancelled");
-    anyhow::ensure!(
-        !listen_side.instance_changed().await && !connect_side.instance_changed().await,
-        "forward daemon instance changed"
-    );
     let request = |role| ForwardRegister {
         forward_id: registration.forward_id.as_str().to_owned(),
         role,
@@ -414,22 +411,40 @@ async fn register_pair(
     Ok(())
 }
 
-async fn wait_for_link(
-    side: &SideHandle,
+async fn wait_for_links(
+    listen: &SideHandle,
+    connect: &SideHandle,
     cancel: &CancellationToken,
-) -> anyhow::Result<Option<Arc<crate::daemon_link::DaemonLink>>> {
-    let mut changes = side.watch();
-    loop {
-        if side.instance_changed().await {
-            return Err(unavailable(side, "forward daemon instance changed").into());
+) -> anyhow::Result<Option<RelayBinding>> {
+    fn ready(side: &SideHandle) -> anyhow::Result<Option<Arc<crate::daemon_link::DaemonLink>>> {
+        match side.instance_connection() {
+            InstanceConnection::Connected(link, _) => Ok(Some(link)),
+            InstanceConnection::Unavailable => Ok(None),
+            InstanceConnection::Restarted => {
+                Err(unavailable(side, "forward daemon instance changed").into())
+            }
+            InstanceConnection::Rebound => {
+                Err(unavailable(side, "forward target selected another daemon").into())
+            }
         }
+    }
+
+    let mut listen_changes = listen.watch();
+    let mut connect_changes = connect.watch();
+    loop {
         if cancel.is_cancelled() {
             return Ok(None);
         }
-        if let Some(link) = side.daemon_link().filter(|link| !link.is_closed()) {
-            return Ok(Some(link));
+        let listen_link = ready(listen)?;
+        let connect_link = ready(connect)?;
+        if let (Some(listen), Some(connect)) = (listen_link, connect_link) {
+            return Ok(Some(RelayBinding { listen, connect }));
         }
-        tokio::select! { _ = cancel.cancelled() => return Ok(None), changed = changes.changed() => changed? }
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(None),
+            changed = listen_changes.changed() => changed?,
+            changed = connect_changes.changed() => changed?,
+        }
     }
 }
 
@@ -521,8 +536,7 @@ async fn cleanup_side(
         original.detach_forward(id.as_str()).await;
     }
     let work = side.cleanup_work(id.clone(), record, deadline);
-    let daemon_id = work.daemon_id.clone();
-    let instance_id = work.daemon_instance_id.clone();
+    let instance = work.instance.clone();
     let mut completion = side.cleanup_handle().submit(work);
     drop(originals);
     loop {
@@ -537,10 +551,12 @@ async fn cleanup_side(
                     "remote forward removal was not confirmed before the close deadline",
                 )
                 .with_target(side.name())
-                .with_instance_id(instance_id)
+                .with_instance_id(instance.instance_id)
                 .with_extension(
                     "daemon_id",
-                    remote_exec_proto::id_tlv::extensions::ExtensionValue::string(daemon_id),
+                    remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
+                        instance.daemon_id,
+                    ),
                 ));
             }
         }
@@ -813,6 +829,51 @@ where
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rebound_connect_side_ends_recovery_while_listen_is_offline() {
+        use crate::daemon_client::DaemonIdentityDirectory;
+        use crate::daemon_link::health_tests::peer_link_as;
+        use crate::transcript_sink::tests::test_backend;
+
+        let directory = DaemonIdentityDirectory::default();
+        let listen_target = directory.target("listen");
+        let connect_target = directory.target("connect");
+        let (listen_link, _listen_peer, _listen_streams, _listen_gate) =
+            peer_link_as("listen", true).await;
+        let (connect_link, _connect_peer, _connect_streams, _connect_gate) =
+            peer_link_as("connect", true).await;
+        let listen_backend = test_backend(listen_target.clone(), 2000);
+        let connect_backend = test_backend(connect_target.clone(), 2000);
+        let make_side = |name: &str, link: &crate::daemon_link::DaemonLink, backend| {
+            SideHandle::target(
+                name.into(),
+                crate::TargetHandle::unavailable(backend, None),
+                link.info().daemon_id.clone(),
+                link.info().daemon_instance_id.clone(),
+            )
+        };
+        let listen = make_side("listen", &listen_link, listen_backend.clone());
+        let connect = make_side("connect", &connect_link, connect_backend.clone());
+        listen_target.bind_local(listen_link).unwrap();
+        connect_target.bind_local(connect_link).unwrap();
+        listen_target.slot().close_current();
+        let cancel = CancellationToken::new();
+        let mut recovery = Box::pin(wait_for_links(&listen, &connect, &cancel));
+        assert!(recovery.as_mut().now_or_never().is_none());
+
+        let (foreign, _peer, _streams, _gate) = peer_link_as("foreign", true).await;
+        connect_target.bind_local(foreign).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), recovery)
+            .await
+            .unwrap();
+        let error = result
+            .err()
+            .expect("a replaced side must close its old forward");
+        assert!(error.to_string().contains("selected another daemon"));
+        listen_backend.shutdown().await;
+        connect_backend.shutdown().await;
+    }
 
     #[tokio::test]
     async fn different_minor_udp_lanes_relay_both_directions_after_a_half_close() {
