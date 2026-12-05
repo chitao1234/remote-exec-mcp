@@ -105,9 +105,14 @@ int rex_spawner_reap(void *ctx)
     return 0;
 }
 
+rex_time rex_time_now(void)
+{
+    return rex_time_from_ms(++fake_now_ms);
+}
+
 rex_u64 rex_now_ms(void)
 {
-    return ++fake_now_ms;
+    return rex_time_ms(rex_time_now());
 }
 
 const char *rex_platform_name(void)

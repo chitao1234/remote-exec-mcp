@@ -91,7 +91,7 @@ typedef struct {
 
 typedef struct {
     exec_retirement_phase phase;
-    rex_u64 deadline_ms;
+    rex_time deadline;
 } exec_retire;
 
 typedef struct {
@@ -103,7 +103,7 @@ typedef struct {
     char interrupt_data[8];
     rex_size interrupt_len;
     int input_rejected;
-    rex_u64 deadline_ms;
+    rex_time deadline;
     exec_session *session;
     rex_transfer *transfer;
 } exec_stream;
@@ -113,12 +113,12 @@ struct exec_session {
     exec_attachment attachment;
     rex_u64 token;
     rex_proc *proc;
-    rex_u64 started_ms;
-    rex_u64 detached_since_ms;
+    rex_time started;
+    rex_time detached_since;
     char owner_broker_id[64];
     char id[32];
     rex_source *source;
-    rex_u64 drain_deadline_ms;
+    rex_time drain_deadline;
     exec_source_phase source_phase;
     rex_wire_SourceTerminal terminal;
     exec_retire retire;
@@ -170,9 +170,9 @@ struct link_state {
     rex_u16 protocol_minor;
     rex_buf tx;
     rex_size tx_offset;
-    rex_u64 handshake_deadline_ms;
-    rex_u64 next_ping_ms;
-    rex_u64 ping_deadline_ms;
+    rex_time handshake_deadline;
+    rex_time next_ping;
+    rex_time ping_deadline;
     rex_u32 ping_value;
     rex_u32 missed_pongs;
     rex_bool ping_pending;
@@ -289,7 +289,7 @@ static void make_instance(daemon_state *daemon)
     unsigned index;
 
     ++counter;
-    seed = (unsigned long)rex_now_ms() + counter;
+    seed = (unsigned long)rex_time_ms(rex_time_now()) + counter;
     snprintf(daemon->instance, sizeof(daemon->instance), "c89-inst-%07lu", seed % 10000000UL);
     for (index = 0U; index < 16U; ++index)
         daemon->instance_id.value[index] = (rex_u8)daemon->instance[index];
@@ -302,7 +302,7 @@ static void make_connection(daemon_state *daemon, link_state *link)
 
     REX_UNUSED(daemon);
     ++counter;
-    seed = (unsigned long)rex_now_ms() + counter;
+    seed = (unsigned long)rex_time_ms(rex_time_now()) + counter;
     snprintf(
         link->connection,
         sizeof(link->connection),
@@ -351,7 +351,7 @@ static void clear_stream(exec_stream *stream)
     stream->received = 0U;
     stream->interrupt_len = 0U;
     stream->input_rejected = 0;
-    stream->deadline_ms = 0U;
+    stream->deadline = rex_time_from_ms(0U);
     stream->session = NULL;
     stream->transfer = NULL;
 }
@@ -499,20 +499,20 @@ remove_session(daemon_state *daemon, exec_session *session, exec_disposition dis
 static void begin_bounded_abandon(
     daemon_state *daemon,
     exec_session *session,
-    rex_u64 now,
+    rex_time now,
     const char *reason,
     rex_log_level level
 );
 
 static void abandon_session(daemon_state *daemon, exec_session *session)
 {
-    rex_u64 now;
+    rex_time now;
 
     /* Losing an attachment must not replace accepted retirement work or its
        deadline; release waiters still depend on that cleanup completing. */
     if (session == NULL || session_retiring(session))
         return;
-    now = rex_now_ms();
+    now = rex_time_now();
     reset_session_attachment(session, 0U);
     begin_bounded_abandon(daemon, session, now, "session abandoned", REX_LOG_DEBUG);
 }
@@ -524,8 +524,8 @@ static void detach_session(daemon_state *daemon, exec_session *session)
     if (session == NULL || session_retiring(session))
         return;
     reset_session_attachment(session, 0U);
-    if (session->detached_since_ms == 0U)
-        session->detached_since_ms = rex_now_ms();
+    if (rex_time_is_unset(session->detached_since))
+        session->detached_since = rex_time_now();
     log_session_event(daemon, REX_LOG_DEBUG, "session detached", session);
 }
 
@@ -533,7 +533,7 @@ static exec_session *create_session(daemon_state *daemon, rex_u32 stream_id, rex
 {
     rex_core *core = daemon->core;
     exec_session *session;
-    rex_u64 now;
+    rex_time now;
     unsigned long counter;
 
     if (session_count(&daemon->broker) >= daemon->broker.max_open_sessions) {
@@ -546,9 +546,9 @@ static exec_session *create_session(daemon_state *daemon, rex_u32 stream_id, rex
         return NULL;
     }
     counter = ++daemon->session_counter;
-    now = rex_now_ms();
+    now = rex_time_now();
     session->attachment.stream_id = stream_id;
-    session->token = now * 1000U + (counter % 1000U);
+    session->token = rex_time_ms(now) * 1000U + (counter % 1000U);
     if (session->token == 0U)
         session->token = 1U;
     if (rex_source_open(
@@ -564,14 +564,14 @@ static exec_session *create_session(daemon_state *daemon, rex_u32 stream_id, rex
         free(session);
         return NULL;
     }
-    session->started_ms = now;
+    session->started = now;
     session->source_phase = EXEC_SOURCE_RUNNING;
     session->retire.phase = EXEC_RETIRE_NONE;
     snprintf(
         session->id,
         sizeof(session->id),
         "c89s%07lu%08lu",
-        (unsigned long)(now % 10000000U),
+        (unsigned long)(rex_time_ms(now) % 10000000U),
         counter
     );
     session->next = daemon->broker.sessions;
@@ -679,7 +679,10 @@ static rex_result finish_reply_body(
     stream->input = envelope;
     stream->role = REVERSE_STREAM_REPLY;
     stream->session = NULL;
-    stream->deadline_ms = rex_now_ms() + daemon->core->config.request_timeout_ms;
+    stream->deadline = rex_time_add(
+        rex_time_now(),
+        rex_duration_ms((rex_u64)(daemon->core->config.request_timeout_ms))
+    );
     return flush_reply(link, stream, err);
 }
 
@@ -859,7 +862,7 @@ static rex_result
 flush_transfers(daemon_state *daemon, link_state *link, rex_bool *made_progress, rex_error *err)
 {
     unsigned index;
-    rex_u64 now = rex_now_ms();
+    rex_time now = rex_time_now();
 
     *made_progress = REX_FALSE;
     if (link == NULL)
@@ -1062,8 +1065,9 @@ static rex_result handle_transfer_open(
     ++link->transfer_count;
     stream->role = REVERSE_STREAM_TRANSFER;
     stream->transfer = transfer;
-    stream->deadline_ms = rex_now_ms() + core->config.request_timeout_ms;
-    rex_transfer_touch(transfer, rex_now_ms());
+    stream->deadline =
+        rex_time_add(rex_time_now(), rex_duration_ms((rex_u64)(core->config.request_timeout_ms)));
+    rex_transfer_touch(transfer, rex_time_now());
     for (index = 0U; index < REVERSE_MAX_STREAMS; ++index) {
         if (link->streams[index].id == stream->id) {
             link->streams[index].transfer = transfer;
@@ -1136,24 +1140,24 @@ build_welcome(daemon_state *daemon, link_state *link, rex_buf *body, rex_error *
     return result;
 }
 
-static rex_u32 remaining_timeout_ms(rex_u64 deadline_ms)
+static rex_u32 remaining_timeout_ms(rex_time deadline)
 {
-    rex_u64 now = rex_now_ms();
+    rex_u64 remaining = rex_duration_value(rex_time_remaining(rex_time_now(), deadline));
 
-    if (now >= deadline_ms)
-        return 0U;
-    return (rex_u32)(deadline_ms - now);
+    if (remaining > REX_U64_C(0xFFFFFFFF))
+        remaining = REX_U64_C(0xFFFFFFFF);
+    return (rex_u32)remaining;
 }
 
 static rex_result
-recv_exact(rex_net *net, void *data, rex_size len, rex_u64 deadline_ms, rex_error *err)
+recv_exact(rex_net *net, void *data, rex_size len, rex_time deadline, rex_error *err)
 {
     rex_u8 *bytes = (rex_u8 *)data;
     rex_size offset = 0U;
 
     while (offset < len) {
         rex_size got = 0U;
-        rex_u32 remaining = remaining_timeout_ms(deadline_ms);
+        rex_u32 remaining = remaining_timeout_ms(deadline);
         rex_result result;
 
         if (remaining == 0U) {
@@ -1177,7 +1181,7 @@ recv_exact(rex_net *net, void *data, rex_size len, rex_u64 deadline_ms, rex_erro
 }
 
 static rex_result
-send_registration(daemon_state *daemon, link_state *link, rex_u64 deadline_ms, rex_error *err)
+send_registration(daemon_state *daemon, link_state *link, rex_time deadline, rex_error *err)
 {
     rex_core *core = daemon->core;
     rex_wire_ReverseRegistration registration;
@@ -1212,7 +1216,7 @@ send_registration(daemon_state *daemon, link_state *link, rex_u64 deadline_ms, r
     rex_buf_free(&tlv);
     while (result == REX_OK && offset < out.len) {
         rex_size sent = 0U;
-        rex_u32 remaining = remaining_timeout_ms(deadline_ms);
+        rex_u32 remaining = remaining_timeout_ms(deadline);
 
         if (remaining == 0U) {
             rex_error_set(err, REX_ERR_TIMEOUT, "reverse registration timed out");
@@ -1242,7 +1246,7 @@ send_registration(daemon_state *daemon, link_state *link, rex_u64 deadline_ms, r
 }
 
 static rex_result
-recv_registration_ack(daemon_state *daemon, link_state *link, rex_u64 deadline_ms, rex_error *err)
+recv_registration_ack(daemon_state *daemon, link_state *link, rex_time deadline, rex_error *err)
 {
     rex_u8 preface[10] = {0};
     rex_u8 length_bytes[4];
@@ -1253,7 +1257,7 @@ recv_registration_ack(daemon_state *daemon, link_state *link, rex_u64 deadline_m
     rex_result result;
 
     REX_UNUSED(daemon);
-    result = recv_exact(link->net, preface, sizeof(preface), deadline_ms, err);
+    result = recv_exact(link->net, preface, sizeof(preface), deadline, err);
     if (result != REX_OK)
         return result;
     if (memcmp(preface, REX_PROTOCOL_MAGIC, 8U) != 0) {
@@ -1265,7 +1269,7 @@ recv_registration_ack(daemon_state *daemon, link_state *link, rex_u64 deadline_m
         rex_error_set(err, REX_ERR_INVALID, "unsupported reverse ack major");
         return REX_ERR_INVALID;
     }
-    result = recv_exact(link->net, length_bytes, sizeof(length_bytes), deadline_ms, err);
+    result = recv_exact(link->net, length_bytes, sizeof(length_bytes), deadline, err);
     if (result != REX_OK)
         return result;
     length = rex_read_be32(length_bytes);
@@ -1278,7 +1282,7 @@ recv_registration_ack(daemon_state *daemon, link_state *link, rex_u64 deadline_m
         rex_error_set(err, REX_ERR_NOMEM, "reverse ack allocation failed");
         return REX_ERR_NOMEM;
     }
-    result = recv_exact(link->net, payload, (rex_size)length, deadline_ms, err);
+    result = recv_exact(link->net, payload, (rex_size)length, deadline, err);
     if (result == REX_OK) {
         rex_arena_reset(&link->arena);
         memset(&ack, 0, sizeof(ack));
@@ -1302,13 +1306,13 @@ recv_registration_ack(daemon_state *daemon, link_state *link, rex_u64 deadline_m
 static void link_teardown(link_state *link);
 static void link_invalidate(link_state *link);
 static void link_close(link_state *link);
-static void detach_sessions(daemon_state *daemon, rex_u64 now);
+static void detach_sessions(daemon_state *daemon, rex_time now);
 static void reattach_owned_sessions(daemon_state *daemon, link_state *link);
 
 static void disconnect_link(daemon_state *daemon, link_state *link)
 {
     if (daemon->broker.active_link == link) {
-        detach_sessions(daemon, rex_now_ms());
+        detach_sessions(daemon, rex_time_now());
         daemon->broker.active_link = NULL;
     }
     if (daemon->broker.candidate_link == link)
@@ -1372,8 +1376,11 @@ static rex_result flush_control_reply(daemon_state *daemon, link_state *link, re
         }
         link->state = REVERSE_DONE;
         reattach_owned_sessions(daemon, link);
-        link->next_ping_ms = rex_now_ms() + (rex_u64)daemon->core->config.liveness_interval_ms;
-        link->ping_deadline_ms = 0U;
+        link->next_ping = rex_time_add(
+            rex_time_now(),
+            rex_duration_ms(daemon->core->config.liveness_interval_ms)
+        );
+        link->ping_deadline = rex_time_from_ms(0U);
         link->ping_value = 0U;
         link->missed_pongs = 0U;
         link->ping_pending = REX_FALSE;
@@ -1712,7 +1719,7 @@ static rex_result handle_exec_open(
         rex_arena_reset(&link->arena);
         reset_session_attachment(session, stream->id);
         session->attachment.takeover = 1;
-        session->detached_since_ms = 0U;
+        session->detached_since = rex_time_from_ms(0U);
         session->attachment.sent_offset = from_offset;
         {
             rex_result submit = rex_source_submit(session->source, from_offset);
@@ -1730,7 +1737,10 @@ static rex_result handle_exec_open(
         }
         stream->role = REVERSE_STREAM_EXEC;
         stream->session = session;
-        stream->deadline_ms = rex_now_ms() + core->config.request_timeout_ms;
+        stream->deadline = rex_time_add(
+            rex_time_now(),
+            rex_duration_ms((rex_u64)(core->config.request_timeout_ms))
+        );
         log_session_event(daemon, REX_LOG_DEBUG, "session resumed", session);
         return REX_OK;
     }
@@ -1801,7 +1811,8 @@ static rex_result handle_exec_open(
     }
     session->proc = proc;
     snprintf(session->owner_broker_id, sizeof(session->owner_broker_id), "%s", link->broker_id);
-    stream->deadline_ms = rex_now_ms() + core->config.request_timeout_ms;
+    stream->deadline =
+        rex_time_add(rex_time_now(), rex_duration_ms((rex_u64)(core->config.request_timeout_ms)));
     stream->role = REVERSE_STREAM_EXEC;
     stream->session = session;
     result = send_exec_opened(daemon, link, session, err);
@@ -1970,8 +1981,8 @@ static rex_result handle_exec_release(
         (session->source_phase == EXEC_SOURCE_TERMINAL
          || session->source_phase == EXEC_SOURCE_EXITED);
     session->retire.phase = EXEC_RETIRE_ABANDONING;
-    session->retire.deadline_ms = 0U;
-    session->drain_deadline_ms = 0U;
+    session->retire.deadline = rex_time_from_ms(0U);
+    session->drain_deadline = rex_time_from_ms(0U);
     release_output(session);
     log_session_event(daemon, REX_LOG_DEBUG, "session abandon", session);
     if (finish_now) {
@@ -1980,7 +1991,8 @@ static rex_result handle_exec_release(
     }
     if (session->proc != NULL)
         rex_proc_kill(session->proc);
-    session->retire.deadline_ms = rex_now_ms() + daemon->core->config.abandon_timeout_ms;
+    session->retire.deadline =
+        rex_time_add(rex_time_now(), rex_duration_ms(daemon->core->config.abandon_timeout_ms));
     rex_arena_reset(&link->arena);
     return REX_OK;
 }
@@ -2128,7 +2140,10 @@ static rex_result handle_exec_write_start(
     }
     stream->role = REVERSE_STREAM_INPUT;
     stream->session = session;
-    stream->deadline_ms = rex_now_ms() + daemon->core->config.request_timeout_ms;
+    stream->deadline = rex_time_add(
+        rex_time_now(),
+        rex_duration_ms((rex_u64)(daemon->core->config.request_timeout_ms))
+    );
     stream->content_bytes = start.content_bytes;
     stream->received = 0U;
     stream->interrupt_len = 0U;
@@ -2174,7 +2189,7 @@ process_stream_input(daemon_state *daemon, link_state *link, exec_stream *stream
                 stream->transfer,
                 &stream->input,
                 REVERSE_TRANSFER_FRAMES_PER_TURN,
-                rex_now_ms(),
+                rex_time_now(),
                 err
             );
 
@@ -2289,7 +2304,7 @@ process_stream_input(daemon_state *daemon, link_state *link, exec_stream *stream
                 }
             } else if (stream->role == REVERSE_STREAM_EXEC) {
                 if (kind == REX_MSG_EXEC_TAKEOVER) {
-                    stream->deadline_ms = 0U;
+                    stream->deadline = rex_time_from_ms(0U);
                     if (stream->session != NULL)
                         stream->session->attachment.takeover = 1;
                 } else if (kind != REX_MSG_EXEC_PROGRESS) {
@@ -2411,7 +2426,7 @@ publish_terminal(daemon_state *daemon, exec_session *session, const rex_source_v
         return;
     memset(terminal, 0, sizeof(*terminal));
     terminal->final_offset = view->next_offset;
-    terminal->wall_time_ms = rex_now_ms() - session->started_ms;
+    terminal->wall_time_ms = rex_duration_value(rex_time_since(session->started, rex_time_now()));
     memset(&process_exit, 0, sizeof(process_exit));
     if (view->exit_signal != 0) {
         process_exit.kind = REX_WIRE_PROCESS_EXIT_KIND_SIGNAL;
@@ -2447,7 +2462,7 @@ publish_terminal(daemon_state *daemon, exec_session *session, const rex_source_v
         terminal->outcome.value.as_exited = process_exit;
     }
     session->attachment.terminal_sent = 0;
-    session->drain_deadline_ms = 0U;
+    session->drain_deadline = rex_time_from_ms(0U);
     session->source_phase = EXEC_SOURCE_TERMINAL;
 }
 
@@ -2689,11 +2704,12 @@ static rex_result handle_port_event(daemon_state *daemon, rex_event *event, rex_
                 || session->source_phase == EXEC_SOURCE_STOPPING)) {
             session->source_phase = EXEC_SOURCE_EXITED;
             if (view.capture == REX_CAPTURE_OPEN)
-                session->drain_deadline_ms = rex_now_ms() + REVERSE_OUTPUT_DRAIN_MS;
+                session->drain_deadline =
+                    rex_time_add(rex_time_now(), rex_duration_ms(REVERSE_OUTPUT_DRAIN_MS));
         }
     }
     if (view.capture != REX_CAPTURE_OPEN)
-        session->drain_deadline_ms = 0U;
+        session->drain_deadline = rex_time_from_ms(0U);
     publish_terminal(daemon, session, &view);
     return REX_OK;
 }
@@ -2715,15 +2731,15 @@ static rex_result process_port_events(daemon_state *daemon, rex_error *err)
     return REX_OK;
 }
 
-static rex_result expire_retires(daemon_state *daemon, rex_u64 now, rex_error *err)
+static rex_result expire_retires(daemon_state *daemon, rex_time now, rex_error *err)
 {
     exec_session *session = daemon->broker.sessions;
 
     while (session != NULL) {
         exec_session *next = session->next;
 
-        if (session_retiring(session) && session->retire.deadline_ms != 0U
-            && now >= session->retire.deadline_ms) {
+        if (session_retiring(session) && !rex_time_is_unset(session->retire.deadline)
+            && rex_time_reached(now, session->retire.deadline)) {
             rex_result result =
                 finish_session_retire(daemon, session, "session abandon timeout", err);
             if (result != REX_OK)
@@ -2737,7 +2753,7 @@ static rex_result expire_retires(daemon_state *daemon, rex_u64 now, rex_error *e
 static void begin_bounded_abandon(
     daemon_state *daemon,
     exec_session *session,
-    rex_u64 now,
+    rex_time now,
     const char *reason,
     rex_log_level level
 )
@@ -2745,18 +2761,19 @@ static void begin_bounded_abandon(
     rex_source_view view = session_source(session);
 
     session->retire.phase = EXEC_RETIRE_ABANDONING;
-    session->detached_since_ms = 0U;
-    session->retire.deadline_ms = now + (rex_u64)daemon->core->config.abandon_timeout_ms;
+    session->detached_since = rex_time_from_ms(0U);
+    session->retire.deadline =
+        rex_time_add(now, rex_duration_ms(daemon->core->config.abandon_timeout_ms));
     if (view.process != REX_PROCESS_RUNNING)
-        session->retire.deadline_ms = now;
-    session->drain_deadline_ms = 0U;
+        session->retire.deadline = now;
+    session->drain_deadline = rex_time_from_ms(0U);
     release_output(session);
     log_session_event(daemon, level, reason, session);
     if (session->proc != NULL && view.process == REX_PROCESS_RUNNING)
         rex_proc_kill(session->proc);
 }
 
-static void expire_retention(daemon_state *daemon, rex_u64 now)
+static void expire_retention(daemon_state *daemon, rex_time now)
 {
     exec_session *session = daemon->broker.sessions;
     rex_u64 ttl_ms = (rex_u64)daemon->core->config.broker_disconnect_ttl_seconds * 1000U;
@@ -2764,8 +2781,8 @@ static void expire_retention(daemon_state *daemon, rex_u64 now)
     while (session != NULL) {
         exec_session *next = session->next;
 
-        if (session_retiring(session) || session->detached_since_ms == 0U
-            || now - session->detached_since_ms < ttl_ms) {
+        if (session_retiring(session) || rex_time_is_unset(session->detached_since)
+            || rex_duration_value(rex_time_since(session->detached_since, now)) < ttl_ms) {
             session = next;
             continue;
         }
@@ -2781,15 +2798,16 @@ static void expire_retention(daemon_state *daemon, rex_u64 now)
     }
 }
 
-static rex_result expire_output_drains(daemon_state *daemon, rex_u64 now)
+static rex_result expire_output_drains(daemon_state *daemon, rex_time now)
 {
     exec_session *session;
 
     for (session = daemon->broker.sessions; session != NULL; session = session->next) {
         if (session->retire.phase != EXEC_RETIRE_NONE || session->source_phase != EXEC_SOURCE_EXITED
-            || session->drain_deadline_ms == 0U || now < session->drain_deadline_ms)
+            || rex_time_is_unset(session->drain_deadline)
+            || rex_time_before(now, session->drain_deadline))
             continue;
-        session->drain_deadline_ms = 0U;
+        session->drain_deadline = rex_time_from_ms(0U);
         if (session->proc != NULL && session_source(session).capture == REX_CAPTURE_OPEN)
             rex_proc_finish_output(session->proc);
         log_session_event(daemon, REX_LOG_DEBUG, "session output drained", session);
@@ -2798,14 +2816,14 @@ static rex_result expire_output_drains(daemon_state *daemon, rex_u64 now)
 }
 
 static rex_result
-service_link_liveness(daemon_state *daemon, link_state *link, rex_u64 now, rex_error *err)
+service_link_liveness(daemon_state *daemon, link_state *link, rex_time now, rex_error *err)
 {
     rex_core *core = daemon->core;
 
     if (link->state != REVERSE_DONE || link->mux == NULL)
         return REX_OK;
     if (link->ping_pending) {
-        if (now >= link->ping_deadline_ms) {
+        if (rex_time_reached(now, link->ping_deadline)) {
             link->ping_pending = REX_FALSE;
             link->ping_queued = REX_FALSE;
             ++link->missed_pongs;
@@ -2832,7 +2850,7 @@ service_link_liveness(daemon_state *daemon, link_state *link, rex_u64 now, rex_e
             return REX_OK;
         }
     }
-    if (link->next_ping_ms != 0U && now >= link->next_ping_ms) {
+    if (!rex_time_is_unset(link->next_ping) && rex_time_reached(now, link->next_ping)) {
         rex_result result;
 
         ++link->ping_value;
@@ -2840,10 +2858,11 @@ service_link_liveness(daemon_state *daemon, link_state *link, rex_u64 now, rex_e
             ++link->ping_value;
         link->ping_pending = REX_TRUE;
         link->ping_queued = REX_FALSE;
-        link->ping_deadline_ms = now + (rex_u64)core->config.liveness_timeout_ms;
-        link->next_ping_ms += (rex_u64)core->config.liveness_interval_ms;
-        if (link->next_ping_ms <= now)
-            link->next_ping_ms = now + (rex_u64)core->config.liveness_interval_ms;
+        link->ping_deadline = rex_time_add(now, rex_duration_ms(core->config.liveness_timeout_ms));
+        link->next_ping =
+            rex_time_add(link->next_ping, rex_duration_ms(core->config.liveness_interval_ms));
+        if (!rex_time_before(now, link->next_ping))
+            link->next_ping = rex_time_add(now, rex_duration_ms(core->config.liveness_interval_ms));
         result = rex_yamux_ping(link->mux, link->ping_value, err);
         if (result == REX_ERR_AGAIN)
             return REX_OK;
@@ -2855,14 +2874,14 @@ service_link_liveness(daemon_state *daemon, link_state *link, rex_u64 now, rex_e
 }
 
 static rex_result
-expire_link_timers(daemon_state *daemon, link_state *link, rex_u64 now, rex_error *err)
+expire_link_timers(daemon_state *daemon, link_state *link, rex_time now, rex_error *err)
 {
     unsigned index;
 
     if (link == NULL)
         return REX_OK;
-    if (link->state != REVERSE_DONE && link->handshake_deadline_ms != 0U
-        && now >= link->handshake_deadline_ms) {
+    if (link->state != REVERSE_DONE && !rex_time_is_unset(link->handshake_deadline)
+        && rex_time_reached(now, link->handshake_deadline)) {
         rex_error_set(err, REX_ERR_TIMEOUT, "reverse handshake timed out");
         return REX_ERR_TIMEOUT;
     }
@@ -2875,7 +2894,8 @@ expire_link_timers(daemon_state *daemon, link_state *link, rex_u64 now, rex_erro
         exec_stream *stream = &link->streams[index];
         rex_result result;
 
-        if (stream->id == 0U || stream->deadline_ms == 0U || now < stream->deadline_ms)
+        if (stream->id == 0U || rex_time_is_unset(stream->deadline)
+            || rex_time_before(now, stream->deadline))
             continue;
         if (stream->role == REVERSE_STREAM_REPLY) {
             result = rex_yamux_reset_stream(link->mux, stream->id, err);
@@ -2903,7 +2923,7 @@ expire_link_timers(daemon_state *daemon, link_state *link, rex_u64 now, rex_erro
                 err
             );
         } else {
-            stream->deadline_ms = 0U;
+            stream->deadline = rex_time_from_ms(0U);
             result = REX_OK;
         }
         if (result != REX_OK)
@@ -2920,7 +2940,7 @@ expire_link_timers(daemon_state *daemon, link_state *link, rex_u64 now, rex_erro
     return REX_OK;
 }
 
-static rex_result expire_session_timers(daemon_state *daemon, rex_u64 now, rex_error *err)
+static rex_result expire_session_timers(daemon_state *daemon, rex_time now, rex_error *err)
 {
     {
         rex_result result = expire_retires(daemon, now, err);
@@ -3252,11 +3272,11 @@ static int link_needs_input(daemon_state *daemon, link_state *link)
 
 static void drain_transport(daemon_state *daemon, link_state *link, rex_u32 timeout_ms)
 {
-    rex_u64 deadline = rex_now_ms() + timeout_ms;
+    rex_time deadline = rex_time_add(rex_time_now(), rex_duration_ms(timeout_ms));
     rex_error drain_error;
 
     rex_error_clear(&drain_error);
-    while (rex_now_ms() < deadline) {
+    while (rex_time_before(rex_time_now(), deadline)) {
         rex_event event;
         rex_bool progress;
         rex_result result = pump_transport(daemon, link, &progress, &drain_error);
@@ -3339,9 +3359,9 @@ static void link_invalidate(link_state *link)
     link->control_id = 0U;
     link->protocol_minor = 0U;
     link->tx_offset = 0U;
-    link->handshake_deadline_ms = 0U;
-    link->next_ping_ms = 0U;
-    link->ping_deadline_ms = 0U;
+    link->handshake_deadline = rex_time_from_ms(0U);
+    link->next_ping = rex_time_from_ms(0U);
+    link->ping_deadline = rex_time_from_ms(0U);
     link->ping_value = 0U;
     link->missed_pongs = 0U;
     link->ping_pending = REX_FALSE;
@@ -3356,14 +3376,14 @@ static void link_teardown(link_state *link)
     link_invalidate(link);
 }
 
-static void detach_sessions(daemon_state *daemon, rex_u64 now)
+static void detach_sessions(daemon_state *daemon, rex_time now)
 {
     exec_session *session;
 
     for (session = daemon->broker.sessions; session != NULL; session = session->next) {
         reset_session_attachment(session, 0U);
-        if (!session_retiring(session) && session->detached_since_ms == 0U)
-            session->detached_since_ms = now;
+        if (!session_retiring(session) && rex_time_is_unset(session->detached_since))
+            session->detached_since = now;
         log_session_event(daemon, REX_LOG_DEBUG, "session detached", session);
     }
 }
@@ -3380,9 +3400,9 @@ static void reattach_owned_sessions(daemon_state *daemon, link_state *link)
         if (session_retiring(session) || session->owner_broker_id[0] == '\0'
             || !session_owned_by_link(link, session))
             continue;
-        if (session->detached_since_ms == 0U)
+        if (rex_time_is_unset(session->detached_since))
             continue;
-        session->detached_since_ms = 0U;
+        session->detached_since = rex_time_from_ms(0U);
         log_session_event(daemon, REX_LOG_DEBUG, "session reattached", session);
     }
 }
@@ -3390,15 +3410,15 @@ static void reattach_owned_sessions(daemon_state *daemon, link_state *link)
 static rex_result wait_backoff(daemon_state *daemon, rex_u32 delay_ms, rex_error *err)
 {
     rex_core *core = daemon->core;
-    rex_u64 deadline = rex_now_ms() + (rex_u64)delay_ms;
+    rex_time deadline = rex_time_add(rex_time_now(), rex_duration_ms(delay_ms));
 
     while (!core->stop_requested && !rex_stop_requested()) {
-        rex_u64 now = rex_now_ms();
+        rex_time now = rex_time_now();
         rex_u32 wait_ms;
         rex_event event;
         rex_result result;
 
-        if (now >= deadline)
+        if (rex_time_reached(now, deadline))
             return REX_OK;
         result = process_port_events(daemon, err);
         if (result != REX_OK)
@@ -3406,8 +3426,10 @@ static rex_result wait_backoff(daemon_state *daemon, rex_u32 delay_ms, rex_error
         result = expire_session_timers(daemon, now, err);
         if (result != REX_OK)
             return result;
-        wait_ms =
-            (deadline - now > REVERSE_WAIT_IDLE) ? REVERSE_WAIT_IDLE : (rex_u32)(deadline - now);
+        wait_ms = (rex_u32)REX_MIN(
+            rex_duration_value(rex_time_remaining(now, deadline)),
+            (rex_u64)REVERSE_WAIT_IDLE
+        );
         memset(&event, 0, sizeof(event));
         if (rex_loop_wait_event(core->loop, &event, wait_ms)) {
             result = handle_port_event(daemon, &event, err);
@@ -3421,7 +3443,7 @@ static rex_result wait_backoff(daemon_state *daemon, rex_u32 delay_ms, rex_error
 static rex_result connect_link(daemon_state *daemon, link_state *link, rex_error *err)
 {
     rex_core *core = daemon->core;
-    rex_u64 handshake_deadline;
+    rex_time handshake_deadline;
     rex_result result;
 
     {
@@ -3446,8 +3468,9 @@ static rex_result connect_link(daemon_state *daemon, link_state *link, rex_error
         rex_log_begin(&line, REX_LOG_INFO, "reverse", "connected");
         rex_log_flush(&line);
     }
-    handshake_deadline = rex_now_ms() + REVERSE_HANDSHAKE_TIMEOUT_MS;
-    link->handshake_deadline_ms = handshake_deadline;
+    handshake_deadline =
+        rex_time_add(rex_time_now(), rex_duration_ms(REVERSE_HANDSHAKE_TIMEOUT_MS));
+    link->handshake_deadline = handshake_deadline;
     result = rex_net_set_nonblocking(link->net, err);
     if (result != REX_OK)
         return result;
@@ -3482,7 +3505,7 @@ static rex_result run_link_loop(daemon_state *daemon, link_state *link, rex_erro
         rex_bool peer_closed = REX_FALSE;
         rex_bool made_progress = REX_FALSE;
         rex_bool step_progress;
-        rex_u64 now;
+        rex_time now;
         unsigned processed = 0U;
         rex_event event;
 
@@ -3491,7 +3514,7 @@ static rex_result run_link_loop(daemon_state *daemon, link_state *link, rex_erro
         result = process_port_events(daemon, err);
         if (result != REX_OK)
             return result;
-        now = rex_now_ms();
+        now = rex_time_now();
         result = expire_link_timers(daemon, link, now, err);
         if (result != REX_OK)
             return result;
@@ -3757,13 +3780,13 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         rex_bool made_progress = REX_FALSE;
         rex_bool step_progress;
         rex_bool lost = REX_FALSE;
-        rex_u64 now;
+        rex_time now;
 
         if (core->stop_requested || rex_stop_requested()) {
             core->stop_reason = REX_STOP_SIGNAL;
             break;
         }
-        now = rex_now_ms();
+        now = rex_time_now();
 
         {
             unsigned accepted = 0U;
@@ -3796,7 +3819,8 @@ static rex_result run_direct(rex_core *core, rex_error *err)
                 link_init(slot);
                 make_connection(&daemon, slot);
                 slot->net = net;
-                slot->handshake_deadline_ms = now + REVERSE_HANDSHAKE_TIMEOUT_MS;
+                slot->handshake_deadline =
+                    rex_time_add(now, rex_duration_ms(REVERSE_HANDSHAKE_TIMEOUT_MS));
 
                 result = rex_net_set_nonblocking(slot->net, err);
                 if (result == REX_OK)
@@ -3824,7 +3848,7 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         result = process_port_events(&daemon, err);
         if (result != REX_OK)
             break;
-        now = rex_now_ms();
+        now = rex_time_now();
         result = expire_link_timers(&daemon, daemon.broker.active_link, now, err);
         if (result != REX_OK)
             break;
@@ -3844,8 +3868,8 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         made_progress |= step_progress;
 
         if (daemon.broker.candidate_link != NULL
-            && daemon.broker.candidate_link->handshake_deadline_ms != 0U
-            && rex_now_ms() >= daemon.broker.candidate_link->handshake_deadline_ms) {
+            && !rex_time_is_unset(daemon.broker.candidate_link->handshake_deadline)
+            && rex_time_reached(rex_time_now(), daemon.broker.candidate_link->handshake_deadline)) {
             rex_log_line line;
             rex_log_begin(&line, REX_LOG_WARN, "direct", "candidate timed out");
             rex_log_str(&line, "connection", daemon.broker.candidate_link->connection);

@@ -4,6 +4,7 @@
 #include "rex/rex_types.h"
 #include "rex/rex_error.h"
 #include "rex/rex_buf.h"
+#include "rex/rex_time.h"
 #include "rex/generated/messages.h"
 #include "rex/generated/wire_types.h"
 
@@ -64,12 +65,13 @@ rex_result rex_transfer_process(
     rex_transfer *transfer,
     rex_buf *input,
     unsigned max_frames,
-    rex_u64 now,
+    rex_time now,
     rex_error *err
 );
-rex_result rex_transfer_flush(rex_transfer *transfer, rex_size budget, rex_u64 now, rex_error *err);
-rex_result rex_transfer_expire(rex_transfer *transfer, rex_u64 now, rex_error *err);
-void rex_transfer_touch(rex_transfer *transfer, rex_u64 now);
+rex_result
+rex_transfer_flush(rex_transfer *transfer, rex_size budget, rex_time now, rex_error *err);
+rex_result rex_transfer_expire(rex_transfer *transfer, rex_time now, rex_error *err);
+void rex_transfer_touch(rex_transfer *transfer, rex_time now);
 int rex_transfer_finished(const rex_transfer *transfer);
 int rex_transfer_failed(const rex_transfer *transfer);
 void rex_transfer_abort(rex_transfer *transfer);

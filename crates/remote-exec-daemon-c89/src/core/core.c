@@ -58,7 +58,7 @@ rex_result rex_core_init(
         memset(core, 0, sizeof(*core));
         return result;
     }
-    core->started_ms = rex_now_ms();
+    core->started = rex_time_now();
     return REX_OK;
 }
 
@@ -112,7 +112,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
     rex_buf output;
     rex_event event;
     rex_result result;
-    rex_u64 deadline;
+    rex_time deadline;
     const char *port_name;
     const char *shell;
     int saw_eof = 0;
@@ -151,7 +151,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
         return result;
     }
     rex_buf_init(&output);
-    deadline = rex_now_ms() + 10000U;
+    deadline = rex_time_add(rex_time_now(), rex_duration_ms(10000U));
     for (;;) {
         rex_size copied;
         int got;
@@ -196,7 +196,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
         exit_code = view.exit_code;
         if (saw_eof && saw_exit)
             break;
-        if (rex_now_ms() >= deadline) {
+        if (rex_time_reached(rex_time_now(), deadline)) {
             rex_error_set(err, REX_ERR_TIMEOUT, "self-test timed out");
             result = REX_ERR_TIMEOUT;
             break;

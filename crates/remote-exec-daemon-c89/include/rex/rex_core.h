@@ -20,7 +20,7 @@ typedef struct {
     rex_block_pool blocks;
     rex_bool stop_requested;
     rex_stop_reason stop_reason;
-    rex_u64 started_ms;
+    rex_time started;
 } rex_core;
 
 const char *rex_stop_reason_name(rex_stop_reason reason);

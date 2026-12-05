@@ -245,7 +245,7 @@ static void test_capture_event_order(void)
             if (exit_first) {
                 post_event(&fixture, session->token, TEST_PROCESS_EXIT, 7);
                 CHECK(session->source_phase == EXEC_SOURCE_EXITED);
-                CHECK(session->drain_deadline_ms != 0U);
+                CHECK(!rex_time_is_unset(session->drain_deadline));
                 CHECK(!session_has_terminal(session));
                 post_output(&fixture, session->token, "tail");
                 post_event(&fixture, session->token, end, 0);
@@ -262,7 +262,7 @@ static void test_capture_event_order(void)
                 == (failed ? REX_WIRE_SOURCE_OUTCOME_KIND_CAPTURE_FAILED
                            : REX_WIRE_SOURCE_OUTCOME_KIND_EXITED)
             );
-            CHECK(session->drain_deadline_ms == 0U);
+            CHECK(rex_time_is_unset(session->drain_deadline));
             terminal = session->terminal;
             post_event(&fixture, session->token, TEST_CAPTURE_ERROR, 0);
             post_event(&fixture, session->token, TEST_PROCESS_EXIT, 99);
@@ -296,7 +296,7 @@ static void test_abandoned_source_late_events(void)
         CHECK(!session_has_terminal(session));
         CHECK(session_source(session).next_offset == 5U);
         if (exited) {
-            CHECK(expire_retires(&fixture.daemon, session->retire.deadline_ms, NULL) == REX_OK);
+            CHECK(expire_retires(&fixture.daemon, session->retire.deadline, NULL) == REX_OK);
         } else {
             post_event(&fixture, token, TEST_CAPTURE_EOF, 0);
             post_event(&fixture, token, TEST_CAPTURE_ERROR, 0);
@@ -339,13 +339,13 @@ static void test_cleanup_survives_detach(void)
         begin_bounded_abandon(
             &fixture.daemon,
             retiring,
-            100U,
+            rex_time_from_ms(100U),
             "test bounded abandon",
             REX_LOG_DEBUG
         );
-        deadline = retiring->retire.deadline_ms;
-        detach_sessions(&fixture.daemon, 101U);
-        CHECK(retiring->retire.deadline_ms == deadline);
+        deadline = rex_time_ms(retiring->retire.deadline);
+        detach_sessions(&fixture.daemon, rex_time_from_ms(101U));
+        CHECK(rex_time_ms(retiring->retire.deadline) == deadline);
         CHECK(session_retiring(retiring));
         CHECK(!completed->attachment.terminal_sent);
         CHECK(completed->attachment.stream_id == 0U);
@@ -360,9 +360,9 @@ static void test_cleanup_survives_detach(void)
         if (exit_first) {
             post_event(&fixture, token, TEST_PROCESS_EXIT, 0);
         } else {
-            CHECK(expire_retires(&fixture.daemon, deadline - 1U, NULL) == REX_OK);
+            CHECK(expire_retires(&fixture.daemon, rex_time_from_ms(deadline - 1U), NULL) == REX_OK);
             CHECK(find_session_by_token(&fixture.daemon.broker, token) == retiring);
-            CHECK(expire_retires(&fixture.daemon, deadline, NULL) == REX_OK);
+            CHECK(expire_retires(&fixture.daemon, rex_time_from_ms(deadline), NULL) == REX_OK);
         }
         CHECK(find_session_by_token(&fixture.daemon.broker, token) == NULL);
         post_output(&fixture, token, "after removal");
@@ -656,10 +656,10 @@ static void test_release_fin_then_reply_backpressure(void)
     token = session->token;
     kill_calls = retired_calls = 0U;
     first = issue_release(&fixture, session, 1);
-    deadline = session->retire.deadline_ms;
+    deadline = rex_time_ms(session->retire.deadline);
     second = issue_release(&fixture, session, 1);
     CHECK(kill_calls == 1U && retired_calls == 0U);
-    CHECK(session->retire.deadline_ms == deadline);
+    CHECK(rex_time_ms(session->retire.deadline) == deadline);
     stream = find_stream(&fixture.link, first);
     CHECK(stream != NULL && stream->input.len == 0U);
     CHECK(stream->role == REVERSE_STREAM_RELEASE_WAIT && stream->session == session);
@@ -718,7 +718,7 @@ static void test_cancelled_releases_do_not_exhaust_waiters(void)
     id = issue_release(&fixture, session, 1);
     CHECK(find_stream(&fixture.link, id) != NULL);
     CHECK(kill_calls == 1U && retired_calls == 0U);
-    CHECK(expire_retires(&fixture.daemon, session->retire.deadline_ms, NULL) == REX_OK);
+    CHECK(expire_retires(&fixture.daemon, session->retire.deadline, NULL) == REX_OK);
     CHECK(fixture.daemon.broker.sessions == NULL);
     CHECK(kill_calls == 1U && retired_calls == 1U);
     check_response(&fixture, id, REX_MSG_EXEC_RELEASED);
@@ -768,11 +768,11 @@ static void test_release_waiter_does_not_survive_link(void)
     session->proc = (rex_proc *)(void *)&fixture;
     token = session->token;
     old_id = issue_release(&fixture, session, 1);
-    deadline = session->retire.deadline_ms;
-    detach_sessions(&fixture.daemon, 101U);
+    deadline = rex_time_ms(session->retire.deadline);
+    detach_sessions(&fixture.daemon, rex_time_from_ms(101U));
     link_teardown(&fixture.link);
     CHECK(session_retiring(session));
-    CHECK(session->retire.deadline_ms == deadline);
+    CHECK(rex_time_ms(session->retire.deadline) == deadline);
     link_init(&fixture.link);
     fixture.link.state = REVERSE_DONE;
     fixture.link.mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
@@ -816,13 +816,13 @@ static void test_release_source_reset_keeps_cleanup(void)
     session->attachment.takeover = 1;
     kill_calls = retired_calls = 0U;
     release_id = issue_release(&fixture, session, 1);
-    deadline = session->retire.deadline_ms;
+    deadline = rex_time_ms(session->retire.deadline);
     rex_yamux_discard_output(fixture.link.mux);
     peer_stream_close(&fixture, source_id, REX_YAMUX_FLAG_RST);
     CHECK(process_yamux_events(&fixture.daemon, &fixture.link, &processed, NULL) == REX_OK);
     CHECK(find_stream(&fixture.link, source_id) == NULL);
     CHECK(session_retiring(session));
-    CHECK(session->retire.deadline_ms == deadline);
+    CHECK(rex_time_ms(session->retire.deadline) == deadline);
     CHECK(kill_calls == 1U && retired_calls == 0U);
     post_event(&fixture, token, TEST_PROCESS_EXIT, 0);
     CHECK(fixture.daemon.broker.sessions == NULL);
@@ -931,10 +931,16 @@ static void test_reply_expiry(void)
         send_exec_control_reply(&fixture.daemon, &fixture.link, stream, REX_MSG_EXEC_RELEASED, NULL)
         == REX_OK
     );
-    deadline = stream->deadline_ms;
-    CHECK(expire_link_timers(&fixture.daemon, &fixture.link, deadline - 1U, NULL) == REX_OK);
+    deadline = rex_time_ms(stream->deadline);
+    CHECK(
+        expire_link_timers(&fixture.daemon, &fixture.link, rex_time_from_ms(deadline - 1U), NULL)
+        == REX_OK
+    );
     CHECK(stream->role == REVERSE_STREAM_REPLY);
-    CHECK(expire_link_timers(&fixture.daemon, &fixture.link, deadline, NULL) == REX_OK);
+    CHECK(
+        expire_link_timers(&fixture.daemon, &fixture.link, rex_time_from_ms(deadline), NULL)
+        == REX_OK
+    );
     CHECK(find_stream(&fixture.link, id) == NULL);
     CHECK(!rex_yamux_failed(fixture.link.mux));
     CHECK(rex_yamux_next_frame(fixture.link.mux, &frame));
@@ -1072,7 +1078,7 @@ static void test_activate_reply_backpressure(void)
     snprintf(session->owner_broker_id, sizeof(session->owner_broker_id), "owner");
     foreign = fixture_session(&fixture);
     snprintf(foreign->owner_broker_id, sizeof(foreign->owner_broker_id), "other");
-    foreign->detached_since_ms = 1234U;
+    foreign->detached_since = rex_time_from_ms(1234U);
     memset(&activate, 0, sizeof(activate));
     activate.connection_id = str_of("candidate");
     rex_buf_init(&body);
@@ -1102,8 +1108,8 @@ static void test_activate_reply_backpressure(void)
     CHECK(fixture.daemon.broker.active_link == &fixture.link);
     CHECK(fixture.daemon.broker.candidate_link == NULL);
     CHECK(!session->attachment.opened);
-    CHECK(session->detached_since_ms == 0U);
-    CHECK(foreign->detached_since_ms == 1234U);
+    CHECK(rex_time_is_unset(session->detached_since));
+    CHECK(rex_time_ms(foreign->detached_since) == 1234U);
     check_response(&fixture, id, REX_MSG_ACTIVATED);
     session->attachment.opened = 1;
     CHECK(flush_control_reply(&fixture.daemon, &fixture.link, NULL) == REX_OK);
@@ -1714,7 +1720,7 @@ static void test_detached_source_maintenance(void)
     link_state candidate;
     exec_session *session;
     rex_u64 token;
-    rex_u64 deadline;
+    rex_time deadline;
     rex_wire_SourceTerminal terminal;
     rex_bool progress;
 
@@ -1723,13 +1729,13 @@ static void test_detached_source_maintenance(void)
     token = session->token;
     post_output(&fixture, token, "saved");
     post_event(&fixture, token, TEST_PROCESS_EXIT, 7);
-    deadline = session->drain_deadline_ms;
-    CHECK(deadline != 0U);
+    deadline = session->drain_deadline;
+    CHECK(!rex_time_is_unset(deadline));
     candidate_open(&fixture, &candidate);
     disconnect_link(&fixture.daemon, &fixture.link);
     CHECK(fixture.daemon.broker.active_link == NULL);
     CHECK(expire_session_timers(&fixture.daemon, deadline, NULL) == REX_OK);
-    CHECK(session->drain_deadline_ms == 0U);
+    CHECK(rex_time_is_unset(session->drain_deadline));
     /* Source facts can become complete without an output attachment. */
     post_event(&fixture, token, TEST_CAPTURE_EOF, 0);
     CHECK(flush_sessions(&fixture.daemon, &progress, NULL) == REX_OK);
@@ -1739,8 +1745,10 @@ static void test_detached_source_maintenance(void)
     terminal = session->terminal;
     CHECK(flush_sessions(&fixture.daemon, &progress, NULL) == REX_OK);
     CHECK(memcmp(&terminal, &session->terminal, sizeof(terminal)) == 0);
-    deadline = session->detached_since_ms
-               + (rex_u64)fixture.core.config.broker_disconnect_ttl_seconds * 1000U;
+    deadline = rex_time_add(
+        session->detached_since,
+        rex_duration_ms((rex_u64)fixture.core.config.broker_disconnect_ttl_seconds * 1000U)
+    );
     CHECK(expire_session_timers(&fixture.daemon, deadline, NULL) == REX_OK);
     CHECK(fixture.daemon.broker.sessions == NULL);
     CHECK(fixture.daemon.broker.candidate_link == &candidate);
@@ -1794,7 +1802,7 @@ static void test_candidate_activated_then_disconnected(void)
     disconnect_link(&fixture.daemon, &candidate);
     CHECK(fixture.daemon.broker.active_link == NULL);
     CHECK(fixture.daemon.broker.candidate_link == NULL);
-    CHECK(candidate.mux == NULL && session->detached_since_ms != 0U);
+    CHECK(candidate.mux == NULL && !rex_time_is_unset(session->detached_since));
     CHECK(session->attachment.stream_id == 0U);
     CHECK(flush_sessions(&fixture.daemon, &progress, NULL) == REX_OK);
     CHECK(!progress);
@@ -2639,11 +2647,11 @@ static void test_registration_send_timeout(void)
     runtime_fixture fixture;
     rex_error error;
     rex_result result;
-    rex_u64 deadline;
+    rex_time deadline;
 
     fixture_open(&fixture);
     send_allowance = 0U;
-    deadline = rex_now_ms() + 1000U;
+    deadline = rex_time_add(rex_time_now(), rex_duration_ms(1000U));
     rex_error_clear(&error);
     result = send_registration(&fixture.daemon, &fixture.link, deadline, &error);
     CHECK(result == REX_ERR_TIMEOUT);
@@ -2664,9 +2672,12 @@ static void test_liveness_probe_timeout(void)
     fixture.core.config.liveness_interval_ms = 1000U;
     fixture.core.config.liveness_timeout_ms = 100U;
     fixture.core.config.liveness_missed_pongs = 2U;
-    fixture.link.next_ping_ms = 1000U;
+    fixture.link.next_ping = rex_time_from_ms(1000U);
     rex_error_clear(&error);
-    CHECK(expire_link_timers(&fixture.daemon, &fixture.link, 1000U, &error) == REX_OK);
+    CHECK(
+        expire_link_timers(&fixture.daemon, &fixture.link, rex_time_from_ms(1000U), &error)
+        == REX_OK
+    );
     CHECK(fixture.link.ping_pending && fixture.link.ping_queued);
     CHECK(fixture.link.ping_value == 1U);
 
@@ -2676,16 +2687,28 @@ static void test_liveness_probe_timeout(void)
     CHECK(handle_stream_event(&fixture.daemon, &fixture.link, &event, &error) == REX_OK);
     CHECK(!fixture.link.ping_pending && fixture.link.missed_pongs == 0U);
 
-    fixture.link.next_ping_ms = 2000U;
-    CHECK(expire_link_timers(&fixture.daemon, &fixture.link, 2000U, &error) == REX_OK);
+    fixture.link.next_ping = rex_time_from_ms(2000U);
+    CHECK(
+        expire_link_timers(&fixture.daemon, &fixture.link, rex_time_from_ms(2000U), &error)
+        == REX_OK
+    );
     CHECK(fixture.link.ping_pending);
-    CHECK(expire_link_timers(&fixture.daemon, &fixture.link, 2100U, &error) == REX_OK);
+    CHECK(
+        expire_link_timers(&fixture.daemon, &fixture.link, rex_time_from_ms(2100U), &error)
+        == REX_OK
+    );
     CHECK(!fixture.link.ping_pending && fixture.link.missed_pongs == 1U);
 
-    fixture.link.next_ping_ms = 2100U;
-    CHECK(expire_link_timers(&fixture.daemon, &fixture.link, 2100U, &error) == REX_OK);
+    fixture.link.next_ping = rex_time_from_ms(2100U);
+    CHECK(
+        expire_link_timers(&fixture.daemon, &fixture.link, rex_time_from_ms(2100U), &error)
+        == REX_OK
+    );
     CHECK(fixture.link.ping_pending);
-    CHECK(expire_link_timers(&fixture.daemon, &fixture.link, 2200U, &error) == REX_ERR_TIMEOUT);
+    CHECK(
+        expire_link_timers(&fixture.daemon, &fixture.link, rex_time_from_ms(2200U), &error)
+        == REX_ERR_TIMEOUT
+    );
     CHECK(error.code == REX_ERR_TIMEOUT);
     fixture_close(&fixture);
 }

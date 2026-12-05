@@ -352,17 +352,17 @@ static void test_error_delivery(void)
     transfer = open_failed_export(&io);
     CHECK(rex_transfer_failed(transfer));
     CHECK(!rex_transfer_finished(transfer));
-    CHECK(rex_transfer_flush(transfer, 65536U, 1U, NULL) == REX_OK);
+    CHECK(rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(1U)), NULL) == REX_OK);
     CHECK(rex_transfer_failed(transfer));
     CHECK(!rex_transfer_finished(transfer));
     CHECK(io.sent == 0U);
     io.blocked = 0;
-    CHECK(rex_transfer_flush(transfer, 65536U, 2U, NULL) == REX_OK);
+    CHECK(rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(2U)), NULL) == REX_OK);
     CHECK(io.sent == 1U);
     CHECK(io.kind == REX_MSG_ERROR);
     CHECK(rex_transfer_finished(transfer));
     CHECK(rex_transfer_failed(transfer));
-    CHECK(rex_transfer_flush(transfer, 65536U, 3U, NULL) == REX_OK);
+    CHECK(rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(3U)), NULL) == REX_OK);
     CHECK(io.sent == 1U);
     rex_transfer_abort(transfer);
     CHECK(rex_transfer_failed(transfer));
@@ -381,7 +381,10 @@ static void test_unsendable_error(void)
     fail_error_encoding = 0;
     CHECK(rex_transfer_failed(transfer));
     CHECK(!rex_transfer_finished(transfer));
-    CHECK(rex_transfer_flush(transfer, 65536U, 1U, &error) == REX_ERR_NOMEM);
+    CHECK(
+        rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(1U)), &error)
+        == REX_ERR_NOMEM
+    );
     CHECK(error.code == REX_ERR_NOMEM);
     CHECK(io.sent == 0U);
     rex_transfer_free(transfer);
@@ -410,7 +413,10 @@ static void test_import_peer_error_encoding_failure(void)
     CHECK(rt_import_peer_error(&transfer, view, NULL) == REX_OK);
     fail_error_encoding = 0;
     CHECK(rex_transfer_failed(&transfer));
-    CHECK(rex_transfer_flush(&transfer, 65536U, 1U, NULL) == REX_ERR_NOMEM);
+    CHECK(
+        rex_transfer_flush(&transfer, 65536U, rex_time_from_ms((rex_u64)(1U)), NULL)
+        == REX_ERR_NOMEM
+    );
     CHECK(!rex_transfer_finished(&transfer));
     rex_buf_free(&transfer.pending_body);
     rex_buf_free(&body);
@@ -432,10 +438,10 @@ static void test_completion_delivery(void)
     rt_queue_complete(&transfer, 0U, 0U, 0U, 0U, REX_WIRE_DESTINATION_STATE_MERGED);
     CHECK(!rex_transfer_finished(&transfer));
     CHECK(!rex_transfer_failed(&transfer));
-    CHECK(rex_transfer_flush(&transfer, 65536U, 1U, NULL) == REX_OK);
+    CHECK(rex_transfer_flush(&transfer, 65536U, rex_time_from_ms((rex_u64)(1U)), NULL) == REX_OK);
     CHECK(io.sent == 0U);
     io.blocked = 0;
-    CHECK(rex_transfer_flush(&transfer, 65536U, 3U, NULL) == REX_OK);
+    CHECK(rex_transfer_flush(&transfer, 65536U, rex_time_from_ms((rex_u64)(3U)), NULL) == REX_OK);
     CHECK(io.sent == 1U);
     CHECK(io.kind == REX_MSG_TRANSFER_COMPLETE);
     CHECK(rex_transfer_finished(&transfer));
@@ -475,10 +481,15 @@ static void test_peer_failure_during_completion(void)
         view.data = body.data;
         view.len = body.len;
         CHECK(rex_envelope_encode(&input, REX_MSG_ERROR, view, NULL) == REX_OK);
-        CHECK(rex_transfer_process(&transfer, &input, 4U, 1U, NULL) == REX_OK);
+        CHECK(
+            rex_transfer_process(&transfer, &input, 4U, rex_time_from_ms((rex_u64)(1U)), NULL)
+            == REX_OK
+        );
         CHECK(input.len == 0U);
         CHECK(rex_transfer_failed(&transfer));
-        CHECK(rex_transfer_flush(&transfer, 65536U, 2U, NULL) == REX_OK);
+        CHECK(
+            rex_transfer_flush(&transfer, 65536U, rex_time_from_ms((rex_u64)(2U)), NULL) == REX_OK
+        );
         CHECK(rex_transfer_finished(&transfer));
         CHECK(rex_transfer_failed(&transfer));
         /* Import replies with its partial snapshot; Export stops sending. */
@@ -505,12 +516,12 @@ static void test_completion_timeout(void)
     transfer.phase = RT_PHASE_STREAM;
     transfer.io.ctx = &io;
     transfer.io.send = send_frame;
-    transfer.deadline_ms = 100U;
+    transfer.deadline = rex_time_from_ms(100U);
     rex_buf_init(&transfer.pending_body);
     rt_queue_complete(&transfer, 0U, 0U, 0U, 0U, REX_WIRE_DESTINATION_STATE_MERGED);
-    CHECK(rex_transfer_expire(&transfer, 99U, NULL) == REX_OK);
+    CHECK(rex_transfer_expire(&transfer, rex_time_from_ms((rex_u64)(99U)), NULL) == REX_OK);
     CHECK(!rex_transfer_failed(&transfer));
-    CHECK(rex_transfer_expire(&transfer, 100U, NULL) == REX_OK);
+    CHECK(rex_transfer_expire(&transfer, rex_time_from_ms((rex_u64)(100U)), NULL) == REX_OK);
     CHECK(rex_transfer_failed(&transfer));
     CHECK(!rex_transfer_finished(&transfer));
     rex_arena_init(&arena);
@@ -520,7 +531,7 @@ static void test_completion_timeout(void)
     CHECK(error.code.len == strlen("request_timeout"));
     CHECK(memcmp(error.code.data, "request_timeout", error.code.len) == 0);
     rex_arena_reset(&arena);
-    CHECK(rex_transfer_flush(&transfer, 65536U, 100U, NULL) == REX_OK);
+    CHECK(rex_transfer_flush(&transfer, 65536U, rex_time_from_ms((rex_u64)(100U)), NULL) == REX_OK);
     CHECK(io.sent == 1U);
     CHECK(io.kind == REX_MSG_ERROR);
     CHECK(rex_transfer_finished(&transfer));
@@ -999,7 +1010,7 @@ static rex_transfer *open_import(
         == REX_OK
     );
     CHECK(transfer != NULL && !rex_transfer_failed(transfer));
-    CHECK(rex_transfer_flush(transfer, 65536U, 0U, NULL) == REX_OK);
+    CHECK(rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(0U)), NULL) == REX_OK);
     CHECK(state->kind == REX_MSG_TRANSFER_ACCEPT);
     return transfer;
 }
@@ -1108,7 +1119,9 @@ static void process_body(rex_transfer *transfer, rex_message_kind kind, const re
     view.len = body->len;
     rex_buf_init(&input);
     CHECK(rex_envelope_encode(&input, kind, view, NULL) == REX_OK);
-    CHECK(rex_transfer_process(transfer, &input, 4U, 1U, NULL) == REX_OK);
+    CHECK(
+        rex_transfer_process(transfer, &input, 4U, rex_time_from_ms((rex_u64)(1U)), NULL) == REX_OK
+    );
     rex_buf_free(&input);
 }
 
@@ -1279,7 +1292,9 @@ static void test_source_read_failures(void)
         read_calls = close_calls = 0U;
         fail_read_call = growth ? 0U : 1U;
         fail_growth_read = growth;
-        CHECK(rex_transfer_flush(&transfer, 65536U, 1U, NULL) == REX_OK);
+        CHECK(
+            rex_transfer_flush(&transfer, 65536U, rex_time_from_ms((rex_u64)(1U)), NULL) == REX_OK
+        );
         fail_read_call = 0U;
         fail_growth_read = 0;
         CHECK(rex_transfer_failed(&transfer) && rex_transfer_finished(&transfer));
@@ -1352,7 +1367,10 @@ static void test_export_entry_size_change_warns(void)
     rex_buf_init(&transfer.pending_body);
     CHECK(rex_fs_open_read(path, &transfer.work.export.file, &fs_error) == REX_OK);
     while (!rex_transfer_finished(&transfer) && rounds < 32U) {
-        CHECK(rex_transfer_flush(&transfer, 65536U, rounds + 1U, NULL) == REX_OK);
+        CHECK(
+            rex_transfer_flush(&transfer, 65536U, rex_time_from_ms((rex_u64)(rounds + 1U)), NULL)
+            == REX_OK
+        );
         ++rounds;
     }
     CHECK(rex_transfer_finished(&transfer) && !rex_transfer_failed(&transfer));
@@ -1397,11 +1415,14 @@ static void test_close_failure_backpressure(void)
     CHECK(error.has_system && error.system.os_code == EIO);
     check_partial(&error, REX_WIRE_DESTINATION_STATE_PARTIAL, 0U);
     for (index = 0U; index < 4U; ++index) {
-        CHECK(rex_transfer_flush(transfer, 65536U, index + 2U, NULL) == REX_OK);
+        CHECK(
+            rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(index + 2U)), NULL)
+            == REX_OK
+        );
         CHECK(!rex_transfer_finished(transfer) && close_calls == 1U);
     }
     io.blocked = 0;
-    CHECK(rex_transfer_flush(transfer, 65536U, 7U, NULL) == REX_OK);
+    CHECK(rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(7U)), NULL) == REX_OK);
     CHECK(rex_transfer_finished(transfer) && io.kind == REX_MSG_ERROR && io.completions == 0U);
     rex_arena_reset(&arena);
     rex_transfer_free(transfer);
@@ -1601,7 +1622,7 @@ static void test_completion_snapshot_without_allocations(void)
     CHECK(complete.warnings.count == 1U);
     warnings = (rex_wire_TransferWarning *)complete.warnings.items;
     CHECK(text_is(warnings[0].code, "test_mode_warning"));
-    CHECK(rex_transfer_flush(transfer, 65536U, 2U, NULL) == REX_OK);
+    CHECK(rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(2U)), NULL) == REX_OK);
     CHECK(io.completions == 1U && rex_transfer_finished(transfer));
     rex_arena_reset(&arena);
     rex_transfer_free(transfer);
@@ -1675,10 +1696,10 @@ static void test_peer_error_preserved_during_cleanup(void)
         (rex_wire_TransferWarning *)error.transfer_result.outcome.value.as_snapshot.warnings.items;
     CHECK(text_is(warnings[0].code, "transfer_directory_mode_cleanup_failed"));
     CHECK(text_is(warnings[1].code, "transfer_cleanup_failed"));
-    CHECK(rex_transfer_flush(transfer, 65536U, 1U, NULL) == REX_OK);
+    CHECK(rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(1U)), NULL) == REX_OK);
     CHECK(close_calls == 1U && !rex_transfer_finished(transfer));
     io.blocked = 0;
-    CHECK(rex_transfer_flush(transfer, 65536U, 2U, NULL) == REX_OK);
+    CHECK(rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(2U)), NULL) == REX_OK);
     CHECK(rex_transfer_finished(transfer) && io.kind == REX_MSG_ERROR && io.completions == 0U);
     rex_arena_reset(&arena);
     rex_buf_free(&body);
@@ -1732,7 +1753,10 @@ static void test_import_terminal_encoding_fallback(void)
         } else if (mode == 1U) {
             /* Two failed terminal encodes must cross the public boundary
                immediately so the owner can reset this stream. */
-            CHECK(rex_transfer_process(transfer, &input, 4U, 1U, &cause) == REX_ERR_NOMEM);
+            CHECK(
+                rex_transfer_process(transfer, &input, 4U, rex_time_from_ms((rex_u64)(1U)), &cause)
+                == REX_ERR_NOMEM
+            );
         } else {
             CHECK(
                 rt_destination_failure(transfer, "invalid_input", "bad_request", "terminal failure")
@@ -1744,9 +1768,15 @@ static void test_import_terminal_encoding_fallback(void)
         CHECK(io.completions == 0U && close_calls == 1U);
         if (mode == 1U) {
             CHECK(error_encodes == encodes + 2U);
-            CHECK(rex_transfer_flush(transfer, 65536U, 1U, &cause) == REX_ERR_NOMEM);
+            CHECK(
+                rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(1U)), &cause)
+                == REX_ERR_NOMEM
+            );
             CHECK(cause.code == REX_ERR_NOMEM && !rex_transfer_finished(transfer));
-            CHECK(rex_transfer_flush(transfer, 65536U, 2U, &cause) == REX_ERR_NOMEM);
+            CHECK(
+                rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(2U)), &cause)
+                == REX_ERR_NOMEM
+            );
             CHECK(io.sent == 1U); /* Only the earlier Accept was sent. */
         } else {
             rex_arena_init(&arena);
@@ -1758,10 +1788,16 @@ static void test_import_terminal_encoding_fallback(void)
                                : REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT)
             );
             io.blocked = 1;
-            CHECK(rex_transfer_flush(transfer, 65536U, 1U, NULL) == REX_OK);
+            CHECK(
+                rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(1U)), NULL)
+                == REX_OK
+            );
             CHECK(!rex_transfer_finished(transfer));
             io.blocked = 0;
-            CHECK(rex_transfer_flush(transfer, 65536U, 2U, NULL) == REX_OK);
+            CHECK(
+                rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(2U)), NULL)
+                == REX_OK
+            );
             CHECK(rex_transfer_finished(transfer) && io.kind == REX_MSG_ERROR);
             rex_arena_reset(&arena);
         }
@@ -1817,7 +1853,10 @@ static void test_root_and_terminal_input_order(void)
             CHECK(rt_import_finish(transfer) == REX_OK);
             CHECK(transfer->pending_kind == REX_MSG_TRANSFER_COMPLETE);
             io.blocked = 1;
-            CHECK(rex_transfer_flush(transfer, 65536U, 1U, NULL) == REX_OK);
+            CHECK(
+                rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(1U)), NULL)
+                == REX_OK
+            );
             rex_buf_clear(&body);
             memset(&entry, 0, sizeof(entry));
             entry.rel_path = rt_str("late");
@@ -1877,7 +1916,7 @@ static void test_short_write_and_cleanup_error(void)
     file = fopen(path, "rb");
     CHECK(file != NULL && fread(actual, 1U, sizeof(actual), file) == 1U);
     CHECK(actual[0] == 'p' && fclose(file) == 0);
-    CHECK(rex_transfer_flush(transfer, 65536U, 2U, NULL) == REX_OK);
+    CHECK(rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(2U)), NULL) == REX_OK);
     CHECK(io.kind == REX_MSG_ERROR && io.completions == 0U);
     rex_arena_reset(&arena);
     rex_transfer_free(transfer);

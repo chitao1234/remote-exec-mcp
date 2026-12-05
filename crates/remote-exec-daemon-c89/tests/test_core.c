@@ -102,6 +102,37 @@ static void test_build_version(void)
     CHECK(strstr(REX_BUILD_VERSION, "+c89.") != NULL);
 }
 
+static void test_time(void)
+{
+    rex_u32 last = 0U;
+    rex_u64 epoch = 0U;
+    rex_time start;
+    rex_time now;
+    rex_time deadline;
+
+    start = rex_time_from_ms(1000U);
+    now = rex_time_from_ms(1600U);
+    CHECK(rex_time_ms(start) == 1000U);
+    CHECK(rex_duration_value(rex_time_since(start, now)) == 600U);
+    CHECK(rex_duration_value(rex_time_since(now, start)) == 0U);
+    deadline = rex_time_add(start, rex_duration_ms(500U));
+    CHECK(rex_time_reached(now, deadline));
+    CHECK(!rex_time_before(now, deadline));
+    CHECK(rex_duration_value(rex_time_remaining(now, deadline)) == 0U);
+    deadline = rex_time_add(now, rex_duration_ms(500U));
+    CHECK(rex_time_before(now, deadline));
+    CHECK(!rex_time_reached(now, deadline));
+    CHECK(rex_duration_value(rex_time_remaining(now, deadline)) == 500U);
+    CHECK(rex_time_is_unset(rex_time_from_ms(0U)));
+    CHECK(!rex_time_is_unset(start));
+
+    /* 32-bit counter extension: growth, wrap, then a backward glitch. */
+    CHECK(rex_time_ms(rex_time_extend_u32(0xFFFFFF00U, &last, &epoch)) == 0xFFFFFF00U);
+    CHECK(rex_time_ms(rex_time_extend_u32(0x00000010U, &last, &epoch)) == 0x100000010U);
+    CHECK(rex_time_ms(rex_time_extend_u32(0x00000100U, &last, &epoch)) == 0x100000100U);
+    CHECK(rex_time_ms(rex_time_extend_u32(0x000000FFU, &last, &epoch)) == 0x100000100U);
+}
+
 static void test_stop_reason_names(void)
 {
     CHECK(strcmp(rex_stop_reason_name(REX_STOP_NONE), "none") == 0);
@@ -463,6 +494,7 @@ int main(void)
     test_buf_consume();
     test_build_version();
     test_stop_reason_names();
+    test_time();
     test_sources();
     test_config();
     test_workdir_error_bounds();

@@ -4,6 +4,7 @@
 #include "rex/rex_types.h"
 #include "rex/rex_error.h"
 #include "rex/rex_source.h"
+#include "rex/rex_time.h"
 
 typedef struct rex_loop rex_loop;
 
@@ -24,7 +25,6 @@ void rex_loop_wake(rex_loop *loop);
 int rex_loop_poll_event(rex_loop *loop, rex_event *event);
 int rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms);
 
-rex_u64 rex_now_ms(void);
 const char *rex_platform_name(void);
 rex_result rex_platform_self_path(char *path, rex_size capacity, rex_error *err);
 int rex_stop_requested(void);

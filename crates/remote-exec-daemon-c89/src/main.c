@@ -159,7 +159,11 @@ static int program_main(int argc, char **argv)
         rex_log_line line;
         rex_log_begin(&line, REX_LOG_INFO, "daemon", "stopping");
         rex_log_str(&line, "reason", rex_stop_reason_name(core.stop_reason));
-        rex_log_uint(&line, "uptime_ms", (unsigned long)(rex_now_ms() - core.started_ms));
+        rex_log_uint(
+            &line,
+            "uptime_ms",
+            (unsigned long)rex_duration_value(rex_time_since(core.started, rex_time_now()))
+        );
         rex_log_flush(&line);
     }
     rex_core_shutdown(&core);

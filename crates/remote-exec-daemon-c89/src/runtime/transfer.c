@@ -135,7 +135,7 @@ struct rex_transfer {
     rt_outcome outcome;
     rex_transfer_limits limits;
     rex_arena arena;
-    rex_u64 deadline_ms;
+    rex_time deadline;
 
     union {
         rt_export_state export;
@@ -195,10 +195,11 @@ static char *rt_alloc(rex_transfer *transfer, rex_size size)
     return (char *)rex_arena_alloc(&transfer->arena, size, 8U, NULL);
 }
 
-static void rt_set_deadline(rex_transfer *transfer, rex_u64 now)
+static void rt_set_deadline(rex_transfer *transfer, rex_time now)
 {
     if (transfer->limits.request_timeout_ms != 0U)
-        transfer->deadline_ms = now + transfer->limits.request_timeout_ms;
+        transfer->deadline =
+            rex_time_add(now, rex_duration_ms(transfer->limits.request_timeout_ms));
 }
 
 static int rt_path_absolute(const char *path)
@@ -2868,7 +2869,7 @@ rex_result rex_transfer_process(
     rex_transfer *transfer,
     rex_buf *input,
     unsigned max_frames,
-    rex_u64 now,
+    rex_time now,
     rex_error *err
 )
 {
@@ -2941,7 +2942,7 @@ rex_result rex_transfer_process(
     return REX_OK;
 }
 
-rex_result rex_transfer_flush(rex_transfer *transfer, rex_size budget, rex_u64 now, rex_error *err)
+rex_result rex_transfer_flush(rex_transfer *transfer, rex_size budget, rex_time now, rex_error *err)
 {
     rex_result result;
     rex_size used = 0U;
@@ -3005,14 +3006,14 @@ rex_result rex_transfer_flush(rex_transfer *transfer, rex_size budget, rex_u64 n
     return REX_OK;
 }
 
-rex_result rex_transfer_expire(rex_transfer *transfer, rex_u64 now, rex_error *err)
+rex_result rex_transfer_expire(rex_transfer *transfer, rex_time now, rex_error *err)
 {
     REX_UNUSED(err);
     if (transfer == NULL)
         return REX_ERR_INVALID;
     if (!rt_receives_input(transfer))
         return REX_OK;
-    if (transfer->deadline_ms != 0U && now >= transfer->deadline_ms) {
+    if (!rex_time_is_unset(transfer->deadline) && rex_time_reached(now, transfer->deadline)) {
         rt_fail(
             transfer,
             "timeout",
@@ -3024,7 +3025,7 @@ rex_result rex_transfer_expire(rex_transfer *transfer, rex_u64 now, rex_error *e
     return REX_OK;
 }
 
-void rex_transfer_touch(rex_transfer *transfer, rex_u64 now)
+void rex_transfer_touch(rex_transfer *transfer, rex_time now)
 {
     if (transfer != NULL)
         rt_set_deadline(transfer, now);

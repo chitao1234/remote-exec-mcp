@@ -1,5 +1,6 @@
 #include "rex/rex_mutex.h"
 #include "rex/rex_log.h"
+#include "rex/rex_time.h"
 
 #include <stdlib.h>
 
@@ -125,8 +126,8 @@ rex_result rex_condition_wait(rex_condition *condition, rex_mutex *locked_mutex,
     APIRET rc;
     ULONG posted = 0U;
     ULONG remaining = (ULONG)timeout_ms;
-    ULONG started = 0U;
-    rex_bool timed = REX_FALSE;
+    rex_time started;
+    rex_bool timed;
 
     if (condition == NULL || locked_mutex == NULL)
         return REX_ERR_INVALID;
@@ -139,28 +140,20 @@ rex_result rex_condition_wait(rex_condition *condition, rex_mutex *locked_mutex,
         return REX_ERR_IO;
     if (rex_mutex_unlock(locked_mutex) != REX_OK)
         return REX_ERR_IO;
-    if (timeout_ms != 0U) {
-        timed = DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &started, (ULONG)sizeof(started))
-                == NO_ERROR;
-    }
+    started = rex_time_now();
+    timed = timeout_ms != 0U;
     for (;;) {
         rc = DosWaitEventSem(condition->value, remaining);
         if (rc != ERROR_INTERRUPT)
             break;
         if (timed) {
-            ULONG now = 0U;
-            ULONG elapsed;
+            rex_u64 elapsed = rex_duration_value(rex_time_since(started, rex_time_now()));
 
-            if (DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &now, (ULONG)sizeof(now)) != NO_ERROR) {
-                rc = ERROR_INTERRUPT;
-                break;
-            }
-            elapsed = now - started;
-            if (elapsed >= (ULONG)timeout_ms) {
+            if (elapsed >= (rex_u64)timeout_ms) {
                 rc = ERROR_TIMEOUT;
                 break;
             }
-            remaining = (ULONG)timeout_ms - elapsed;
+            remaining = (ULONG)((rex_u64)timeout_ms - elapsed);
         }
     }
     if (rex_mutex_lock(locked_mutex) != REX_OK)

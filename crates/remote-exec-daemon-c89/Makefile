@@ -25,6 +25,7 @@ export LIB = $(WATCOM)/lib386;$(WATCOM)/lib386/os2
 
 CORE_SRCS = \
 	src/core/source.c \
+	src/core/time.c \
 	src/core/error.c \
 	src/core/buf.c \
 	src/core/block.c \
@@ -77,7 +78,7 @@ RUNTIME_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(RUNTIME_TEST_SRCS))
 RUNTIME_TEST_BIN = $(BUILD_DIR)/test-runtime
 
 TRANSFER_TEST_SRCS = tests/test_transfer.c src/core/error.c src/core/buf.c \
-	src/core/log.c $(WIRE_SRCS) src/port/posix/fs_posix.c
+	src/core/log.c src/core/time.c $(WIRE_SRCS) src/port/posix/fs_posix.c
 TRANSFER_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(TRANSFER_TEST_SRCS))
 TRANSFER_TEST_BIN = $(BUILD_DIR)/test-transfer
 
@@ -87,6 +88,7 @@ POSIX_PORT_TEST_BIN = $(BUILD_DIR)/test-posix-port
 CORE_TEST_SRCS = \
 	src/core/source.c \
 	tests/test_core.c \
+	src/core/time.c \
 	src/core/error.c \
 	src/core/buf.c \
 	src/core/block.c \
@@ -101,6 +103,7 @@ CORE_TEST_SRCS = \
 POSIX_PORT_TEST_SRCS = \
 	src/core/source.c \
 	tests/test_posix_port.c \
+	src/core/time.c \
 	src/core/error.c \
 	src/core/buf.c \
 	src/core/block.c \
@@ -154,6 +157,7 @@ SUPERVISOR_OS2_TEST_BIN = $(SUPERVISOR_BIN_DIR)/supervisor-test.exe
 OS2_TEST_CORE_SRCS = \
 	src/core/source.c \
 	tests/test_core.c \
+	src/core/time.c \
 	src/core/error.c \
 	src/core/buf.c \
 	src/core/block.c \
@@ -178,6 +182,7 @@ OS2_YAMUX_TEST_OBJ_DIR = $(BUILD_DIR)/os2-yamux-test/obj
 OS2_YAMUX_TEST_CFLAGS = $(OS2_CFLAGS) -DREX_YAMUX_TEST
 PEER_COMMON_SRCS = \
 	src/core/source.c \
+	src/core/time.c \
 	tests/peer.c \
 	src/core/error.c \
 	src/core/buf.c \
@@ -218,6 +223,7 @@ OS2_TEST_BINS = $(OS2_TEST_CORE_BIN) $(OS2_TEST_WIRE_BIN) $(OS2_TEST_YAMUX_BIN) 
 
 RUNNER_SRCS = \
 	src/core/source.c \
+	src/core/time.c \
 	tests/runner.c \
 	src/core/error.c \
 	src/core/buf.c \
