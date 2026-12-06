@@ -459,6 +459,9 @@ static int check_exit_at(
 #define CHECK_EXIT(self, what, terminal, expected) \
     check_exit_at((self), __FILE__, __LINE__, (what), (terminal), (long)(expected))
 
+static int
+build_path(const char *directory, const char *name, char separator, char *out, rex_size capacity);
+
 static rex_time now_time(peer *self)
 {
     REX_UNUSED(self);
@@ -1938,10 +1941,6 @@ static void test_config_shell(peer *self)
     rex_wire_SourceTerminal terminal;
     char error_code[PEER_MAX_ID];
 
-    if (self->environment.os2) {
-        printf("SKIP config shell marker needs a POSIX wrapper\n");
-        return;
-    }
     if (!open_exec(
             self,
             "echo c89-shell-probe c89-peer-command",
@@ -1957,7 +1956,9 @@ static void test_config_shell(peer *self)
         rex_buf_free(&output);
         return;
     }
+#if !defined(REX_PLATFORM_OS2)
     CHECK_CONTAINS(self, "config shell marker", &output, "c89-peer-config-shell");
+#endif
     CHECK_CONTAINS(self, "config shell command", &output, "c89-peer-command");
     CHECK_EXIT(self, "config shell result", &terminal, 0);
     rex_buf_free(&output);
@@ -1972,15 +1973,11 @@ static void test_request_shell(peer *self)
     rex_wire_SourceTerminal terminal;
     char error_code[PEER_MAX_ID];
 
-    if (self->environment.os2) {
-        printf("SKIP request shell marker needs a POSIX wrapper\n");
-        return;
-    }
     if (!open_exec_full(
             self,
             "echo c89-peer-request-shell",
             NULL,
-            "/bin/sh",
+            self->environment.shell,
             &stream_id,
             session_id,
             sizeof(session_id)
@@ -1994,7 +1991,9 @@ static void test_request_shell(peer *self)
         return;
     }
     CHECK_CONTAINS(self, "request shell", &output, "c89-peer-request-shell");
+#if !defined(REX_PLATFORM_OS2)
     CHECK_EXCLUDES(self, "request shell wins", &output, "c89-peer-config-shell");
+#endif
     CHECK_EXIT(self, "request shell result", &terminal, 0);
     rex_buf_free(&output);
     exec_release(self, session_id);
@@ -2055,16 +2054,71 @@ static void test_output_high_bytes(peer *self)
 static void test_binary_output_is_utf8(peer *self)
 {
     static const rex_u8 expected[] = {0xEFU, 0xBFU, 0xBDU, 0x00U, 0xE2U, 0x82U, 0xACU};
-    static const char command[] = "printf '\\377\\000\\342\\202\\254' > .c89-binary-output; "
-                                  "cat .c89-binary-output; rm -f .c89-binary-output";
+    static const rex_u8 raw[] = {0xFFU, 0x00U, 0xE2U, 0x82U, 0xACU};
+    char path[PEER_PATH_BYTES];
+    char command[64];
+    FILE *file;
     rex_buf output;
     rex_wire_SourceTerminal terminal;
     char error_code[PEER_MAX_ID];
+    const rex_u8 *expected_bytes = expected;
+    rex_size expected_len = sizeof(expected);
+#if defined(REX_PLATFORM_OS2)
+    rex_buf converted;
+    rex_buf carry;
+#endif
+    char separator = self->environment.os2 ? '\\' : '/';
 
-    if (self->environment.os2) {
-        printf("SKIP binary output cat (command uses POSIX shell syntax)\n");
+    if (!build_path(self->request_workdir, "C89BIN.BIN", separator, path, sizeof(path)))
         return;
+    file = fopen(path, "wb");
+    if (file == NULL)
+        return;
+    {
+        int write_ok = fwrite(raw, 1U, sizeof(raw), file) == sizeof(raw);
+
+        if (fclose(file) != 0)
+            write_ok = 0;
+        if (!write_ok) {
+            remove(path);
+            FAIL(self, "cannot prepare binary output fixture");
+            return;
+        }
     }
+#if defined(REX_PLATFORM_OS2)
+    {
+        rex_encoding *encoding = NULL;
+        rex_error error;
+
+        rex_buf_init(&converted);
+        rex_buf_init(&carry);
+        rex_error_clear(&error);
+        if (rex_encoding_create(&encoding, &error) != REX_OK
+            || rex_encoding_output(
+                   encoding,
+                   raw,
+                   sizeof(raw),
+                   &carry,
+                   &converted,
+                   REX_TRUE,
+                   NULL,
+                   &error
+               ) != REX_OK) {
+            if (encoding != NULL)
+                rex_encoding_destroy(encoding);
+            rex_buf_free(&carry);
+            rex_buf_free(&converted);
+            remove(path);
+            FAIL(self, "cannot build native binary output expectation");
+            return;
+        }
+        rex_encoding_destroy(encoding);
+        rex_buf_free(&carry);
+        expected_bytes = (const rex_u8 *)converted.data;
+        expected_len = converted.len;
+    }
+#endif
+    snprintf(command, sizeof(command), "%s C89BIN.BIN", self->environment.os2 ? "type" : "cat");
     if (!run_exec(
             self,
             command,
@@ -2075,19 +2129,27 @@ static void test_binary_output_is_utf8(peer *self)
             error_code,
             sizeof(error_code)
         )) {
+#if defined(REX_PLATFORM_OS2)
+        rex_buf_free(&converted);
+#endif
+        remove(path);
         rex_buf_free(&output);
         return;
     }
-    CHECK_INT(self, "binary output replacement length", sizeof(expected), output.len);
-    if (output.len == sizeof(expected))
+    CHECK_INT(self, "binary output replacement length", expected_len, output.len);
+    if (output.len == expected_len)
         CHECK_INT(
             self,
             "binary output replacement bytes",
             0,
-            memcmp(output.data, expected, sizeof(expected))
+            memcmp(output.data, expected_bytes, expected_len)
         );
     CHECK_EXIT(self, "binary output result", &terminal, 0);
     rex_buf_free(&output);
+#if defined(REX_PLATFORM_OS2)
+    rex_buf_free(&converted);
+#endif
+    remove(path);
 }
 
 static void test_child_locale(peer *self)
@@ -5821,6 +5883,41 @@ static void test_transfer_directory_exclude(peer *self)
         CHECK_INT(self, "transfer excluded file absent", 0, excluded != NULL);
         if (excluded != NULL)
             fclose(excluded);
+    }
+    if (build_path(destination, "keep.txt", separator, file, sizeof(file)))
+        remove(file);
+    if (build_path(destination, "skip.log", separator, file, sizeof(file)))
+        remove(file);
+    if (build_path(destination, "sub", separator, destination_sub, sizeof(destination_sub))) {
+        if (build_path(destination_sub, "nested.txt", separator, file, sizeof(file)))
+            remove(file);
+        peer_rmdir(destination_sub);
+    }
+    peer_rmdir(destination);
+    if (!peer_transfer(
+            self,
+            source,
+            destination,
+            REX_WIRE_TRANSFER_MODE_AUTO,
+            REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+            REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE,
+            "sub/**",
+            &complete
+        ))
+        return;
+    CHECK_INT(self, "recursive exclude files", 2, (long)complete.files);
+    if (!build_path(destination, "skip.log", separator, file, sizeof(file))
+        || !peer_read_text(file, text, sizeof(text)))
+        FAIL(self, "recursive exclude lost sibling file");
+    else
+        CHECK_TEXT(self, "recursive exclude sibling text", "skip", text);
+    {
+        rex_fs_meta meta;
+        rex_fs_error error;
+        rex_result result;
+
+        result = rex_fs_stat(destination_sub, &meta, &error);
+        CHECK_INT(self, "recursive exclude prunes directory", 0, result == REX_OK);
     }
     {
         char nested[PEER_PATH_BYTES];
