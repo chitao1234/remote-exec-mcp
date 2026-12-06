@@ -588,66 +588,59 @@ static void check_error_spec(
 
 static void test_exec_error_spec(void)
 {
+    static const struct {
+        const char *code;
+        const char *kind;
+        rex_bool retryable;
+    } cases[] = {
+        {"bad_request", "invalid_input", REX_FALSE},
+        {"unknown_session", "not_found", REX_FALSE},
+        {"request_timeout", "timeout", REX_TRUE},
+        {"busy", "unavailable", REX_TRUE},
+        {"exec_session_limit_exceeded", "resource_exhausted", REX_FALSE},
+        {"tty_unsupported", "unsupported", REX_FALSE},
+        {"unauthorized", "permission_denied", REX_FALSE},
+        {"exec_session_closing", "conflict", REX_FALSE},
+        {"exec_session_exited", "conflict", REX_FALSE},
+        {"invalid_non_pty_input", "invalid_input", REX_FALSE},
+        {"internal_error", "internal", REX_FALSE},
+    };
     runtime_fixture fixture;
-    rex_u32 busy_id;
-    rex_u32 timeout_id;
-    rex_u32 bad_id;
     rex_u32 unknown_id;
     exec_stream *stream;
+    unsigned index;
 
     fixture_open(&fixture);
     fixture.link.state = REVERSE_DONE;
 
-    CHECK(rex_yamux_open_stream(fixture.link.mux, &busy_id, NULL) == REX_OK);
-    stream = open_stream(&fixture.link, busy_id);
-    CHECK(stream != NULL);
-    CHECK(
-        finish_stream_error(
-            &fixture.daemon,
-            &fixture.link,
-            stream,
-            "invalid_input",
-            "busy",
-            "busy",
-            NULL
-        )
-        == REX_OK
-    );
-    check_error_spec(&fixture, busy_id, "unavailable", "busy", REX_TRUE);
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        rex_u32 id;
 
-    CHECK(rex_yamux_open_stream(fixture.link.mux, &timeout_id, NULL) == REX_OK);
-    stream = open_stream(&fixture.link, timeout_id);
-    CHECK(stream != NULL);
-    CHECK(
-        finish_stream_error(
-            &fixture.daemon,
-            &fixture.link,
-            stream,
-            "invalid_input",
-            "request_timeout",
-            "timeout",
-            NULL
-        )
-        == REX_OK
-    );
-    check_error_spec(&fixture, timeout_id, "timeout", "request_timeout", REX_TRUE);
-
-    CHECK(rex_yamux_open_stream(fixture.link.mux, &bad_id, NULL) == REX_OK);
-    stream = open_stream(&fixture.link, bad_id);
-    CHECK(stream != NULL);
-    CHECK(
-        finish_stream_error(
-            &fixture.daemon,
-            &fixture.link,
-            stream,
-            "unavailable",
-            "bad_request",
-            "bad request",
-            NULL
-        )
-        == REX_OK
-    );
-    check_error_spec(&fixture, bad_id, "invalid_input", "bad_request", REX_FALSE);
+        CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+        stream = open_stream(&fixture.link, id);
+        CHECK(stream != NULL);
+        /* A deliberately incorrect caller kind proves that the generated
+           contract catalogue, rather than the fallback argument, is used. */
+        CHECK(
+            finish_stream_error(
+                &fixture.daemon,
+                &fixture.link,
+                stream,
+                "internal",
+                cases[index].code,
+                "catalogue mapping",
+                NULL
+            )
+            == REX_OK
+        );
+        check_error_spec(
+            &fixture,
+            id,
+            cases[index].kind,
+            cases[index].code,
+            cases[index].retryable
+        );
+    }
 
     CHECK(rex_yamux_open_stream(fixture.link.mux, &unknown_id, NULL) == REX_OK);
     stream = open_stream(&fixture.link, unknown_id);
