@@ -293,6 +293,8 @@
 - raw high-byte 输出与 child environment 检查都在两端执行：输出统一断言 UTF-8 有效且 marker
   完整；子进程探针在 OS/2 断言 daemon 注入的 `C.UTF-8`，在 POSIX 断言继承 peer 的 locale
   值（含变量未设置的情况）。
+- Invalid UTF-8 command 在两端都由 wire string decoder 拒绝为 `bad_request`；不再把 POSIX
+  一侧跳过或误记为透传行为。
 - Slash workdir 在 POSIX 与 OS/2 共用同一组结果断言：POSIX 接收原生斜线路径，OS/2 验证斜线
   路径归一化，不再把 POSIX 一侧列为 skip。
 - symlink/ELOOP 与特殊文件是 POSIX 文件系统语义；OS/2 没有对应对象，必须由共享 suite

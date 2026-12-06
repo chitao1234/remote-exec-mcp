@@ -2023,10 +2023,6 @@ static void test_utf8_roundtrip(peer *self)
 
 static void test_invalid_utf8_input(peer *self)
 {
-    if (!self->environment.os2) {
-        printf("SKIP invalid utf8 input (POSIX passes bytes through)\n");
-        return;
-    }
     open_exec_expect_error(self, "echo \xc3", NULL, NULL, REX_FALSE, "bad_request");
 }
 
