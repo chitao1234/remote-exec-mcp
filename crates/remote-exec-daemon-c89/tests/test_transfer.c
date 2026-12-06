@@ -30,8 +30,11 @@ static unsigned unlink_calls;
 static unsigned fail_unlink_call;
 static const char *fail_mkdir_path;
 static const char *fail_open_path;
+static const char *fail_rmdir_path;
 static unsigned mkdir_calls;
 static int fail_chmod;
+static int fail_readdir;
+static int fail_readdir_missing;
 static unsigned error_encodes;
 
 static void reset_fault_state(void)
@@ -57,8 +60,11 @@ static void reset_fault_state(void)
     fail_unlink_call = 0U;
     fail_mkdir_path = NULL;
     fail_open_path = NULL;
+    fail_rmdir_path = NULL;
     mkdir_calls = 0U;
     fail_chmod = 0;
+    fail_readdir = 0;
+    fail_readdir_missing = 0;
     error_encodes = 0U;
 }
 
@@ -83,12 +89,17 @@ test_peer_decode(rex_view, rex_wire_ErrorReply *, rex_arena *, rex_u16, rex_erro
 static void decode_error(rex_transfer *, rex_wire_ErrorReply *, rex_arena *, const char *);
 static rex_result test_close(rex_fs_file *, rex_fs_error *);
 static rex_result test_close_dir(rex_fs_dir *, rex_fs_error *);
+static rex_result fs_failure(rex_fs_error *);
 static rex_result test_read(rex_fs_file *, void *, rex_size, rex_size *, rex_fs_error *);
 static rex_result test_write(rex_fs_file *, const void *, rex_size, rex_size *, rex_fs_error *);
 static rex_result test_unlink(const char *, rex_fs_error *);
+static rex_result test_rmdir(const char *, rex_fs_error *);
+static rex_result
+test_readdir(rex_fs_dir *, char *, rex_size, rex_fs_meta *, int *, rex_fs_error *);
 static rex_result test_mkdir(const char *, rex_u32, rex_fs_error *);
 static rex_result test_open_write(const char *, rex_fs_file **, rex_fs_error *);
 static rex_result test_chmod(const char *, rex_u32, rex_fs_error *);
+static rex_u32 ample_window(void *, rex_u32);
 
 /* Fixture helpers are defined before the fault-injection #defines below so
    they bind to the real rex_fs implementation. Shared test code uses only
@@ -308,6 +319,8 @@ static int fixture_paths_equal(const char *left, const char *right)
 #define rex_fs_read test_read
 #define rex_fs_write test_write
 #define rex_fs_unlink test_unlink
+#define rex_fs_rmdir test_rmdir
+#define rex_fs_readdir test_readdir
 #define rex_fs_mkdir test_mkdir
 #define rex_fs_open_write test_open_write
 #define rex_fs_chmod test_chmod
@@ -325,6 +338,8 @@ static int fixture_paths_equal(const char *left, const char *right)
 #undef rex_fs_read
 #undef rex_fs_write
 #undef rex_fs_unlink
+#undef rex_fs_rmdir
+#undef rex_fs_readdir
 #undef rex_fs_mkdir
 #undef rex_fs_open_write
 #undef rex_fs_chmod
@@ -472,6 +487,27 @@ static rex_result test_close_dir(rex_fs_dir *dir, rex_fs_error *err)
     return result;
 }
 
+static rex_result test_readdir(
+    rex_fs_dir *dir,
+    char *name,
+    rex_size capacity,
+    rex_fs_meta *meta,
+    int *has_entry,
+    rex_fs_error *err
+)
+{
+    if (fail_readdir) {
+        *has_entry = 0;
+        if (err != NULL) {
+            err->reason = fail_readdir_missing ? REX_FS_REASON_NOT_FOUND : REX_FS_REASON_OTHER;
+            err->domain = REX_FS_NATIVE_ERRNO;
+            err->native = fail_readdir_missing ? ENOENT : EIO;
+        }
+        return REX_ERR_IO;
+    }
+    return rex_fs_readdir(dir, name, capacity, meta, has_entry, err);
+}
+
 static rex_result test_close(rex_fs_file *file, rex_fs_error *err)
 {
     rex_result result = rex_fs_close_file(file, err);
@@ -518,6 +554,13 @@ static rex_result test_unlink(const char *path, rex_fs_error *err)
     if (fail_unlink_call != 0U && unlink_calls == fail_unlink_call)
         return fs_failure(err);
     return rex_fs_unlink(path, err);
+}
+
+static rex_result test_rmdir(const char *path, rex_fs_error *err)
+{
+    if (fail_rmdir_path != NULL && strcmp(path, fail_rmdir_path) == 0)
+        return fs_failure(err);
+    return rex_fs_rmdir(path, err);
 }
 
 static rex_result test_mkdir(const char *path, rex_u32 mode, rex_fs_error *err)
@@ -595,6 +638,93 @@ static rex_transfer *open_failed_export(test_io *state)
         == REX_OK
     );
     CHECK(transfer != NULL);
+    return transfer;
+}
+
+static rex_transfer *open_export_source(test_io *state, const char *source, rex_u64 max_path_bytes)
+{
+    rex_transfer *transfer = NULL;
+    rex_transfer_io io;
+    rex_transfer_limits limits;
+    rex_wire_ExportOpen open;
+    rex_str sources[1];
+
+    memset(&io, 0, sizeof(io));
+    io.ctx = state;
+    io.send = send_frame;
+    io.window = ample_window;
+    memset(&limits, 0, sizeof(limits));
+    limits.max_path_bytes = max_path_bytes;
+    limits.max_entries = 64U;
+    limits.max_archive_bytes = limits.max_entry_bytes = 1024U * 1024U;
+    limits.max_envelope_bytes = 1024U * 1024U;
+    sources[0] = rt_str(source);
+    memset(&open, 0, sizeof(open));
+    open.sources.items = sources;
+    open.sources.count = 1U;
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+    CHECK(
+        rex_transfer_export_open(&transfer, &io, 1U, 0U, "daemon", "instance", &open, &limits, NULL)
+        == REX_OK
+    );
+    CHECK(transfer != NULL);
+    return transfer;
+}
+
+static rex_transfer *
+open_export_with_plan_bytes(test_io *state, const char *source, rex_u64 plan_bytes)
+{
+    rex_transfer *transfer = NULL;
+    rex_transfer_io io;
+    rex_transfer_limits limits;
+    rex_wire_ExportOpen open;
+    rex_str source_item;
+    rex_str exclude_items[RT_MAX_EXCLUDES];
+    char *exclude_storage[RT_MAX_EXCLUDES];
+    rex_u64 remaining;
+    unsigned count = 0U;
+    unsigned index;
+
+    CHECK(plan_bytes >= strlen(source));
+    remaining = plan_bytes - strlen(source);
+    memset(exclude_storage, 0, sizeof(exclude_storage));
+    while (remaining != 0U) {
+        rex_size length = (rex_size)REX_MIN(remaining, (rex_u64)4095U);
+
+        CHECK(count < RT_MAX_EXCLUDES);
+        exclude_storage[count] = (char *)malloc(length + 1U);
+        CHECK(exclude_storage[count] != NULL);
+        memset(exclude_storage[count], 'x', length);
+        exclude_storage[count][length] = '\0';
+        exclude_items[count].data = exclude_storage[count];
+        exclude_items[count].len = length;
+        remaining -= length;
+        ++count;
+    }
+
+    memset(&io, 0, sizeof(io));
+    io.ctx = state;
+    io.send = send_frame;
+    io.window = ample_window;
+    memset(&limits, 0, sizeof(limits));
+    limits.max_path_bytes = 4095U;
+    limits.max_entries = 64U;
+    limits.max_archive_bytes = limits.max_entry_bytes = 1024U * 1024U;
+    limits.max_envelope_bytes = 1024U * 1024U;
+    memset(&open, 0, sizeof(open));
+    source_item = rt_str(source);
+    open.sources.items = &source_item;
+    open.sources.count = 1U;
+    open.exclude.items = exclude_items;
+    open.exclude.count = count;
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+    CHECK(
+        rex_transfer_export_open(&transfer, &io, 1U, 0U, "daemon", "instance", &open, &limits, NULL)
+        == REX_OK
+    );
+    CHECK(transfer != NULL);
+    for (index = 0U; index < count; ++index)
+        free(exclude_storage[index]);
     return transfer;
 }
 
@@ -1384,6 +1514,26 @@ static void process_body(rex_transfer *transfer, rex_message_kind kind, const re
     rex_buf_free(&input);
 }
 
+static void accept_export_source(rex_transfer *transfer)
+{
+    rex_wire_TransferAccept accept;
+    rex_str root_plan[1];
+    rex_buf body;
+
+    memset(&accept, 0, sizeof(accept));
+    root_plan[0] = rt_str(transfer->roots[0].name_utf8);
+    accept.destination_mode = REX_WIRE_TRANSFER_MODE_EXACT;
+    accept.resolved_destination = rt_str("destination");
+    accept.root_plan.items = root_plan;
+    accept.root_plan.count = 1U;
+    accept.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+    rex_buf_init(&body);
+    CHECK(rex_wire_TransferAccept_write(&body, &accept, 0U, NULL) == REX_OK);
+    process_body(transfer, REX_MSG_TRANSFER_ACCEPT, &body);
+    CHECK(transfer->phase == RT_PHASE_STREAM);
+    rex_buf_free(&body);
+}
+
 static void start_root(rex_transfer *transfer, unsigned index)
 {
     rex_wire_RootStart start;
@@ -1612,20 +1762,11 @@ static void test_source_directory_close_failure(void)
         close_dir_calls = 0U;
         fail_close_dir = 1;
         if (cleanup) {
-            cause.reason = REX_FS_REASON_NOT_FOUND;
-            cause.domain = REX_FS_NATIVE_ERRNO;
-            cause.native = ENOENT;
-            CHECK(
-                rt_operation_failure(
-                    &transfer,
-                    REX_ERR_IO,
-                    "internal_error",
-                    "source_readdir",
-                    directory,
-                    &cause
-                )
-                == REX_ERR_IO
-            );
+            fail_readdir = 1;
+            fail_readdir_missing = 1;
+            CHECK(rt_export_step(&transfer, &progress, NULL) == REX_ERR_IO);
+            fail_readdir = 0;
+            fail_readdir_missing = 0;
         } else {
             CHECK(rt_export_step(&transfer, &progress, NULL) == REX_ERR_IO);
         }
@@ -1852,6 +1993,43 @@ static void test_replace_partial_removal(void)
         CHECK(fixture_remove(a) == 0);
     if (fixture_exists(b))
         CHECK(fixture_remove(b) == 0);
+    CHECK(fixture_rmdir(root) == 0 && fixture_rmdir(directory) == 0);
+}
+
+static void test_replace_directory_removal_failure(void)
+{
+    char directory[200];
+    char root[256];
+    char child[280];
+    rex_transfer *transfer;
+    test_io io;
+    rex_wire_ErrorReply error;
+    rex_arena arena;
+
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
+    snprintf(root, sizeof(root), "%s/root", directory);
+    snprintf(child, sizeof(child), "%s/child", root);
+    CHECK(fixture_mkdir(root) == 0);
+    CHECK(fixture_create_file(child) == 0);
+    memset(&io, 0, sizeof(io));
+    transfer = open_import(
+        &io,
+        root,
+        REX_WIRE_TRANSFER_OVERWRITE_REPLACE,
+        1U,
+        REX_WIRE_ROOT_KIND_DIRECTORY
+    );
+    fail_rmdir_path = root;
+    start_root(transfer, 0U);
+    fail_rmdir_path = NULL;
+    CHECK(fixture_exists(root) && !fixture_exists(child));
+    rex_arena_init(&arena);
+    decode_error(transfer, &error, &arena, "internal_error");
+    CHECK(error.has_system && error.system.os_code == EIO);
+    CHECK(bytes_contain(error.details, "destination_remove"));
+    check_partial(&error, REX_WIRE_DESTINATION_STATE_PARTIAL, 0U);
+    rex_arena_reset(&arena);
+    rex_transfer_free(transfer);
     CHECK(fixture_rmdir(root) == 0 && fixture_rmdir(directory) == 0);
 }
 
@@ -2385,7 +2563,12 @@ static void test_path_component_rules(void)
 #endif
 }
 
-static rex_transfer *open_import_raw(test_io *state, rex_wire_ImportOpen *open)
+static rex_transfer *open_import_raw_with_limits(
+    test_io *state,
+    rex_wire_ImportOpen *open,
+    rex_u64 max_path_bytes,
+    rex_u64 max_envelope_bytes
+)
 {
     rex_transfer *transfer = NULL;
     rex_transfer_io io;
@@ -2395,16 +2578,423 @@ static rex_transfer *open_import_raw(test_io *state, rex_wire_ImportOpen *open)
     io.ctx = state;
     io.send = send_frame;
     memset(&limits, 0, sizeof(limits));
-    limits.max_path_bytes = 4095U;
+    limits.max_path_bytes = max_path_bytes;
     limits.max_entries = 64U;
     limits.max_archive_bytes = limits.max_entry_bytes = 1024U * 1024U;
-    limits.max_envelope_bytes = 1024U * 1024U;
+    limits.max_envelope_bytes = max_envelope_bytes;
     CHECK(
         rex_transfer_import_open(&transfer, &io, 1U, 0U, "daemon", "instance", open, &limits, NULL)
         == REX_OK
     );
     CHECK(transfer != NULL);
     return transfer;
+}
+
+static rex_transfer *
+open_import_raw_with_limit(test_io *state, rex_wire_ImportOpen *open, rex_u64 max_path_bytes)
+{
+    return open_import_raw_with_limits(state, open, max_path_bytes, 1024U * 1024U);
+}
+
+static rex_transfer *open_import_raw(test_io *state, rex_wire_ImportOpen *open)
+{
+    return open_import_raw_with_limit(state, open, 4095U);
+}
+
+static void test_import_root_path_limit_boundary(void)
+{
+    char directory[200];
+    rex_size max_path_bytes;
+    test_io io;
+    rex_wire_ImportOpen open;
+    rex_wire_Root root;
+    rex_wire_ErrorReply error;
+    rex_arena arena;
+    rex_transfer *transfer;
+
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
+    memset(&io, 0, sizeof(io));
+    memset(&open, 0, sizeof(open));
+    memset(&root, 0, sizeof(root));
+    root.name = rt_str("root");
+    root.kind = REX_WIRE_ROOT_KIND_FILE;
+    open.transfer_id = rt_str("root-path-limit");
+    open.destination = rt_str(directory);
+    open.mode = REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY;
+    open.overwrite = REX_WIRE_TRANSFER_OVERWRITE_MERGE;
+    open.roots.items = &root;
+    open.roots.count = 1U;
+    open.source_endpoint_id = rt_str("other/instance");
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+    max_path_bytes = strlen(directory) + 1U + root.name.len;
+
+    transfer = open_import_raw_with_limit(&io, &open, max_path_bytes);
+    CHECK(!rex_transfer_failed(transfer));
+    CHECK(strlen(transfer->roots[0].local_path) == max_path_bytes);
+    rex_transfer_free(transfer);
+
+    transfer = open_import_raw_with_limit(&io, &open, max_path_bytes - 1U);
+    rex_arena_init(&arena);
+    decode_error(transfer, &error, &arena, "transfer_limit_exceeded");
+    rex_arena_reset(&arena);
+    rex_transfer_free(transfer);
+    CHECK(fixture_rmdir(directory) == 0);
+}
+
+static void test_import_too_long_root_rejected(void)
+{
+    char directory[200];
+    char root_name[256];
+    rex_size max_path_bytes;
+    test_io io;
+    rex_wire_ImportOpen open;
+    rex_wire_Root root;
+    rex_wire_ErrorReply error;
+    rex_arena arena;
+    rex_transfer *transfer;
+
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
+    max_path_bytes = strlen(directory);
+    CHECK(max_path_bytes + 1U < sizeof(root_name));
+    memset(root_name, 'r', (size_t)(max_path_bytes + 1U));
+    root_name[max_path_bytes + 1U] = '\0';
+    memset(&io, 0, sizeof(io));
+    memset(&open, 0, sizeof(open));
+    memset(&root, 0, sizeof(root));
+    root.name = rt_str(root_name);
+    root.kind = REX_WIRE_ROOT_KIND_FILE;
+    open.transfer_id = rt_str("long-root-name");
+    open.destination = rt_str(directory);
+    open.mode = REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY;
+    open.overwrite = REX_WIRE_TRANSFER_OVERWRITE_MERGE;
+    open.roots.items = &root;
+    open.roots.count = 1U;
+    open.source_endpoint_id = rt_str("other/instance");
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+
+    transfer = open_import_raw_with_limit(&io, &open, max_path_bytes);
+    rex_arena_init(&arena);
+    decode_error(transfer, &error, &arena, "transfer_destination_unsupported");
+    rex_arena_reset(&arena);
+    rex_transfer_free(transfer);
+    CHECK(fixture_rmdir(directory) == 0);
+}
+
+static void test_import_nested_path_limit_boundary(void)
+{
+    static const char relative[] = "branch/file";
+    char directory[200];
+    char branch[256];
+    char path[320];
+    rex_size max_path_bytes;
+    test_io io;
+    rex_wire_ImportOpen open;
+    rex_wire_Root root;
+    rex_wire_EntryStart entry;
+    rex_wire_ErrorReply error;
+    rex_arena arena;
+    rex_buf body;
+    rex_transfer *transfer;
+
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
+    snprintf(branch, sizeof(branch), "%s%cbranch", directory, fixture_separator());
+    snprintf(path, sizeof(path), "%s%cfile", branch, fixture_separator());
+    max_path_bytes = strlen(directory) + 1U + strlen(relative);
+    memset(&io, 0, sizeof(io));
+    memset(&open, 0, sizeof(open));
+    memset(&root, 0, sizeof(root));
+    root.name = rt_str("source");
+    root.kind = REX_WIRE_ROOT_KIND_FILE;
+    open.transfer_id = rt_str("nested-path-limit");
+    open.destination = rt_str(directory);
+    open.mode = REX_WIRE_TRANSFER_MODE_EXACT;
+    open.overwrite = REX_WIRE_TRANSFER_OVERWRITE_FAIL;
+    open.roots.items = &root;
+    open.roots.count = 1U;
+    open.source_endpoint_id = rt_str("other/instance");
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+
+    transfer = open_import_raw_with_limit(&io, &open, max_path_bytes);
+    start_root(transfer, 0U);
+    memset(&entry, 0, sizeof(entry));
+    entry.root_index = 0U;
+    entry.rel_path = rt_str(relative);
+    entry.kind = REX_WIRE_ENTRY_KIND_FILE;
+    rex_buf_init(&body);
+    CHECK(rex_wire_EntryStart_write(&body, &entry, 0U, NULL) == REX_OK);
+    process_body(transfer, REX_MSG_ENTRY_START, &body);
+    CHECK(!rex_transfer_failed(transfer) && transfer->work.import.file != NULL);
+    end_file(transfer);
+    CHECK(!rex_transfer_failed(transfer) && fixture_exists(path));
+    rex_buf_free(&body);
+    rex_transfer_free(transfer);
+    CHECK(fixture_remove(path) == 0);
+    CHECK(fixture_rmdir(branch) == 0);
+
+    memset(&io, 0, sizeof(io));
+    transfer = open_import_raw_with_limit(&io, &open, max_path_bytes - 1U);
+    start_root(transfer, 0U);
+    rex_buf_init(&body);
+    CHECK(rex_wire_EntryStart_write(&body, &entry, 0U, NULL) == REX_OK);
+    process_body(transfer, REX_MSG_ENTRY_START, &body);
+    rex_arena_init(&arena);
+    decode_error(transfer, &error, &arena, "transfer_limit_exceeded");
+    CHECK(!fixture_exists(branch));
+    rex_arena_reset(&arena);
+    rex_buf_free(&body);
+    rex_transfer_free(transfer);
+    CHECK(fixture_rmdir(directory) == 0);
+}
+
+static void test_export_path_limit_boundaries(void)
+{
+    char directory[200];
+    char root_file[256];
+    char branch[256];
+    char nested_file[320];
+    test_io io;
+    rex_transfer *transfer;
+    rex_wire_ErrorReply error;
+    rex_arena arena;
+    rex_size max_path_bytes;
+    unsigned rounds;
+
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
+    snprintf(root_file, sizeof(root_file), "%s%croot", directory, fixture_separator());
+    CHECK(fixture_create_file(root_file) == 0);
+
+    memset(&io, 0, sizeof(io));
+    max_path_bytes = strlen(root_file);
+    transfer = open_export_source(&io, root_file, max_path_bytes);
+    CHECK(!rex_transfer_failed(transfer));
+    rex_transfer_free(transfer);
+
+    memset(&io, 0, sizeof(io));
+    transfer = open_export_source(&io, root_file, max_path_bytes - 1U);
+    rex_arena_init(&arena);
+    decode_error(transfer, &error, &arena, "transfer_limit_exceeded");
+    rex_arena_reset(&arena);
+    rex_transfer_free(transfer);
+    CHECK(fixture_remove(root_file) == 0);
+
+    snprintf(branch, sizeof(branch), "%s%cbranch", directory, fixture_separator());
+    CHECK(fixture_mkdir(branch) == 0);
+    snprintf(nested_file, sizeof(nested_file), "%s%cfile", branch, fixture_separator());
+    CHECK(fixture_create_file(nested_file) == 0);
+    max_path_bytes = strlen(nested_file);
+
+    memset(&io, 0, sizeof(io));
+    transfer = open_export_source(&io, directory, max_path_bytes);
+    accept_export_source(transfer);
+    for (rounds = 0U; !rex_transfer_finished(transfer) && rounds < 16U; ++rounds)
+        CHECK(
+            rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(rounds + 1U)), NULL)
+            == REX_OK
+        );
+    CHECK(rex_transfer_finished(transfer) && !rex_transfer_failed(transfer));
+    rex_transfer_free(transfer);
+
+    memset(&io, 0, sizeof(io));
+    transfer = open_export_source(&io, directory, max_path_bytes - 1U);
+    accept_export_source(transfer);
+    CHECK(rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(1U)), NULL) == REX_OK);
+    CHECK(rex_transfer_failed(transfer));
+    rex_arena_init(&arena);
+    decode_error(transfer, &error, &arena, "transfer_limit_exceeded");
+    rex_arena_reset(&arena);
+    rex_transfer_free(transfer);
+    CHECK(fixture_remove(nested_file) == 0);
+    CHECK(fixture_rmdir(branch) == 0 && fixture_rmdir(directory) == 0);
+}
+
+static void test_export_plan_limit_boundary(void)
+{
+    char directory[200];
+    char source[256];
+    test_io io;
+    rex_transfer *transfer;
+    rex_wire_ErrorReply error;
+    rex_arena arena;
+
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
+    snprintf(source, sizeof(source), "%s%csource", directory, fixture_separator());
+    CHECK(fixture_create_file(source) == 0);
+    memset(&io, 0, sizeof(io));
+    transfer = open_export_with_plan_bytes(&io, source, RT_PLAN_BYTES);
+    CHECK(!rex_transfer_failed(transfer));
+    rex_transfer_free(transfer);
+
+    memset(&io, 0, sizeof(io));
+    transfer = open_export_with_plan_bytes(&io, source, RT_PLAN_BYTES + 1U);
+    rex_arena_init(&arena);
+    decode_error(transfer, &error, &arena, "transfer_limit_exceeded");
+    rex_arena_reset(&arena);
+    rex_transfer_free(transfer);
+    CHECK(fixture_remove(source) == 0 && fixture_rmdir(directory) == 0);
+}
+
+static void test_import_terminal_reserve_clamp(void)
+{
+    char directory[200];
+    char destination[256];
+    test_io io;
+    rex_wire_ImportOpen open;
+    rex_wire_Root root;
+    rex_transfer *transfer;
+    const rex_u64 envelope_limit = 512U;
+
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
+    snprintf(destination, sizeof(destination), "%s%cfile", directory, fixture_separator());
+    memset(&io, 0, sizeof(io));
+    memset(&open, 0, sizeof(open));
+    memset(&root, 0, sizeof(root));
+    root.name = rt_str("file");
+    root.kind = REX_WIRE_ROOT_KIND_FILE;
+    open.transfer_id = rt_str("terminal-reserve");
+    open.destination = rt_str(destination);
+    open.mode = REX_WIRE_TRANSFER_MODE_EXACT;
+    open.overwrite = REX_WIRE_TRANSFER_OVERWRITE_FAIL;
+    open.roots.items = &root;
+    open.roots.count = 1U;
+    open.source_endpoint_id = rt_str("other/instance");
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+
+    transfer = open_import_raw_with_limits(&io, &open, 4095U, envelope_limit);
+    CHECK(!rex_transfer_failed(transfer));
+    CHECK(transfer->pending_body.cap == envelope_limit);
+    rex_transfer_free(transfer);
+    CHECK(fixture_rmdir(directory) == 0);
+}
+
+static void test_import_envelope_limit_boundary(void)
+{
+    char directory[200];
+    char destination[256];
+    rex_u8 payload[512];
+    test_io io;
+    rex_wire_ImportOpen open;
+    rex_wire_Root root;
+    rex_wire_EntryStart entry;
+    rex_wire_ErrorReply error;
+    rex_arena arena;
+    rex_buf raw_body;
+    rex_buf frame;
+    rex_buf input;
+    rex_view body_view;
+    rex_transfer *transfer;
+    rex_u64 envelope_limit;
+
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
+    snprintf(destination, sizeof(destination), "%s%cfile", directory, fixture_separator());
+    memset(payload, 'x', sizeof(payload));
+    rex_buf_init(&raw_body);
+    rex_buf_init(&frame);
+    CHECK(rex_buf_append(&raw_body, payload, sizeof(payload), NULL) == REX_OK);
+    body_view.data = raw_body.data;
+    body_view.len = raw_body.len;
+    CHECK(rex_envelope_encode(&frame, REX_MSG_RAW_DATA, body_view, NULL) == REX_OK);
+    envelope_limit = raw_body.len + 1U;
+    memset(&open, 0, sizeof(open));
+    memset(&root, 0, sizeof(root));
+    root.name = rt_str("file");
+    root.kind = REX_WIRE_ROOT_KIND_FILE;
+    open.transfer_id = rt_str("envelope-limit");
+    open.destination = rt_str(destination);
+    open.mode = REX_WIRE_TRANSFER_MODE_EXACT;
+    open.overwrite = REX_WIRE_TRANSFER_OVERWRITE_FAIL;
+    open.roots.items = &root;
+    open.roots.count = 1U;
+    open.source_endpoint_id = rt_str("other/instance");
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+    memset(&entry, 0, sizeof(entry));
+    entry.root_index = 0U;
+    entry.rel_path = rt_str("");
+    entry.kind = REX_WIRE_ENTRY_KIND_FILE;
+    entry.size = sizeof(payload);
+
+    memset(&io, 0, sizeof(io));
+    transfer = open_import_raw(&io, &open);
+    start_root(transfer, 0U);
+    {
+        rex_buf entry_body;
+        rex_buf_init(&entry_body);
+        CHECK(rex_wire_EntryStart_write(&entry_body, &entry, 0U, NULL) == REX_OK);
+        process_body(transfer, REX_MSG_ENTRY_START, &entry_body);
+        rex_buf_free(&entry_body);
+    }
+    transfer->limits.max_envelope_bytes = envelope_limit;
+    rex_buf_init(&input);
+    CHECK(rex_buf_append(&input, frame.data, frame.len, NULL) == REX_OK);
+    CHECK(rex_transfer_process(transfer, &input, 4U, rex_time_from_ms(1U), NULL) == REX_OK);
+    CHECK(input.len == 0U && !rex_transfer_failed(transfer));
+    CHECK(transfer->bytes == sizeof(payload));
+    CHECK(rt_import_end_entry(transfer) == REX_OK);
+    rex_buf_free(&input);
+    rex_transfer_free(transfer);
+    CHECK(fixture_remove(destination) == 0);
+
+    memset(&io, 0, sizeof(io));
+    transfer = open_import_raw(&io, &open);
+    start_root(transfer, 0U);
+    {
+        rex_buf entry_body;
+        rex_buf_init(&entry_body);
+        CHECK(rex_wire_EntryStart_write(&entry_body, &entry, 0U, NULL) == REX_OK);
+        process_body(transfer, REX_MSG_ENTRY_START, &entry_body);
+        rex_buf_free(&entry_body);
+    }
+    transfer->limits.max_envelope_bytes = envelope_limit - 1U;
+    rex_buf_init(&input);
+    CHECK(rex_buf_append(&input, frame.data, frame.len, NULL) == REX_OK);
+    CHECK(rex_transfer_process(transfer, &input, 4U, rex_time_from_ms(1U), NULL) == REX_OK);
+    CHECK(input.len == frame.len && rex_transfer_failed(transfer));
+    CHECK(transfer->bytes == 0U);
+    rex_arena_init(&arena);
+    decode_error(transfer, &error, &arena, "bad_request");
+    rex_arena_reset(&arena);
+    rex_buf_free(&input);
+    rex_transfer_free(transfer);
+    CHECK(fixture_remove(destination) == 0 && fixture_rmdir(directory) == 0);
+    rex_buf_free(&frame);
+    rex_buf_free(&raw_body);
+}
+
+static void test_import_same_instance_overlap_rejected(void)
+{
+    char directory[200];
+    char path[256];
+    test_io io;
+    rex_wire_ImportOpen open;
+    rex_wire_Root root;
+    rex_wire_ErrorReply error;
+    rex_arena arena;
+    rex_transfer *transfer;
+
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
+    snprintf(path, sizeof(path), "%s%csource", directory, fixture_separator());
+    CHECK(fixture_create_file(path) == 0);
+    memset(&io, 0, sizeof(io));
+    memset(&open, 0, sizeof(open));
+    memset(&root, 0, sizeof(root));
+    root.name = rt_str("source");
+    root.kind = REX_WIRE_ROOT_KIND_FILE;
+    root.has_source_path = REX_TRUE;
+    root.source_path = rt_str(path);
+    open.transfer_id = rt_str("overlap-test");
+    open.destination = rt_str(path);
+    open.mode = REX_WIRE_TRANSFER_MODE_EXACT;
+    open.overwrite = REX_WIRE_TRANSFER_OVERWRITE_MERGE;
+    open.roots.items = &root;
+    open.roots.count = 1U;
+    open.source_endpoint_id = rt_str("daemon/instance");
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+
+    transfer = open_import_raw(&io, &open);
+    rex_arena_init(&arena);
+    decode_error(transfer, &error, &arena, "transfer_destination_exists");
+    rex_arena_reset(&arena);
+    rex_transfer_free(transfer);
+    CHECK(fixture_remove(path) == 0 && fixture_rmdir(directory) == 0);
 }
 
 static void test_import_open_rejections(void)
@@ -2538,6 +3128,7 @@ int main(void)
     RUN_TEST(test_parent_creation_failure);
     RUN_TEST(test_destination_path_normalization);
     RUN_TEST(test_replace_partial_removal);
+    RUN_TEST(test_replace_directory_removal_failure);
     RUN_TEST(test_destination_directory_close_failure);
     RUN_TEST(test_entry_size_is_an_initial_hint);
     RUN_TEST(test_committed_and_warnings_without_allocations);
@@ -2554,6 +3145,14 @@ int main(void)
     RUN_TEST(test_resolve_destination_entry);
     RUN_TEST(test_import_does_not_traverse_inner_symlink);
     RUN_TEST(test_path_component_rules);
+    RUN_TEST(test_import_root_path_limit_boundary);
+    RUN_TEST(test_import_too_long_root_rejected);
+    RUN_TEST(test_import_nested_path_limit_boundary);
+    RUN_TEST(test_export_path_limit_boundaries);
+    RUN_TEST(test_export_plan_limit_boundary);
+    RUN_TEST(test_import_terminal_reserve_clamp);
+    RUN_TEST(test_import_envelope_limit_boundary);
+    RUN_TEST(test_import_same_instance_overlap_rejected);
     RUN_TEST(test_import_open_rejections);
     RUN_TEST(test_exclude_glob_matching);
     puts("transfer tests passed");

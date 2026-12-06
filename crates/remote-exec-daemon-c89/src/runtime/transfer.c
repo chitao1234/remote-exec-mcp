@@ -231,6 +231,21 @@ static int rt_is_separator(char value)
         ;
 }
 
+static int rt_path_append_exceeds_limit(
+    rex_size base_len,
+    rex_size separator_len,
+    rex_size part_len,
+    rex_u64 limit
+)
+{
+    rex_u64 length = (rex_u64)base_len;
+
+    if (length > limit || (rex_u64)separator_len > limit - length)
+        return 1;
+    length += (rex_u64)separator_len;
+    return (rex_u64)part_len > limit - length;
+}
+
 /* Trim trailing separators without turning a root or drive root into an
    empty path. Transfer paths use the same lexical form as host paths. */
 static void rt_trim_trailing_separators(char *path)
@@ -1861,14 +1876,32 @@ static rex_result rt_export_step(rex_transfer *transfer, int *progress, rex_erro
                 "transfer source name is not valid UTF-8"
             );
         }
-        if (frame->path_len + strlen(name) + 2U > transfer->path_cap
-            || frame->rel_len + strlen(name_utf8) + 2U > transfer->path_cap) {
-            free(name_utf8);
-            return rt_source_failure(
-                transfer,
-                "transfer_limit_exceeded",
-                "transfer source path exceeds max_path_bytes"
-            );
+        {
+            rex_size path_separator =
+                frame->path_len != 0U && !rt_is_separator(transfer->path_buf[frame->path_len - 1U])
+                    ? 1U
+                    : 0U;
+            rex_size rel_separator = frame->rel_len != 0U ? 1U : 0U;
+
+            if (rt_path_append_exceeds_limit(
+                    frame->path_len,
+                    path_separator,
+                    strlen(name),
+                    transfer->limits.max_path_bytes
+                )
+                || rt_path_append_exceeds_limit(
+                    frame->rel_len,
+                    rel_separator,
+                    strlen(name_utf8),
+                    transfer->limits.max_path_bytes
+                )) {
+                free(name_utf8);
+                return rt_source_failure(
+                    transfer,
+                    "transfer_limit_exceeded",
+                    "transfer source path exceeds max_path_bytes"
+                );
+            }
         }
         transfer->path_buf[frame->path_len] = '\0';
         if (frame->path_len != 0U && !rt_is_separator(transfer->path_buf[frame->path_len - 1U]))
@@ -1911,7 +1944,9 @@ static rex_result rt_export_step(rex_transfer *transfer, int *progress, rex_erro
         *progress = 1;
         transfer->path_buf[0] = '\0';
         transfer->rel_buf[0] = '\0';
-        if (strlen(root->local_path) + 1U > transfer->path_cap)
+        if ((rex_u64)strlen(root->local_path) > transfer->limits.max_path_bytes
+            || (rex_u64)strlen(root->side.export.source_path_utf8) > transfer->limits.max_path_bytes
+            || strlen(root->local_path) >= transfer->path_cap)
             return rt_source_failure(
                 transfer,
                 "transfer_limit_exceeded",
@@ -2339,7 +2374,14 @@ rt_import_build_full_path(rex_transfer *transfer, const rex_str *rel_utf8, char 
     rex_size length;
 
     root_len = strlen(transfer->roots[transfer->work.import.current_root].local_path);
-    if (root_len + 2U > transfer->path_cap)
+    if ((rex_u64)root_len > transfer->limits.max_path_bytes)
+        return rt_destination_failure(
+            transfer,
+            "resource_exhausted",
+            "transfer_limit_exceeded",
+            "transfer destination path exceeds max_path_bytes"
+        );
+    if (root_len >= transfer->path_cap)
         return rt_destination_failure(
             transfer,
             "invalid_input",
@@ -2360,78 +2402,119 @@ rt_import_build_full_path(rex_transfer *transfer, const rex_str *rel_utf8, char 
             "bad_request",
             "transfer entry path is not valid UTF-8"
         );
-    while (cursor < rel_utf8->data + rel_utf8->len) {
-        const char *end = cursor;
-        char *local = NULL;
-        rex_size part;
+    {
+        const char *root_utf8 =
+            transfer->roots[transfer->work.import.current_root].side.import.path_utf8;
+        rex_size wire_length = strlen(root_utf8);
+        int wire_ends_separator = wire_length != 0U && rt_is_separator(root_utf8[wire_length - 1U]);
 
-        rex_fs_meta parent_meta;
-        rex_fs_error parent_error;
+        while (cursor < rel_utf8->data + rel_utf8->len) {
+            const char *end = cursor;
+            char *local = NULL;
+            rex_size part;
+            rex_size local_len;
+            rex_size local_separator;
+            rex_size wire_separator;
 
-        rex_fs_error_clear(&parent_error);
-        if (rex_fs_lstat(transfer->path_buf, &parent_meta, &parent_error) == REX_OK
-            && parent_meta.kind == REX_FS_KIND_SYMLINK)
-            return rt_destination_failure(
-                transfer,
-                "invalid_input",
-                "bad_request",
-                "transfer entry traverses a symlink inside its root"
-            );
-        while (end < rel_utf8->data + rel_utf8->len && *end != '/')
-            ++end;
-        part = (rex_size)(end - cursor);
-        if (part == 0U)
-            return rt_destination_failure(
-                transfer,
-                "invalid_input",
-                "bad_request",
-                "transfer entry path has an empty component"
-            );
-        {
-            char *component = (char *)malloc(part + 1U);
+            rex_fs_meta parent_meta;
+            rex_fs_error parent_error;
 
-            if (component == NULL)
-                return REX_ERR_NOMEM;
-            memcpy(component, cursor, part);
-            component[part] = '\0';
-            if (!rt_component_valid(component, 0) || rt_reserved_name(component)) {
-                free(component);
+            rex_fs_error_clear(&parent_error);
+            if (rex_fs_lstat(transfer->path_buf, &parent_meta, &parent_error) == REX_OK
+                && parent_meta.kind == REX_FS_KIND_SYMLINK)
                 return rt_destination_failure(
                     transfer,
                     "invalid_input",
-                    "transfer_destination_unsupported",
-                    "transfer destination cannot represent an entry name"
+                    "bad_request",
+                    "transfer entry traverses a symlink inside its root"
+                );
+            while (end < rel_utf8->data + rel_utf8->len && *end != '/')
+                ++end;
+            part = (rex_size)(end - cursor);
+            if (part == 0U)
+                return rt_destination_failure(
+                    transfer,
+                    "invalid_input",
+                    "bad_request",
+                    "transfer entry path has an empty component"
+                );
+            {
+                char *component = (char *)malloc(part + 1U);
+
+                if (component == NULL)
+                    return REX_ERR_NOMEM;
+                memcpy(component, cursor, part);
+                component[part] = '\0';
+                if (!rt_component_valid(component, 0) || rt_reserved_name(component)) {
+                    free(component);
+                    return rt_destination_failure(
+                        transfer,
+                        "invalid_input",
+                        "transfer_destination_unsupported",
+                        "transfer destination cannot represent an entry name"
+                    );
+                }
+                if (rt_utf8_to_local(transfer, component, &local, NULL) != REX_OK) {
+                    free(component);
+                    free(local);
+                    return rt_destination_failure(
+                        transfer,
+                        "invalid_input",
+                        "transfer_destination_unsupported",
+                        "transfer destination name is not representable"
+                    );
+                }
+                free(component);
+            }
+            local_len = strlen(local);
+            local_separator =
+                length != 0U && !rt_is_separator(transfer->path_buf[length - 1U]) ? 1U : 0U;
+            wire_separator = wire_length != 0U && !wire_ends_separator ? 1U : 0U;
+            if (rt_path_append_exceeds_limit(
+                    length,
+                    local_separator,
+                    local_len,
+                    transfer->limits.max_path_bytes
+                )
+                || rt_path_append_exceeds_limit(
+                    wire_length,
+                    wire_separator,
+                    part,
+                    transfer->limits.max_path_bytes
+                )) {
+                free(local);
+                return rt_destination_failure(
+                    transfer,
+                    "resource_exhausted",
+                    "transfer_limit_exceeded",
+                    "transfer destination path exceeds max_path_bytes"
                 );
             }
-            if (rt_utf8_to_local(transfer, component, &local, NULL) != REX_OK) {
-                free(component);
+            if (rt_path_append_exceeds_limit(
+                    length,
+                    local_separator,
+                    local_len,
+                    transfer->path_cap - 1U
+                )) {
                 free(local);
                 return rt_destination_failure(
                     transfer,
                     "invalid_input",
                     "transfer_destination_unsupported",
-                    "transfer destination name is not representable"
+                    "transfer destination path is too long"
                 );
             }
-            free(component);
-        }
-        if (length + strlen(local) + 2U > transfer->path_cap) {
+            if (length != 0U && !rt_is_separator(transfer->path_buf[length - 1U]))
+                transfer->path_buf[length++] = rt_separator();
+            strcpy(transfer->path_buf + length, local);
+            length += local_len;
+            wire_length += wire_separator + part;
+            wire_ends_separator = 0;
             free(local);
-            return rt_destination_failure(
-                transfer,
-                "invalid_input",
-                "transfer_destination_unsupported",
-                "transfer destination path is too long"
-            );
+            cursor = end;
+            if (cursor < rel_utf8->data + rel_utf8->len && *cursor == '/')
+                ++cursor;
         }
-        if (length != 0U && !rt_is_separator(transfer->path_buf[length - 1U]))
-            transfer->path_buf[length++] = rt_separator();
-        strcpy(transfer->path_buf + length, local);
-        length += strlen(local);
-        free(local);
-        cursor = end;
-        if (cursor < rel_utf8->data + rel_utf8->len && *cursor == '/')
-            ++cursor;
     }
     *out = transfer->path_buf;
     return REX_OK;
@@ -3717,7 +3800,6 @@ rex_result rex_transfer_import_open(
     int destination_is_dir = 0;
     int follow_symlink = 0;
     unsigned index;
-    rex_size plan_bytes = 0U;
     char *endpoint = NULL;
 
     if (out == NULL || io == NULL || open == NULL || limits == NULL)
@@ -4073,7 +4155,6 @@ rex_result rex_transfer_import_open(
             *out = transfer;
             return REX_OK;
         }
-        plan_bytes += strlen(name_utf8);
         if (rt_utf8_to_local(transfer, name_utf8, &name_local, NULL) != REX_OK) {
             free(name_utf8);
             free(destination_utf8);
@@ -4100,6 +4181,21 @@ rex_result rex_transfer_import_open(
             snprintf(root_path, length, "%s", destination_local);
         } else {
             snprintf(root_path, length, "%s%c%s", destination_local, rt_separator(), name_local);
+        }
+        if ((rex_u64)strlen(root_path) > limits->max_path_bytes) {
+            free(root_path);
+            free(name_utf8);
+            free(name_local);
+            free(destination_utf8);
+            rt_fail(
+                transfer,
+                "resource_exhausted",
+                "transfer_limit_exceeded",
+                "transfer destination path exceeds max_path_bytes",
+                1
+            );
+            *out = transfer;
+            return REX_OK;
         }
         if (index > 0U) {
             unsigned other;
@@ -4135,18 +4231,6 @@ rex_result rex_transfer_import_open(
         transfer->roots[index].name_local = name_local;
         transfer->root_plan[index] = transfer->roots[index].name_utf8;
         free(name_utf8);
-    }
-    if (plan_bytes > RT_PLAN_BYTES) {
-        free(destination_utf8);
-        rt_fail(
-            transfer,
-            "resource_exhausted",
-            "transfer_limit_exceeded",
-            "transfer root names exceed the plan limit",
-            1
-        );
-        *out = transfer;
-        return REX_OK;
     }
     /* Same-instance source/destination overlap. */
     {
@@ -4273,6 +4357,18 @@ rex_result rex_transfer_import_open(
                 return REX_OK;
             }
             length = strlen(transfer->roots[index].side.import.path_utf8);
+            if ((rex_u64)length > transfer->limits.max_path_bytes) {
+                free(destination_utf8);
+                rt_fail(
+                    transfer,
+                    "resource_exhausted",
+                    "transfer_limit_exceeded",
+                    "transfer destination path exceeds max_path_bytes",
+                    1
+                );
+                *out = transfer;
+                return REX_OK;
+            }
             if (length > REX_SIZE_MAX - 16U || reserve > REX_SIZE_MAX - length - 16U) {
                 free(destination_utf8);
                 rex_transfer_free(transfer);
