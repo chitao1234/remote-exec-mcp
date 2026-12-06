@@ -97,8 +97,6 @@ static int program_main(int argc, char **argv)
     }
 
     rex_log_set_level(config.log_level);
-    /* A new daemon run starts clear; handler installation preserves requests. */
-    rex_stop_reset();
     result = rex_stop_install(&err);
     if (result != REX_OK) {
         rex_log_line line;

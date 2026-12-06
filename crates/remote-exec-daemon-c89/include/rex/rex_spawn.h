@@ -72,7 +72,6 @@ void rex_os2_test_fail_waiter(int enabled);
 void rex_os2_test_reap_proc(rex_proc *proc);
 void rex_os2_test_interrupt_api(int which);
 unsigned rex_os2_test_interrupt_count(void);
-int rex_os2_test_spawn_watchdog_stop(void);
 #endif
 
 #if defined(REX_PORT_TEST)
