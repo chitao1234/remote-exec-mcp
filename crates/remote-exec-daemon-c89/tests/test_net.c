@@ -197,6 +197,21 @@ static void test_listen_bind_failure(void)
     rex_net_close(listener);
 }
 
+static void test_listen_getsockname_failure(void)
+{
+    rex_net *listener = NULL;
+    rex_u16 port = 0U;
+    rex_error err;
+    rex_result result;
+
+    rex_error_clear(&err);
+    rex_net_test_force_getsockname_failure(1);
+    result = rex_net_listen("127.0.0.1", 0U, &listener, &port, &err);
+    check(result == REX_ERR_IO, "getsockname failure reports I/O error");
+    check(listener == NULL, "getsockname failure leaves listener output null");
+    rex_net_test_force_getsockname_failure(0);
+}
+
 static void test_listen_wildcard_host(void)
 {
     rex_net *listener = NULL;
@@ -656,6 +671,7 @@ int main(void)
     test_wait_timeout();
     test_connect_success();
     test_listen_bind_failure();
+    test_listen_getsockname_failure();
     test_listen_wildcard_host();
     test_accept_timeout();
     test_recv_timeout();

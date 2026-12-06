@@ -148,6 +148,7 @@ static int net_test_force_timeout;
 static int net_test_force_send_eintr;
 static int net_test_force_so_error_query_failure;
 static int net_test_force_so_error_value;
+static int net_test_force_getsockname_failure;
 
 void rex_net_test_force_pending(int enabled)
 {
@@ -163,6 +164,11 @@ void rex_net_test_force_so_error(int query_failed, int so_error)
 {
     net_test_force_so_error_query_failure = query_failed;
     net_test_force_so_error_value = so_error;
+}
+
+void rex_net_test_force_getsockname_failure(int enabled)
+{
+    net_test_force_getsockname_failure = enabled;
 }
 
 int rex_net_test_set_send_buffer(rex_net *net, rex_u32 bytes)
@@ -363,6 +369,8 @@ rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *port_out,
     int option = 1;
     int length;
     int fd;
+    int name_result;
+    int name_error = 0;
 
     if (out == NULL || port_out == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid net listen");
@@ -420,8 +428,20 @@ rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *port_out,
         free(net);
         return REX_ERR_IO;
     }
-    if (getsockname(fd, (struct sockaddr *)&address, &length) != 0) {
-        net_fail(err, "socket getsockname failed", sock_errno());
+#if defined(REX_NET_TEST)
+    if (net_test_force_getsockname_failure) {
+        net_test_force_getsockname_failure = 0;
+        name_result = -1;
+        name_error = SOCEINVAL;
+    } else
+#endif
+    {
+        name_result = getsockname(fd, (struct sockaddr *)&address, &length);
+        if (name_result != 0)
+            name_error = sock_errno();
+    }
+    if (name_result != 0) {
+        net_fail(err, "socket getsockname failed", name_error);
         net_close_fd(fd);
         free(net);
         return REX_ERR_IO;
