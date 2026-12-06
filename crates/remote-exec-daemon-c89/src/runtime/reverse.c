@@ -3546,9 +3546,6 @@ static rex_result connect_link(daemon_state *daemon, link_state *link, rex_error
     handshake_deadline =
         rex_time_add(rex_time_now(), rex_duration_ms(REVERSE_HANDSHAKE_TIMEOUT_MS));
     link->handshake_deadline = handshake_deadline;
-    result = rex_net_set_nonblocking(link->net, err);
-    if (result != REX_OK)
-        return result;
     result = send_registration(daemon, link, handshake_deadline, err);
     if (result != REX_OK)
         return result;
@@ -3955,6 +3952,16 @@ static rex_result run_direct(rex_core *core, rex_error *err)
                 }
                 if (result == REX_ERR_INTERRUPTED)
                     break;
+                if (result == REX_ERR_AGAIN) {
+                    rex_log_line line;
+
+                    rex_log_begin(&line, REX_LOG_WARN, "direct", "accepted connection discarded");
+                    rex_log_str(&line, "message", (err != NULL) ? err->message : "");
+                    rex_log_flush(&line);
+                    ++accepted;
+                    result = REX_OK;
+                    continue;
+                }
                 if (result != REX_OK) {
                     rex_log_line line;
                     rex_log_begin(&line, REX_LOG_ERROR, "direct", "accept failed");
@@ -3977,10 +3984,8 @@ static rex_result run_direct(rex_core *core, rex_error *err)
                 slot->handshake_deadline =
                     rex_time_add(now, rex_duration_ms(REVERSE_HANDSHAKE_TIMEOUT_MS));
 
-                result = rex_net_set_nonblocking(slot->net, err);
-                if (result == REX_OK)
-                    slot->mux = rex_yamux_create(REX_YAMUX_MODE_SERVER, NULL, err);
-                if (result != REX_OK || slot->mux == NULL) {
+                slot->mux = rex_yamux_create(REX_YAMUX_MODE_SERVER, NULL, err);
+                if (slot->mux == NULL) {
                     rex_log_line line;
                     rex_log_begin(&line, REX_LOG_WARN, "direct", "candidate setup failed");
                     rex_log_str(&line, "message", (err != NULL) ? err->message : "");

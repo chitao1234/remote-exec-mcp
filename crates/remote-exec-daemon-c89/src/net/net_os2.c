@@ -231,6 +231,24 @@ int rex_net_test_wait_timeout(rex_u32 timeout_ms)
 }
 #endif
 
+static rex_result net_set_nonblocking(int fd, rex_error *err)
+{
+    int enabled = 1;
+
+#if defined(REX_NET_TEST)
+    if (net_test_force_nonblocking_failure) {
+        net_test_force_nonblocking_failure = 0;
+        rex_error_set(err, REX_ERR_IO, "cannot set the socket non-blocking");
+        return REX_ERR_IO;
+    }
+#endif
+    if (ioctl(fd, FIONBIO, (char *)&enabled, (int)sizeof(enabled)) < 0) {
+        rex_error_set(err, REX_ERR_IO, "cannot set the socket non-blocking");
+        return REX_ERR_IO;
+    }
+    return REX_OK;
+}
+
 rex_result
 rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **out, rex_error *err)
 {
@@ -238,8 +256,6 @@ rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **ou
     struct sockaddr_in address;
     unsigned long parsed;
     int fd;
-    int enabled = 1;
-    int disabled = 0;
     int error = 0;
     int length;
 
@@ -272,8 +288,7 @@ rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **ou
         return REX_ERR_INVALID;
     }
     address.sin_addr.s_addr = parsed;
-    if (ioctl(fd, FIONBIO, (char *)&enabled, (int)sizeof(enabled)) < 0) {
-        net_fail(err, "cannot set the socket non-blocking", sock_errno());
+    if (net_set_nonblocking(fd, err) != REX_OK) {
         net_close_fd(fd);
         free(net);
         return REX_ERR_IO;
@@ -359,14 +374,6 @@ rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **ou
             }
         }
     }
-    if (ioctl(fd, FIONBIO, (char *)&disabled, (int)sizeof(disabled)) < 0)
-        net_log_failure(
-            __FILE__,
-            __LINE__,
-            "ioctl(FIONBIO clear)",
-            sock_errno(),
-            (unsigned long)fd
-        );
     net->fd = fd;
     *out = net;
     return REX_OK;
@@ -390,6 +397,7 @@ rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *port_out,
         rex_error_set(err, REX_ERR_INVALID, "invalid net listen");
         return REX_ERR_INVALID;
     }
+    *out = NULL;
     if (!net_ensure_init(err))
         return REX_ERR_IO;
     net = (rex_net *)calloc(1U, sizeof(*net));
@@ -401,6 +409,11 @@ rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *port_out,
     if (fd < 0) {
         free(net);
         rex_error_set(err, REX_ERR_IO, "socket creation failed");
+        return REX_ERR_IO;
+    }
+    if (net_set_nonblocking(fd, err) != REX_OK) {
+        net_close_fd(fd);
+        free(net);
         return REX_ERR_IO;
     }
     {
@@ -491,6 +504,7 @@ rex_result rex_net_accept(rex_net *listener, rex_u32 timeout_ms, rex_net **out, 
         rex_error_set(err, REX_ERR_INVALID, "invalid net accept");
         return REX_ERR_INVALID;
     }
+    *out = NULL;
     waited = wait_fd(listener->fd, 0, timeout_ms, &ready, err);
     if (waited != REX_OK)
         return waited;
@@ -509,8 +523,17 @@ rex_result rex_net_accept(rex_net *listener, rex_u32 timeout_ms, rex_net **out, 
         }
     }
     if (fd < 0) {
+        if (sock_errno() == SOCEWOULDBLOCK) {
+            rex_error_set(err, REX_ERR_TIMEOUT, "socket accept would block");
+            return REX_ERR_TIMEOUT;
+        }
         net_fail(err, "socket accept failed", sock_errno());
         return REX_ERR_IO;
+    }
+    if (net_set_nonblocking(fd, err) != REX_OK) {
+        net_close_fd(fd);
+        rex_error_set(err, REX_ERR_AGAIN, "accepted socket initialization failed");
+        return REX_ERR_AGAIN;
     }
     net = (rex_net *)calloc(1U, sizeof(*net));
     if (net == NULL) {
@@ -520,28 +543,6 @@ rex_result rex_net_accept(rex_net *listener, rex_u32 timeout_ms, rex_net **out, 
     }
     net->fd = fd;
     *out = net;
-    return REX_OK;
-}
-
-rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err)
-{
-    int enabled = 1;
-
-    if (net == NULL) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid net socket");
-        return REX_ERR_INVALID;
-    }
-#if defined(REX_NET_TEST)
-    if (net_test_force_nonblocking_failure) {
-        net_test_force_nonblocking_failure = 0;
-        rex_error_set(err, REX_ERR_IO, "cannot set the socket non-blocking");
-        return REX_ERR_IO;
-    }
-#endif
-    if (ioctl(net->fd, FIONBIO, (char *)&enabled, (int)sizeof(enabled)) < 0) {
-        rex_error_set(err, REX_ERR_IO, "cannot set the socket non-blocking");
-        return REX_ERR_IO;
-    }
     return REX_OK;
 }
 
@@ -612,51 +613,6 @@ rex_net_send_partial(rex_net *net, const void *data, rex_size len, rex_size *sen
         return REX_ERR_CLOSED;
     }
     *sent = (rex_size)written;
-    return REX_OK;
-}
-
-rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_error *err)
-{
-    const rex_u8 *bytes = (const rex_u8 *)data;
-    rex_size offset = 0U;
-
-    if (net == NULL || (data == NULL && len != 0U)) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid net send");
-        return REX_ERR_INVALID;
-    }
-    while (offset < len) {
-        rex_size chunk = len - offset;
-        int written;
-        int code;
-
-        if (rex_stop_requested()) {
-            rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested");
-            return REX_ERR_INTERRUPTED;
-        }
-        if (chunk > REX_OS2_SEND_CHUNK)
-            chunk = REX_OS2_SEND_CHUNK;
-#if defined(REX_NET_TEST)
-        if (net_test_take_send_eintr()) {
-            written = -1;
-            code = SOCEINTR;
-        } else
-#endif
-        {
-            written = send(net->fd, (char *)bytes + offset, (int)chunk, 0);
-            code = written < 0 ? sock_errno() : 0;
-        }
-        if (written < 0) {
-            if (code == SOCEINTR)
-                continue;
-            net_fail(err, "socket send failed", code);
-            return REX_ERR_IO;
-        }
-        if (written == 0) {
-            rex_error_set(err, REX_ERR_IO, "socket send closed");
-            return REX_ERR_IO;
-        }
-        offset += (rex_size)written;
-    }
     return REX_OK;
 }
 

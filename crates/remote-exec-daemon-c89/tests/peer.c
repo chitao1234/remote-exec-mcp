@@ -603,6 +603,35 @@ static int net_recv_exact(peer *self, void *data, rex_size len, rex_u32 timeout_
     return 1;
 }
 
+/* Synchronous test-peer sends use readiness waits without changing socket mode. */
+static rex_result net_send_exact(peer *self, const void *data, rex_size len, rex_u32 timeout_ms)
+{
+    const rex_u8 *bytes = (const rex_u8 *)data;
+    rex_size offset = 0U;
+    rex_time deadline = after_ms(now_time(self), timeout_ms);
+
+    while (offset < len) {
+        rex_size sent = 0U;
+        rex_result result;
+        rex_time now = now_time(self);
+
+        if (rex_time_reached(now, deadline))
+            return REX_ERR_TIMEOUT;
+        drain_port(self);
+        result = rex_net_send_partial(self->net, bytes + offset, len - offset, &sent, NULL);
+        if (result == REX_ERR_AGAIN) {
+            result = rex_net_wait_writable(self->net, wait_ms(now, deadline), NULL);
+            if (result != REX_OK)
+                return result;
+            continue;
+        }
+        if (result != REX_OK)
+            return result;
+        offset += sent;
+    }
+    return REX_OK;
+}
+
 static peer_stream *stream_slot(peer *self, rex_u32 id, int create)
 {
     unsigned index;
@@ -641,7 +670,7 @@ static int peer_flush(peer *self)
             goto failed;
         }
         if (self->tx.len + REX_YAMUX_HEADER_LEN + frame.body_len > PEER_TX_BYTES) {
-            result = rex_net_send_all(self->net, self->tx.data, self->tx.len, NULL);
+            result = net_send_exact(self, self->tx.data, self->tx.len, PEER_REQUEST_TIMEOUT_MS);
             rex_buf_clear(&self->tx);
         }
         if (result == REX_OK)
@@ -653,7 +682,7 @@ static int peer_flush(peer *self)
             goto failed;
     }
     if (self->tx.len != 0U) {
-        result = rex_net_send_all(self->net, self->tx.data, self->tx.len, NULL);
+        result = net_send_exact(self, self->tx.data, self->tx.len, PEER_REQUEST_TIMEOUT_MS);
         if (result != REX_OK)
             goto failed;
     }
@@ -3320,7 +3349,7 @@ static int send_registration_ack(peer *self)
     if (ok)
         ok = rex_buf_append(&out, tlv.data, tlv.len, NULL) == REX_OK;
     if (ok) {
-        rex_result send_result = rex_net_send_all(self->net, out.data, out.len, NULL);
+        rex_result send_result = net_send_exact(self, out.data, out.len, PEER_HANDSHAKE_TIMEOUT_MS);
         if (send_result != REX_OK) {
             failf_at(
                 self,

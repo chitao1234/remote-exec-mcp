@@ -201,13 +201,31 @@ int rex_net_test_wait_timeout(rex_u32 timeout_ms)
 }
 #endif
 
+static rex_result net_set_nonblocking(int fd, rex_error *err)
+{
+    int flags;
+
+#if defined(REX_NET_TEST)
+    if (net_test_force_nonblocking_failure) {
+        net_test_force_nonblocking_failure = 0;
+        rex_error_set(err, REX_ERR_IO, "cannot set the socket non-blocking");
+        return REX_ERR_IO;
+    }
+#endif
+    flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        rex_error_set(err, REX_ERR_IO, "cannot set the socket non-blocking");
+        return REX_ERR_IO;
+    }
+    return REX_OK;
+}
+
 rex_result
 rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **out, rex_error *err)
 {
     rex_net *net;
     struct sockaddr_in address;
     int fd;
-    int flags;
     int error = 0;
     socklen_t length = (socklen_t)sizeof(error);
 
@@ -241,13 +259,10 @@ rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **ou
         rex_error_set(err, REX_ERR_INVALID, "reverse host must be an IPv4 address");
         return REX_ERR_INVALID;
     }
-    flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        int rc = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-        if (rc < 0)
-            net_log_errno(__FILE__, __LINE__, "fcntl(O_NONBLOCK)", errno, (unsigned long)fd);
-    } else {
-        net_log_errno(__FILE__, __LINE__, "fcntl(F_GETFL)", errno, (unsigned long)fd);
+    if (net_set_nonblocking(fd, err) != REX_OK) {
+        net_close_fd(fd);
+        free(net);
+        return REX_ERR_IO;
     }
     {
         int pending = 0;
@@ -325,14 +340,6 @@ rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **ou
             }
         }
     }
-    flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        int rc = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-        if (rc < 0)
-            net_log_errno(__FILE__, __LINE__, "fcntl(clear O_NONBLOCK)", errno, (unsigned long)fd);
-    } else {
-        net_log_errno(__FILE__, __LINE__, "fcntl(F_GETFL)", errno, (unsigned long)fd);
-    }
     net->fd = fd;
     *out = net;
     return REX_OK;
@@ -353,6 +360,7 @@ rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *port_out,
         rex_error_set(err, REX_ERR_INVALID, "invalid net listen");
         return REX_ERR_INVALID;
     }
+    *out = NULL;
     net = (rex_net *)calloc(1U, sizeof(*net));
     if (net == NULL) {
         rex_error_set(err, REX_ERR_NOMEM, "net allocation failed");
@@ -362,6 +370,11 @@ rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *port_out,
     if (fd < 0) {
         free(net);
         net_fail(err, "socket creation failed");
+        return REX_ERR_IO;
+    }
+    if (net_set_nonblocking(fd, err) != REX_OK) {
+        net_close_fd(fd);
+        free(net);
         return REX_ERR_IO;
     }
     {
@@ -436,6 +449,7 @@ rex_result rex_net_accept(rex_net *listener, rex_u32 timeout_ms, rex_net **out, 
         rex_error_set(err, REX_ERR_INVALID, "invalid net accept");
         return REX_ERR_INVALID;
     }
+    *out = NULL;
     result = wait_fd(listener->fd, 0, timeout_ms, &ready, err);
     if (result != REX_OK)
         return result;
@@ -447,6 +461,10 @@ rex_result rex_net_accept(rex_net *listener, rex_u32 timeout_ms, rex_net **out, 
         fd = accept(listener->fd, NULL, NULL);
         if (fd >= 0)
             break;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            rex_error_set(err, REX_ERR_TIMEOUT, "socket accept would block");
+            return REX_ERR_TIMEOUT;
+        }
         if (errno != EINTR) {
             net_fail(err, "socket accept failed");
             return REX_ERR_IO;
@@ -461,6 +479,11 @@ rex_result rex_net_accept(rex_net *listener, rex_u32 timeout_ms, rex_net **out, 
         if (rc < 0)
             net_log_errno(__FILE__, __LINE__, "fcntl(FD_CLOEXEC)", errno, (unsigned long)fd);
     }
+    if (net_set_nonblocking(fd, err) != REX_OK) {
+        net_close_fd(fd);
+        rex_error_set(err, REX_ERR_AGAIN, "accepted socket initialization failed");
+        return REX_ERR_AGAIN;
+    }
     net = (rex_net *)calloc(1U, sizeof(*net));
     if (net == NULL) {
         net_close_fd(fd);
@@ -469,29 +492,6 @@ rex_result rex_net_accept(rex_net *listener, rex_u32 timeout_ms, rex_net **out, 
     }
     net->fd = fd;
     *out = net;
-    return REX_OK;
-}
-
-rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err)
-{
-    int flags;
-
-    if (net == NULL) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid net socket");
-        return REX_ERR_INVALID;
-    }
-#if defined(REX_NET_TEST)
-    if (net_test_force_nonblocking_failure) {
-        net_test_force_nonblocking_failure = 0;
-        rex_error_set(err, REX_ERR_IO, "cannot set the socket non-blocking");
-        return REX_ERR_IO;
-    }
-#endif
-    flags = fcntl(net->fd, F_GETFL, 0);
-    if (flags < 0 || fcntl(net->fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        rex_error_set(err, REX_ERR_IO, "cannot set the socket non-blocking");
-        return REX_ERR_IO;
-    }
     return REX_OK;
 }
 
@@ -561,48 +561,6 @@ rex_net_send_partial(rex_net *net, const void *data, rex_size len, rex_size *sen
         return REX_ERR_CLOSED;
     }
     *sent = (rex_size)written;
-    return REX_OK;
-}
-
-rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_error *err)
-{
-    const rex_u8 *bytes = (const rex_u8 *)data;
-    rex_size offset = 0U;
-
-    if (net == NULL || (data == NULL && len != 0U)) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid net send");
-        return REX_ERR_INVALID;
-    }
-    while (offset < len) {
-        ssize_t written;
-        if (rex_stop_requested()) {
-            rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested");
-            return REX_ERR_INTERRUPTED;
-        }
-#if defined(REX_NET_TEST)
-        if (net_test_take_send_eintr()) {
-            errno = EINTR;
-            written = -1;
-        } else
-#endif
-            written = send(net->fd, bytes + offset, len - offset, 0);
-        if (written < 0) {
-            if (errno == EINTR) {
-                if (rex_stop_requested()) {
-                    rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested");
-                    return REX_ERR_INTERRUPTED;
-                }
-                continue;
-            }
-            net_fail(err, "socket send failed");
-            return REX_ERR_IO;
-        }
-        if (written == 0) {
-            net_fail(err, "socket send closed");
-            return REX_ERR_IO;
-        }
-        offset += (rex_size)written;
-    }
     return REX_OK;
 }
 

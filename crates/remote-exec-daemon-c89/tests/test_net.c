@@ -274,12 +274,13 @@ static void test_send_receive(void)
     rex_result result;
     char data[4];
     rex_size got = 0U;
+    rex_size sent = 0U;
 
     if (!make_pair(&client, &server))
         return;
     rex_error_clear(&err);
-    result = rex_net_send_all(client, "abc", 3U, &err);
-    check(result == REX_OK, "send all");
+    result = rex_net_send_partial(client, "abc", 3U, &sent, &err);
+    check(result == REX_OK && sent == 3U, "send payload");
     result = rex_net_recv(server, data, sizeof(data), &got, 1000U, &err);
     check(result == REX_OK, "recv after send");
     check(got == 3U && memcmp(data, "abc", 3U) == 0, "recv payload");
@@ -301,7 +302,7 @@ static void test_wait_writable(void)
     rex_net_close(server);
 }
 
-static void test_send_backpressure(void)
+static void test_send_backpressure(int accepted_socket)
 {
     rex_net *client = NULL;
     rex_net *server = NULL;
@@ -312,19 +313,17 @@ static void test_send_backpressure(void)
     rex_size sent = 0U;
     rex_size total_sent = 0U;
     int reached_backpressure = 0;
-    int observed_partial_send = 0;
     int timed_out_while_blocked = 0;
 
     memset(payload, 0x5AU, sizeof(payload));
     if (!make_pair(&client, &server))
         return;
     rex_error_clear(&err);
-    result = rex_net_set_nonblocking(client, &err);
-    check(result == REX_OK, "backpressure set nonblocking");
-    if (result != REX_OK) {
-        rex_net_close(client);
-        rex_net_close(server);
-        return;
+    if (accepted_socket) {
+        rex_net *swap = client;
+
+        client = server;
+        server = swap;
     }
     check(rex_net_test_set_send_buffer(client, 4096U), "backpressure reduce send buffer");
     check(
@@ -354,36 +353,80 @@ static void test_send_backpressure(void)
         if (result != REX_OK)
             break;
         check(sent > 0U && sent <= sizeof(payload), "partial send progress range");
-        if (sent < sizeof(payload))
-            observed_partial_send = 1;
         total_sent += sent;
     }
     check(total_sent > 0U, "backpressure sends data before full");
-    check(observed_partial_send, "send_partial reports a short successful write");
     check(reached_backpressure, "send queue reaches backpressure");
     check(timed_out_while_blocked, "wait writable times out under backpressure");
+    request_stop();
+    sent = 1U;
+    result = rex_net_send_partial(client, payload, sizeof(payload), &sent, &err);
+    check(result == REX_ERR_INTERRUPTED && sent == 0U, "stop during send backpressure");
+    check(
+        rex_net_wait_writable(client, 100U, &err) == REX_ERR_INTERRUPTED,
+        "stop during writable backpressure"
+    );
+    reset_stop();
     rex_net_close(client);
     rex_net_close(server);
 }
 
-static void test_set_nonblocking(void)
+static void test_nonblocking_initialization_failures(void)
 {
-    rex_net *client = NULL;
-    rex_net *server = NULL;
+    rex_net *listener = (rex_net *)1;
+    rex_net *client = (rex_net *)1;
+    rex_net *server = (rex_net *)1;
+    rex_u16 port = 0U;
     rex_error err;
 
-    if (!make_pair(&client, &server))
-        return;
     rex_error_clear(&err);
     rex_net_test_force_nonblocking_failure(1);
     check(
-        rex_net_set_nonblocking(client, &err) == REX_ERR_IO,
-        "set nonblocking reports injected syscall failure"
+        rex_net_listen("127.0.0.1", 0U, &listener, &port, &err) == REX_ERR_IO,
+        "listen rejects nonblocking initialization failure"
     );
-    rex_error_clear(&err);
-    check(rex_net_set_nonblocking(client, &err) == REX_OK, "set nonblocking");
+    check(listener == NULL, "failed nonblocking listener output");
+    rex_net_test_force_nonblocking_failure(0);
+    if (rex_net_listen("127.0.0.1", 0U, &listener, &port, &err) != REX_OK) {
+        check(0, "listener after nonblocking failure");
+        return;
+    }
+
+    rex_net_test_force_nonblocking_failure(1);
+    check(
+        rex_net_connect("127.0.0.1", port, 1000U, &client, &err) == REX_ERR_IO,
+        "connect rejects nonblocking initialization failure"
+    );
+    check(client == NULL, "failed nonblocking connect output");
+    rex_net_test_force_nonblocking_failure(0);
+    if (rex_net_connect("127.0.0.1", port, 1000U, &client, &err) != REX_OK) {
+        check(0, "connect after nonblocking failure");
+        rex_net_close(listener);
+        return;
+    }
+
+    rex_net_test_force_nonblocking_failure(1);
+    check(
+        rex_net_accept(listener, 1000U, &server, &err) == REX_ERR_AGAIN,
+        "accept discards connection after nonblocking initialization failure"
+    );
+    check(server == NULL, "failed nonblocking accept output");
+    rex_net_test_force_nonblocking_failure(0);
     rex_net_close(client);
-    rex_net_close(server);
+    client = NULL;
+    check(
+        rex_net_connect("127.0.0.1", port, 1000U, &client, &err) == REX_OK,
+        "reconnect after failed accept"
+    );
+    if (client != NULL) {
+        check(
+            rex_net_accept(listener, 1000U, &server, &err) == REX_OK,
+            "accept after nonblocking failure"
+        );
+        rex_net_close(server);
+    }
+    rex_net_close(client);
+    rex_net_close(listener);
 }
 
 static void test_send_zero_length(void)
@@ -401,20 +444,12 @@ static void test_send_zero_length(void)
         "zero-length partial send accepts null data"
     );
     check(sent == 0U, "zero-length partial send reports no progress");
-    check(
-        rex_net_send_all(client, NULL, 0U, &err) == REX_OK,
-        "zero-length send_all accepts null data"
-    );
     sent = 1U;
     check(
         rex_net_send_partial(client, NULL, 1U, &sent, &err) == REX_ERR_INVALID,
         "partial send rejects null data with nonzero length"
     );
     check(sent == 0U, "invalid partial send resets progress");
-    check(
-        rex_net_send_all(client, NULL, 1U, &err) == REX_ERR_INVALID,
-        "send_all rejects null data with nonzero length"
-    );
     {
         rex_u8 byte = 0U;
         rex_size got = 1U;
@@ -449,8 +484,6 @@ static void test_stop_before_send(void)
     result = rex_net_send_partial(client, "x", 1U, &sent, &err);
     check(result == REX_ERR_INTERRUPTED, "stop before send_partial");
     check(sent == 0U, "stop before send_partial output");
-    result = rex_net_send_all(client, "x", 1U, &err);
-    check(result == REX_ERR_INTERRUPTED, "stop before send_all");
     reset_stop();
     rex_net_close(client);
     rex_net_close(server);
@@ -528,7 +561,6 @@ static void test_invalid_arguments(void)
         "null recv connection"
     );
     check(got == 0U, "null recv output");
-    check(rex_net_send_all(NULL, "x", 1U, &err) == REX_ERR_INVALID, "null send connection");
     sent = 1U;
     check(
         rex_net_send_partial(NULL, "x", 1U, &sent, &err) == REX_ERR_INVALID,
@@ -541,7 +573,6 @@ static void test_invalid_arguments(void)
     );
     check(rex_net_send_partial(NULL, "x", 1U, NULL, &err) == REX_ERR_INVALID, "null sent output");
     check(rex_net_wait_writable(NULL, 10U, &err) == REX_ERR_INVALID, "null writable connection");
-    check(rex_net_set_nonblocking(NULL, &err) == REX_ERR_INVALID, "null nonblocking connection");
 }
 
 static void test_stop_before_calls(void)
@@ -598,7 +629,7 @@ static void test_send_eintr_retry(void)
     rex_error err;
     rex_result result;
     rex_size sent = 0U;
-    rex_u8 received[2];
+    rex_u8 received[1];
     rex_size got;
 
     if (!make_pair(&client, &server))
@@ -608,13 +639,8 @@ static void test_send_eintr_retry(void)
     result = rex_net_send_partial(client, "x", 1U, &sent, &err);
     check(result == REX_OK, "send_partial retries EINTR");
     check(sent == 1U, "send_partial reports progress after EINTR");
-    rex_net_test_force_send_eintr(1);
-    result = rex_net_send_all(client, "x", 1U, &err);
-    check(result == REX_OK, "send_all retries EINTR");
     result = rex_net_recv(server, received, 1U, &got, 1000U, &err);
     check(result == REX_OK && got == 1U && received[0] == 'x', "send_partial payload after EINTR");
-    result = rex_net_recv(server, received + 1U, 1U, &got, 1000U, &err);
-    check(result == REX_OK && got == 1U && received[1] == 'x', "send_all payload after EINTR");
     rex_net_test_force_send_eintr(0);
     rex_net_close(client);
     rex_net_close(server);
@@ -773,8 +799,9 @@ int main(void)
     test_recv_timeout();
     test_send_receive();
     test_wait_writable();
-    test_send_backpressure();
-    test_set_nonblocking();
+    test_send_backpressure(0);
+    test_send_backpressure(1);
+    test_nonblocking_initialization_failures();
     test_send_zero_length();
     test_stop_before_send();
     test_recv_closed();

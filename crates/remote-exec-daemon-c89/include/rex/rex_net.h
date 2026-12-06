@@ -6,6 +6,8 @@
 
 typedef struct rex_net rex_net;
 
+/* All sockets stay non-blocking. Connect, accept and recv wait explicitly
+   up to timeout_ms; send_partial never waits for socket space. */
 rex_result
 rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **out, rex_error *err);
 /* Binds and listens on all local interfaces when host is NULL or empty.
@@ -13,10 +15,9 @@ rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **ou
    *port_out. */
 rex_result
 rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *port_out, rex_error *err);
-/* Waits up to timeout_ms for an inbound connection. */
+/* Waits up to timeout_ms for an inbound connection. AGAIN means an accepted
+   connection was discarded during setup; the listener remains usable. */
 rex_result rex_net_accept(rex_net *listener, rex_u32 timeout_ms, rex_net **out, rex_error *err);
-rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_error *err);
-rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err);
 /* Waits until the non-blocking socket can accept more bytes. */
 rex_result rex_net_wait_writable(rex_net *net, rex_u32 timeout_ms, rex_error *err);
 /* Progress returns REX_OK with *sent > 0, possibly less than len.
