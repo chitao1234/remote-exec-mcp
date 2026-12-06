@@ -1394,6 +1394,62 @@ static void test_output_api_errors(void)
 }
 
 #if defined(REX_YAMUX_TEST)
+static void test_receive_accounting_overflow(void)
+{
+    rex_yamux_config config;
+    unsigned pending;
+
+    rex_yamux_default_config(&config);
+    config.initial_window = 2U;
+    for (pending = 0U; pending < 2U; ++pending) {
+        rex_yamux *server = make_peer(REX_YAMUX_MODE_SERVER, &config);
+        rex_u32 id = 0U;
+        rex_yamux_event event;
+        rex_error error;
+        rex_u8 ping[REX_YAMUX_HEADER_LEN];
+        const char *message =
+            pending ? "pending window update overflow" : "receive window overflow";
+
+        CHECK(rex_yamux_open_stream(server, &id, NULL) == REX_OK);
+        rex_yamux_discard_output(server);
+        if (pending) {
+            CHECK(rex_yamux_test_set_receive_state(server, id, 0U, 0U, 1U) == REX_OK);
+            CHECK(rex_yamux_consume_stream(server, id, 1U, NULL) == REX_OK);
+            CHECK(rex_yamux_test_set_pending_delta(server, id, 0xFFFFFFFEU) == REX_OK);
+        }
+        /* The last representable value succeeds before the next increment fails. */
+        CHECK(
+            rex_yamux_test_set_receive_state(server, id, pending ? 0U : 0xFFFFFFFEU, 0U, 1U)
+            == REX_OK
+        );
+        CHECK(rex_yamux_consume_stream(server, id, 1U, NULL) == REX_OK);
+        CHECK(!rex_yamux_failed(server));
+        CHECK(
+            rex_yamux_test_set_receive_state(server, id, pending ? 0U : 0xFFFFFFFFU, 0U, 1U)
+            == REX_OK
+        );
+        make_header(ping, REX_YAMUX_PING, REX_YAMUX_FLAG_ACK, 0U, 9U);
+        CHECK(feed_yamux(server, ping, sizeof(ping), NULL) == REX_OK);
+        CHECK(rex_yamux_output_bytes(server) > 0U);
+        rex_error_clear(&error);
+        CHECK(rex_yamux_consume_stream(server, id, 1U, &error) == REX_ERR_INVALID);
+        CHECK(error.code == REX_ERR_INVALID && strcmp(error.message, message) == 0);
+        CHECK(rex_yamux_failed(server) && rex_yamux_closed(server));
+        CHECK(strcmp(rex_yamux_last_error(server), message) == 0);
+        CHECK(rex_yamux_output_bytes(server) == 0U);
+        CHECK(rex_yamux_next_event(server, &event));
+        CHECK(event.type == REX_YAMUX_EV_PING_ACK && event.ping_value == 9U);
+        rex_yamux_event_release(&event);
+        CHECK(rex_yamux_next_event(server, &event));
+        CHECK(event.type == REX_YAMUX_EV_ERROR);
+        rex_yamux_event_release(&event);
+        CHECK(!rex_yamux_next_event(server, &event));
+        CHECK(rex_yamux_consume_stream(server, id, 1U, &error) == REX_ERR_CLOSED);
+        CHECK(!rex_yamux_next_event(server, &event));
+        rex_yamux_destroy(server);
+    }
+}
+
 static void test_terminal_error_synthesis(void)
 {
     rex_yamux *server = make_peer(REX_YAMUX_MODE_SERVER, NULL);
@@ -1540,6 +1596,7 @@ int main(void)
     test_output_frame_compaction();
     test_output_api_errors();
 #if defined(REX_YAMUX_TEST)
+    test_receive_accounting_overflow();
     test_terminal_error_synthesis();
     test_event_compaction();
     test_event_failures();

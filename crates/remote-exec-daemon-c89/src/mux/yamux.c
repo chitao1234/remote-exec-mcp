@@ -190,6 +190,41 @@ static rex_yamux_stream_state *find_stream(rex_yamux *connection, rex_u32 stream
     return NULL;
 }
 
+#if defined(REX_YAMUX_TEST)
+rex_result rex_yamux_test_set_receive_state(
+    rex_yamux *connection,
+    rex_u32 stream_id,
+    rex_u32 window,
+    rex_u32 pending_update,
+    rex_u32 unconsumed
+)
+{
+    rex_yamux_stream_state *stream = connection != NULL ? find_stream(connection, stream_id) : NULL;
+
+    if (stream == NULL)
+        return REX_ERR_INVALID;
+    stream->recv_window = window;
+    stream->pending_update = pending_update;
+    stream->unconsumed = unconsumed;
+    return REX_OK;
+}
+
+rex_result rex_yamux_test_set_pending_delta(rex_yamux *connection, rex_u32 stream_id, rex_u32 delta)
+{
+    rex_size index;
+
+    if (connection == NULL)
+        return REX_ERR_INVALID;
+    for (index = connection->pending_head; index < connection->pending_count; ++index) {
+        if (connection->pending[index].id == stream_id) {
+            connection->pending[index].delta = delta;
+            return REX_OK;
+        }
+    }
+    return REX_ERR_INVALID;
+}
+#endif
+
 static const rex_yamux_stream_state *
 find_stream_const(const rex_yamux *connection, rex_u32 stream_id)
 {
@@ -512,6 +547,7 @@ queue_pending_update(rex_yamux *connection, rex_u32 stream_id, rex_u32 delta, re
         if (connection->pending[index].id == stream_id) {
             if (connection->pending[index].delta > 0xFFFFFFFFU - delta) {
                 connection_fail(connection, "pending window update overflow");
+                rex_error_set(err, REX_ERR_INVALID, "pending window update overflow");
                 return REX_ERR_INVALID;
             }
             connection->pending[index].delta += delta;
