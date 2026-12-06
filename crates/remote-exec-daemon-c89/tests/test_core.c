@@ -1,11 +1,13 @@
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
 
 #include "rex/rex_block.h"
 #include "rex/rex_build_version.h"
 #include "rex/rex_config.h"
 #include "rex/rex_core.h"
 #include "rex/rex_fs.h"
+#include "rex/rex_fs_test.h"
 #include "rex/rex_log.h"
 #include "rex/rex_platform.h"
 #include "rex/rex_runtime.h"
@@ -13,6 +15,11 @@
 #include "rex/rex_time_test.h"
 #include "rex/rex_spawn.h"
 #include "rex/rex_wire.h"
+
+#if defined(REX_PLATFORM_OS2)
+#define INCL_DOSERRORS
+#include <os2.h>
+#endif
 
 #if defined(REX_PLATFORM_POSIX)
 #include <unistd.h>
@@ -1053,6 +1060,60 @@ static void test_fs_errors(void)
     CHECK(rex_fs_rmdir("rex-fs-test-core", &fs_err) == REX_OK);
 }
 
+static void test_fs_native_reason_mapping(void)
+{
+    typedef struct {
+        int native;
+        rex_fs_reason reason;
+    } mapping_case;
+    static const mapping_case errno_cases[] = {
+        {ENOENT, REX_FS_REASON_NOT_FOUND},
+        {EEXIST, REX_FS_REASON_EXISTS},
+        {EACCES, REX_FS_REASON_DENIED},
+        {EPERM, REX_FS_REASON_DENIED},
+        {ENOTDIR, REX_FS_REASON_NOT_DIRECTORY},
+        {EISDIR, REX_FS_REASON_IS_DIRECTORY},
+        {ENAMETOOLONG, REX_FS_REASON_NAME_TOO_LONG},
+        {ENOSPC, REX_FS_REASON_NO_SPACE},
+        {ENOMEM, REX_FS_REASON_NOMEM},
+        {EINVAL, REX_FS_REASON_INVALID},
+        {0x7FFF, REX_FS_REASON_OTHER}
+    };
+    unsigned index;
+
+    for (index = 0U; index < REX_ARRAY_SIZE(errno_cases); ++index)
+        CHECK(
+            rex_fs_test_reason_from_native(REX_FS_NATIVE_ERRNO, errno_cases[index].native)
+            == errno_cases[index].reason
+        );
+
+#if defined(REX_PLATFORM_OS2)
+    {
+        static const mapping_case os2_cases[] = {
+            {ERROR_FILE_NOT_FOUND, REX_FS_REASON_NOT_FOUND},
+            {ERROR_PATH_NOT_FOUND, REX_FS_REASON_NOT_FOUND},
+            {ERROR_ACCESS_DENIED, REX_FS_REASON_DENIED},
+            {ERROR_SHARING_VIOLATION, REX_FS_REASON_DENIED},
+            {ERROR_INVALID_ACCESS, REX_FS_REASON_DENIED},
+            {ERROR_FILE_EXISTS, REX_FS_REASON_EXISTS},
+            {ERROR_ALREADY_EXISTS, REX_FS_REASON_EXISTS},
+            {ERROR_BUFFER_OVERFLOW, REX_FS_REASON_NAME_TOO_LONG},
+            {ERROR_FILENAME_EXCED_RANGE, REX_FS_REASON_NAME_TOO_LONG},
+            {ERROR_NOT_ENOUGH_MEMORY, REX_FS_REASON_NOMEM},
+            {ERROR_INVALID_NAME, REX_FS_REASON_INVALID},
+            {ERROR_DIR_NOT_EMPTY, REX_FS_REASON_OTHER},
+            {0x7FFF, REX_FS_REASON_OTHER}
+        };
+
+        for (index = 0U; index < REX_ARRAY_SIZE(os2_cases); ++index)
+            CHECK(
+                rex_fs_test_reason_from_native(REX_FS_NATIVE_OS2, os2_cases[index].native)
+                == os2_cases[index].reason
+            );
+    }
+#endif
+}
+
 static void test_fs_directory_and_path_helpers(void)
 {
     rex_fs_dir *dir = NULL;
@@ -1136,6 +1197,7 @@ int main(void)
     test_config();
     test_workdir_error_bounds();
     test_fs_errors();
+    test_fs_native_reason_mapping();
     test_fs_directory_and_path_helpers();
     test_fake_backend_contract();
     if (failures != 0) {

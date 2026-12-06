@@ -1,4 +1,5 @@
 #include "rex/rex_fs.h"
+#include "rex/rex_fs_test.h"
 #include "rex/rex_log.h"
 
 #include <dirent.h>
@@ -70,6 +71,15 @@ static rex_fs_reason reason_from_errno(int value)
         return REX_FS_REASON_OTHER;
     }
 }
+
+#if defined(REX_PORT_TEST)
+rex_fs_reason rex_fs_test_reason_from_native(rex_fs_native_domain domain, int native)
+{
+    if (domain == REX_FS_NATIVE_ERRNO)
+        return reason_from_errno(native);
+    return REX_FS_REASON_OTHER;
+}
+#endif
 
 static rex_result result_from_reason(rex_fs_reason reason)
 {

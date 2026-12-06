@@ -223,8 +223,10 @@
 
 #### 4. native error boundaries（共享 `core` / `net` suites）
 
-- `core` 覆盖 FS reason/domain/native code 的代表性映射；`net` 覆盖无效参数与 NULL API 入参。
-- APIRET/errno 映射全表及网络 `SO_ERROR` / bind / listen / getsockname 故障仍待补。
+- 计划在共享 `core` suite 中对 POSIX errno 与 OS/2 APIRET 的 `reason_from_*` 全表做
+  host-agnostic 表驱动断言；真实 filesystem 操作验证 native domain/code；`net` 覆盖无效参数
+  与 NULL API 入参。
+- 网络 `SO_ERROR` / bind / listen / getsockname 故障仍待补。
 - `doserror` 只覆盖弹窗抑制，不覆盖错误映射。
 
 #### 5. OS/2 异步 signal / interrupt
@@ -232,8 +234,8 @@
 - 辅助线程 `raise(SIGTERM)`/`raise(SIGINT)`。
 - 主线程阻塞在 `rex_loop_wait_event`、accept、recv、send。
 - 断言 `REX_ERR_INTERRUPTED` / `REX_STOP_SIGNAL`。
-- `send_partial`/`send_all` 的 EINTR 重试已使用两端相同的单次注入 hook 和断言；stop 到达后
-  中断发送仍未覆盖，需要真实阻塞窗口或可控 hook。
+- `send_partial`/`send_all` 的 EINTR 重试使用两端相同的单次注入 hook 和断言；stop 到达后中断
+  发送需要真实阻塞窗口或可控 hook。
 - signal 到达 `DosWaitEventSem`/`DosWaitChild`/`DosRead`/`DosWrite` 时的行为。
 - `stop --stop-self` 只做同步 raise，不算阻塞中断覆盖。
 
@@ -277,9 +279,8 @@
 
 #### 10. manifest 与共享测试
 
-- common suite 名称与 POSIX 对齐；POSIX/OS/2 的 port runner 都用逻辑名 `port`。当前 manifest
-  有 12 个共同命令；OS/2 多出的 2 个命令是有独立实现依据的 `doserror`、`os2-encoding`
-  平台专属 suite，不代表同一行为重复测试。
+- common suite 名称与 POSIX 对齐；POSIX/OS/2 的 port runner 都用逻辑名 `port`。仅保留有独立
+  实现依据的 `doserror`、`os2-encoding` 平台专属 suite。
 - loop/spawner 初始化故障由 `os2-port` 自身覆盖，不再通过 peer 的 `fault` 命令重复运行。
 - 共享测试应共享行为断言；平台触发器可以不同：`test_net.c` 用相同 EINTR 注入断言验证两端
   send 重试，POSIX 的 SIGALRM 与 OS/2 的辅助线程分别触发 accept/recv stop。
@@ -321,17 +322,17 @@
   - target 安装 CRT `signal`、focus 设置成功（`focus_rc=0`）；
   - 独立 sender 子进程发送 `XCPT_SIGNAL_INTR` 仍返回 `ERROR_NO_SIGNAL_SENT`（205）；
   - 当前 headless 远程会话无法取得可用的 Vio signal focus，测试只保留跳过分支。
-- `send_partial`/`send_all` 的 EINTR 重试已覆盖；stop 到达后的下一次调用间隔已由 stop-before-call
-  覆盖。单次阻塞 `send` 中途无法打断，仍未覆盖且受后端 API 限制。
+- stop-before-call 覆盖发送前已设置 stop 的边界；单次阻塞 `send` 中途无法打断，受后端 API
+  限制，未覆盖。
 - `DosRead` 注入未覆盖：hook 位于 helper 的 `read_exact`，子进程不继承父进程测试标志，父侧无法触发。
 - `DosWaitChild` 注入只经 watchdog 失败清理间接触发，未单独断言重试/错误路径。
 
 ### OS/2 对等
 
-- 共享 `core`/`net` 的 FS/APIRET 与网络错误覆盖仍是代表性覆盖；encoding 也未覆盖完整 codepage 表。
+- 网络错误注入仍待补，encoding 也未覆盖完整 codepage 表。
 - self-test 的 “EOF missing” 分支未覆盖。
-- `test_net.c` 的 POSIX SIGALRM 和 OS/2 辅助线程是不同的 stop 触发器；send EINTR 重试已有
-  两端共用的注入测试。symlink/ELOOP 路径是 POSIX-only，OS/2 显式跳过，不需要独立模拟用例。
+- `test_net.c` 的 POSIX SIGALRM 和 OS/2 辅助线程提供不同的 accept/recv stop 触发器；send EINTR
+  重试使用两端共用的注入测试。symlink/ELOOP 路径是 POSIX-only，OS/2 显式跳过，不需要独立模拟用例。
 
 ### 其他批次
 

@@ -358,6 +358,8 @@ static void test_send_eintr_retry(void)
     rex_error err;
     rex_result result;
     rex_size sent = 0U;
+    rex_u8 received[2];
+    rex_size got;
 
     if (!make_pair(&client, &server))
         return;
@@ -369,6 +371,10 @@ static void test_send_eintr_retry(void)
     rex_net_test_force_send_eintr(1);
     result = rex_net_send_all(client, "x", 1U, &err);
     check(result == REX_OK, "send_all retries EINTR");
+    result = rex_net_recv(server, received, 1U, &got, 1000U, &err);
+    check(result == REX_OK && got == 1U && received[0] == 'x', "send_partial payload after EINTR");
+    result = rex_net_recv(server, received + 1U, 1U, &got, 1000U, &err);
+    check(result == REX_OK && got == 1U && received[1] == 'x', "send_all payload after EINTR");
     rex_net_test_force_send_eintr(0);
     rex_net_close(client);
     rex_net_close(server);
