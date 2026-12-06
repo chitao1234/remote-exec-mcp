@@ -13,7 +13,8 @@
 
 ### net / port / stop
 
-- POSIX `accept`/`recv`/`send` 真超时、partial send、`wait_writable` 超时、`SO_ERROR` 失败。
+- `accept`/`recv` 真超时、partial send、`wait_writable` 超时、`SO_ERROR` 失败；POSIX 与 OS/2
+  的异步 stop 触发方式分别见 B2/B4.5。
 - `rex_net_set_nonblocking` 成功/失败；listen bind/listen/getsockname 失败；invalid IPv4/空 host；
   `rex_net_close(NULL)`。
 - POSIX spawn 的 pipe/fork/pthread 失败、stop/EINTR 组合。
