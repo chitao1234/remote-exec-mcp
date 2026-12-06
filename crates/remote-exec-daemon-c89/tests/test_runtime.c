@@ -1982,6 +1982,29 @@ static void candidate_open(runtime_fixture *fixture, link_state *candidate)
     fixture->daemon.broker.candidate_link = candidate;
 }
 
+static void test_direct_candidate_timeout(void)
+{
+    runtime_fixture fixture;
+    link_state candidate;
+
+    fixture_open(&fixture);
+    candidate_open(&fixture, &candidate);
+    candidate.state = REVERSE_WAIT_ACTIVATE;
+    snprintf(candidate.connection, sizeof(candidate.connection), "candidate");
+    candidate.handshake_deadline = rex_time_from_ms(1000U);
+
+    expire_direct_candidate(&fixture.daemon, rex_time_from_ms(999U));
+    CHECK(fixture.daemon.broker.candidate_link == &candidate);
+    CHECK(candidate.mux != NULL);
+    CHECK(fixture.daemon.broker.active_link == &fixture.link);
+
+    expire_direct_candidate(&fixture.daemon, rex_time_from_ms(1000U));
+    CHECK(fixture.daemon.broker.candidate_link == NULL);
+    CHECK(candidate.mux == NULL);
+    CHECK(fixture.daemon.broker.active_link == &fixture.link);
+    fixture_close(&fixture);
+}
+
 static void test_retire_after_candidate_turn(void)
 {
     runtime_fixture fixture;
@@ -3233,6 +3256,7 @@ int main(void)
     test_transport_releases_reply_capacity();
     test_export_continues_without_input();
     test_cached_import_continues_without_input();
+    test_direct_candidate_timeout();
     test_retire_after_candidate_turn();
     test_source_output_after_candidate_turn();
     test_detached_source_maintenance();

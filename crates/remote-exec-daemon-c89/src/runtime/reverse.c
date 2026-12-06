@@ -1324,6 +1324,20 @@ static void disconnect_link(daemon_state *daemon, link_state *link)
     link_teardown(link);
 }
 
+static void expire_direct_candidate(daemon_state *daemon, rex_time now)
+{
+    link_state *candidate = daemon->broker.candidate_link;
+    rex_log_line line;
+
+    if (candidate == NULL || rex_time_is_unset(candidate->handshake_deadline)
+        || !rex_time_reached(now, candidate->handshake_deadline))
+        return;
+    rex_log_begin(&line, REX_LOG_WARN, "direct", "candidate timed out");
+    rex_log_str(&line, "connection", candidate->connection);
+    rex_log_flush(&line);
+    disconnect_link(daemon, candidate);
+}
+
 static int link_is_candidate(daemon_state *daemon, link_state *link)
 {
     return daemon->core->config.connection_mode == REX_CONNECTION_DIRECT
@@ -3986,15 +4000,7 @@ static rex_result run_direct(rex_core *core, rex_error *err)
             break;
         made_progress |= step_progress;
 
-        if (daemon.broker.candidate_link != NULL
-            && !rex_time_is_unset(daemon.broker.candidate_link->handshake_deadline)
-            && rex_time_reached(rex_time_now(), daemon.broker.candidate_link->handshake_deadline)) {
-            rex_log_line line;
-            rex_log_begin(&line, REX_LOG_WARN, "direct", "candidate timed out");
-            rex_log_str(&line, "connection", daemon.broker.candidate_link->connection);
-            rex_log_flush(&line);
-            disconnect_link(&daemon, daemon.broker.candidate_link);
-        }
+        expire_direct_candidate(&daemon, rex_time_now());
 
         if (daemon.broker.active_link != NULL) {
             link_state *active = daemon.broker.active_link;
