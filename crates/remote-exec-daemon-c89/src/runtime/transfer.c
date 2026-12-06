@@ -1166,6 +1166,18 @@ static int rt_exclude_pattern_valid(const char *pattern)
     return 1;
 }
 
+#if defined(REX_PORT_TEST)
+int rex_transfer_test_exclude_match(const char *pattern, const char *path)
+{
+    return pattern != NULL && path != NULL && rt_exclude_match_one(pattern, path);
+}
+
+int rex_transfer_test_exclude_pattern_valid(const char *pattern)
+{
+    return pattern != NULL && rt_exclude_pattern_valid(pattern);
+}
+#endif
+
 static int rt_excluded(rex_transfer *transfer, const char *rel, int directory)
 {
     unsigned index;

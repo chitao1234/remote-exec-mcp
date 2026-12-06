@@ -2345,6 +2345,48 @@ static void test_import_open_rejections(void)
     CHECK(fixture_rmdir(directory) == 0);
 }
 
+static void test_exclude_glob_matching(void)
+{
+    typedef struct {
+        const char *pattern;
+        const char *path;
+        int matches;
+    } glob_case;
+    static const glob_case cases[] = {
+        {"*.tmp", "file.tmp", 1},
+        {"*.tmp", "dir/file.tmp", 0},
+        {"**/*.tmp", "dir/file.tmp", 1},
+        {"a?c", "abc", 1},
+        {"a?c", "a/c", 0},
+        {"file[0-9].txt", "file7.txt", 1},
+        {"file[!0-9].txt", "filex.txt", 1},
+        {"file[!0-9].txt", "file7.txt", 0},
+        {"**/cache/**", "a/cache/x", 1},
+        {"**/cache/**", "a/notcache/x", 0},
+        {"literal\\*.txt", "literal*.txt", 1},
+        {"literal\\*.txt", "literalX.txt", 0}
+    };
+    static const char *valid_patterns[] =
+        {"*.tmp", "**/*.tmp", "file[0-9].txt", "file[!0-9].txt", "literal\\*.txt"};
+    static const char *invalid_patterns[] = {"bad[", "bad\\", "{a,b}", "[[:alpha:]]"};
+    unsigned index;
+
+    for (index = 0U; index < REX_ARRAY_SIZE(cases); ++index) {
+        CHECK(rex_transfer_test_exclude_pattern_valid(cases[index].pattern));
+        CHECK(
+            rex_transfer_test_exclude_match(cases[index].pattern, cases[index].path)
+            == cases[index].matches
+        );
+    }
+    for (index = 0U; index < REX_ARRAY_SIZE(valid_patterns); ++index)
+        CHECK(rex_transfer_test_exclude_pattern_valid(valid_patterns[index]));
+    for (index = 0U; index < REX_ARRAY_SIZE(invalid_patterns); ++index)
+        CHECK(!rex_transfer_test_exclude_pattern_valid(invalid_patterns[index]));
+    CHECK(!rex_transfer_test_exclude_pattern_valid(NULL));
+    CHECK(!rex_transfer_test_exclude_match(NULL, "file"));
+    CHECK(!rex_transfer_test_exclude_match("*", NULL));
+}
+
 int main(void)
 {
     RUN_TEST(test_error_delivery);
@@ -2375,6 +2417,7 @@ int main(void)
     RUN_TEST(test_import_does_not_traverse_inner_symlink);
     RUN_TEST(test_path_component_rules);
     RUN_TEST(test_import_open_rejections);
+    RUN_TEST(test_exclude_glob_matching);
     puts("transfer tests passed");
     return 0;
 }
