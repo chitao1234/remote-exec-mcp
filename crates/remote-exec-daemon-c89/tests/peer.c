@@ -2037,16 +2037,13 @@ static void test_output_high_bytes(peer *self)
     rex_wire_SourceTerminal terminal;
     char error_code[PEER_MAX_ID];
 
-    if (!self->environment.os2) {
-        printf("SKIP raw output (POSIX has no conversion)\n");
-        return;
-    }
     snprintf(command, sizeof(command), "%s --raw-bytes", self->environment.self_command);
     if (!run_exec(self, command, NULL, NULL, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
     CHECK_CONTAINS(self, "raw output marker", &output, "c89-raw-start");
+    CHECK_CONTAINS(self, "raw output end marker", &output, "c89-raw-end");
     CHECK_INT(self, "raw output is valid utf8", 1, utf8_valid(&output));
     CHECK_EXIT(self, "raw output result", &terminal, 0);
     rex_buf_free(&output);
@@ -2153,23 +2150,32 @@ static void test_binary_output_is_utf8(peer *self)
     remove(path);
 }
 
+static void check_child_environment(peer *self, const rex_buf *output, const char *name)
+{
+    char expected[512];
+    const char *value = self->environment.os2 ? "C.UTF-8" : getenv(name);
+
+    if (value == NULL)
+        value = "<unset>";
+    snprintf(expected, sizeof(expected), "%s=%s", name, value);
+    CHECK_CONTAINS(self, name, output, expected);
+}
+
 static void test_child_locale(peer *self)
 {
+    char command[PEER_PATH_BYTES * 2U];
     rex_buf output;
     rex_wire_SourceTerminal terminal;
     char error_code[PEER_MAX_ID];
 
-    if (!self->environment.os2) {
-        printf("SKIP child locale (POSIX inherits the environment)\n");
-        return;
-    }
-    if (!run_exec(self, "set", NULL, NULL, &output, &terminal, error_code, sizeof(error_code))) {
+    snprintf(command, sizeof(command), "\"%s\" --print-locale", self->environment.self_command);
+    if (!run_exec(self, command, NULL, NULL, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
-    CHECK_CONTAINS(self, "LANG", &output, "LANG=C.UTF-8");
-    CHECK_CONTAINS(self, "LC_CTYPE", &output, "LC_CTYPE=C.UTF-8");
-    CHECK_CONTAINS(self, "LC_ALL", &output, "LC_ALL=C.UTF-8");
+    check_child_environment(self, &output, "LANG");
+    check_child_environment(self, &output, "LC_CTYPE");
+    check_child_environment(self, &output, "LC_ALL");
     CHECK_EXIT(self, "locale result", &terminal, 0);
     rex_buf_free(&output);
 }
@@ -6245,6 +6251,20 @@ static int emit_raw_bytes(const char *hex)
     return 0;
 }
 
+static int emit_locale(void)
+{
+    static const char *const names[] = {"LANG", "LC_CTYPE", "LC_ALL"};
+    unsigned index;
+
+    for (index = 0U; index < REX_ARRAY_SIZE(names); ++index) {
+        const char *value = getenv(names[index]);
+
+        if (printf("%s=%s\n", names[index], value != NULL ? value : "<unset>") < 0)
+            return 1;
+    }
+    return fflush(stdout) == 0 ? 0 : 1;
+}
+
 static void test_spawn_watchdog(peer *self)
 {
 #if defined(REX_PLATFORM_OS2) && defined(REX_OS2_TEST)
@@ -7454,6 +7474,8 @@ static int program_main(int argc, char **argv)
         return emit_raw_bytes(NULL);
     if (argc == 3 && strcmp(argv[1], "--raw-bytes") == 0)
         return emit_raw_bytes(argv[2]);
+    if (argc == 2 && strcmp(argv[1], "--print-locale") == 0)
+        return emit_locale();
     memset(&self, 0, sizeof(self));
     self.case_name = "setup";
     if (argc == 2 && strcmp(argv[1], "--direct") == 0)
