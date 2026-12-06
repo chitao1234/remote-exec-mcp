@@ -28,8 +28,8 @@
 
 ### wire / generated
 
-- 25 个生成消息类型全量 round-trip、畸形、未知字段、missing/duplicate。
-- 死类型取舍。
+- C89 生成 codec 全类型 round-trip、畸形、未知字段、missing/duplicate（见 B5）。
+- 生成 codec reachability audit：未发现死类型；检查由 B5 的 xtask 单测维护。
 
 ### runtime / transfer / fs / main
 
@@ -322,7 +322,10 @@
   属于 TLV record，仍由独立边界测试覆盖。
 - 所有生成类型及 oneof 分支都有截断/非法输入检查；嵌套 required、duplicate 与 unknown
   传播仍由代表性 nested record 用例覆盖。
-- 25 个死类型：删除或补测试，二选一并记录理由。
+- 原计划提到“25 个死类型”，但 reachability audit 未发现死类型：91 个 C89 decoder 均可从
+  52 个 contract message payload（含 Hello/Welcome bootstrap）递归到达；另有
+  `ReverseRegistration`/`ReverseRegistrationAck` 两种 bootstrap handshake payload。
+  `xtask` 新增 reachability 单测，后续新增孤立 codec 会使检查失败。
 
 ### B6：CLI / retention / 深水区
 
@@ -353,6 +356,7 @@
 
 ### 其他批次
 
-- B5：生成 codec 全类型畸形、未知字段/missing/duplicate 覆盖与 25 个死类型取舍。
+- B5：生成 codec 全类型畸形、未知字段/missing/duplicate 覆盖；死类型项经 reachability audit
+  证明不适用，所有生成 decoder 均有协议入口或 handshake 入口。
 - B6：main CLI 边界、retention/drain/TTL、direct candidate 失败/超时、backoff 边界、
   import/export 深状态机、fs 超长名与路径转换边界。

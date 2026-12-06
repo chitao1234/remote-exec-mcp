@@ -1381,7 +1381,8 @@ mod tests {
         Contract, blocked_names, item_name, render_contract, render_enum_values, render_messages_h,
         render_test_cases_h,
     };
-    use crate::wire::OrderedItem;
+    use crate::wire::{OrderedItem, TypeRef};
+    use std::collections::BTreeSet;
     use std::fs;
     use std::path::Path;
 
@@ -1474,5 +1475,80 @@ mod tests {
         assert!(generated.contains("X(ProcessExit,"));
         assert!(generated.contains("X(Activate,"));
         assert!(generated.contains("REX_FALSE)"));
+    }
+
+    fn visit_wire_type(
+        ty: &TypeRef,
+        items: &[OrderedItem<'_>],
+        blocked: &BTreeSet<String>,
+        reachable: &mut BTreeSet<String>,
+    ) {
+        match ty {
+            TypeRef::Named(name) => visit_wire_name(name, items, blocked, reachable),
+            TypeRef::Vec(inner) => visit_wire_type(inner, items, blocked, reachable),
+            _ => {}
+        }
+    }
+
+    fn visit_wire_name(
+        name: &str,
+        items: &[OrderedItem<'_>],
+        blocked: &BTreeSet<String>,
+        reachable: &mut BTreeSet<String>,
+    ) {
+        if blocked.contains(name) || !reachable.insert(name.to_string()) {
+            return;
+        }
+        let Some(item) = items.iter().find(|item| item_name(item) == name) else {
+            return;
+        };
+        match item {
+            OrderedItem::Struct(item) => {
+                for field in &item.fields {
+                    visit_wire_type(&field.ty, items, blocked, reachable);
+                }
+            }
+            OrderedItem::Enum(item) => {
+                for variant in &item.variants {
+                    if let Some(payload) = &variant.payload {
+                        visit_wire_type(payload, items, blocked, reachable);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generated_c_wire_types_are_all_reachable() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask workspace root");
+        let model = crate::wire::collect(root).expect("collect wire model");
+        let items = crate::wire::order(&model).expect("order wire types");
+        let blocked = blocked_names(&items);
+        let contract_text =
+            fs::read_to_string(root.join("contract/contract.toml")).expect("read contract");
+        let contract: Contract = toml::from_str(&contract_text).expect("parse contract");
+        let mut reachable = BTreeSet::new();
+
+        for message in &contract.message {
+            if let Some(payload) = &message.payload {
+                if let Some((_, name)) = payload.split_once("::") {
+                    visit_wire_name(name, &items, &blocked, &mut reachable);
+                }
+            }
+        }
+        // Reverse registration records are bootstrap handshake payloads, not entries in the
+        // regular message table.
+        visit_wire_name("ReverseRegistration", &items, &blocked, &mut reachable);
+        visit_wire_name("ReverseRegistrationAck", &items, &blocked, &mut reachable);
+
+        let generated: BTreeSet<String> = items
+            .iter()
+            .map(item_name)
+            .filter(|name| !blocked.contains(*name))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(reachable, generated, "orphaned or missing C89 wire codecs");
     }
 }
