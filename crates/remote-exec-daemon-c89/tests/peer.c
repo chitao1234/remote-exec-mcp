@@ -1956,6 +1956,7 @@ static void test_config_shell(peer *self)
         rex_buf_free(&output);
         return;
     }
+    /* The POSIX wrapper distinguishes configured shell from the /bin/sh fallback. */
 #if !defined(REX_PLATFORM_OS2)
     CHECK_CONTAINS(self, "config shell marker", &output, "c89-peer-config-shell");
 #endif
@@ -2181,16 +2182,21 @@ static void test_workdir_slash(peer *self)
     rex_wire_SourceTerminal terminal;
     char error_code[PEER_MAX_ID];
 
-    if (!self->environment.os2) {
-        printf("SKIP slash workdir (POSIX uses slashes natively)\n");
-        return;
-    }
     snprintf(slashy, sizeof(slashy), "%s", self->request_workdir);
     for (index = 0U; slashy[index] != '\0'; ++index) {
         if (slashy[index] == '\\')
             slashy[index] = '/';
     }
-    if (!run_exec(self, "cd", slashy, NULL, &output, &terminal, error_code, sizeof(error_code))) {
+    if (!run_exec(
+            self,
+            self->environment.os2 ? "cd" : "pwd",
+            slashy,
+            NULL,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
         rex_buf_free(&output);
         return;
     }
@@ -3149,8 +3155,19 @@ static int start_daemon(peer *self, const char *workdir, const char *config)
     char command[PEER_PATH_BYTES * 2U];
     int length;
 
+#if defined(REX_PLATFORM_OS2)
+    /* Keep COMSPEC fallback from making default_shell selection unobservable. */
+    length = snprintf(
+        command,
+        sizeof(command),
+        "SET COMSPEC=C89NOEXE & %s \"%s\"",
+        self->environment.daemon_command,
+        config
+    );
+#else
     length =
         snprintf(command, sizeof(command), "%s \"%s\"", self->environment.daemon_command, config);
+#endif
     if (length <= 0 || (rex_size)length >= sizeof(command)) {
         NOTE("the daemon command line is too long");
         return 0;

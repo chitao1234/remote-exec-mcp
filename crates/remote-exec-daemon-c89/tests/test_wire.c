@@ -1089,7 +1089,6 @@ static void test_generated_size_write_agreement(void)
     X(Hello) \
     X(ImageReadComplete) \
     X(ImageReadRequest) \
-    X(InstanceId) \
     X(PatchApplyRequest) \
     X(PatchApplyResponse) \
     X(ReplayInfo) \
@@ -1160,19 +1159,24 @@ static void test_generated_size_write_agreement_all(void)
     CHECK_GENERATED_SIZE_WRITE_FROM(TransferDestinationSymlinkMode, value = 1U, 1U);
 }
 
-#define CHECK_GENERATED_ROUNDTRIP_FROM(Name, setup, first_minor) \
+#define CHECK_GENERATED_ROUNDTRIP_IMPL(Name, setup, first_minor, check_unknown, check_malformed) \
     do { \
         rex_wire_##Name value; \
         rex_wire_##Name decoded; \
+        rex_wire_##Name unknown_decoded; \
         rex_buf output; \
         rex_buf roundtrip; \
+        rex_buf with_unknown; \
         rex_arena arena; \
         rex_error error; \
         rex_u16 minor; \
+        rex_u8 unknown_payload = 0xA5U; \
+        volatile int check_unknown_fields = (check_unknown); \
         memset(&value, 0, sizeof(value)); \
         setup; \
         rex_buf_init(&output); \
         rex_buf_init(&roundtrip); \
+        rex_buf_init(&with_unknown); \
         rex_error_clear(&error); \
         for (minor = (first_minor); minor <= 2U; ++minor) { \
             rex_view encoded; \
@@ -1208,13 +1212,86 @@ static void test_generated_size_write_agreement_all(void)
                     CHECK(memcmp(roundtrip.data, output.data, output.len) == 0); \
             } \
             rex_arena_reset(&arena); \
+            if (check_malformed && output.len != 0U) { \
+                rex_view malformed; \
+                rex_u8 saved; \
+                memset(&decoded, 0, sizeof(decoded)); \
+                rex_arena_init(&arena); \
+                rex_error_clear(&error); \
+                malformed.data = (const rex_u8 *)output.data; \
+                malformed.len = output.len; \
+                if (output.len == 1U) { \
+                    saved = (rex_u8)output.data[0]; \
+                    output.data[0] = (char)0x7FU; \
+                } else { \
+                    --malformed.len; \
+                    saved = 0U; \
+                } \
+                result = rex_wire_##Name##_decode(malformed, &decoded, &arena, minor, &error); \
+                CHECK(result == REX_ERR_INVALID); \
+                if (output.len == 1U) \
+                    output.data[0] = (char)saved; \
+                rex_arena_reset(&arena); \
+            } \
+            if (check_unknown_fields) { \
+                rex_buf_clear(&with_unknown); \
+                result = rex_buf_append(&with_unknown, output.data, output.len, &error); \
+                if (result == REX_OK) \
+                    result = rex_wire_field_header(&with_unknown, 0x7FFFFFF0U, 1U, &error); \
+                if (result == REX_OK) \
+                    result = rex_buf_append(&with_unknown, &unknown_payload, 1U, &error); \
+                CHECK(result == REX_OK); \
+                if (result == REX_OK) { \
+                    rex_view unknown_view; \
+                    memset(&unknown_decoded, 0, sizeof(unknown_decoded)); \
+                    rex_arena_init(&arena); \
+                    unknown_view.data = (const rex_u8 *)with_unknown.data; \
+                    unknown_view.len = with_unknown.len; \
+                    result = rex_wire_##Name##_decode( \
+                        unknown_view, \
+                        &unknown_decoded, \
+                        &arena, \
+                        minor, \
+                        &error \
+                    ); \
+                    if (result != REX_OK) \
+                        fprintf( \
+                            stderr, \
+                            "unknown field %s minor %u: %s\n", \
+                            #Name, \
+                            minor, \
+                            error.message \
+                        ); \
+                    CHECK(result == REX_OK); \
+                    if (result == REX_OK) { \
+                        CHECK(rex_wire_##Name##_size(&unknown_decoded, minor) == output.len); \
+                        rex_buf_clear(&roundtrip); \
+                        CHECK( \
+                            rex_wire_##Name##_write(&roundtrip, &unknown_decoded, minor, &error) \
+                            == REX_OK \
+                        ); \
+                        CHECK(roundtrip.len == output.len); \
+                        if (roundtrip.len == output.len) \
+                            CHECK(memcmp(roundtrip.data, output.data, output.len) == 0); \
+                    } \
+                    rex_arena_reset(&arena); \
+                } \
+            } \
         } \
+        rex_buf_free(&with_unknown); \
         rex_buf_free(&roundtrip); \
         rex_buf_free(&output); \
     } while (0)
 
+#define CHECK_GENERATED_ROUNDTRIP_FROM(Name, setup, first_minor) \
+    CHECK_GENERATED_ROUNDTRIP_IMPL(Name, setup, first_minor, 1, 1)
+#define CHECK_GENERATED_NO_UNKNOWN_FROM(Name, setup, first_minor) \
+    CHECK_GENERATED_ROUNDTRIP_IMPL(Name, setup, first_minor, 0, 1)
 #define CHECK_GENERATED_ROUNDTRIP(Name) CHECK_GENERATED_ROUNDTRIP_FROM(Name, (void)0, 0U);
-#define CHECK_GENERATED_ROUNDTRIP_ENUM(Name) CHECK_GENERATED_ROUNDTRIP_FROM(Name, value = 1U, 0U);
+#define CHECK_GENERATED_ROUNDTRIP_ENUM(Name) \
+    CHECK_GENERATED_ROUNDTRIP_IMPL(Name, value = 1U, 0U, 0, 1);
+#define CHECK_GENERATED_ROUNDTRIP_ENUM_FROM(Name, setup, first_minor) \
+    CHECK_GENERATED_ROUNDTRIP_IMPL(Name, setup, first_minor, 0, 1)
 
 static void test_generated_roundtrip_all(void)
 {
@@ -1232,27 +1309,28 @@ static void test_generated_roundtrip_all(void)
     CHECK_GENERATED_ROUNDTRIP_ENUM(TransferOverwrite);
     CHECK_GENERATED_ROUNDTRIP_ENUM(RootKind);
     CHECK_GENERATED_ROUNDTRIP_ENUM(TranscriptOpenMode);
-    CHECK_GENERATED_ROUNDTRIP_FROM(ProcessExit, value.kind = 1U, 0U);
-    CHECK_GENERATED_ROUNDTRIP_FROM(
+    CHECK_GENERATED_NO_UNKNOWN_FROM(InstanceId, (void)0, 0U);
+    CHECK_GENERATED_NO_UNKNOWN_FROM(ProcessExit, value.kind = 1U, 0U);
+    CHECK_GENERATED_NO_UNKNOWN_FROM(
         TransferOutcome, value.kind = 1U; value.value.as_snapshot.destination_state = 1U, 0U
     );
-    CHECK_GENERATED_ROUNDTRIP_FROM(
+    CHECK_GENERATED_NO_UNKNOWN_FROM(
         SourceOutcome, value.kind = 1U; value.value.as_exited.kind = 1U, 0U
     );
-    CHECK_GENERATED_ROUNDTRIP_FROM(
+    CHECK_GENERATED_NO_UNKNOWN_FROM(
         BrokerCompletion, value.kind = 1U; value.value.as_captured.outcome.kind = 1U;
         value.value.as_captured.outcome.value.as_exited.kind = 1U, 0U
     );
-    CHECK_GENERATED_ROUNDTRIP_FROM(ExecOpen, value.kind = 1U, 0U);
-    CHECK_GENERATED_ROUNDTRIP_FROM(ExecReleaseMode, value.kind = 1U, 0U);
-    CHECK_GENERATED_ROUNDTRIP_FROM(ProcessExit, value.kind = 2U, 0U);
-    CHECK_GENERATED_ROUNDTRIP_FROM(TransferOutcome, value.kind = 2U, 0U);
-    CHECK_GENERATED_ROUNDTRIP_FROM(SourceOutcome, value.kind = 2U, 0U);
-    CHECK_GENERATED_ROUNDTRIP_FROM(
+    CHECK_GENERATED_NO_UNKNOWN_FROM(ExecOpen, value.kind = 1U, 0U);
+    CHECK_GENERATED_NO_UNKNOWN_FROM(ExecReleaseMode, value.kind = 1U, 0U);
+    CHECK_GENERATED_NO_UNKNOWN_FROM(ProcessExit, value.kind = 2U, 0U);
+    CHECK_GENERATED_NO_UNKNOWN_FROM(TransferOutcome, value.kind = 2U, 0U);
+    CHECK_GENERATED_NO_UNKNOWN_FROM(SourceOutcome, value.kind = 2U, 0U);
+    CHECK_GENERATED_NO_UNKNOWN_FROM(
         BrokerCompletion, value.kind = 2U; value.value.as_source_lost.reason = 1U, 0U
     );
-    CHECK_GENERATED_ROUNDTRIP_FROM(ExecOpen, value.kind = 2U, 0U);
-    CHECK_GENERATED_ROUNDTRIP_FROM(
+    CHECK_GENERATED_NO_UNKNOWN_FROM(ExecOpen, value.kind = 2U, 0U);
+    CHECK_GENERATED_NO_UNKNOWN_FROM(
         ExecReleaseMode, value.kind = 2U; value.value.as_abandon = 1U, 0U
     );
     CHECK_GENERATED_ROUNDTRIP_FROM(TransferComplete, value.destination_state = 1U, 0U);
@@ -1285,13 +1363,16 @@ static void test_generated_roundtrip_all(void)
         value.completion.value.as_captured.outcome.kind = 1U;
         value.completion.value.as_captured.outcome.value.as_exited.kind = 1U, 0U
     );
-    CHECK_GENERATED_ROUNDTRIP_FROM(TransferDestinationSymlinkMode, value = 1U, 1U);
+    CHECK_GENERATED_ROUNDTRIP_ENUM_FROM(TransferDestinationSymlinkMode, value = 1U, 1U);
 }
 
 #undef CHECK_GENERATED_PLAIN
 #undef CHECK_GENERATED_ROUNDTRIP
 #undef CHECK_GENERATED_ROUNDTRIP_ENUM
+#undef CHECK_GENERATED_ROUNDTRIP_ENUM_FROM
+#undef CHECK_GENERATED_ROUNDTRIP_IMPL
 #undef CHECK_GENERATED_ROUNDTRIP_FROM
+#undef CHECK_GENERATED_NO_UNKNOWN_FROM
 #undef CHECK_GENERATED_SIZE_WRITE
 #undef CHECK_GENERATED_SIZE_WRITE_FROM
 #undef REX_GENERATED_PLAIN_WIRE_TYPES

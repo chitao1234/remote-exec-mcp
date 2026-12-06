@@ -129,7 +129,9 @@
    - 带嵌套 required 的类型（Hello、ExecOpen、ImportOpen 的 Root），删除/重复嵌套字段，
      断言 `REX_ERR_INVALID`。
 5. `test_generated_unknown_field`
-   - 顶层和嵌套各加未知 field id，断言前向兼容行为。
+   - 每个 TLV record 的顶层和代表性嵌套 record 加未知 field id，断言前向兼容行为。
+     `InstanceId`、enum 和 oneof leaf 是标量编码，没有 TLV 字段可供忽略；其 trailing bytes
+     由全类型畸形输入覆盖。
 6. `test_envelope_encode_limits`
    - body 超限、kind 超限、message limit。
 7. `test_generated_size_write_agreement`
@@ -282,7 +284,14 @@
 - 共享测试应共享行为断言；平台触发器可以不同：`test_net.c` 用相同 EINTR 注入断言验证两端
   send 重试，POSIX 的 SIGALRM 与 OS/2 的辅助线程分别触发 accept/recv stop。
 - config/request shell 与 binary file output 在 peer suite 两端都执行；OS/2 用 CMD `type`，POSIX
-  用 `cat`。config shell 的额外 marker 只用于验证 POSIX 测试 wrapper 的选择行为。
+  用 `cat`。POSIX config-shell wrapper 的 marker 有实际作用：若 daemon 忽略配置，它会退回
+  `/bin/sh`，测试即可发现；request-shell 用例也用它断言请求覆盖 config。OS/2 没有可移植的
+  第二个 shell，peer 启动 daemon 时将其子环境的 `COMSPEC` 设成不存在的命令，保留配置中的
+  `cmd.exe`，这样 config-shell 用例能区分“使用配置”与“退回 COMSPEC”。触发方式按平台不同，
+  shell 命令输出与退出状态断言共用；显式 request-shell 的优先级在两边都由 `bad shell` 的
+  负向用例验证（若请求 shell 被忽略，配置 shell 会让命令成功）。
+- Slash workdir 在 POSIX 与 OS/2 共用同一组结果断言：POSIX 接收原生斜线路径，OS/2 验证斜线
+  路径归一化，不再把 POSIX 一侧列为 skip。
 - symlink/ELOOP 与特殊文件是 POSIX 文件系统语义；OS/2 没有对应对象，必须由共享 suite
   显式 skip，不能为凑对等增加模拟的 OS/2 用例。
 - 每个共享测试的 OS/2 路径必须实际执行，不能只编译。
@@ -301,7 +310,9 @@
 ### B5：生成 codec
 
 - 91 个类型的合法 round-trip 与 `_size`/`_write` 一致性已由共享 `wire` suite 覆盖。
-- 全类型畸形、未知字段、missing/duplicate 覆盖仍待补；当前只有代表性类型用例。
+- 所有生成类型及 oneof 分支都有截断/非法输入检查；未知字段兼容性覆盖所有 TLV record，
+  并用代表性嵌套 record 检查递归行为。missing/duplicate required 字段目前覆盖 Hello、
+  ExecOpen 和 ImportOpen.Root，仍应按字段元数据扩展到其余 required 字段。
 - 25 个死类型：删除或补测试，二选一并记录理由。
 
 ### B6：CLI / retention / 深水区
