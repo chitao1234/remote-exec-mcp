@@ -1050,6 +1050,147 @@ static void test_generated_size_write_agreement(void)
     rex_buf_free(&out);
 }
 
+#define REX_GENERATED_PLAIN_WIRE_TYPES(X) \
+    X(Activate) \
+    X(Activated) \
+    X(SystemContext) \
+    X(QuotaContext) \
+    X(DestinationState) \
+    X(TransferWarning) \
+    X(TransferComplete) \
+    X(TransferUnconfirmed) \
+    X(ErrorReply) \
+    X(CaptureFailure) \
+    X(ExecLossReason) \
+    X(ExecSourceLost) \
+    X(DaemonIdentity) \
+    X(DatagramHeader) \
+    X(EntryEnd) \
+    X(EntryKind) \
+    X(EntryStart) \
+    X(ExecCloseCause) \
+    X(ExecWarning) \
+    X(ExecControlResponse) \
+    X(ExecStartRequest) \
+    X(ExecResume) \
+    X(ExecOutputChunk) \
+    X(ExecProgress) \
+    X(ExecPtySize) \
+    X(ExecReadFailure) \
+    X(ExecReleased) \
+    X(ExecStop) \
+    X(ExecStopped) \
+    X(ExecTakeover) \
+    X(ExecWriteStart) \
+    X(ExecYieldTime) \
+    X(ExecYieldPolicy) \
+    X(TransferSymlinkMode) \
+    X(TransferCompression) \
+    X(ExportOpen) \
+    X(FileEditRequest) \
+    X(FileEditResponse) \
+    X(FileReadComplete) \
+    X(FileReadRequest) \
+    X(FileWriteResponse) \
+    X(FileWriteStart) \
+    X(ForwardAccept) \
+    X(ForwardDial) \
+    X(ForwardProtocol) \
+    X(ForwardRole) \
+    X(ForwardRegister) \
+    X(ForwardRegisterAck) \
+    X(ForwardRemove) \
+    X(ForwardRemoveAck) \
+    X(GapReason) \
+    X(GapInfo) \
+    X(Hello) \
+    X(ImageReadComplete) \
+    X(ImageReadRequest) \
+    X(TransferMode) \
+    X(TransferOverwrite) \
+    X(RootKind) \
+    X(Root) \
+    X(ImportOpen) \
+    X(InstanceId) \
+    X(PatchApplyRequest) \
+    X(PatchApplyResponse) \
+    X(ReplayInfo) \
+    X(ReverseRegistration) \
+    X(ReverseRegistrationAck) \
+    X(RootStart) \
+    X(Roots) \
+    X(TargetCapabilities) \
+    X(TargetInfoResponse) \
+    X(TranscriptAck) \
+    X(TranscriptAppendHeader) \
+    X(TranscriptOpenMode) \
+    X(TranscriptOpen) \
+    X(TranscriptOpenResult) \
+    X(TranscriptRead) \
+    X(TranscriptReadResult) \
+    X(TranscriptSealed) \
+    X(TransferAccept) \
+    X(Welcome)
+
+#define CHECK_GENERATED_SIZE_WRITE_FROM(Name, setup, first_minor) \
+    do { \
+        rex_wire_##Name value; \
+        rex_buf output; \
+        rex_error error; \
+        rex_u16 minor; \
+        memset(&value, 0, sizeof(value)); \
+        setup; \
+        rex_buf_init(&output); \
+        rex_error_clear(&error); \
+        for (minor = (first_minor); minor <= 2U; ++minor) { \
+            rex_size expected = rex_wire_##Name##_size(&value, minor); \
+            rex_buf_clear(&output); \
+            CHECK(rex_wire_##Name##_write(&output, &value, minor, &error) == REX_OK); \
+            CHECK(expected == output.len); \
+        } \
+        rex_buf_free(&output); \
+    } while (0)
+
+#define CHECK_GENERATED_SIZE_WRITE(Name, setup) CHECK_GENERATED_SIZE_WRITE_FROM(Name, setup, 0U)
+
+#define CHECK_GENERATED_PLAIN(Name) CHECK_GENERATED_SIZE_WRITE(Name, (void)0);
+
+static void test_generated_size_write_agreement_all(void)
+{
+    REX_GENERATED_PLAIN_WIRE_TYPES(CHECK_GENERATED_PLAIN);
+    CHECK_GENERATED_SIZE_WRITE(ProcessExit, value.kind = 1U);
+    CHECK_GENERATED_SIZE_WRITE(TransferOutcome, value.kind = 1U);
+    CHECK_GENERATED_SIZE_WRITE(SourceOutcome, value.kind = 1U; value.value.as_exited.kind = 1U);
+    CHECK_GENERATED_SIZE_WRITE(
+        BrokerCompletion, value.kind = 1U; value.value.as_captured.outcome.kind = 1U;
+        value.value.as_captured.outcome.value.as_exited.kind = 1U
+    );
+    CHECK_GENERATED_SIZE_WRITE(ExecOpen, value.kind = 1U);
+    CHECK_GENERATED_SIZE_WRITE(ExecReleaseMode, value.kind = 1U);
+    CHECK_GENERATED_SIZE_WRITE(ProcessExit, value.kind = 2U);
+    CHECK_GENERATED_SIZE_WRITE(TransferOutcome, value.kind = 2U);
+    CHECK_GENERATED_SIZE_WRITE(SourceOutcome, value.kind = 2U);
+    CHECK_GENERATED_SIZE_WRITE(BrokerCompletion, value.kind = 2U);
+    CHECK_GENERATED_SIZE_WRITE(ExecOpen, value.kind = 2U);
+    CHECK_GENERATED_SIZE_WRITE(ExecReleaseMode, value.kind = 2U);
+    CHECK_GENERATED_SIZE_WRITE(TransferResult, value.outcome.kind = 1U);
+    CHECK_GENERATED_SIZE_WRITE(
+        SourceTerminal, value.outcome.kind = 1U; value.outcome.value.as_exited.kind = 1U
+    );
+    CHECK_GENERATED_SIZE_WRITE(ExecRelease, value.mode.kind = 1U);
+    CHECK_GENERATED_SIZE_WRITE(
+        TranscriptSeal, value.completion.kind = 1U;
+        value.completion.value.as_captured.outcome.kind = 1U;
+        value.completion.value.as_captured.outcome.value.as_exited.kind = 1U
+    );
+    CHECK_GENERATED_SIZE_WRITE_FROM(TransferDestinationSymlinkMode, value = 1U, 1U);
+}
+
+#undef CHECK_GENERATED_PLAIN
+#undef CHECK_GENERATED_SIZE_WRITE
+#undef CHECK_GENERATED_SIZE_WRITE_FROM
+#undef REX_GENERATED_PLAIN_WIRE_TYPES
+
 static void test_contract_lookup_edges(void)
 {
     CHECK(strcmp(rex_error_kind_name((rex_error_kind)99), "") == 0);
@@ -1083,6 +1224,7 @@ int main(void)
     test_generated_unknown_field();
     test_envelope_encode_limits();
     test_generated_size_write_agreement();
+    test_generated_size_write_agreement_all();
     test_contract_lookup_edges();
     if (failures != 0) {
         fprintf(stderr, "%d wire test failure(s)\n", failures);

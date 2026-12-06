@@ -28,7 +28,6 @@
 ### wire / generated
 
 - 25 个生成消息类型全量 round-trip、畸形、未知字段、missing/duplicate。
-- 全量 `_size` 与 `_write` 一致性。
 - 死类型取舍。
 
 ### runtime / transfer / fs / main
@@ -301,7 +300,6 @@
 ### B5：生成 codec
 
 - 91 个类型全部 round-trip（合法 + 畸形 + 未知字段 + missing/duplicate）。
-- `_size` 与 `_write` 一致性。
 - 25 个死类型：删除或补测试，二选一并记录理由。
 
 ### B6：CLI / retention / 深水区
