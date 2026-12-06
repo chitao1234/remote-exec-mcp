@@ -76,6 +76,11 @@ static void test_stop_api(void)
     rex_error err;
 
     rex_error_clear(&err);
+    rex_stop_reset();
+    rex_stop_request();
+    CHECK(rex_stop_install(&err) == REX_OK);
+    CHECK(rex_stop_requested());
+    rex_stop_reset();
     CHECK(rex_stop_install(&err) == REX_OK);
     CHECK(!rex_stop_requested());
     CHECK(raise(SIGTERM) == 0);
@@ -331,6 +336,14 @@ static void test_spawn_write_interrupt_retry(void)
     rex_spawner_close(spawner);
     rex_block_pool_free(&blocks);
     rex_loop_close(loop);
+}
+
+static void test_spawn_watchdog_stops_on_request(void)
+{
+    rex_stop_reset();
+    CHECK(rex_os2_test_spawn_watchdog_stop());
+    CHECK(rex_stop_requested());
+    rex_stop_reset();
 }
 
 static rex_proc *spawn_short_child(
@@ -651,6 +664,7 @@ int main(int argc, char **argv)
     test_spawn_api_failures();
     test_spawn_helper_failures();
     test_spawn_write_interrupt_retry();
+    test_spawn_watchdog_stops_on_request();
     test_wait_child_interrupt_retry();
     test_wait_child_error();
     test_spawn_watchdog_failure();

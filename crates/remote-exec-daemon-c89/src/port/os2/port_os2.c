@@ -17,6 +17,7 @@
 #include "rex/rex_encoding.h"
 #include "rex/rex_log.h"
 #include "rex/rex_runtime.h"
+#include "rex/rex_stop.h"
 #include "rex/rex_time_raw.h"
 
 /* Stack painting across the peer suite peaked near 4 KiB in the reader
@@ -25,6 +26,7 @@
 #define REX_OS2_PIPE_BYTES 4096U
 #define REX_OS2_OUTPUT_BYTES 16384U
 #define REX_OS2_WAIT_SLICE 100U
+#define REX_OS2_STOP_CLEANUP_MS 1000U
 #define REX_OS2_MAX_REQUEST (1024U * 1024U)
 #define REX_OS2_NO_HANDLE ((HFILE)0xFFFFFFFFUL)
 #define REX_OS2_PIPE_NAME_BYTES 64U
@@ -46,6 +48,7 @@ typedef struct {
     ULONG timeout_ms;
     volatile int finished;
     volatile int timed_out;
+    volatile int stopped;
 } spawn_watch;
 
 #define SPAWN_WATCH_DISABLED 0
@@ -101,8 +104,45 @@ unsigned rex_os2_test_interrupt_count(void)
 
 static void kill_process_tree(PID pid);
 static void wait_thread(TID *tid);
+static void close_event(HEV event);
 static void port_log(rex_log_level level, const char *message);
 static void port_log_pid(rex_log_level level, const char *message, unsigned long pid);
+static void
+log_os2_failure(const char *file, int line, const char *api, APIRET rc, unsigned long value);
+
+static volatile sig_atomic_t rex_stop_flag;
+static rex_bool stop_cleanup_deadline_set;
+static rex_time stop_cleanup_deadline;
+static char spawn_error_text[160];
+static char port_error_text[160];
+
+static rex_u32 stop_cleanup_wait_ms(void)
+{
+    rex_time now;
+    rex_u64 remaining;
+
+    if (!rex_stop_requested())
+        return REX_OS2_WAIT_SLICE;
+    if (!stop_cleanup_deadline_set) {
+        stop_cleanup_deadline =
+            rex_time_add(rex_time_now(), rex_duration_ms(REX_OS2_STOP_CLEANUP_MS));
+        stop_cleanup_deadline_set = REX_TRUE;
+    }
+    now = rex_time_now();
+    if (rex_time_reached(now, stop_cleanup_deadline))
+        return 0U;
+    remaining = rex_duration_value(rex_time_remaining(now, stop_cleanup_deadline));
+    return remaining < REX_OS2_WAIT_SLICE ? (rex_u32)remaining : REX_OS2_WAIT_SLICE;
+}
+
+static void stop_exit_now(void)
+{
+    rex_log_line line;
+
+    rex_log_begin(&line, REX_LOG_ERROR, "os2", "stop cleanup deadline exceeded");
+    rex_log_flush(&line);
+    DosExit(EXIT_PROCESS, 1UL);
+}
 
 static void spawn_watchdog(void *argument)
 {
@@ -110,15 +150,40 @@ static void spawn_watchdog(void *argument)
     EXCEPTIONREGISTRATIONRECORD crash_record;
 #endif
     spawn_watch *watch = (spawn_watch *)argument;
-    APIRET rc = DosWaitEventSem(watch->done, watch->timeout_ms);
+    rex_time deadline = rex_time_add(rex_time_now(), rex_duration_ms(watch->timeout_ms));
+    APIRET rc = NO_ERROR;
 
 #if defined(REX_PLATFORM_OS2)
     rex_crash_install(&crash_record);
 #endif
 
-    if (rc == ERROR_TIMEOUT && !watch->finished) {
-        watch->timed_out = 1;
-        kill_process_tree(watch->pid);
+    for (;;) {
+        rex_u32 wait_ms;
+
+        if (watch->finished)
+            break;
+        if (rex_stop_requested()) {
+            watch->stopped = 1;
+            kill_process_tree(watch->pid);
+            break;
+        }
+        if (rex_time_reached(rex_time_now(), deadline)) {
+            if (!watch->finished) {
+                watch->timed_out = 1;
+                kill_process_tree(watch->pid);
+            }
+            break;
+        }
+        wait_ms = rex_duration_timeout_ms(rex_time_remaining(rex_time_now(), deadline));
+        if (wait_ms > REX_OS2_WAIT_SLICE)
+            wait_ms = REX_OS2_WAIT_SLICE;
+        rc = DosWaitEventSem(watch->done, wait_ms);
+        if (rc == NO_ERROR)
+            break;
+        if (rc == ERROR_TIMEOUT || rc == ERROR_INTERRUPT)
+            continue;
+        log_os2_failure(__FILE__, __LINE__, "DosWaitEventSem(spawn watchdog)", rc, 0UL);
+        break;
     }
 #if defined(REX_PLATFORM_OS2)
     DosUnsetExceptionHandler(&crash_record);
@@ -126,9 +191,32 @@ static void spawn_watchdog(void *argument)
     _endthread();
 }
 
-static volatile sig_atomic_t rex_stop_flag;
-static char spawn_error_text[160];
-static char port_error_text[160];
+#if defined(REX_OS2_TEST)
+int rex_os2_test_spawn_watchdog_stop(void)
+{
+    spawn_watch watch;
+    HEV done = 0U;
+    TID thread;
+    APIRET rc;
+
+    memset(&watch, 0, sizeof(watch));
+    rc = DosCreateEventSem(NULL, &done, 0UL, FALSE);
+    if (rc != NO_ERROR)
+        return 0;
+    watch.done = done;
+    watch.timeout_ms = 10000U;
+    thread = (TID)_beginthread(spawn_watchdog, NULL, REX_OS2_THREAD_STACK, &watch);
+    if (thread == (TID)-1) {
+        close_event(done);
+        return 0;
+    }
+    DosSleep(20U);
+    rex_stop_request();
+    wait_thread(&thread);
+    close_event(done);
+    return watch.stopped;
+}
+#endif
 
 static void stop_handler(int signal_number)
 {
@@ -217,7 +305,6 @@ log_os2_failure(const char *file, int line, const char *api, APIRET rc, unsigned
 
 rex_result rex_stop_install(rex_error *err)
 {
-    rex_stop_flag = 0;
     if (signal(SIGTERM, stop_handler) == SIG_ERR) {
         log_os2_failure(__FILE__, __LINE__, "signal(SIGTERM)", (APIRET)errno, 0UL);
         rex_error_set(err, REX_ERR_IO, "signal(SIGTERM) installation failed");
@@ -234,6 +321,7 @@ rex_result rex_stop_install(rex_error *err)
 void rex_stop_reset(void)
 {
     rex_stop_flag = 0;
+    stop_cleanup_deadline_set = REX_FALSE;
 }
 
 void rex_stop_request(void)
@@ -248,7 +336,11 @@ int rex_stop_requested(void)
 
 static void kill_process_tree(PID pid)
 {
-    APIRET rc = DosKillProcess(DKP_PROCESSTREE, pid);
+    APIRET rc;
+
+    if (pid == 0U)
+        return;
+    rc = DosKillProcess(DKP_PROCESSTREE, pid);
 
     if (rc != NO_ERROR)
         log_os2_failure(__FILE__, __LINE__, "DosKillProcess", rc, (unsigned long)pid);
@@ -444,14 +536,20 @@ static void reap_pid(PID pid)
 #if defined(REX_OS2_TEST)
         if (test_fail_api == REX_OS2_TEST_FAIL_WAIT_CHILD)
             rc = ERROR_INVALID_HANDLE;
+        else if (rex_stop_requested())
+            rc = DosWaitChild(DCWA_PROCESS, DCWW_NOWAIT, &result_codes, &waited, pid);
         else
 #endif
         {
-            do {
-                rc = DosWaitChild(DCWA_PROCESS, DCWW_WAIT, &result_codes, &waited, pid);
-            } while (rc == ERROR_INTERRUPT);
+            if (rex_stop_requested()) {
+                rc = DosWaitChild(DCWA_PROCESS, DCWW_NOWAIT, &result_codes, &waited, pid);
+            } else {
+                do {
+                    rc = DosWaitChild(DCWA_PROCESS, DCWW_WAIT, &result_codes, &waited, pid);
+                } while (rc == ERROR_INTERRUPT);
+            }
         }
-        if (rc != NO_ERROR)
+        if (rc != NO_ERROR && rc != ERROR_CHILD_NOT_COMPLETE)
             log_os2_failure(__FILE__, __LINE__, "DosWaitChild", rc, (unsigned long)pid);
     }
 }
@@ -523,6 +621,7 @@ static rex_bool wait_workers(rex_proc *proc)
     for (;;) {
         rex_bool done;
         APIRET rc;
+        ULONG timeout = SEM_INDEFINITE_WAIT;
 
         if (lock_mutex(proc->mutex) != NO_ERROR)
             return REX_FALSE;
@@ -530,9 +629,19 @@ static rex_bool wait_workers(rex_proc *proc)
         release_mutex(proc->mutex);
         if (done)
             return REX_TRUE;
-        rc = DosWaitEventSem(proc->threads_done, SEM_INDEFINITE_WAIT);
+        if (rex_stop_requested()) {
+            timeout = stop_cleanup_wait_ms();
+            if (timeout == 0U)
+                stop_exit_now();
+        }
+        rc = DosWaitEventSem(proc->threads_done, timeout);
         if (rc == ERROR_INTERRUPT)
             continue;
+        if (rc == ERROR_TIMEOUT && rex_stop_requested()) {
+            if (stop_cleanup_wait_ms() == 0U)
+                stop_exit_now();
+            continue;
+        }
         if (rc != NO_ERROR) {
             log_os2_failure(__FILE__, __LINE__, "DosWaitEventSem", rc, 0UL);
             return REX_FALSE;
@@ -955,6 +1064,7 @@ static int start_spawn_watch(spawn_watch *watch, PID pid, HEV *done, int *tid, U
     watch->timeout_ms = timeout_ms;
     watch->finished = 0;
     watch->timed_out = 0;
+    watch->stopped = 0;
 #if defined(REX_OS2_TEST)
     if (test_fail_api == REX_OS2_TEST_FAIL_THREAD)
         *tid = -1;
@@ -1456,7 +1566,13 @@ static rex_result spawn_helper(
         || (request.shell_len != 0U && !write_exact(request_write, shell, request.shell_len))
         || (request.command_len != 0U
             && !write_exact(request_write, command, request.command_len))) {
-        rex_error_set(err, REX_ERR_IO, "cannot send the OS/2 spawn request");
+        if (watch.stopped || rex_stop_requested()) {
+            rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested during OS/2 spawn");
+            result = REX_ERR_INTERRUPTED;
+        } else {
+            rex_error_set(err, REX_ERR_IO, "cannot send the OS/2 spawn request");
+            result = REX_ERR_IO;
+        }
         kill_process_tree(*pid_out);
         reap_pid(*pid_out);
         goto done;
@@ -1464,7 +1580,10 @@ static rex_result spawn_helper(
     close_handle(&request_write);
 
     if (DosRead(status_read, status, 1U, &got) != NO_ERROR || got == 0U) {
-        if (watch.timed_out) {
+        if (watch.stopped || rex_stop_requested()) {
+            rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested during OS/2 spawn");
+            result = REX_ERR_INTERRUPTED;
+        } else if (watch.timed_out) {
             rex_error_set(err, REX_ERR_TIMEOUT, "shell start timed out");
             result = REX_ERR_TIMEOUT;
         } else {
@@ -1499,6 +1618,13 @@ static rex_result spawn_helper(
         goto done;
     }
     close_handle(&status_read);
+    if (watch.stopped || rex_stop_requested()) {
+        rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested during OS/2 spawn");
+        result = REX_ERR_INTERRUPTED;
+        kill_process_tree(*pid_out);
+        reap_pid(*pid_out);
+        goto done;
+    }
     if (watch.timed_out) {
         rex_error_set(err, REX_ERR_TIMEOUT, "shell start timed out");
         kill_process_tree(*pid_out);
@@ -2563,13 +2689,20 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
     if (proc == NULL)
         return;
     port_log(REX_LOG_DEBUG, "proc release start");
+    if (rex_stop_requested() && stop_cleanup_wait_ms() == 0U)
+        stop_exit_now();
     if (terminate)
         proc_cancel(proc);
     else
         proc_cancel_io(proc);
     /* Wait at least once for the root process before detaching its waiter. */
     if (proc->wait != NULL && proc->wait->done_valid) {
-        APIRET rc = DosWaitEventSem(proc->wait->done, REX_OS2_WAIT_SLICE);
+        ULONG timeout = rex_stop_requested() ? stop_cleanup_wait_ms() : REX_OS2_WAIT_SLICE;
+        APIRET rc;
+
+        if (rex_stop_requested() && timeout == 0U)
+            stop_exit_now();
+        rc = DosWaitEventSem(proc->wait->done, timeout);
 
         if (rc != NO_ERROR && rc != ERROR_TIMEOUT && rc != ERROR_INTERRUPT)
             log_os2_failure(__FILE__, __LINE__, "DosWaitEventSem(proc exit)", rc, 0UL);
