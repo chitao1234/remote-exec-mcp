@@ -4,6 +4,7 @@
 #include "rex/rex_log.h"
 #include "rex/rex_runtime.h"
 #include "rex/rex_time_raw.h"
+#include "rex/rex_posix_test.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -23,12 +24,94 @@ extern char **environ;
 
 #if defined(REX_PORT_TEST)
 static unsigned spawn_test_delay_ms;
+static int spawn_test_fail_api;
+static unsigned spawn_test_fail_occurrence;
+static unsigned spawn_test_api_calls;
+static int spawn_test_pipe_fds[6];
+static unsigned spawn_test_pipe_fd_count;
 
 void rex_spawn_test_delay_ms(unsigned ms)
 {
     spawn_test_delay_ms = ms;
 }
+
+void rex_posix_spawn_test_fail(int api, unsigned occurrence)
+{
+    spawn_test_fail_api = api;
+    spawn_test_fail_occurrence = occurrence;
+    spawn_test_api_calls = 0U;
+    spawn_test_pipe_fd_count = 0U;
+}
+
+unsigned rex_posix_spawn_test_pipe_count(void)
+{
+    return spawn_test_pipe_fd_count;
+}
+
+int rex_posix_spawn_test_pipe_fds_closed(void)
+{
+    unsigned index;
+
+    for (index = 0U; index < spawn_test_pipe_fd_count; ++index) {
+        errno = 0;
+        if (fcntl(spawn_test_pipe_fds[index], F_GETFD, 0) >= 0 || errno != EBADF)
+            return 0;
+    }
+    return 1;
+}
+
+static int spawn_test_should_fail(int api)
+{
+    if (spawn_test_fail_api != api)
+        return 0;
+    ++spawn_test_api_calls;
+    if (spawn_test_api_calls != spawn_test_fail_occurrence)
+        return 0;
+    spawn_test_fail_api = REX_POSIX_SPAWN_FAIL_NONE;
+    errno = (api == REX_POSIX_SPAWN_FAIL_PTHREAD_CREATE) ? EAGAIN : EMFILE;
+    return 1;
+}
 #endif
+
+static int spawn_pipe(int descriptors[2])
+{
+#if defined(REX_PORT_TEST)
+    if (spawn_test_should_fail(REX_POSIX_SPAWN_FAIL_PIPE))
+        return -1;
+#endif
+    if (pipe(descriptors) != 0)
+        return -1;
+#if defined(REX_PORT_TEST)
+    if (spawn_test_pipe_fd_count + 2U <= REX_ARRAY_SIZE(spawn_test_pipe_fds)) {
+        spawn_test_pipe_fds[spawn_test_pipe_fd_count++] = descriptors[0];
+        spawn_test_pipe_fds[spawn_test_pipe_fd_count++] = descriptors[1];
+    }
+#endif
+    return 0;
+}
+
+static pid_t spawn_fork(void)
+{
+#if defined(REX_PORT_TEST)
+    if (spawn_test_should_fail(REX_POSIX_SPAWN_FAIL_FORK))
+        return (pid_t)-1;
+#endif
+    return fork();
+}
+
+static int spawn_pthread_create(
+    pthread_t *thread,
+    const pthread_attr_t *attributes,
+    void *(*entry)(void *),
+    void *argument
+)
+{
+#if defined(REX_PORT_TEST)
+    if (spawn_test_should_fail(REX_POSIX_SPAWN_FAIL_PTHREAD_CREATE))
+        return EAGAIN;
+#endif
+    return pthread_create(thread, attributes, entry, argument);
+}
 
 static volatile sig_atomic_t rex_stop_flag;
 
@@ -1179,17 +1262,17 @@ rex_result rex_spawn(
     argv[argc++] = (char *)req->command;
     argv[argc] = NULL;
 
-    if (pipe(stdin_pipe) != 0) {
+    if (spawn_pipe(stdin_pipe) != 0) {
         posix_fail(err, "stdin pipe creation failed");
         return REX_ERR_IO;
     }
-    if (pipe(output_pipe) != 0) {
+    if (spawn_pipe(output_pipe) != 0) {
         posix_fail(err, "output pipe creation failed");
         close_fd(&stdin_pipe[0]);
         close_fd(&stdin_pipe[1]);
         return REX_ERR_IO;
     }
-    if (pipe(error_pipe) != 0) {
+    if (spawn_pipe(error_pipe) != 0) {
         posix_fail(err, "exec status pipe creation failed");
         close_fd(&stdin_pipe[0]);
         close_fd(&stdin_pipe[1]);
@@ -1204,7 +1287,7 @@ rex_result rex_spawn(
     set_cloexec(error_pipe[0]);
     set_cloexec(error_pipe[1]);
 
-    pid = fork();
+    pid = spawn_fork();
     if (pid < 0) {
         posix_fail(err, "process fork failed");
         close_fd(&stdin_pipe[0]);
@@ -1367,7 +1450,7 @@ rex_result rex_spawn(
     proc->next = spawner->processes;
     spawner->processes = proc;
     {
-        int rc = pthread_create(&proc->writer, NULL, writer_main, proc);
+        int rc = spawn_pthread_create(&proc->writer, NULL, writer_main, proc);
         if (rc != 0) {
             proc_cancel(proc);
             snprintf(
@@ -1383,7 +1466,7 @@ rex_result rex_spawn(
     }
     proc->writer_started = REX_TRUE;
     {
-        int rc = pthread_create(&proc->reader, NULL, reader_main, proc);
+        int rc = spawn_pthread_create(&proc->reader, NULL, reader_main, proc);
         if (rc != 0) {
             snprintf(
                 posix_error_text,

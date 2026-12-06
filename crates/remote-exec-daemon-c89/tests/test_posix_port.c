@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "rex/rex_runtime.h"
+#include "rex/rex_posix_test.h"
 #include "test_port_shared.h"
 
 static int failures;
@@ -204,6 +205,106 @@ static void test_spawn_timeout(void)
     rex_block_pool_free(&pool);
 }
 
+static int
+wait_for_spawn_exit(rex_loop *loop, rex_source *source, rex_u64 *cursor, rex_source_view *view)
+{
+    rex_time deadline = rex_time_add(rex_time_now(), rex_duration_ms(5000U));
+    unsigned char output[128];
+
+    for (;;) {
+        rex_size copied = rex_source_read(source, *cursor, output, sizeof(output), view);
+        rex_bool has_event = REX_FALSE;
+        rex_event event;
+
+        *cursor += copied;
+        if (rex_source_submit(source, *cursor) != REX_OK)
+            return 0;
+        if (view->capture == REX_CAPTURE_EOF && view->process == REX_PROCESS_EXITED
+            && *cursor == view->next_offset)
+            return 1;
+        if (view->capture == REX_CAPTURE_FAILED || view->process == REX_PROCESS_WAIT_FAILED
+            || rex_time_reached(rex_time_now(), deadline))
+            return 0;
+        if (rex_loop_wait_event(loop, &event, 10U, &has_event) != REX_OK)
+            return 0;
+    }
+}
+
+static void run_spawn_failure_case(int api, unsigned occurrence, unsigned expected_pipe_fds)
+{
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
+    rex_block_pool pool;
+    rex_source *source = NULL;
+    rex_source *success_source = NULL;
+    rex_proc *proc = NULL;
+    rex_spawn_req request;
+    rex_source_view view;
+    rex_error error;
+    rex_result result;
+    rex_u64 cursor = 0U;
+
+    rex_error_clear(&error);
+    CHECK(rex_block_pool_init(&pool, 256U, 4U, &error) == REX_OK);
+    CHECK(open_runtime(&loop, &spawner, &error) == 1);
+    if (loop == NULL || spawner == NULL)
+        goto done;
+    CHECK(rex_source_open(&source, loop, 1U, 256U, &error) == REX_OK);
+    if (source == NULL)
+        goto done;
+    memset(&request, 0, sizeof(request));
+    request.shell = "/bin/sh";
+    request.command = "exit 0";
+    request.workdir = "/tmp";
+    request.spawn_timeout_ms = 2000U;
+    request.source = source;
+
+    rex_posix_spawn_test_fail(api, occurrence);
+    result = rex_spawn(spawner, &pool, &request, 1U, &proc, &error);
+    CHECK(result == REX_ERR_IO);
+    CHECK(proc == NULL);
+    CHECK(rex_posix_spawn_test_pipe_count() == expected_pipe_fds);
+    CHECK(rex_posix_spawn_test_pipe_fds_closed());
+    rex_source_release(source);
+    source = NULL;
+
+    /* Failure cleanup must leave the owner thread and spawner reusable. */
+    CHECK(rex_source_open(&success_source, loop, 2U, 256U, &error) == REX_OK);
+    if (success_source == NULL)
+        goto done;
+    request.command = "echo spawn-recovered";
+    request.source = success_source;
+    CHECK(rex_spawn(spawner, &pool, &request, 2U, &proc, &error) == REX_OK);
+    CHECK(proc != NULL);
+    if (proc != NULL) {
+        rex_stdin_close(proc);
+        CHECK(wait_for_spawn_exit(loop, success_source, &cursor, &view));
+        CHECK(view.result == REX_OK && view.exit_code == 0);
+        CHECK(view.capture == REX_CAPTURE_EOF && view.process == REX_PROCESS_EXITED);
+        rex_proc_release(proc);
+        proc = NULL;
+    }
+
+done:
+    rex_posix_spawn_test_fail(REX_POSIX_SPAWN_FAIL_NONE, 0U);
+    if (proc != NULL)
+        rex_proc_release(proc);
+    rex_source_release(success_source);
+    rex_source_release(source);
+    close_runtime(loop, spawner);
+    rex_block_pool_free(&pool);
+}
+
+static void test_spawn_failure_cleanup(void)
+{
+    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_PIPE, 1U, 0U);
+    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_PIPE, 2U, 2U);
+    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_PIPE, 3U, 4U);
+    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_FORK, 1U, 6U);
+    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_PTHREAD_CREATE, 1U, 6U);
+    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_PTHREAD_CREATE, 2U, 6U);
+}
+
 int main(void)
 {
     rex_loop *loop = NULL;
@@ -240,6 +341,7 @@ int main(void)
     test_stop_interrupts_wait(SIGTERM);
     test_stop_interrupts_wait(SIGINT);
     test_spawn_timeout();
+    test_spawn_failure_cleanup();
     test_capture_utf8_stream();
     CHECK(rex_test_port_shared_run() == 0);
     if (failures != 0) {
