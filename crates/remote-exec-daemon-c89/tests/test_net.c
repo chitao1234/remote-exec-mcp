@@ -229,6 +229,71 @@ static void test_wait_writable(void)
     rex_net_close(server);
 }
 
+static void test_send_backpressure(void)
+{
+    rex_net *client = NULL;
+    rex_net *server = NULL;
+    rex_error err;
+    rex_result result;
+    unsigned char payload[32768];
+    unsigned attempt;
+    rex_size sent = 0U;
+    rex_size total_sent = 0U;
+    int reached_backpressure = 0;
+    int observed_partial_send = 0;
+    int timed_out_while_blocked = 0;
+
+    memset(payload, 0x5AU, sizeof(payload));
+    if (!make_pair(&client, &server))
+        return;
+    rex_error_clear(&err);
+    result = rex_net_set_nonblocking(client, &err);
+    check(result == REX_OK, "backpressure set nonblocking");
+    if (result != REX_OK) {
+        rex_net_close(client);
+        rex_net_close(server);
+        return;
+    }
+    check(rex_net_test_set_send_buffer(client, 4096U), "backpressure reduce send buffer");
+    check(
+        rex_net_test_set_receive_buffer(server, 4096U),
+        "backpressure reduce peer receive buffer"
+    );
+
+    /* The peer deliberately does not read. Keep the amount bounded while
+       filling the kernel send queue until the non-blocking API reports AGAIN. */
+    for (attempt = 0U; attempt < 64U; ++attempt) {
+        sent = 0U;
+        result = rex_net_send_partial(client, payload, sizeof(payload), &sent, &err);
+        if (result == REX_ERR_AGAIN) {
+            reached_backpressure = 1;
+            check(sent == 0U, "backpressure reports zero progress");
+            result = rex_net_wait_writable(client, 50U, &err);
+            if (result == REX_ERR_TIMEOUT) {
+                timed_out_while_blocked = 1;
+                break;
+            }
+            check(result == REX_OK, "backpressure wait writable result");
+            if (result != REX_OK)
+                break;
+            continue;
+        }
+        check(result == REX_OK, "backpressure send result");
+        if (result != REX_OK)
+            break;
+        check(sent > 0U && sent <= sizeof(payload), "partial send progress range");
+        if (sent < sizeof(payload))
+            observed_partial_send = 1;
+        total_sent += sent;
+    }
+    check(total_sent > 0U, "backpressure sends data before full");
+    check(observed_partial_send, "send_partial reports a short successful write");
+    check(reached_backpressure, "send queue reaches backpressure");
+    check(timed_out_while_blocked, "wait writable times out under backpressure");
+    rex_net_close(client);
+    rex_net_close(server);
+}
+
 static void test_set_nonblocking(void)
 {
     rex_net *client = NULL;
@@ -553,6 +618,7 @@ int main(void)
     test_recv_timeout();
     test_send_receive();
     test_wait_writable();
+    test_send_backpressure();
     test_set_nonblocking();
     test_stop_before_send();
     test_recv_closed();

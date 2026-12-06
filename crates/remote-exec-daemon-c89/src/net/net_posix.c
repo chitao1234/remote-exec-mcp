@@ -135,6 +135,24 @@ void rex_net_test_force_so_error(int query_failed, int so_error)
     net_test_force_so_error_value = so_error;
 }
 
+int rex_net_test_set_send_buffer(rex_net *net, rex_u32 bytes)
+{
+    int value = (int)bytes;
+
+    if (net == NULL || bytes == 0U || bytes > 0x7FFFFFFFU)
+        return 0;
+    return setsockopt(net->fd, SOL_SOCKET, SO_SNDBUF, &value, (socklen_t)sizeof(value)) == 0;
+}
+
+int rex_net_test_set_receive_buffer(rex_net *net, rex_u32 bytes)
+{
+    int value = (int)bytes;
+
+    if (net == NULL || bytes == 0U || bytes > 0x7FFFFFFFU)
+        return 0;
+    return setsockopt(net->fd, SOL_SOCKET, SO_RCVBUF, &value, (socklen_t)sizeof(value)) == 0;
+}
+
 void rex_net_test_force_send_eintr(int enabled)
 {
     net_test_force_send_eintr = enabled;
