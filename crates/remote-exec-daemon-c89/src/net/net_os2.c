@@ -143,6 +143,9 @@ static rex_result wait_fd(int fd, int writable, rex_u32 timeout_ms, int *ready, 
 }
 
 #if defined(REX_NET_TEST)
+static int net_test_force_socket_failure;
+static int net_test_force_setsockopt_failure;
+static unsigned net_test_setsockopt_failure_count;
 static int net_test_force_pending;
 static int net_test_force_timeout;
 static int net_test_force_send_eintr;
@@ -151,6 +154,21 @@ static int net_test_force_so_error_value;
 static int net_test_force_getsockname_failure;
 static int net_test_force_nonblocking_failure;
 static int net_test_force_listen_failure;
+
+void rex_net_test_force_socket_failure(int enabled)
+{
+    net_test_force_socket_failure = enabled;
+}
+
+void rex_net_test_force_setsockopt_failure(int enabled)
+{
+    net_test_force_setsockopt_failure = enabled;
+}
+
+unsigned rex_net_test_setsockopt_failure_count(void)
+{
+    return net_test_setsockopt_failure_count;
+}
 
 void rex_net_test_force_pending(int enabled)
 {
@@ -231,6 +249,31 @@ int rex_net_test_wait_timeout(rex_u32 timeout_ms)
 }
 #endif
 
+static int net_create_socket(void)
+{
+#if defined(REX_NET_TEST)
+    if (net_test_force_socket_failure) {
+        net_test_force_socket_failure = 0;
+        errno = EMFILE;
+        return -1;
+    }
+#endif
+    return socket(AF_INET, SOCK_STREAM, 0);
+}
+
+static int net_set_reuse_address(int fd, int *option)
+{
+#if defined(REX_NET_TEST)
+    if (net_test_force_setsockopt_failure) {
+        net_test_force_setsockopt_failure = 0;
+        ++net_test_setsockopt_failure_count;
+        errno = EINVAL;
+        return -1;
+    }
+#endif
+    return setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (char *)option, (int)sizeof(*option));
+}
+
 static rex_result net_set_nonblocking(int fd, rex_error *err)
 {
     int enabled = 1;
@@ -271,7 +314,7 @@ rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **ou
         rex_error_set(err, REX_ERR_NOMEM, "net allocation failed");
         return REX_ERR_NOMEM;
     }
-    fd = socket(AF_INET, SOCK_STREAM, 0);
+    fd = net_create_socket();
     if (fd < 0) {
         free(net);
         rex_error_set(err, REX_ERR_IO, "socket creation failed");
@@ -405,7 +448,7 @@ rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *port_out,
         rex_error_set(err, REX_ERR_NOMEM, "net allocation failed");
         return REX_ERR_NOMEM;
     }
-    fd = socket(AF_INET, SOCK_STREAM, 0);
+    fd = net_create_socket();
     if (fd < 0) {
         free(net);
         rex_error_set(err, REX_ERR_IO, "socket creation failed");
@@ -417,7 +460,7 @@ rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *port_out,
         return REX_ERR_IO;
     }
     {
-        int rc = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (char *)&option, (int)sizeof(option));
+        int rc = net_set_reuse_address(fd, &option);
         if (rc != 0)
             net_log_failure(
                 __FILE__,

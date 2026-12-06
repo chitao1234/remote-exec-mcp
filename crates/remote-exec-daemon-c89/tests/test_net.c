@@ -105,6 +105,52 @@ static void test_connect_so_error_failure(void)
     rex_net_test_force_pending(0);
 }
 
+static void test_socket_creation_failure(void)
+{
+    rex_net *net = (rex_net *)1;
+    rex_u16 port = 0U;
+    rex_error err;
+
+    rex_error_clear(&err);
+    rex_net_test_force_socket_failure(1);
+    check(
+        rex_net_connect("127.0.0.1", 1U, 100U, &net, &err) == REX_ERR_IO,
+        "socket creation failure reports connect I/O error"
+    );
+    check(net == NULL, "failed connect socket output is null");
+
+    net = (rex_net *)1;
+    rex_net_test_force_socket_failure(1);
+    check(
+        rex_net_listen("127.0.0.1", 0U, &net, &port, &err) == REX_ERR_IO,
+        "socket creation failure reports listen I/O error"
+    );
+    check(net == NULL, "failed listen socket output is null");
+    rex_net_test_force_socket_failure(0);
+}
+
+static void test_setsockopt_failure(void)
+{
+    rex_net *listener = NULL;
+    rex_u16 port = 0U;
+    rex_error err;
+    unsigned failures_before = rex_net_test_setsockopt_failure_count();
+
+    rex_error_clear(&err);
+    rex_net_test_force_setsockopt_failure(1);
+    check(
+        rex_net_listen("127.0.0.1", 0U, &listener, &port, &err) == REX_OK,
+        "listen continues after nonessential SO_REUSEADDR failure"
+    );
+    check(listener != NULL && port != 0U, "listen remains usable after SO_REUSEADDR failure");
+    check(
+        rex_net_test_setsockopt_failure_count() == failures_before + 1U,
+        "SO_REUSEADDR failure injection reached setsockopt"
+    );
+    rex_net_test_force_setsockopt_failure(0);
+    rex_net_close(listener);
+}
+
 static void test_wait_timeout(void)
 {
     time_t started;
@@ -951,6 +997,8 @@ int main(void)
 {
     test_connect_timeout();
     test_connect_so_error_failure();
+    test_socket_creation_failure();
+    test_setsockopt_failure();
     test_wait_timeout();
     test_connect_success();
     test_listen_bind_failure();

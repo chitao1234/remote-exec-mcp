@@ -4,6 +4,9 @@
 #include "rex/rex_net.h"
 
 #if defined(REX_NET_TEST)
+void rex_net_test_force_socket_failure(int enabled);
+void rex_net_test_force_setsockopt_failure(int enabled);
+unsigned rex_net_test_setsockopt_failure_count(void);
 void rex_net_test_force_pending(int enabled);
 void rex_net_test_force_timeout(int enabled);
 /* Inject the pending-connect SO_ERROR query outcome: query_failed selects
