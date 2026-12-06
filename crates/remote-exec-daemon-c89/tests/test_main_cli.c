@@ -11,11 +11,13 @@
 #define INCL_DOS
 #include <os2.h>
 #define CLI_DAEMON "remote-exec-daemon-c89.exe"
+#define CLI_RUNNER "run-tests.exe"
 #define CLI_SHELL "cmd.exe"
 #define CLI_BAD_SHELL "C:\\C89NOEXE\\SHELL.EXE"
 #else
 #include <unistd.h>
 #define CLI_DAEMON "./remote-exec-daemon-c89"
+#define CLI_RUNNER "./run-tests"
 #define CLI_SHELL "/bin/sh"
 #define CLI_BAD_SHELL "/c89-no-executable/shell"
 #endif
@@ -35,7 +37,7 @@ static unsigned failures;
         } \
     } while (0)
 
-static int run_cli_case(const char *arguments, int expected_exit)
+static int run_program_case(const char *program, const char *arguments, int expected_exit)
 {
     rex_loop *loop = NULL;
     rex_spawner *spawner = NULL;
@@ -50,7 +52,7 @@ static int run_cli_case(const char *arguments, int expected_exit)
     rex_time deadline;
     int ok = 0;
 
-    if (snprintf(command, sizeof(command), "%s %s", CLI_DAEMON, arguments) < 0
+    if (snprintf(command, sizeof(command), "%s %s", program, arguments) < 0
         || strlen(command) >= sizeof(command))
         return 0;
     rex_error_clear(&error);
@@ -103,6 +105,11 @@ done_pool:
     return ok;
 }
 
+static int run_cli_case(const char *arguments, int expected_exit)
+{
+    return run_program_case(CLI_DAEMON, arguments, expected_exit);
+}
+
 static int write_invalid_config(void)
 {
     FILE *file = fopen("cli-invalid.ini", "w");
@@ -143,6 +150,7 @@ int main(int argc, char **argv)
     CHECK(run_cli_case("--self-test cli-invalid.ini", 1));
     CHECK(run_cli_case("--self-test cli-self-test-fail.ini", 1));
     CHECK(run_cli_case("--spawn-helper", 1));
+    CHECK(run_program_case(CLI_RUNNER, "--spawn-helper", 1));
     remove("cli-invalid.ini");
     remove("cli-self-test-fail.ini");
     if (failures != 0U) {
