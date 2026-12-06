@@ -11,6 +11,15 @@ static unsigned interrupt_calls;
 static void count_kill(rex_proc *proc);
 static void count_retired(rex_proc *proc);
 static void count_interrupt(rex_proc *proc);
+static rex_result spawn_override_result;
+static rex_result test_spawn(
+    rex_spawner *,
+    rex_block_pool *,
+    const rex_spawn_req *,
+    rex_u64,
+    rex_proc **,
+    rex_error *
+);
 static rex_result capture_send(rex_net *, const void *, rex_size, rex_size *, rex_error *);
 static rex_result quiet_recv(rex_net *, void *, rex_size, rex_size *, rex_u32, rex_error *);
 static rex_result test_wait_writable(rex_net *, rex_u32, rex_error *);
@@ -22,6 +31,7 @@ static rex_result observe_wait(rex_loop *, rex_event *, rex_u32, rex_bool *);
 #define rex_net_recv quiet_recv
 #define rex_net_wait_writable test_wait_writable
 #define rex_loop_wait_event observe_wait
+#define rex_spawn test_spawn
 #include "../src/runtime/reverse.c"
 #undef rex_proc_kill
 #undef rex_proc_release_retired
@@ -30,6 +40,30 @@ static rex_result observe_wait(rex_loop *, rex_event *, rex_u32, rex_bool *);
 #undef rex_net_recv
 #undef rex_net_wait_writable
 #undef rex_loop_wait_event
+#undef rex_spawn
+
+static rex_result test_spawn(
+    rex_spawner *spawner,
+    rex_block_pool *blocks,
+    const rex_spawn_req *request,
+    rex_u64 token,
+    rex_proc **out,
+    rex_error *err
+)
+{
+    if (spawn_override_result != REX_OK) {
+        if (out != NULL)
+            *out = NULL;
+        rex_error_set(
+            err,
+            spawn_override_result,
+            spawn_override_result == REX_ERR_TIMEOUT ? "injected spawn timeout"
+                                                     : "injected spawn failure"
+        );
+        return spawn_override_result;
+    }
+    return rex_spawn(spawner, blocks, request, token, out, err);
+}
 
 static rex_result feed_yamux(rex_yamux *connection, const rex_u8 *data, rex_size len)
 {
@@ -165,6 +199,7 @@ static void fixture_open(runtime_fixture *fixture)
     rex_spawner *spawner = NULL;
 
     memset(fixture, 0, sizeof(*fixture));
+    spawn_override_result = REX_OK;
     rex_buf_init(&captured);
     send_allowance = REX_SIZE_MAX;
     send_chunk = 16384U;
@@ -767,6 +802,172 @@ static void test_exec_control_rejections(void)
 
     rex_buf_free(&body);
     rex_arena_reset(&arena);
+    fixture_close(&fixture);
+}
+
+static void set_session_owner(runtime_fixture *fixture, exec_session *session)
+{
+    snprintf(fixture->link.broker_id, sizeof(fixture->link.broker_id), "runtime-test-owner");
+    snprintf(
+        session->owner_broker_id,
+        sizeof(session->owner_broker_id),
+        "%s",
+        fixture->link.broker_id
+    );
+}
+
+static void test_exec_lifecycle_rejections_and_spawn_errors(void)
+{
+    runtime_fixture fixture;
+    rex_wire_ExecOpen open;
+    rex_wire_ExecWriteStart start;
+    rex_buf body;
+    rex_arena arena;
+    rex_error error;
+    exec_session *session;
+    exec_stream *stream;
+    rex_u32 id;
+    unsigned spawn_case;
+
+    fixture_open(&fixture);
+    rex_buf_init(&body);
+    rex_arena_init(&arena);
+
+    session = fixture_session(&fixture);
+    set_session_owner(&fixture, session);
+    session->retire.phase = EXEC_RETIRE_ABANDONING;
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+    rex_yamux_discard_output(fixture.link.mux);
+    stream = open_stream(&fixture.link, id);
+    memset(&open, 0, sizeof(open));
+    open.kind = REX_WIRE_EXEC_OPEN_KIND_RESUME;
+    open.value.as_resume.daemon_session_id = str_of(session->id);
+    CHECK(rex_wire_ExecOpen_write(&body, &open, 0U, NULL) == REX_OK);
+    CHECK(
+        handle_exec_open(&fixture.daemon, &fixture.link, stream, view_of(body.data, body.len), NULL)
+        == REX_OK
+    );
+    check_error_spec(&fixture, id, "conflict", "exec_session_closing", REX_FALSE);
+    rex_buf_clear(&body);
+
+    for (spawn_case = 0U; spawn_case < 2U; ++spawn_case) {
+        rex_result injected = spawn_case == 0U ? REX_ERR_TIMEOUT : REX_ERR_IO;
+
+        CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+        rex_yamux_discard_output(fixture.link.mux);
+        stream = open_stream(&fixture.link, id);
+        memset(&open, 0, sizeof(open));
+        open.kind = REX_WIRE_EXEC_OPEN_KIND_START;
+        open.value.as_start.cmd = str_of("exit 0");
+        CHECK(rex_wire_ExecOpen_write(&body, &open, 0U, NULL) == REX_OK);
+        spawn_override_result = injected;
+        rex_error_clear(&error);
+        CHECK(
+            handle_exec_open(
+                &fixture.daemon,
+                &fixture.link,
+                stream,
+                view_of(body.data, body.len),
+                &error
+            )
+            == REX_OK
+        );
+        spawn_override_result = REX_OK;
+        check_error_spec(
+            &fixture,
+            id,
+            spawn_case == 0U ? "timeout" : "internal",
+            spawn_case == 0U ? "request_timeout" : "internal_error",
+            spawn_case == 0U ? REX_TRUE : REX_FALSE
+        );
+        CHECK(fixture.daemon.broker.sessions == session);
+        rex_buf_clear(&body);
+    }
+
+    for (spawn_case = 0U; spawn_case < 2U; ++spawn_case) {
+        session = fixture_session(&fixture);
+        set_session_owner(&fixture, session);
+        session->proc = (rex_proc *)1;
+        session->source_phase = spawn_case == 0U ? EXEC_SOURCE_STOPPING : EXEC_SOURCE_EXITED;
+        CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+        rex_yamux_discard_output(fixture.link.mux);
+        stream = open_stream(&fixture.link, id);
+        memset(&start, 0, sizeof(start));
+        start.daemon_session_id = str_of(session->id);
+        start.content_bytes = 1U;
+        CHECK(rex_wire_ExecWriteStart_write(&body, &start, 0U, NULL) == REX_OK);
+        CHECK(
+            handle_exec_write_start(
+                &fixture.daemon,
+                &fixture.link,
+                stream,
+                view_of(body.data, body.len),
+                NULL
+            )
+            == REX_OK
+        );
+        check_error_spec(
+            &fixture,
+            id,
+            "conflict",
+            spawn_case == 0U ? "exec_session_closing" : "exec_session_exited",
+            REX_FALSE
+        );
+        rex_buf_clear(&body);
+    }
+
+    rex_buf_free(&body);
+    rex_arena_reset(&arena);
+    fixture_close(&fixture);
+    spawn_override_result = REX_OK;
+}
+
+static void test_reverse_control_rejections(void)
+{
+    runtime_fixture fixture;
+    rex_wire_ErrorReply peer_error;
+    rex_buf body;
+    rex_buf envelope;
+    rex_error error;
+    rex_size input_length;
+
+    fixture_open(&fixture);
+    fixture.link.state = REVERSE_WAIT_HELLO;
+    rex_buf_init(&body);
+    rex_buf_init(&envelope);
+    CHECK(rex_envelope_encode(&envelope, REX_MSG_ACTIVATE, view_of(NULL, 0U), NULL) == REX_OK);
+    CHECK(rex_buf_append(&fixture.link.control_input, envelope.data, envelope.len, NULL) == REX_OK);
+    input_length = fixture.link.control_input.len;
+    rex_error_clear(&error);
+    CHECK(process_control(&fixture.daemon, &fixture.link, &error) == REX_ERR_INVALID);
+    CHECK(strcmp(error.message, "unexpected control message") == 0);
+    CHECK(fixture.link.state == REVERSE_WAIT_HELLO);
+    CHECK(fixture.link.control_reply_kind == 0U);
+    CHECK(fixture.link.control_input.len == input_length);
+    CHECK(!rex_yamux_failed(fixture.link.mux));
+
+    rex_buf_clear(&fixture.link.control_input);
+    rex_buf_clear(&envelope);
+    memset(&peer_error, 0, sizeof(peer_error));
+    peer_error.kind = str_of("internal");
+    peer_error.code = str_of("internal_error");
+    peer_error.message = str_of("broker rejected registration");
+    CHECK(rex_wire_ErrorReply_write(&body, &peer_error, 0U, NULL) == REX_OK);
+    CHECK(
+        rex_envelope_encode(&envelope, REX_MSG_ERROR, view_of(body.data, body.len), NULL) == REX_OK
+    );
+    CHECK(rex_buf_append(&fixture.link.control_input, envelope.data, envelope.len, NULL) == REX_OK);
+    input_length = fixture.link.control_input.len;
+    rex_error_clear(&error);
+    CHECK(process_control(&fixture.daemon, &fixture.link, &error) == REX_ERR_INVALID);
+    CHECK(strcmp(error.message, "peer rejected the handshake") == 0);
+    CHECK(fixture.link.state == REVERSE_WAIT_HELLO);
+    CHECK(fixture.link.control_reply_kind == 0U);
+    CHECK(fixture.link.control_input.len == input_length);
+    CHECK(!rex_yamux_failed(fixture.link.mux));
+
+    rex_buf_free(&body);
+    rex_buf_free(&envelope);
     fixture_close(&fixture);
 }
 
@@ -3260,6 +3461,8 @@ int main(void)
     test_capture_failed_release();
     test_exec_error_spec();
     test_exec_control_rejections();
+    test_exec_lifecycle_rejections_and_spawn_errors();
+    test_reverse_control_rejections();
     test_transfer_stream_isolation();
     test_release_fin_then_reply_backpressure();
     test_cancelled_releases_do_not_exhaust_waiters();
