@@ -26,10 +26,24 @@ struct rex_fs_dir {
 
 #if defined(REX_PORT_TEST)
 static int fs_test_fail_close_dir;
+static int fs_test_fail_opendir_alloc;
+static int fs_test_fail_readdir_stage;
+static APIRET fs_test_fail_readdir_native;
 
 void rex_fs_test_fail_close_dir(int enabled)
 {
     fs_test_fail_close_dir = enabled;
+}
+
+void rex_fs_test_fail_opendir_alloc(int stage)
+{
+    fs_test_fail_opendir_alloc = stage;
+}
+
+void rex_fs_test_fail_readdir(int stage, int native)
+{
+    fs_test_fail_readdir_stage = stage;
+    fs_test_fail_readdir_native = (APIRET)native;
 }
 #endif
 
@@ -469,12 +483,25 @@ rex_result rex_fs_opendir(const char *path, rex_fs_dir **out, rex_fs_error *err)
     }
     length = strlen(path);
     capacity = length + 3U;
+#if defined(REX_PORT_TEST)
+    if (fs_test_fail_opendir_alloc == 1) {
+        fs_test_fail_opendir_alloc = 0;
+        fs_error_set(err, REX_FS_REASON_NOMEM, REX_FS_NATIVE_NONE, 0);
+        return REX_ERR_NOMEM;
+    }
+#endif
     dir = (rex_fs_dir *)calloc(1U, sizeof(*dir));
     if (dir == NULL) {
         fs_error_set(err, REX_FS_REASON_NOMEM, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_NOMEM;
     }
-    dir->spec = (char *)malloc(capacity);
+#if defined(REX_PORT_TEST)
+    if (fs_test_fail_opendir_alloc == 2) {
+        fs_test_fail_opendir_alloc = 0;
+        dir->spec = NULL;
+    } else
+#endif
+        dir->spec = (char *)malloc(capacity);
     if (dir->spec == NULL) {
         free(dir);
         fs_error_set(err, REX_FS_REASON_NOMEM, REX_FS_NATIVE_NONE, 0);
@@ -511,7 +538,15 @@ rex_result rex_fs_readdir(
     *has_entry = 0;
     memset(&dir->buffer, 0, sizeof(dir->buffer));
     dir->count = 1U;
-    if (dir->first) {
+#if defined(REX_PORT_TEST)
+    if (fs_test_fail_readdir_stage
+        == (dir->first ? REX_FS_TEST_READDIR_FIRST : REX_FS_TEST_READDIR_NEXT)) {
+        rc = fs_test_fail_readdir_native;
+        fs_test_fail_readdir_stage = 0;
+        fs_test_fail_readdir_native = NO_ERROR;
+    } else
+#endif
+        if (dir->first) {
         HDIR hdir = (HDIR)0xFFFF;
 
         rc = DosFindFirst(

@@ -1602,8 +1602,32 @@ static void test_fs_directory_and_path_helpers(void)
         CHECK(rex_fs_close_file(file, &error) == REX_OK);
     }
 
+#if defined(REX_PLATFORM_OS2)
+    dir = (rex_fs_dir *)1;
+    rex_fs_test_fail_opendir_alloc(1);
+    CHECK(rex_fs_opendir("rex-fs-walk-core", &dir, &error) == REX_ERR_NOMEM);
+    CHECK(dir == NULL);
+    CHECK(error.reason == REX_FS_REASON_NOMEM && error.domain == REX_FS_NATIVE_NONE);
+
+    dir = (rex_fs_dir *)1;
+    rex_fs_test_fail_opendir_alloc(2);
+    CHECK(rex_fs_opendir("rex-fs-walk-core", &dir, &error) == REX_ERR_NOMEM);
+    CHECK(dir == NULL);
+    CHECK(error.reason == REX_FS_REASON_NOMEM && error.domain == REX_FS_NATIVE_NONE);
+#endif
+
     CHECK(rex_fs_opendir("rex-fs-walk-core", &dir, &error) == REX_OK);
     CHECK(dir != NULL);
+#if defined(REX_PLATFORM_OS2)
+    rex_fs_test_fail_readdir(REX_FS_TEST_READDIR_FIRST, ERROR_ACCESS_DENIED);
+    has_entry = 1;
+    CHECK(rex_fs_readdir(dir, name, sizeof(name), &meta, &has_entry, &error) == REX_ERR_IO);
+    CHECK(!has_entry);
+    CHECK(
+        error.reason == REX_FS_REASON_DENIED && error.domain == REX_FS_NATIVE_OS2
+        && error.native == ERROR_ACCESS_DENIED
+    );
+#endif
     has_entry = 1;
     CHECK(rex_fs_readdir(dir, name, 1U, &meta, &has_entry, &error) == REX_ERR_IO);
     CHECK(error.reason == REX_FS_REASON_NAME_TOO_LONG);
@@ -1621,6 +1645,21 @@ static void test_fs_directory_and_path_helpers(void)
     }
     CHECK(count == 1U);
     CHECK(rex_fs_close_dir(dir, NULL) == REX_OK);
+
+#if defined(REX_PLATFORM_OS2)
+    dir = NULL;
+    CHECK(rex_fs_opendir("rex-fs-walk-core", &dir, &error) == REX_OK);
+    CHECK(rex_fs_readdir(dir, name, sizeof(name), &meta, &has_entry, &error) == REX_OK);
+    CHECK(has_entry);
+    rex_fs_test_fail_readdir(REX_FS_TEST_READDIR_NEXT, ERROR_FILENAME_EXCED_RANGE);
+    CHECK(rex_fs_readdir(dir, name, sizeof(name), &meta, &has_entry, &error) == REX_ERR_IO);
+    CHECK(!has_entry);
+    CHECK(
+        error.reason == REX_FS_REASON_NAME_TOO_LONG && error.domain == REX_FS_NATIVE_OS2
+        && error.native == ERROR_FILENAME_EXCED_RANGE
+    );
+    CHECK(rex_fs_close_dir(dir, NULL) == REX_OK);
+#endif
 
     dir = NULL;
     CHECK(rex_fs_opendir("rex-fs-walk-core", &dir, &error) == REX_OK);
@@ -1641,6 +1680,14 @@ static void test_fs_directory_and_path_helpers(void)
     CHECK(error.reason == REX_FS_REASON_NONE && error.domain == REX_FS_NATIVE_NONE);
 
     CHECK(rex_fs_realpath(".", base, sizeof(base), &error) == REX_OK);
+    {
+        char short_path[2];
+
+        CHECK(rex_fs_realpath(".", short_path, sizeof(short_path), &error) == REX_ERR_IO);
+        CHECK(error.reason == REX_FS_REASON_NAME_TOO_LONG);
+        CHECK(rex_fs_resolve_absolute(base, short_path, sizeof(short_path), &error) == REX_ERR_IO);
+        CHECK(error.reason == REX_FS_REASON_NAME_TOO_LONG);
+    }
     CHECK(rex_fs_resolve_absolute(base, absolute, sizeof(absolute), &error) == REX_OK);
     CHECK(rex_fs_name_equal(base, absolute));
     CHECK(
