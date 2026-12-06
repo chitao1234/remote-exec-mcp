@@ -175,6 +175,47 @@ static void test_accept_timeout(void)
     rex_net_close(listener);
 }
 
+static void test_listen_bind_failure(void)
+{
+    rex_net *listener = NULL;
+    rex_net *duplicate = NULL;
+    rex_u16 port = 0U;
+    rex_u16 duplicate_port = 0U;
+    rex_error err;
+    rex_result result;
+
+    rex_error_clear(&err);
+    result = rex_net_listen("127.0.0.1", 0U, &listener, &port, &err);
+    check(result == REX_OK, "bind failure first listener");
+    if (result != REX_OK)
+        return;
+
+    result = rex_net_listen("127.0.0.1", port, &duplicate, &duplicate_port, &err);
+    check(result == REX_ERR_IO, "duplicate listen address reports I/O failure");
+    check(duplicate == NULL, "duplicate listen failure leaves output null");
+    rex_net_close(duplicate);
+    rex_net_close(listener);
+}
+
+static void test_listen_wildcard_host(void)
+{
+    rex_net *listener = NULL;
+    rex_u16 port = 0U;
+    rex_error err;
+
+    rex_error_clear(&err);
+    check(rex_net_listen(NULL, 0U, &listener, &port, &err) == REX_OK, "null listen host wildcard");
+    check(listener != NULL && port != 0U, "null listen host bound ephemeral port");
+    rex_net_close(listener);
+
+    listener = NULL;
+    port = 0U;
+    rex_error_clear(&err);
+    check(rex_net_listen("", 0U, &listener, &port, &err) == REX_OK, "empty listen host wildcard");
+    check(listener != NULL && port != 0U, "empty listen host bound ephemeral port");
+    rex_net_close(listener);
+}
+
 static void test_recv_timeout(void)
 {
     rex_net *client = NULL;
@@ -614,6 +655,8 @@ int main(void)
     test_connect_so_error_failure();
     test_wait_timeout();
     test_connect_success();
+    test_listen_bind_failure();
+    test_listen_wildcard_host();
     test_accept_timeout();
     test_recv_timeout();
     test_send_receive();

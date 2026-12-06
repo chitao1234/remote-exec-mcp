@@ -16,8 +16,8 @@
 - `accept`/`recv` 真超时和 `send_partial` 背压/`wait_writable` 真超时由共享 `net` suite 覆盖；
   `SO_ERROR` 非零与查询失败由同 suite 注入覆盖。POSIX 与 OS/2 的异步 stop 触发方式分别见
   B2/B4.5。
-- `rex_net_set_nonblocking` 成功/失败；listen bind/listen/getsockname 失败；invalid IPv4/空 host；
-  `rex_net_close(NULL)`。
+- `rex_net_set_nonblocking` 成功/失败；重复监听同一地址/端口触发 bind/listen 错误；NULL/空
+  listen host 的 wildcard 语义；getsockname 故障仍待补；invalid IPv4；`rex_net_close(NULL)`。
 - POSIX spawn 的 pipe/fork/pthread 失败、stop/EINTR 组合。
 - OS/2 相关项见 B4.5。
 
@@ -227,7 +227,8 @@
 - 共享 `core` suite 对 POSIX errno 与 OS/2 APIRET 的 `reason_from_*` 全表做 host-agnostic
   表驱动断言；真实 filesystem 操作验证 native domain/code；`net` 覆盖无效参数与 NULL API 入参。
 - 网络 `SO_ERROR` 非零和 `getsockopt(SO_ERROR)` 查询失败由共享 `net` suite 注入覆盖；send
-  背压/writable timeout 由本机 peer 验证。bind/listen/getsockname 故障仍待补。
+  背压/writable timeout 由本机 peer 验证，重复绑定覆盖 bind/listen 失败清理，wildcard host 行为
+  由 NULL/空 host 输入覆盖。getsockname 故障仍待补。
 - `doserror` 只覆盖弹窗抑制，不覆盖错误映射。
 
 #### 5. OS/2 异步 signal / interrupt
@@ -247,7 +248,7 @@
 - `set_nonblocking` 成功/失败。
 - `rex_net_close(NULL)`。
 - `SO_ERROR` 非零和查询失败已由共享 `net` suite 覆盖。
-- bind/listen/getsockname 失败、invalid IPv4/空 host。
+- 重复 bind/listen 失败、invalid IPv4、NULL/空 wildcard host；getsockname 故障仍待补。
 - 每个等待点都要有 stop/interrupt 用例。
 - 阻塞 `send` 中途不可打断的限制需要测试或明确记录。
 
@@ -357,7 +358,8 @@
 
 ### OS/2 对等
 
-- bind/listen/getsockname 和 invalid-parameter native 网络错误注入仍待补；`SO_ERROR` 非零与查询
+- getsockname 和 invalid-parameter native 网络错误注入仍待补；重复 bind/listen 与 NULL/空
+  wildcard host 已有共享覆盖；`SO_ERROR` 非零与查询
   失败、send 背压/writable timeout 已有共享覆盖。encoding 也未覆盖完整 codepage 表。
 - self-test 的 “EOF missing” 分支未覆盖。
 - `test_net.c` 的 POSIX SIGALRM 和 OS/2 辅助线程提供不同的 accept/recv stop 触发器；send EINTR
