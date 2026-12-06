@@ -205,9 +205,10 @@
 
 #### 2. filesystem contract（共享 `core` suite）
 
-- POSIX/OS/2 共用基本 I/O、目录遍历、path resolve、native error domain 断言。
+- POSIX/OS/2 共用基本 I/O、目录遍历、path resolve、native error domain 断言；覆盖不存在目录
+  （失败可在 `opendir` 或首个 `readdir` 暴露）、过短名称缓冲区、EOF 与 invalid handle。
 - `test_core.c` 的窄平台分支覆盖 symlink/readlink、chmod 语义和名称大小写规则。
-- APIRET → `REX_FS_REASON_*` 全映射、超长名、路径转换故障仍待补。
+- 超长名、路径转换故障仍待补。
 - 保留名：CON/PRN/AUX/NUL/COM1-9/LPT1-9；LPT10/COM10 非保留。
 - OS/2 尾点/尾空格/非法字符。
 

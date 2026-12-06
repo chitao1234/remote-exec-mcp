@@ -1128,10 +1128,31 @@ static void test_fs_directory_and_path_helpers(void)
     char name[128];
     int has_entry = 0;
     unsigned count = 0U;
+    rex_result result;
+    rex_fs_dir *missing_dir = NULL;
 
     rex_fs_error_clear(&error);
     (void)rex_fs_unlink("rex-fs-walk-core/file", &error);
     (void)rex_fs_rmdir("rex-fs-walk-core", &error);
+    (void)rex_fs_unlink("rex-fs-walk-missing/file", &error);
+    (void)rex_fs_rmdir("rex-fs-walk-missing", &error);
+
+    result = rex_fs_opendir("rex-fs-walk-missing", &missing_dir, &error);
+    if (result == REX_OK) {
+        CHECK(missing_dir != NULL);
+        result = rex_fs_readdir(missing_dir, name, sizeof(name), &meta, &has_entry, &error);
+        CHECK(result == REX_ERR_IO);
+        CHECK(error.reason == REX_FS_REASON_NOT_FOUND);
+        rex_fs_close_dir(missing_dir);
+        missing_dir = NULL;
+    } else {
+        CHECK(result == REX_ERR_IO);
+        CHECK(error.reason == REX_FS_REASON_NOT_FOUND);
+        CHECK(missing_dir == NULL);
+    }
+    CHECK(rex_fs_readdir(NULL, name, sizeof(name), &meta, &has_entry, &error) == REX_ERR_INVALID);
+    CHECK(error.reason == REX_FS_REASON_INVALID);
+
     CHECK(rex_fs_mkdir("rex-fs-walk-core", 0755U, &error) == REX_OK);
     CHECK(rex_fs_open_write("rex-fs-walk-core/file", &file, &error) == REX_OK);
     CHECK(file != NULL);
@@ -1141,6 +1162,14 @@ static void test_fs_directory_and_path_helpers(void)
         CHECK(rex_fs_close_file(file, &error) == REX_OK);
     }
 
+    CHECK(rex_fs_opendir("rex-fs-walk-core", &dir, &error) == REX_OK);
+    CHECK(dir != NULL);
+    has_entry = 1;
+    CHECK(rex_fs_readdir(dir, name, 1U, &meta, &has_entry, &error) == REX_ERR_IO);
+    CHECK(error.reason == REX_FS_REASON_NAME_TOO_LONG);
+    CHECK(has_entry == 0);
+    rex_fs_close_dir(dir);
+    dir = NULL;
     CHECK(rex_fs_opendir("rex-fs-walk-core", &dir, &error) == REX_OK);
     CHECK(dir != NULL);
     while (dir != NULL
