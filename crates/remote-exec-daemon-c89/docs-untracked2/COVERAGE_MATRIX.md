@@ -333,7 +333,7 @@
   candidate setup failure 仍待补。handshake timeout 用 fake clock 检查 deadline 前保留 candidate、
   等值 deadline 清理 candidate 且 active link 不变；peer-close failure 检查只清理 candidate，
   active link 保持不变。
-- backoff 边界。
+- backoff 0/低值、饱和阈值前一格/阈值、最大值前一格/最大值。
 - import/export 深状态机。
 - fs 超长名与路径转换边界。
 
@@ -361,5 +361,5 @@
 
 - B5：生成 codec 全类型畸形、未知字段/missing/duplicate 覆盖；死类型项经 reachability audit
   证明不适用，所有生成 decoder 均有协议入口或 handshake 入口。
-- B6：main CLI 边界、retention/drain/TTL、direct candidate setup failure、backoff 边界、
+- B6：main CLI 边界、retention/drain/TTL、direct candidate setup failure、
   import/export 深状态机、fs 超长名与路径转换边界。

@@ -3233,10 +3233,14 @@ static void test_backoff_and_stop_mapping(void)
 {
     rex_core core;
 
-    CHECK(next_backoff(REVERSE_RECONNECT_MIN_MS) == REVERSE_RECONNECT_MIN_MS * 2U);
-    CHECK(next_backoff(REVERSE_RECONNECT_MAX_MS / 2U) == REVERSE_RECONNECT_MAX_MS);
-    CHECK(next_backoff(REVERSE_RECONNECT_MAX_MS) == REVERSE_RECONNECT_MAX_MS);
     CHECK(next_backoff(0U) == 0U);
+    CHECK(next_backoff(1U) == 2U);
+    CHECK(next_backoff(REVERSE_RECONNECT_MIN_MS - 1U) == (REVERSE_RECONNECT_MIN_MS - 1U) * 2U);
+    CHECK(next_backoff(REVERSE_RECONNECT_MIN_MS) == REVERSE_RECONNECT_MIN_MS * 2U);
+    CHECK(next_backoff(REVERSE_RECONNECT_MAX_MS / 2U - 1U) == REVERSE_RECONNECT_MAX_MS - 2U);
+    CHECK(next_backoff(REVERSE_RECONNECT_MAX_MS / 2U) == REVERSE_RECONNECT_MAX_MS);
+    CHECK(next_backoff(REVERSE_RECONNECT_MAX_MS - 1U) == REVERSE_RECONNECT_MAX_MS);
+    CHECK(next_backoff(REVERSE_RECONNECT_MAX_MS) == REVERSE_RECONNECT_MAX_MS);
 
     memset(&core, 0, sizeof(core));
     core.stop_reason = REX_STOP_NONE;
