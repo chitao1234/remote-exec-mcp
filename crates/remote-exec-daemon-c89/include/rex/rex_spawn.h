@@ -61,7 +61,17 @@ void rex_os2_test_fail_spawner_mutex(int enabled);
 #define REX_OS2_TEST_FAIL_WRITE 4
 #define REX_OS2_TEST_FAIL_WAIT_CHILD 5
 #define REX_OS2_TEST_FAIL_THREAD 6
+#define REX_OS2_TEST_FAIL_NP_CONNECT_THREAD 7
+#define REX_OS2_TEST_FAIL_NP_CLIENT_THREAD 8
+#define REX_OS2_TEST_INTERRUPT_NONE 0
+#define REX_OS2_TEST_INTERRUPT_READ 1
+#define REX_OS2_TEST_INTERRUPT_WRITE 2
+#define REX_OS2_TEST_INTERRUPT_WAIT_CHILD 3
 void rex_os2_test_fail_api(int which);
+void rex_os2_test_fail_waiter(int enabled);
+void rex_os2_test_reap_proc(rex_proc *proc);
+void rex_os2_test_interrupt_api(int which);
+unsigned rex_os2_test_interrupt_count(void);
 #endif
 
 #if defined(REX_PORT_TEST)

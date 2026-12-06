@@ -63,6 +63,9 @@ void rex_spawn_test_fail_watchdog(int enabled)
 static int test_fail_loop_event;
 static int test_fail_spawner_mutex;
 static int test_fail_api;
+static int test_fail_waiter;
+static int test_interrupt_api;
+static unsigned test_interrupt_count;
 
 void rex_os2_test_fail_loop_event(int enabled)
 {
@@ -78,6 +81,22 @@ void rex_os2_test_fail_api(int which)
 {
     test_fail_api = which;
 }
+
+void rex_os2_test_fail_waiter(int enabled)
+{
+    test_fail_waiter = enabled;
+}
+
+void rex_os2_test_interrupt_api(int which)
+{
+    test_interrupt_api = which;
+}
+
+unsigned rex_os2_test_interrupt_count(void)
+{
+    return test_interrupt_count;
+}
+
 #endif
 
 static void kill_process_tree(PID pid);
@@ -403,6 +422,14 @@ static void close_handle(HFILE *handle)
     }
 }
 
+static void disconnect_pipe(HPIPE pipe)
+{
+    APIRET rc = DosDisConnectNPipe(pipe);
+
+    if (rc != NO_ERROR && rc != ERROR_PIPE_NOT_CONNECTED)
+        log_os2_failure(__FILE__, __LINE__, "DosDisConnectNPipe", rc, (unsigned long)pipe);
+}
+
 static void reap_pid(PID pid)
 {
     RESULTCODES result_codes;
@@ -428,6 +455,20 @@ static void reap_pid(PID pid)
             log_os2_failure(__FILE__, __LINE__, "DosWaitChild", rc, (unsigned long)pid);
     }
 }
+
+#if defined(REX_OS2_TEST)
+void rex_os2_test_reap_proc(rex_proc *proc)
+{
+    PID pid;
+
+    if (proc == NULL || proc->pid == 0U)
+        return;
+    pid = proc->pid;
+    proc->pid = 0U;
+    kill_process_tree(pid);
+    reap_pid(pid);
+}
+#endif
 
 static rex_bool proc_stopping(rex_proc *proc)
 {
@@ -513,7 +554,14 @@ static rex_bool read_exact(HFILE handle, void *data, ULONG len)
             return REX_FALSE;
 #endif
         do {
-            rc = DosRead(handle, bytes + offset, len - offset, &got);
+#if defined(REX_OS2_TEST)
+            if (test_interrupt_api == REX_OS2_TEST_INTERRUPT_READ) {
+                test_interrupt_api = REX_OS2_TEST_INTERRUPT_NONE;
+                ++test_interrupt_count;
+                rc = ERROR_INTERRUPT;
+            } else
+#endif
+                rc = DosRead(handle, bytes + offset, len - offset, &got);
         } while (rc == ERROR_INTERRUPT);
         if (rc != NO_ERROR || got == 0U)
             return REX_FALSE;
@@ -536,7 +584,14 @@ static rex_bool write_exact(HFILE handle, const void *data, ULONG len)
             return REX_FALSE;
 #endif
         do {
-            rc = DosWrite(handle, (void *)(bytes + offset), len - offset, &written);
+#if defined(REX_OS2_TEST)
+            if (test_interrupt_api == REX_OS2_TEST_INTERRUPT_WRITE) {
+                test_interrupt_api = REX_OS2_TEST_INTERRUPT_NONE;
+                ++test_interrupt_count;
+                rc = ERROR_INTERRUPT;
+            } else
+#endif
+                rc = DosWrite(handle, (void *)(bytes + offset), len - offset, &written);
         } while (rc == ERROR_INTERRUPT);
         if (rc != NO_ERROR || written == 0U)
             return REX_FALSE;
@@ -932,14 +987,16 @@ typedef struct {
     APIRET rc;
     HEV done;
     HEV started;
+    int cancelled;
 } np_connect_state;
 
 static void np_connect_thread(void *argument)
 {
     np_connect_state *state = (np_connect_state *)argument;
 
-    post_event(state->started);
-    state->rc = DosConnectNPipe(state->server);
+    state->rc = DosWaitEventSem(state->started, SEM_INDEFINITE_WAIT);
+    if (state->rc == NO_ERROR)
+        state->rc = state->cancelled ? ERROR_INTERRUPT : DosConnectNPipe(state->server);
     post_event(state->done);
     _endthread();
 }
@@ -1123,7 +1180,12 @@ static rex_result create_named_pipe(
     strncpy(client_state.name, name, sizeof(client_state.name) - 1U);
     client_state.client = REX_OS2_NO_HANDLE;
     client_state.done = client_done;
-    tid = _beginthread(np_connect_thread, NULL, REX_OS2_THREAD_STACK, &state);
+#if defined(REX_OS2_TEST)
+    if (test_fail_api == REX_OS2_TEST_FAIL_NP_CONNECT_THREAD)
+        tid = -1;
+    else
+#endif
+        tid = _beginthread(np_connect_thread, NULL, REX_OS2_THREAD_STACK, &state);
     if (tid == -1) {
         close_event(started);
         close_event(client_done);
@@ -1132,29 +1194,29 @@ static rex_result create_named_pipe(
         rex_error_set(err, REX_ERR_IO, "cannot start named pipe threads");
         return REX_ERR_IO;
     }
-    rc = DosWaitEventSem(started, 5000UL);
-    close_event(started);
-    if (rc != NO_ERROR) {
-        close_event(client_done);
-        close_event(done);
-        close_handle((HFILE *)&server);
-        thread = (TID)tid;
-        wait_thread(&thread);
-        rex_error_set(err, REX_ERR_IO, "named pipe connect thread did not start");
-        return REX_ERR_IO;
-    }
-    client_tid = _beginthread(np_client_thread, NULL, REX_OS2_THREAD_STACK, &client_state);
+#if defined(REX_OS2_TEST)
+    if (test_fail_api == REX_OS2_TEST_FAIL_NP_CLIENT_THREAD)
+        client_tid = -1;
+    else
+#endif
+        client_tid = _beginthread(np_client_thread, NULL, REX_OS2_THREAD_STACK, &client_state);
     if (client_tid == -1) {
+        state.cancelled = 1;
+        post_event(started);
+        thread = (TID)tid;
+        wait_thread(&thread);
+        close_event(started);
         close_event(client_done);
         close_event(done);
         close_handle((HFILE *)&server);
-        thread = (TID)tid;
-        wait_thread(&thread);
         rex_error_set(err, REX_ERR_IO, "cannot start named pipe threads");
         return REX_ERR_IO;
     }
+    post_event(started);
+    close_event(started);
     rc = DosWaitEventSem(client_done, 5000UL);
     if (rc != NO_ERROR || client_state.rc != NO_ERROR || client_state.client == REX_OS2_NO_HANDLE) {
+        disconnect_pipe(server);
         close_handle((HFILE *)&server);
         client_thread = (TID)client_tid;
         wait_thread(&client_thread);
@@ -1176,6 +1238,7 @@ static rex_result create_named_pipe(
     rc = DosWaitEventSem(done, 5000UL);
     if (rc != NO_ERROR || state.rc != NO_ERROR) {
         close_handle(&client);
+        disconnect_pipe(server);
         close_handle((HFILE *)&server);
         thread = (TID)tid;
         wait_thread(&thread);
@@ -2097,7 +2160,16 @@ static void waiter_main(void *argument)
 
     memset(&result_codes, 0, sizeof(result_codes));
     do {
-        wait_rc = DosWaitChild(DCWA_PROCESS, DCWW_WAIT, &result_codes, &waited, pid);
+#if defined(REX_OS2_TEST)
+        if (test_fail_waiter)
+            wait_rc = ERROR_INVALID_HANDLE;
+        else if (test_interrupt_api == REX_OS2_TEST_INTERRUPT_WAIT_CHILD) {
+            test_interrupt_api = REX_OS2_TEST_INTERRUPT_NONE;
+            ++test_interrupt_count;
+            wait_rc = ERROR_INTERRUPT;
+        } else
+#endif
+            wait_rc = DosWaitChild(DCWA_PROCESS, DCWW_WAIT, &result_codes, &waited, pid);
     } while (wait_rc == ERROR_INTERRUPT);
     if (wait_rc != NO_ERROR) {
         wait_result = REX_ERR_IO;

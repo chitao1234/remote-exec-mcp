@@ -139,6 +139,10 @@ static void run_spawn_failure(int api)
     CHECK(rex_spawn(spawner, &blocks, &request, 0U, &proc, &err) == REX_ERR_IO);
     rex_os2_test_fail_api(REX_OS2_TEST_FAIL_NONE);
     CHECK(proc == NULL);
+    if (api == REX_OS2_TEST_FAIL_EXEC_PGM)
+        CHECK(strstr(err.message, "OS/2 spawn helper") != NULL);
+    if (api == REX_OS2_TEST_FAIL_NP_CONNECT_THREAD || api == REX_OS2_TEST_FAIL_NP_CLIENT_THREAD)
+        CHECK(strcmp(err.message, "cannot start named pipe threads") == 0);
     if (proc != NULL)
         rex_proc_release(proc);
     rex_source_release(source);
@@ -153,6 +157,308 @@ static void test_spawn_api_failures(void)
     run_spawn_failure(REX_OS2_TEST_FAIL_CREATE_PIPE);
     run_spawn_failure(REX_OS2_TEST_FAIL_WRITE);
     run_spawn_failure(REX_OS2_TEST_FAIL_THREAD);
+    run_spawn_failure(REX_OS2_TEST_FAIL_NP_CONNECT_THREAD);
+    run_spawn_failure(REX_OS2_TEST_FAIL_NP_CLIENT_THREAD);
+}
+
+static void test_close_file(HFILE *handle)
+{
+    if (*handle != (HFILE)0xFFFFFFFFUL) {
+        DosClose(*handle);
+        *handle = (HFILE)0xFFFFFFFFUL;
+    }
+}
+
+static int run_helper_request(
+    int fail_api,
+    int interrupt_api,
+    const ULONG *request,
+    const char *payload,
+    ULONG payload_len,
+    char *status,
+    size_t status_capacity
+)
+{
+    HFILE request_read = (HFILE)0xFFFFFFFFUL;
+    HFILE request_write = (HFILE)0xFFFFFFFFUL;
+    HFILE status_read = (HFILE)0xFFFFFFFFUL;
+    HFILE status_write = (HFILE)0xFFFFFFFFUL;
+    ULONG transferred = 0U;
+    ULONG status_len = 0U;
+    char request_arg[16];
+    char status_arg[16];
+    char *argv[6];
+    int result = -1;
+    APIRET rc;
+
+    status[0] = '\0';
+    if (status_capacity < 2U)
+        return -1;
+    rc = DosCreatePipe(&request_read, &request_write, 4096UL);
+    if (rc != NO_ERROR)
+        goto cleanup;
+    rc = DosCreatePipe(&status_read, &status_write, 4096UL);
+    if (rc != NO_ERROR)
+        goto cleanup;
+    if (request != NULL) {
+        rc = DosWrite(request_write, (PVOID)request, (ULONG)(4U * sizeof(ULONG)), &transferred);
+        if (rc != NO_ERROR || transferred != (ULONG)(4U * sizeof(ULONG)))
+            goto cleanup;
+        if (payload_len != 0U) {
+            rc = DosWrite(request_write, (PVOID)payload, payload_len, &transferred);
+            if (rc != NO_ERROR || transferred != payload_len)
+                goto cleanup;
+        }
+    }
+    test_close_file(&request_write);
+    snprintf(request_arg, sizeof(request_arg), "%d", (int)request_read);
+    snprintf(status_arg, sizeof(status_arg), "%d", (int)status_write);
+    argv[0] = (char *)"test-os2-port.exe";
+    argv[1] = (char *)"--spawn-helper";
+    argv[2] = request_arg;
+    argv[3] = (char *)"0";
+    argv[4] = (char *)"1";
+    argv[5] = status_arg;
+    rex_os2_test_fail_api(fail_api);
+    rex_os2_test_interrupt_api(interrupt_api);
+    result = rex_spawn_helper(6, argv);
+    rex_os2_test_fail_api(REX_OS2_TEST_FAIL_NONE);
+    rex_os2_test_interrupt_api(REX_OS2_TEST_INTERRUPT_NONE);
+    test_close_file(&status_write);
+    rc = DosRead(status_read, status, (ULONG)(status_capacity - 1U), &status_len);
+    if (rc != NO_ERROR)
+        status_len = 0U;
+    status[status_len < status_capacity ? status_len : status_capacity - 1U] = '\0';
+
+cleanup:
+    rex_os2_test_fail_api(REX_OS2_TEST_FAIL_NONE);
+    rex_os2_test_interrupt_api(REX_OS2_TEST_INTERRUPT_NONE);
+    test_close_file(&request_read);
+    test_close_file(&request_write);
+    test_close_file(&status_read);
+    test_close_file(&status_write);
+    return result;
+}
+
+static void test_spawn_helper_failures(void)
+{
+    ULONG request[4];
+    static const char command[] = "cmd.exeexit 0";
+    char status[256];
+    unsigned interrupts_before;
+
+    CHECK(
+        run_helper_request(
+            REX_OS2_TEST_FAIL_READ,
+            REX_OS2_TEST_INTERRUPT_NONE,
+            NULL,
+            NULL,
+            0U,
+            status,
+            sizeof(status)
+        )
+        == 127
+    );
+    CHECK(strncmp(status, "Ecannot read spawn request", 26U) == 0);
+
+    memset(request, 0, sizeof(request));
+    request[0] = 0x00100001UL;
+    interrupts_before = rex_os2_test_interrupt_count();
+    CHECK(
+        run_helper_request(
+            REX_OS2_TEST_FAIL_NONE,
+            REX_OS2_TEST_INTERRUPT_READ,
+            request,
+            NULL,
+            0U,
+            status,
+            sizeof(status)
+        )
+        == 127
+    );
+    CHECK(strncmp(status, "Espawn request is too large", 27U) == 0);
+    CHECK(rex_os2_test_interrupt_count() == interrupts_before + 1U);
+
+    request[0] = 0U;
+    request[1] = 7U;
+    request[2] = 6U;
+    request[3] = 0U;
+    CHECK(
+        run_helper_request(
+            REX_OS2_TEST_FAIL_EXEC_PGM,
+            REX_OS2_TEST_INTERRUPT_NONE,
+            request,
+            command,
+            (ULONG)(sizeof(command) - 1U),
+            status,
+            sizeof(status)
+        )
+        == 127
+    );
+    CHECK(strncmp(status, "Ecannot start shell", 19U) == 0);
+}
+
+static void test_spawn_write_interrupt_retry(void)
+{
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
+    rex_block_pool blocks;
+    rex_source *source = NULL;
+    rex_spawn_req request;
+    rex_proc *proc = NULL;
+    rex_error err;
+    unsigned interrupts_before = rex_os2_test_interrupt_count();
+
+    rex_error_clear(&err);
+    CHECK(rex_loop_open(&loop, &err) == REX_OK);
+    CHECK(rex_spawner_open(&spawner, &err) == REX_OK);
+    CHECK(rex_block_pool_init(&blocks, 4096U, 4U, &err) == REX_OK);
+    CHECK(rex_source_open(&source, loop, 0U, 4096U, &err) == REX_OK);
+    memset(&request, 0, sizeof(request));
+    request.shell = "cmd.exe";
+    request.command = "exit 0";
+    request.workdir = ".";
+    request.spawn_timeout_ms = 1000U;
+    request.source = source;
+    rex_os2_test_interrupt_api(REX_OS2_TEST_INTERRUPT_WRITE);
+    CHECK(rex_spawn(spawner, &blocks, &request, 0U, &proc, &err) == REX_OK);
+    rex_os2_test_interrupt_api(REX_OS2_TEST_INTERRUPT_NONE);
+    CHECK(proc != NULL);
+    CHECK(rex_os2_test_interrupt_count() == interrupts_before + 1U);
+    if (proc != NULL)
+        rex_proc_release(proc);
+    rex_source_release(source);
+    rex_spawner_close(spawner);
+    rex_block_pool_free(&blocks);
+    rex_loop_close(loop);
+}
+
+static rex_proc *spawn_short_child(
+    rex_loop **loop_out,
+    rex_spawner **spawner_out,
+    rex_block_pool *blocks,
+    rex_source **source_out,
+    rex_error *err
+)
+{
+    rex_spawn_req request;
+    rex_proc *proc = NULL;
+
+    memset(blocks, 0, sizeof(*blocks));
+    *loop_out = NULL;
+    *spawner_out = NULL;
+    *source_out = NULL;
+    if (rex_loop_open(loop_out, err) != REX_OK || rex_spawner_open(spawner_out, err) != REX_OK
+        || rex_block_pool_init(blocks, 4096U, 4U, err) != REX_OK
+        || rex_source_open(source_out, *loop_out, 0U, 4096U, err) != REX_OK)
+        return NULL;
+    memset(&request, 0, sizeof(request));
+    request.shell = "cmd.exe";
+    request.command = "exit 0";
+    request.workdir = ".";
+    request.spawn_timeout_ms = 0U;
+    request.source = *source_out;
+    if (rex_spawn(*spawner_out, blocks, &request, 0U, &proc, err) != REX_OK)
+        return NULL;
+    return proc;
+}
+
+static void close_short_child(
+    rex_loop *loop,
+    rex_spawner *spawner,
+    rex_block_pool *blocks,
+    rex_source *source,
+    rex_proc *proc
+)
+{
+    if (proc != NULL)
+        rex_proc_release(proc);
+    rex_source_release(source);
+    rex_spawner_close(spawner);
+    rex_block_pool_free(blocks);
+    rex_loop_close(loop);
+}
+
+static void test_wait_child_interrupt_retry(void)
+{
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
+    rex_block_pool blocks;
+    rex_source *source = NULL;
+    rex_proc *proc;
+    rex_source_view view;
+    rex_error err;
+    rex_event event;
+    rex_bool has_event;
+    rex_result waited;
+    unsigned attempts;
+    unsigned interrupts_before = rex_os2_test_interrupt_count();
+
+    rex_error_clear(&err);
+    rex_os2_test_interrupt_api(REX_OS2_TEST_INTERRUPT_WAIT_CHILD);
+    proc = spawn_short_child(&loop, &spawner, &blocks, &source, &err);
+    CHECK(proc != NULL);
+    if (proc == NULL) {
+        rex_os2_test_interrupt_api(REX_OS2_TEST_INTERRUPT_NONE);
+        close_short_child(loop, spawner, &blocks, source, proc);
+        return;
+    }
+    for (attempts = 0U; attempts < 100U; ++attempts) {
+        rex_source_read(source, 0U, NULL, 0U, &view);
+        if (view.process != REX_PROCESS_RUNNING)
+            break;
+        has_event = REX_FALSE;
+        waited = rex_loop_wait_event(loop, &event, 100U, &has_event);
+        CHECK(waited == REX_OK);
+        if (waited != REX_OK)
+            break;
+    }
+    rex_os2_test_interrupt_api(REX_OS2_TEST_INTERRUPT_NONE);
+    CHECK(view.process == REX_PROCESS_EXITED);
+    CHECK(view.result == REX_OK);
+    CHECK(rex_os2_test_interrupt_count() == interrupts_before + 1U);
+    close_short_child(loop, spawner, &blocks, source, proc);
+}
+
+static void test_wait_child_error(void)
+{
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
+    rex_block_pool blocks;
+    rex_source *source = NULL;
+    rex_proc *proc;
+    rex_source_view view;
+    rex_error err;
+    rex_event event;
+    rex_bool has_event;
+    rex_result waited;
+    unsigned attempts;
+
+    rex_error_clear(&err);
+    rex_os2_test_fail_waiter(1);
+    proc = spawn_short_child(&loop, &spawner, &blocks, &source, &err);
+    CHECK(proc != NULL);
+    if (proc == NULL) {
+        rex_os2_test_fail_waiter(0);
+        close_short_child(loop, spawner, &blocks, source, proc);
+        return;
+    }
+    for (attempts = 0U; attempts < 100U; ++attempts) {
+        rex_source_read(source, 0U, NULL, 0U, &view);
+        if (view.process == REX_PROCESS_WAIT_FAILED)
+            break;
+        has_event = REX_FALSE;
+        waited = rex_loop_wait_event(loop, &event, 100U, &has_event);
+        CHECK(waited == REX_OK);
+        if (waited != REX_OK)
+            break;
+    }
+    rex_os2_test_fail_waiter(0);
+    CHECK(view.process == REX_PROCESS_WAIT_FAILED);
+    CHECK(view.result == REX_ERR_IO);
+    CHECK(view.error_stage == REX_SOURCE_ERROR_WAIT);
+    rex_os2_test_reap_proc(proc);
+    close_short_child(loop, spawner, &blocks, source, proc);
 }
 
 static void test_spawn_watchdog_failure(void)
@@ -343,6 +649,10 @@ int main(int argc, char **argv)
     test_open_failures();
     test_sync_creation_failures();
     test_spawn_api_failures();
+    test_spawn_helper_failures();
+    test_spawn_write_interrupt_retry();
+    test_wait_child_interrupt_retry();
+    test_wait_child_error();
     test_spawn_watchdog_failure();
     test_self_test_failure();
     CHECK(rex_test_port_shared_run() == 0);
