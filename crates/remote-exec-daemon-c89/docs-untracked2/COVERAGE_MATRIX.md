@@ -330,6 +330,7 @@
 ### B6：CLI / retention / 深水区
 
 - daemon 与 runner 的 `--spawn-helper` 分发边界。
+- shared filesystem resolve 输出缓冲过短返回 `NAME_TOO_LONG`，POSIX/OS/2 共用断言。
 - retention/drain/TTL 等值与过期、direct candidate handshake timeout/peer-close failure；
   candidate setup failure 仍待补。handshake timeout 用 fake clock 检查 deadline 前保留 candidate、
   等值 deadline 清理 candidate 且 active link 不变；peer-close failure 检查只清理 candidate，

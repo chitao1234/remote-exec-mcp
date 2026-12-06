@@ -1125,6 +1125,7 @@ static void test_fs_directory_and_path_helpers(void)
     char absolute[512];
     char entry[512];
     char resolved[512];
+    char short_resolved[2];
     char name[128];
     int has_entry = 0;
     unsigned count = 0U;
@@ -1190,6 +1191,9 @@ static void test_fs_directory_and_path_helpers(void)
     );
     CHECK(rex_fs_resolve_entry(entry, resolved, sizeof(resolved), &error) == REX_OK);
     CHECK(strlen(resolved) > strlen(base));
+    result = rex_fs_resolve_entry(entry, short_resolved, sizeof(short_resolved), &error);
+    CHECK(result == REX_ERR_IO);
+    CHECK(error.reason == REX_FS_REASON_NAME_TOO_LONG);
 
     CHECK(rex_fs_name_equal("MiXeD", "MiXeD"));
 #if defined(REX_PLATFORM_OS2)

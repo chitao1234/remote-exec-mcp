@@ -182,6 +182,10 @@ rex_result rex_fs_realpath(const char *path, char *out, rex_size capacity, rex_f
     }
     errno = 0;
     if (_fullpath(out, path, capacity) == NULL) {
+        if (errno == ERANGE) {
+            fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, REX_FS_NATIVE_NONE, 0);
+            return REX_ERR_IO;
+        }
         if (errno != 0)
             return fail_errno(err, errno);
         fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, REX_FS_NATIVE_NONE, 0);
@@ -204,6 +208,10 @@ rex_fs_resolve_absolute(const char *path, char *out, rex_size capacity, rex_fs_e
     }
     errno = 0;
     if (_fullpath(out, path, capacity) == NULL) {
+        if (errno == ERANGE) {
+            fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, REX_FS_NATIVE_NONE, 0);
+            return REX_ERR_IO;
+        }
         if (errno != 0)
             return fail_errno(err, errno);
         fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, REX_FS_NATIVE_NONE, 0);
