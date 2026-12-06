@@ -4,6 +4,7 @@
 #include "rex/rex_runtime.h"
 #include "rex/rex_time_raw.h"
 #include "rex/rex_net.h"
+#include "rex/rex_yamux.h"
 
 static unsigned kill_calls;
 static unsigned retired_calls;
@@ -23,15 +24,19 @@ static rex_result test_spawn(
 static rex_result capture_send(rex_net *, const void *, rex_size, rex_size *, rex_error *);
 static rex_result quiet_recv(rex_net *, void *, rex_size, rex_size *, rex_u32, rex_error *);
 static rex_result test_wait_writable(rex_net *, rex_u32, rex_error *);
+static void test_net_close(rex_net *);
 static rex_result observe_wait(rex_loop *, rex_event *, rex_u32, rex_bool *);
+static rex_yamux *test_yamux_create(rex_yamux_mode, const rex_yamux_config *, rex_error *);
 #define rex_proc_kill count_kill
 #define rex_proc_release_retired count_retired
 #define rex_proc_interrupt count_interrupt
 #define rex_net_send_partial capture_send
 #define rex_net_recv quiet_recv
 #define rex_net_wait_writable test_wait_writable
+#define rex_net_close test_net_close
 #define rex_loop_wait_event observe_wait
 #define rex_spawn test_spawn
+#define rex_yamux_create test_yamux_create
 #include "../src/runtime/reverse.c"
 #undef rex_proc_kill
 #undef rex_proc_release_retired
@@ -39,8 +44,31 @@ static rex_result observe_wait(rex_loop *, rex_event *, rex_u32, rex_bool *);
 #undef rex_net_send_partial
 #undef rex_net_recv
 #undef rex_net_wait_writable
+#undef rex_net_close
 #undef rex_loop_wait_event
 #undef rex_spawn
+#undef rex_yamux_create
+
+static int fail_next_yamux_create;
+static rex_net *last_closed_net;
+static unsigned net_close_calls;
+
+static rex_yamux *
+test_yamux_create(rex_yamux_mode mode, const rex_yamux_config *config, rex_error *err)
+{
+    if (fail_next_yamux_create) {
+        fail_next_yamux_create = 0;
+        rex_error_set(err, REX_ERR_NOMEM, "injected yamux allocation failure");
+        return NULL;
+    }
+    return rex_yamux_create(mode, config, err);
+}
+
+static void test_net_close(rex_net *net)
+{
+    last_closed_net = net;
+    ++net_close_calls;
+}
 
 static rex_result test_spawn(
     rex_spawner *spawner,
@@ -206,6 +234,8 @@ static void fixture_open(runtime_fixture *fixture)
     send_calls = recv_calls = wait_calls = net_wait_calls = writable_calls = 0U;
     kill_calls = retired_calls = interrupt_calls = 0U;
     recv_eof = REX_FALSE;
+    last_closed_net = NULL;
+    net_close_calls = 0U;
     wait_fixture = NULL;
     rex_config_defaults(&config);
     config.replay_window_bytes = 4096U;
@@ -2220,6 +2250,38 @@ static void test_direct_candidate_transport_failure(void)
     fixture_close(&fixture);
 }
 
+static void test_direct_candidate_setup_failure(void)
+{
+    runtime_fixture fixture;
+    link_state candidate;
+    rex_error error;
+    int fake_net_storage;
+    rex_net *fake_net = (rex_net *)&fake_net_storage;
+
+    fixture_open(&fixture);
+    fixture.core.config.connection_mode = REX_CONNECTION_DIRECT;
+    fixture.daemon.broker.active_link = &fixture.link;
+    memset(&candidate, 0xA5, sizeof(candidate));
+    memset(&error, 0, sizeof(error));
+    fail_next_yamux_create = 1;
+
+    CHECK(!setup_direct_candidate(
+        &fixture.daemon,
+        &candidate,
+        fake_net,
+        rex_time_from_ms(1000U),
+        &error
+    ));
+    CHECK(error.code == REX_ERR_NOMEM);
+    CHECK(fixture.daemon.broker.candidate_link == NULL);
+    CHECK(fixture.daemon.broker.active_link == &fixture.link);
+    CHECK(fixture.link.mux != NULL);
+    CHECK(candidate.mux == NULL && candidate.net == NULL);
+    CHECK(candidate.state == REVERSE_WAIT_HELLO);
+    CHECK(net_close_calls == 1U && last_closed_net == fake_net);
+    fixture_close(&fixture);
+}
+
 static void test_retire_after_candidate_turn(void)
 {
     runtime_fixture fixture;
@@ -3479,6 +3541,7 @@ int main(void)
     test_cached_import_continues_without_input();
     test_direct_candidate_timeout();
     test_direct_candidate_transport_failure();
+    test_direct_candidate_setup_failure();
     test_retire_after_candidate_turn();
     test_source_output_after_candidate_turn();
     test_detached_source_maintenance();

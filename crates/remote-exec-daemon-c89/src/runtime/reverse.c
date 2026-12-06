@@ -3444,6 +3444,39 @@ static void link_teardown(link_state *link)
     link_invalidate(link);
 }
 
+static rex_bool setup_direct_candidate(
+    daemon_state *daemon,
+    link_state *slot,
+    rex_net *net,
+    rex_time now,
+    rex_error *err
+)
+{
+    link_init(slot);
+    make_connection(daemon, slot);
+    slot->net = net;
+    slot->handshake_deadline = rex_time_add(now, rex_duration_ms(REVERSE_HANDSHAKE_TIMEOUT_MS));
+    slot->mux = rex_yamux_create(REX_YAMUX_MODE_SERVER, NULL, err);
+    if (slot->mux == NULL) {
+        rex_log_line line;
+
+        rex_log_begin(&line, REX_LOG_WARN, "direct", "candidate setup failed");
+        rex_log_str(&line, "message", (err != NULL) ? err->message : "");
+        rex_log_flush(&line);
+        link_teardown(slot);
+        return REX_FALSE;
+    }
+    daemon->broker.candidate_link = slot;
+    {
+        rex_log_line line;
+
+        rex_log_begin(&line, REX_LOG_INFO, "direct", "candidate accepted");
+        rex_log_str(&line, "connection", slot->connection);
+        rex_log_flush(&line);
+    }
+    return REX_TRUE;
+}
+
 static void detach_sessions(daemon_state *daemon, rex_time now)
 {
     exec_session *session;
@@ -3978,28 +4011,8 @@ static rex_result run_direct(rex_core *core, rex_error *err)
                     continue;
                 }
                 slot = (daemon.broker.active_link == &links[0]) ? &links[1] : &links[0];
-                link_init(slot);
-                make_connection(&daemon, slot);
-                slot->net = net;
-                slot->handshake_deadline =
-                    rex_time_add(now, rex_duration_ms(REVERSE_HANDSHAKE_TIMEOUT_MS));
-
-                slot->mux = rex_yamux_create(REX_YAMUX_MODE_SERVER, NULL, err);
-                if (slot->mux == NULL) {
-                    rex_log_line line;
-                    rex_log_begin(&line, REX_LOG_WARN, "direct", "candidate setup failed");
-                    rex_log_str(&line, "message", (err != NULL) ? err->message : "");
-                    rex_log_flush(&line);
-                    link_teardown(slot);
+                if (!setup_direct_candidate(&daemon, slot, net, now, err))
                     result = REX_OK;
-                } else {
-                    rex_log_line line;
-
-                    daemon.broker.candidate_link = slot;
-                    rex_log_begin(&line, REX_LOG_INFO, "direct", "candidate accepted");
-                    rex_log_str(&line, "connection", slot->connection);
-                    rex_log_flush(&line);
-                }
             }
         }
         if (result != REX_OK)
