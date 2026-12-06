@@ -44,7 +44,7 @@
 
 - block/buf：NULL/0/overflow/NOMEM；log flush 字段顺序/截断。
 - net：`rex_net_set_nonblocking` 成功和注入失败；listen bind/listen/getsockname 失败；
-  invalid IPv4/空 host；`rex_net_close(NULL)`。
+  各公开 API 的 NULL/零长度参数；invalid IPv4；`rex_net_close(NULL)`。
 - port：stdin closed/full、writer 失败、`rex_proc_finish_output`、spawn timeout、
   wait/release/pipe 边界。
 - yamux：config 归一化（initial_window/max_frame_data/max_streams 0 或超限）、
@@ -360,8 +360,8 @@
 
 ### OS/2 对等
 
-- invalid-parameter native 网络错误注入仍待补；重复 bind、listen/getsockname 失败与 NULL/空
-  wildcard host 已有共享覆盖；`SO_ERROR` 非零与查询
+- socket 创建和 `setsockopt` 的 native syscall 故障注入仍待补；公开 API 参数、重复 bind、
+  listen/getsockname/nonblocking 失败与 NULL/空 wildcard host 已有共享覆盖；`SO_ERROR` 非零与查询
   失败、send 背压/writable timeout 已有共享覆盖。encoding 也未覆盖完整 codepage 表。
 - self-test 的 “EOF missing” 分支未覆盖。
 - `test_net.c` 的 POSIX SIGALRM 和 OS/2 辅助线程提供不同的 accept/recv stop 触发器；send EINTR

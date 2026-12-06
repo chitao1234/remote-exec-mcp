@@ -386,6 +386,53 @@ static void test_set_nonblocking(void)
     rex_net_close(server);
 }
 
+static void test_send_zero_length(void)
+{
+    rex_net *client = NULL;
+    rex_net *server = NULL;
+    rex_error err;
+    rex_size sent = 1U;
+
+    if (!make_pair(&client, &server))
+        return;
+    rex_error_clear(&err);
+    check(
+        rex_net_send_partial(client, NULL, 0U, &sent, &err) == REX_OK,
+        "zero-length partial send accepts null data"
+    );
+    check(sent == 0U, "zero-length partial send reports no progress");
+    check(
+        rex_net_send_all(client, NULL, 0U, &err) == REX_OK,
+        "zero-length send_all accepts null data"
+    );
+    sent = 1U;
+    check(
+        rex_net_send_partial(client, NULL, 1U, &sent, &err) == REX_ERR_INVALID,
+        "partial send rejects null data with nonzero length"
+    );
+    check(sent == 0U, "invalid partial send resets progress");
+    check(
+        rex_net_send_all(client, NULL, 1U, &err) == REX_ERR_INVALID,
+        "send_all rejects null data with nonzero length"
+    );
+    {
+        rex_u8 byte = 0U;
+        rex_size got = 1U;
+
+        check(
+            rex_net_recv(server, NULL, 1U, &got, 10U, &err) == REX_ERR_INVALID,
+            "recv rejects null data"
+        );
+        check(got == 0U, "invalid recv resets byte count");
+        check(
+            rex_net_recv(server, &byte, 1U, NULL, 10U, &err) == REX_ERR_INVALID,
+            "recv rejects null byte-count output"
+        );
+    }
+    rex_net_close(client);
+    rex_net_close(server);
+}
+
 static void test_stop_before_send(void)
 {
     rex_net *client = NULL;
@@ -456,10 +503,25 @@ static void test_invalid_arguments(void)
     rex_error err;
     rex_u8 byte = 0U;
     rex_size got = 0U;
+    rex_size sent = 1U;
+    rex_u16 port = 0U;
 
     rex_error_clear(&err);
     check(rex_net_connect(NULL, 1U, 10U, &net, &err) == REX_ERR_INVALID, "null connect host");
+    check(
+        rex_net_connect("127.0.0.1", 1U, 10U, NULL, &err) == REX_ERR_INVALID,
+        "null connect output"
+    );
     check(rex_net_accept(NULL, 10U, &net, &err) == REX_ERR_INVALID, "null accept listener");
+    check(rex_net_accept(NULL, 10U, NULL, &err) == REX_ERR_INVALID, "null accept output");
+    check(
+        rex_net_listen("127.0.0.1", 0U, NULL, &port, &err) == REX_ERR_INVALID,
+        "null listen output"
+    );
+    check(
+        rex_net_listen("127.0.0.1", 0U, &net, NULL, &err) == REX_ERR_INVALID,
+        "null listen port output"
+    );
     got = 1U;
     check(
         rex_net_recv(NULL, &byte, 1U, &got, 10U, &err) == REX_ERR_INVALID,
@@ -467,6 +529,17 @@ static void test_invalid_arguments(void)
     );
     check(got == 0U, "null recv output");
     check(rex_net_send_all(NULL, "x", 1U, &err) == REX_ERR_INVALID, "null send connection");
+    sent = 1U;
+    check(
+        rex_net_send_partial(NULL, "x", 1U, &sent, &err) == REX_ERR_INVALID,
+        "null partial-send connection"
+    );
+    check(sent == 0U, "null partial-send output reset");
+    check(
+        rex_net_send_partial(NULL, NULL, 0U, &sent, &err) == REX_ERR_INVALID,
+        "null partial-send connection wins over zero length"
+    );
+    check(rex_net_send_partial(NULL, "x", 1U, NULL, &err) == REX_ERR_INVALID, "null sent output");
     check(rex_net_wait_writable(NULL, 10U, &err) == REX_ERR_INVALID, "null writable connection");
     check(rex_net_set_nonblocking(NULL, &err) == REX_ERR_INVALID, "null nonblocking connection");
 }
@@ -702,6 +775,7 @@ int main(void)
     test_wait_writable();
     test_send_backpressure();
     test_set_nonblocking();
+    test_send_zero_length();
     test_stop_before_send();
     test_recv_closed();
     test_invalid_host();
