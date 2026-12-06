@@ -720,6 +720,7 @@ static void test_config(void)
     rex_config config;
     rex_error err;
     FILE *file;
+    char boundary_line[512];
 
     rex_config_defaults(&config);
     CHECK(strcmp(config.target, "c89-daemon") == 0);
@@ -903,6 +904,23 @@ static void test_config(void)
     }
     test_config_string_limits();
     CHECK(!config_load_fails("unknown_key = value\n"));
+
+    memset(boundary_line, '#', sizeof(boundary_line) - 1U);
+    boundary_line[sizeof(boundary_line) - 1U] = '\0';
+    CHECK(!config_load_fails(boundary_line));
+
+    rex_config_defaults(&config);
+    file = fopen(path, "w");
+    CHECK(file != NULL);
+    if (file != NULL) {
+        fprintf(file, "target = \"quoted-target\"\n");
+        fprintf(file, "default_shell = '/bin/sh'\n");
+        CHECK(fclose(file) == 0);
+        CHECK(rex_config_load(&config, path, &err) == REX_OK);
+        CHECK(strcmp(config.target, "quoted-target") == 0);
+        CHECK(strcmp(config.default_shell, "/bin/sh") == 0);
+    }
+    remove(path);
 }
 
 static void test_workdir_error_bounds(void)
