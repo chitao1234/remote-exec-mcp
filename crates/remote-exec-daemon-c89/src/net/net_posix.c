@@ -120,6 +120,7 @@ static int net_test_force_so_error_query_failure;
 static int net_test_force_so_error_value;
 static int net_test_force_getsockname_failure;
 static int net_test_force_nonblocking_failure;
+static int net_test_force_listen_failure;
 
 void rex_net_test_force_pending(int enabled)
 {
@@ -145,6 +146,11 @@ void rex_net_test_force_getsockname_failure(int enabled)
 void rex_net_test_force_nonblocking_failure(int enabled)
 {
     net_test_force_nonblocking_failure = enabled;
+}
+
+void rex_net_test_force_listen_failure(int enabled)
+{
+    net_test_force_listen_failure = enabled;
 }
 
 int rex_net_test_set_send_buffer(rex_net *net, rex_u32 bytes)
@@ -340,6 +346,7 @@ rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *port_out,
     int option = 1;
     int fd;
     int name_result;
+    int listen_result;
     socklen_t length = (socklen_t)sizeof(address);
 
     if (out == NULL || port_out == NULL) {
@@ -378,10 +385,24 @@ rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *port_out,
         rex_error_set(err, REX_ERR_INVALID, "listen host must be an IPv4 address");
         return REX_ERR_INVALID;
     }
-    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(fd, 4) != 0) {
+    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
         net_close_fd(fd);
         free(net);
-        net_fail(err, "socket bind or listen failed");
+        net_fail(err, "socket bind failed");
+        return REX_ERR_IO;
+    }
+#if defined(REX_NET_TEST)
+    if (net_test_force_listen_failure) {
+        net_test_force_listen_failure = 0;
+        errno = EADDRINUSE;
+        listen_result = -1;
+    } else
+#endif
+        listen_result = listen(fd, 4);
+    if (listen_result != 0) {
+        net_close_fd(fd);
+        free(net);
+        net_fail(err, "socket listen failed");
         return REX_ERR_IO;
     }
 #if defined(REX_NET_TEST)

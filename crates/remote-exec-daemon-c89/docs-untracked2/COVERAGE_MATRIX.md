@@ -17,8 +17,9 @@
 - `accept`/`recv` 真超时和 `send_partial` 背压/`wait_writable` 真超时由共享 `net` suite 覆盖；
   `SO_ERROR` 非零与查询失败由同 suite 注入覆盖。POSIX 与 OS/2 的异步 stop 触发方式分别见
   B2/B4.5。
-- `rex_net_set_nonblocking` 成功和注入失败；重复监听同一地址/端口触发 bind/listen 错误；NULL/空
-  listen host 的 wildcard 语义；注入 `getsockname` 失败并检查清理；invalid IPv4；`rex_net_close(NULL)`。
+- `rex_net_set_nonblocking` 成功和注入失败；重复监听同一地址/端口触发 bind 错误；注入 listen
+  和 `getsockname` 失败并检查清理；NULL/空 listen host 的 wildcard 语义；invalid IPv4；
+  `rex_net_close(NULL)`。
 - POSIX spawn 的 pipe/fork/pthread 失败、stop/EINTR 组合。
 - OS/2 相关项见 B4.5。
 
@@ -249,7 +250,7 @@
 - `set_nonblocking` 成功/注入失败。
 - `rex_net_close(NULL)`。
 - `SO_ERROR` 非零和查询失败已由共享 `net` suite 覆盖。
-- 重复 bind/listen 失败、`getsockname` 注入失败、invalid IPv4、NULL/空 wildcard host。
+- 重复 bind 失败、listen/`getsockname` 注入失败、invalid IPv4、NULL/空 wildcard host。
 - 每个等待点都要有 stop/interrupt 用例。
 - 阻塞 `send` 中途不可打断的限制需要测试或明确记录。
 
@@ -359,7 +360,7 @@
 
 ### OS/2 对等
 
-- invalid-parameter native 网络错误注入仍待补；重复 bind/listen、getsockname 失败与 NULL/空
+- invalid-parameter native 网络错误注入仍待补；重复 bind、listen/getsockname 失败与 NULL/空
   wildcard host 已有共享覆盖；`SO_ERROR` 非零与查询
   失败、send 背压/writable timeout 已有共享覆盖。encoding 也未覆盖完整 codepage 表。
 - self-test 的 “EOF missing” 分支未覆盖。
