@@ -116,6 +116,8 @@ static rex_result wait_fd(int fd, int writable, rex_u32 timeout_ms, rex_bool *re
 static int net_test_force_pending;
 static int net_test_force_timeout;
 static int net_test_force_send_eintr;
+static int net_test_force_so_error_query_failure;
+static int net_test_force_so_error_value;
 
 void rex_net_test_force_pending(int enabled)
 {
@@ -125,6 +127,12 @@ void rex_net_test_force_pending(int enabled)
 void rex_net_test_force_timeout(int enabled)
 {
     net_test_force_timeout = enabled;
+}
+
+void rex_net_test_force_so_error(int query_failed, int so_error)
+{
+    net_test_force_so_error_query_failure = query_failed;
+    net_test_force_so_error_value = so_error;
 }
 
 void rex_net_test_force_send_eintr(int enabled)
@@ -226,8 +234,13 @@ rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **ou
         if (pending) {
             rex_bool ready = REX_FALSE;
             rex_result result;
+            int query_result;
+            int query_error = 0;
 #if defined(REX_NET_TEST)
-            if (net_test_force_timeout) {
+            if (net_test_force_so_error_query_failure || net_test_force_so_error_value != 0) {
+                ready = REX_TRUE;
+                result = REX_OK;
+            } else if (net_test_force_timeout) {
                 result = REX_OK;
             } else
 #endif
@@ -245,8 +258,24 @@ rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **ou
                 rex_error_set(err, REX_ERR_TIMEOUT, "socket connect timed out");
                 return REX_ERR_TIMEOUT;
             }
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error != 0) {
-                int saved = (error != 0) ? error : errno;
+#if defined(REX_NET_TEST)
+            if (net_test_force_so_error_query_failure) {
+                query_result = -1;
+                query_error = EINVAL;
+                net_test_force_so_error_query_failure = 0;
+            } else if (net_test_force_so_error_value != 0) {
+                query_result = 0;
+                error = net_test_force_so_error_value;
+                net_test_force_so_error_value = 0;
+            } else
+#endif
+            {
+                query_result = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length);
+                if (query_result != 0)
+                    query_error = errno;
+            }
+            if (query_result != 0 || error != 0) {
+                int saved = (error != 0) ? error : query_error;
                 net_close_fd(fd);
                 free(net);
                 snprintf(

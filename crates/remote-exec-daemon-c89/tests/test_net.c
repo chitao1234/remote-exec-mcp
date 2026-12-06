@@ -75,6 +75,30 @@ static void test_connect_timeout(void)
     rex_net_test_force_timeout(0);
 }
 
+static void test_connect_so_error_failure(void)
+{
+    rex_net *net = (rex_net *)1;
+    rex_error err;
+    rex_result result;
+
+    rex_net_test_force_pending(1);
+    rex_net_test_force_timeout(0);
+
+    rex_net_test_force_so_error(0, 111);
+    result = rex_net_connect("127.0.0.1", 1U, 100U, &net, &err);
+    check(result == REX_ERR_IO, "connect reports SO_ERROR");
+    check(net == NULL, "SO_ERROR output is null");
+
+    net = (rex_net *)1;
+    rex_net_test_force_so_error(1, 0);
+    result = rex_net_connect("127.0.0.1", 1U, 100U, &net, &err);
+    check(result == REX_ERR_IO, "connect reports getsockopt SO_ERROR failure");
+    check(net == NULL, "getsockopt SO_ERROR output is null");
+
+    rex_net_test_force_so_error(0, 0);
+    rex_net_test_force_pending(0);
+}
+
 static void test_wait_timeout(void)
 {
     time_t started;
@@ -522,6 +546,7 @@ static void test_os2_blocking_stop(void)
 int main(void)
 {
     test_connect_timeout();
+    test_connect_so_error_failure();
     test_wait_timeout();
     test_connect_success();
     test_accept_timeout();

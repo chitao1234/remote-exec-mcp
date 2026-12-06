@@ -147,6 +147,7 @@ int main(int argc, char **argv)
     CHECK(run_cli_case("--unknown", 2));
     CHECK(run_cli_case("daemon-c89.example.ini daemon-c89.example.ini", 2));
     CHECK(run_cli_case("cli-invalid.ini", 1));
+    CHECK(run_cli_case("--self-test", 0));
     CHECK(run_cli_case("--self-test cli-invalid.ini", 1));
     CHECK(run_cli_case("--self-test cli-self-test-fail.ini", 1));
     CHECK(run_cli_case("--spawn-helper", 1));

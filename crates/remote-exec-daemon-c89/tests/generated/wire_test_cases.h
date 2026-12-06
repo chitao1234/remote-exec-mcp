@@ -1000,4 +1000,133 @@ static const rex_u32 kRequiredWelcome[] = {
 #define REX_GENERATED_TLV_RECORD_COUNT 76U
 #define REX_GENERATED_REQUIRED_FIELD_COUNT 161U
 
+#define REX_GENERATED_WIRE_CODEC_TEST_CASE_COUNT 97U
+#define REX_GENERATED_WIRE_CODEC_TEST_CASES(X) \
+    X(Activate, (void)0, 0U) \
+    X(Activated, (void)0, 0U) \
+    X(ProcessExit, value.kind = REX_WIRE_PROCESS_EXIT_KIND_CODE;, 0U) \
+    X(ProcessExit, value.kind = REX_WIRE_PROCESS_EXIT_KIND_SIGNAL;, 0U) \
+    X(SystemContext, (void)0, 0U) \
+    X(QuotaContext, (void)0, 0U) \
+    X(DestinationState, value = REX_WIRE_DESTINATION_STATE_UNCHANGED;, 0U) \
+    X(TransferWarning, (void)0, 0U) \
+    X(TransferComplete, value.destination_state = REX_WIRE_DESTINATION_STATE_UNCHANGED;, 0U) \
+    X(TransferUnconfirmed, (void)0, 0U) \
+    X(TransferOutcome, value.kind = REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT; \
+      value.value.as_snapshot.destination_state = REX_WIRE_DESTINATION_STATE_UNCHANGED; \
+      , 0U) \
+    X(TransferOutcome, value.kind = REX_WIRE_TRANSFER_OUTCOME_KIND_UNCONFIRMED;, 0U) \
+    X(TransferResult, value.outcome.kind = REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT; \
+      value.outcome.value.as_snapshot.destination_state = REX_WIRE_DESTINATION_STATE_UNCHANGED; \
+      , 0U) \
+    X(ErrorReply, (void)0, 0U) \
+    X(CaptureFailure, (void)0, 0U) \
+    X(SourceOutcome, value.kind = REX_WIRE_SOURCE_OUTCOME_KIND_EXITED; \
+      value.value.as_exited.kind = REX_WIRE_PROCESS_EXIT_KIND_CODE; \
+      , 0U) \
+    X(SourceOutcome, value.kind = REX_WIRE_SOURCE_OUTCOME_KIND_CAPTURE_FAILED;, 0U) \
+    X(SourceTerminal, value.outcome.kind = REX_WIRE_SOURCE_OUTCOME_KIND_EXITED; \
+      value.outcome.value.as_exited.kind = REX_WIRE_PROCESS_EXIT_KIND_CODE; \
+      , 0U) \
+    X(ExecLossReason, value = REX_WIRE_EXEC_LOSS_REASON_SOURCE_GONE;, 0U) \
+    X(ExecSourceLost, value.reason = REX_WIRE_EXEC_LOSS_REASON_SOURCE_GONE;, 0U) \
+    X(BrokerCompletion, value.kind = REX_WIRE_BROKER_COMPLETION_KIND_CAPTURED; \
+      value.value.as_captured.outcome.kind = REX_WIRE_SOURCE_OUTCOME_KIND_EXITED; \
+      value.value.as_captured.outcome.value.as_exited.kind = REX_WIRE_PROCESS_EXIT_KIND_CODE; \
+      , 0U) \
+    X(BrokerCompletion, value.kind = REX_WIRE_BROKER_COMPLETION_KIND_SOURCE_LOST; \
+      value.value.as_source_lost.reason = REX_WIRE_EXEC_LOSS_REASON_SOURCE_GONE; \
+      , 0U) \
+    X(DaemonIdentity, (void)0, 0U) \
+    X(DatagramHeader, (void)0, 0U) \
+    X(EntryEnd, (void)0, 0U) \
+    X(EntryKind, value = REX_WIRE_ENTRY_KIND_FILE;, 0U) \
+    X(EntryStart, value.kind = REX_WIRE_ENTRY_KIND_FILE;, 0U) \
+    X(ExecCloseCause, value = REX_WIRE_EXEC_CLOSE_CAUSE_CANCELLED;, 0U) \
+    X(ExecWarning, (void)0, 0U) \
+    X(ExecControlResponse, (void)0, 0U) \
+    X(ExecStartRequest, (void)0, 0U) \
+    X(ExecResume, (void)0, 0U) \
+    X(ExecOpen, value.kind = REX_WIRE_EXEC_OPEN_KIND_START;, 0U) \
+    X(ExecOpen, value.kind = REX_WIRE_EXEC_OPEN_KIND_RESUME;, 0U) \
+    X(ExecOutputChunk, (void)0, 0U) \
+    X(ExecProgress, (void)0, 0U) \
+    X(ExecPtySize, (void)0, 0U) \
+    X(ExecReadFailure, (void)0, 0U) \
+    X(ExecReleaseMode, value.kind = REX_WIRE_EXEC_RELEASE_MODE_KIND_COMMITTED;, 0U) \
+    X(ExecReleaseMode, value.kind = REX_WIRE_EXEC_RELEASE_MODE_KIND_ABANDON; \
+      value.value.as_abandon = REX_WIRE_EXEC_CLOSE_CAUSE_CANCELLED; \
+      , 0U) \
+    X(ExecRelease, value.mode.kind = REX_WIRE_EXEC_RELEASE_MODE_KIND_COMMITTED;, 0U) \
+    X(ExecReleased, (void)0, 0U) \
+    X(ExecStop, value.cause = REX_WIRE_EXEC_CLOSE_CAUSE_CANCELLED;, 0U) \
+    X(ExecStopped, (void)0, 0U) \
+    X(ExecTakeover, (void)0, 0U) \
+    X(ExecWriteStart, (void)0, 0U) \
+    X(ExecYieldTime, (void)0, 0U) \
+    X(ExecYieldPolicy, (void)0, 0U) \
+    X(TransferSymlinkMode, value = REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE;, 0U) \
+    X(TransferCompression, value = REX_WIRE_TRANSFER_COMPRESSION_NONE;, 0U) \
+    X(ExportOpen, value.symlink_mode = REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE; \
+      value.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE; \
+      , 0U) \
+    X(FileEditRequest, (void)0, 0U) \
+    X(FileEditResponse, (void)0, 0U) \
+    X(FileReadComplete, (void)0, 0U) \
+    X(FileReadRequest, (void)0, 0U) \
+    X(FileWriteResponse, (void)0, 0U) \
+    X(FileWriteStart, (void)0, 0U) \
+    X(ForwardAccept, (void)0, 0U) \
+    X(ForwardDial, (void)0, 0U) \
+    X(ForwardProtocol, value = REX_WIRE_FORWARD_PROTOCOL_TCP;, 0U) \
+    X(ForwardRole, value = REX_WIRE_FORWARD_ROLE_LISTEN;, 0U) \
+    X(ForwardRegister, value.role = REX_WIRE_FORWARD_ROLE_LISTEN; \
+      value.protocol = REX_WIRE_FORWARD_PROTOCOL_TCP; \
+      , 0U) \
+    X(ForwardRegisterAck, (void)0, 0U) \
+    X(ForwardRemove, (void)0, 0U) \
+    X(ForwardRemoveAck, (void)0, 0U) \
+    X(GapReason, value = REX_WIRE_GAP_REASON_REPLAY_OVERFLOW;, 0U) \
+    X(GapInfo, value.reason = REX_WIRE_GAP_REASON_REPLAY_OVERFLOW;, 0U) \
+    X(Hello, (void)0, 0U) \
+    X(ImageReadComplete, (void)0, 0U) \
+    X(ImageReadRequest, (void)0, 0U) \
+    X(TransferMode, value = REX_WIRE_TRANSFER_MODE_EXACT;, 0U) \
+    X(TransferOverwrite, value = REX_WIRE_TRANSFER_OVERWRITE_FAIL;, 0U) \
+    X(RootKind, value = REX_WIRE_ROOT_KIND_FILE;, 0U) \
+    X(Root, value.kind = REX_WIRE_ROOT_KIND_FILE;, 0U) \
+    X(TransferDestinationSymlinkMode, value = REX_WIRE_TRANSFER_DESTINATION_SYMLINK_MODE_FOLLOW; \
+      , 1U) \
+    X(ImportOpen, value.mode = REX_WIRE_TRANSFER_MODE_EXACT; \
+      value.overwrite = REX_WIRE_TRANSFER_OVERWRITE_FAIL; \
+      value.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE; \
+      , 0U) \
+    X(InstanceId, (void)0, 0U) \
+    X(PatchApplyRequest, (void)0, 0U) \
+    X(PatchApplyResponse, (void)0, 0U) \
+    X(ReplayInfo, (void)0, 0U) \
+    X(ReverseRegistration, (void)0, 0U) \
+    X(ReverseRegistrationAck, (void)0, 0U) \
+    X(RootStart, (void)0, 0U) \
+    X(Roots, value.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;, 0U) \
+    X(TargetCapabilities, (void)0, 0U) \
+    X(TargetInfoResponse, (void)0, 0U) \
+    X(TranscriptAck, (void)0, 0U) \
+    X(TranscriptAppendHeader, (void)0, 0U) \
+    X(TranscriptOpenMode, value = REX_WIRE_TRANSCRIPT_OPEN_MODE_CREATE_NEW;, 0U) \
+    X(TranscriptOpen, value.mode = REX_WIRE_TRANSCRIPT_OPEN_MODE_CREATE_NEW;, 0U) \
+    X(TranscriptSeal, value.completion.kind = REX_WIRE_BROKER_COMPLETION_KIND_CAPTURED; \
+      value.completion.value.as_captured.outcome.kind = REX_WIRE_SOURCE_OUTCOME_KIND_EXITED; \
+      value.completion.value.as_captured.outcome.value.as_exited.kind = \
+          REX_WIRE_PROCESS_EXIT_KIND_CODE; \
+      , 0U) \
+    X(TranscriptOpenResult, (void)0, 0U) \
+    X(TranscriptRead, (void)0, 0U) \
+    X(TranscriptReadResult, (void)0, 0U) \
+    X(TranscriptSealed, (void)0, 0U) \
+    X(TransferAccept, value.destination_mode = REX_WIRE_TRANSFER_MODE_EXACT; \
+      value.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE; \
+      , 0U) \
+    X(Welcome, (void)0, 0U)
+
 #endif

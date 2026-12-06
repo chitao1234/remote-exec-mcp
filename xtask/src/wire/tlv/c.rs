@@ -1340,8 +1340,195 @@ fn render_test_cases_h(
     out.push_str(&format!(
         "#define REX_GENERATED_REQUIRED_FIELD_COUNT {required_count}U\n\n"
     ));
+
+    let mut codec_cases = Vec::new();
+    for item in items {
+        let name = item_name(item);
+        if blocked.contains(name) {
+            continue;
+        }
+        match item {
+            OrderedItem::Struct(item) => {
+                let mut setup = Vec::new();
+                let mut seen = BTreeSet::new();
+                let first_minor = if item.newtype {
+                    schema.introduction_minor(name).unwrap_or(0)
+                } else {
+                    initialize_struct_fields(item, "value", items, schema, &mut seen, &mut setup)?
+                        .max(schema.introduction_minor(name).unwrap_or(0))
+                };
+                codec_cases.push((name.to_string(), setup, first_minor));
+            }
+            OrderedItem::Enum(item) if item.tagging.is_some() => {
+                let mut variants = item.variants.iter().collect::<Vec<_>>();
+                variants.sort_by_key(|variant| schema.enums[name].variants[&variant.rust].id);
+                for variant in variants {
+                    let mut setup = vec![format!(
+                        "value.kind = REX_WIRE_{}_KIND_{};",
+                        shouty(name),
+                        shouty(&variant.rust)
+                    )];
+                    let mut seen = BTreeSet::new();
+                    let nested_minor = if let Some(payload) = &variant.payload {
+                        initialize_type(
+                            payload,
+                            &format!("value.value.as_{}", snake_case(&variant.rust)),
+                            items,
+                            schema,
+                            &mut seen,
+                            &mut setup,
+                        )?
+                    } else {
+                        0
+                    };
+                    let first_minor = schema.enums[name].since_minor.max(
+                        schema.enums[name].variants[&variant.rust]
+                            .since_minor
+                            .max(nested_minor),
+                    );
+                    codec_cases.push((name.to_string(), setup, first_minor));
+                }
+            }
+            OrderedItem::Enum(item) => {
+                let variant = item
+                    .variants
+                    .iter()
+                    .min_by_key(|variant| schema.enums[name].variants[&variant.rust].id)
+                    .ok_or_else(|| anyhow::anyhow!("{} has no codec test variant", item.name))?;
+                let first_minor = schema.enums[name]
+                    .since_minor
+                    .max(schema.enums[name].variants[&variant.rust].since_minor);
+                codec_cases.push((
+                    name.to_string(),
+                    vec![format!(
+                        "value = REX_WIRE_{}_{};",
+                        shouty(name),
+                        shouty(&variant.rust)
+                    )],
+                    first_minor,
+                ));
+            }
+        }
+    }
+    out.push_str(&format!(
+        "#define REX_GENERATED_WIRE_CODEC_TEST_CASE_COUNT {}U\n",
+        codec_cases.len()
+    ));
+    out.push_str("#define REX_GENERATED_WIRE_CODEC_TEST_CASES(X) \\\n");
+    for (index, (name, setup, first_minor)) in codec_cases.iter().enumerate() {
+        let setup = if setup.is_empty() {
+            "(void)0".to_string()
+        } else {
+            setup.join(" ")
+        };
+        let continuation = if index + 1 < codec_cases.len() {
+            " \\\n"
+        } else {
+            "\n"
+        };
+        out.push_str(&format!(
+            "    X({name}, {setup}, {first_minor}U){continuation}"
+        ));
+    }
     out.push_str("\n#endif\n");
     Ok(out)
+}
+
+fn initialize_struct_fields(
+    item: &StructDef,
+    path: &str,
+    items: &[OrderedItem<'_>],
+    schema: &Schema,
+    seen: &mut BTreeSet<String>,
+    setup: &mut Vec<String>,
+) -> Result<u16> {
+    let mut first_minor = schema.introduction_minor(&item.name).unwrap_or(0);
+    if !seen.insert(item.name.clone()) {
+        return Ok(first_minor);
+    }
+    for field in &item.fields {
+        if field.optional {
+            continue;
+        }
+        first_minor = first_minor.max(initialize_type(
+            &field.ty,
+            &format!("{path}.{}", c_ident(&field.name)),
+            items,
+            schema,
+            seen,
+            setup,
+        )?);
+    }
+    seen.remove(&item.name);
+    Ok(first_minor)
+}
+
+fn initialize_type(
+    ty: &TypeRef,
+    path: &str,
+    items: &[OrderedItem<'_>],
+    schema: &Schema,
+    seen: &mut BTreeSet<String>,
+    setup: &mut Vec<String>,
+) -> Result<u16> {
+    let TypeRef::Named(name) = ty else {
+        return Ok(0);
+    };
+    match items.iter().find(|item| item_name(item) == name) {
+        Some(OrderedItem::Struct(item)) if !item.newtype => {
+            initialize_struct_fields(item, path, items, schema, seen, setup)
+        }
+        Some(OrderedItem::Enum(item)) if item.tagging.is_some() => {
+            let variant = item
+                .variants
+                .iter()
+                .min_by_key(|variant| {
+                    (
+                        schema.enums[name].variants[&variant.rust].since_minor,
+                        schema.enums[name].variants[&variant.rust].id,
+                    )
+                })
+                .ok_or_else(|| anyhow::anyhow!("{} has no codec test variant", item.name))?;
+            let variant_schema = &schema.enums[name].variants[&variant.rust];
+            setup.push(format!(
+                "{path}.kind = REX_WIRE_{}_KIND_{};",
+                shouty(name),
+                shouty(&variant.rust)
+            ));
+            let nested_minor = if let Some(payload) = &variant.payload {
+                initialize_type(
+                    payload,
+                    &format!("{path}.value.as_{}", snake_case(&variant.rust)),
+                    items,
+                    schema,
+                    seen,
+                    setup,
+                )?
+            } else {
+                0
+            };
+            Ok(schema.enums[name]
+                .since_minor
+                .max(variant_schema.since_minor)
+                .max(nested_minor))
+        }
+        Some(OrderedItem::Enum(item)) => {
+            let variant = item
+                .variants
+                .iter()
+                .min_by_key(|variant| schema.enums[name].variants[&variant.rust].id)
+                .ok_or_else(|| anyhow::anyhow!("{} has no codec test variant", item.name))?;
+            setup.push(format!(
+                "{path} = REX_WIRE_{}_{};",
+                shouty(name),
+                shouty(&variant.rust)
+            ));
+            Ok(schema.enums[name]
+                .since_minor
+                .max(schema.enums[name].variants[&variant.rust].since_minor))
+        }
+        _ => Ok(0),
+    }
 }
 
 pub(super) fn generate(
@@ -1449,12 +1636,24 @@ mod tests {
                 })
             })
             .count();
+        let codec_case_count = items
+            .iter()
+            .filter(|item| !blocked.contains(item_name(item)))
+            .map(|item| match item {
+                OrderedItem::Struct(_) => 1,
+                OrderedItem::Enum(item) if item.tagging.is_some() => item.variants.len(),
+                OrderedItem::Enum(_) => 1,
+            })
+            .sum::<usize>();
 
         assert!(generated.contains(&format!(
             "#define REX_GENERATED_TLV_RECORD_COUNT {expected_record_count}U"
         )));
         assert!(generated.contains(&format!(
             "#define REX_GENERATED_REQUIRED_FIELD_COUNT {required_count}U"
+        )));
+        assert!(generated.contains(&format!(
+            "#define REX_GENERATED_WIRE_CODEC_TEST_CASE_COUNT {codec_case_count}U"
         )));
         for item in &model.structs {
             if item.newtype || blocked.contains(item.name.as_str()) {

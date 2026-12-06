@@ -13,8 +13,8 @@
 
 ### net / port / stop
 
-- `accept`/`recv` 真超时、partial send、`wait_writable` 超时、`SO_ERROR` 失败；POSIX 与 OS/2
-  的异步 stop 触发方式分别见 B2/B4.5。
+- `accept`/`recv` 真超时、partial send、`wait_writable` 超时仍待补；`SO_ERROR` 非零与查询失败
+  已由共享 `net` suite 注入覆盖。POSIX 与 OS/2 的异步 stop 触发方式分别见 B2/B4.5。
 - `rex_net_set_nonblocking` 成功/失败；listen bind/listen/getsockname 失败；invalid IPv4/空 host；
   `rex_net_close(NULL)`。
 - POSIX spawn 的 pipe/fork/pthread 失败、stop/EINTR 组合。
@@ -225,7 +225,8 @@
 
 - 共享 `core` suite 对 POSIX errno 与 OS/2 APIRET 的 `reason_from_*` 全表做 host-agnostic
   表驱动断言；真实 filesystem 操作验证 native domain/code；`net` 覆盖无效参数与 NULL API 入参。
-- 网络 `SO_ERROR` / bind / listen / getsockname 故障仍待补。
+- 网络 `SO_ERROR` 非零和 `getsockopt(SO_ERROR)` 查询失败由共享 `net` suite 注入覆盖；bind/listen/
+  getsockname 故障仍待补。
 - `doserror` 只覆盖弹窗抑制，不覆盖错误映射。
 
 #### 5. OS/2 异步 signal / interrupt
@@ -245,7 +246,7 @@
 - `wait_writable` 成功/超时。
 - `set_nonblocking` 成功/失败。
 - `rex_net_close(NULL)`。
-- `SO_ERROR` 失败。
+- `SO_ERROR` 非零和查询失败已由共享 `net` suite 覆盖。
 - bind/listen/getsockname 失败、invalid IPv4/空 host。
 - 每个等待点都要有 stop/interrupt 用例。
 - 阻塞 `send` 中途不可打断的限制需要测试或明确记录。
@@ -314,7 +315,9 @@
 
 ### B5：生成 codec
 
-- 91 个类型的合法 round-trip 与 `_size`/`_write` 一致性已由共享 `wire` suite 覆盖。
+- xtask 从 wire model 与 ID/TLV schema 自动生成 codec fixture 初始化和测试清单；共享 `wire` suite
+  覆盖全部 91 个 codec 类型、97 个 round-trip case（含每个 tagged oneof 分支），并逐 case 检查
+  `_size`/`_write` 一致性。新增或变更生成类型无需手写类型/分支清单。
 - `xtask` 从 wire model 与 `id_tlv.toml` 生成 C89 record/字段测试清单；共享 suite 对全部 76 个
   TLV record 执行测试。当前 161 个 required TLV 字段逐个删除并断言 decode 失败；编码 fixture
   实际包含的每个 active known field 逐个重复并断言 decode 失败。unknown field 按 generated
@@ -329,7 +332,7 @@
 
 ### B6：CLI / retention / 深水区
 
-- daemon 与 runner 的 `--spawn-helper` 分发边界。
+- daemon 与 runner 的 `--spawn-helper` 分发边界；runner 无显式配置时的 `--self-test` 默认配置路径。
 - shared filesystem resolve 输出缓冲过短返回 `NAME_TOO_LONG`，POSIX/OS/2 共用断言。
 - retention/drain/TTL 等值与过期、direct candidate handshake timeout/peer-close failure；
   candidate setup failure 仍待补。handshake timeout 用 fake clock 检查 deadline 前保留 candidate、
@@ -354,7 +357,8 @@
 
 ### OS/2 对等
 
-- 网络错误注入仍待补，encoding 也未覆盖完整 codepage 表。
+- bind/listen/getsockname 和 invalid-parameter native 网络错误注入仍待补；`SO_ERROR` 非零与查询
+  失败已有共享覆盖。encoding 也未覆盖完整 codepage 表。
 - self-test 的 “EOF missing” 分支未覆盖。
 - `test_net.c` 的 POSIX SIGALRM 和 OS/2 辅助线程提供不同的 accept/recv stop 触发器；send EINTR
   重试使用两端共用的注入测试。symlink/ELOOP 路径是 POSIX-only，OS/2 显式跳过，不需要独立模拟用例。
