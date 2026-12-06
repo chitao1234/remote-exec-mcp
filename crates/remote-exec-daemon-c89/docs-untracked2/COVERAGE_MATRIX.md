@@ -129,9 +129,9 @@
    - 带嵌套 required 的类型（Hello、ExecOpen、ImportOpen 的 Root），删除/重复嵌套字段，
      断言 `REX_ERR_INVALID`。
 5. `test_generated_unknown_field`
-   - 每个 TLV record 的顶层和代表性嵌套 record 加未知 field id，断言前向兼容行为。
-     `InstanceId`、enum 和 oneof leaf 是标量编码，没有 TLV 字段可供忽略；其 trailing bytes
-     由全类型畸形输入覆盖。
+   - 每个 generated record 加未知 field id；普通 struct 接受未知字段，tagged oneof 拒绝未知
+     variant/额外字段。代表性嵌套 record 单独断言递归行为。`InstanceId` 和非 tagged enum
+     是标量编码，没有 TLV 字段可供忽略。
 6. `test_envelope_encode_limits`
    - body 超限、kind 超限、message limit。
 7. `test_generated_size_write_agreement`
@@ -315,9 +315,13 @@
 ### B5：生成 codec
 
 - 91 个类型的合法 round-trip 与 `_size`/`_write` 一致性已由共享 `wire` suite 覆盖。
-- 所有生成类型及 oneof 分支都有截断/非法输入检查；未知字段兼容性覆盖所有 TLV record，
-  并用代表性嵌套 record 检查递归行为。missing/duplicate required 字段目前覆盖 Hello、
-  ExecOpen 和 ImportOpen.Root，仍应按字段元数据扩展到其余 required 字段。
+- `xtask` 从 wire model 与 `id_tlv.toml` 生成 C89 record/字段测试清单；共享 suite 对全部 76 个
+  TLV record 执行测试。当前 161 个 required TLV 字段逐个删除并断言 decode 失败；编码 fixture
+  实际包含的每个 active known field 逐个重复并断言 decode 失败。unknown field 按 generated
+  类型策略断言：普通 struct 忽略，tagged oneof 拒绝。`InstanceId` 是固定 16-byte newtype，不
+  属于 TLV record，仍由独立边界测试覆盖。
+- 所有生成类型及 oneof 分支都有截断/非法输入检查；嵌套 required、duplicate 与 unknown
+  传播仍由代表性 nested record 用例覆盖。
 - 25 个死类型：删除或补测试，二选一并记录理由。
 
 ### B6：CLI / retention / 深水区

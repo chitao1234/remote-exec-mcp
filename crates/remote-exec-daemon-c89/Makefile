@@ -132,7 +132,8 @@ RUNTIME_TEST_SRCS = tests/test_runtime.c $(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) \
 TRANSFER_TEST_SRCS = tests/test_transfer.c src/core/error.c src/core/buf.c \
 	src/core/log.c src/core/time.c $(WIRE_SRCS) $(FS_SRCS) $(ENC_SRCS)
 
-WIRE_TEST_SRCS = tests/test_wire.c src/core/error.c src/core/buf.c $(WIRE_SRCS)
+WIRE_TEST_SRCS = tests/test_wire.c tests/test_wire_generated.c src/core/error.c \
+	src/core/buf.c $(WIRE_SRCS)
 YAMUX_TEST_SRCS = tests/test_yamux.c src/core/error.c src/core/buf.c $(MUX_SRCS)
 NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c \
 	src/core/log.c $(NET_SRCS)

@@ -5,6 +5,7 @@
 #include "rex/rex_wire.h"
 #include "rex/generated/messages.h"
 #include "rex/generated/wire_types.h"
+#include "test_wire_generated.h"
 
 static int failures;
 
@@ -866,7 +867,6 @@ static void test_wire_scalar_edges(void)
 
 static void test_generated_nested_missing_duplicate(void)
 {
-    rex_wire_Hello decoded_hello;
     rex_wire_ExecOpen decoded_open;
     rex_wire_ImportOpen decoded_import;
     rex_buf out;
@@ -878,26 +878,6 @@ static void test_generated_nested_missing_duplicate(void)
     rex_buf_init(&nested);
     rex_arena_init(&arena);
     rex_error_clear(&err);
-
-    /* Hello: missing required broker_id. */
-    tlv_put_u64(&out, 1U, 0U);
-    tlv_put_u64(&out, 2U, 0U);
-    CHECK(
-        rex_wire_Hello_decode(view_of(out.data, out.len), &decoded_hello, &arena, 0U, &err)
-        == REX_ERR_INVALID
-    );
-    rex_buf_clear(&out);
-
-    /* Hello: duplicate required broker_id. */
-    tlv_put_u64(&out, 1U, 0U);
-    tlv_put_u64(&out, 2U, 0U);
-    tlv_put_bytes(&out, 3U, "a", 1U);
-    tlv_put_bytes(&out, 3U, "b", 1U);
-    CHECK(
-        rex_wire_Hello_decode(view_of(out.data, out.len), &decoded_hello, &arena, 0U, &err)
-        == REX_ERR_INVALID
-    );
-    rex_buf_clear(&out);
 
     /* ExecOpen nested start: missing required cmd. */
     tlv_put_u64(&nested, 4U, 0U);
@@ -964,31 +944,16 @@ static void test_generated_nested_missing_duplicate(void)
 
 static void test_generated_unknown_field(void)
 {
-    rex_wire_Hello value;
-    rex_wire_Hello decoded_hello;
     rex_wire_ExecOpen decoded_open;
     rex_buf out;
     rex_buf nested;
     rex_arena arena;
     rex_error err;
 
-    memset(&value, 0, sizeof(value));
-    value.min_minor = 0U;
-    value.max_minor = 2U;
-    value.broker_id.data = "b";
-    value.broker_id.len = 1U;
     rex_buf_init(&out);
     rex_buf_init(&nested);
     rex_arena_init(&arena);
     rex_error_clear(&err);
-    CHECK(rex_wire_Hello_write(&out, &value, 0U, &err) == REX_OK);
-    tlv_put_u64(&out, 99U, 7U);
-    CHECK(
-        rex_wire_Hello_decode(view_of(out.data, out.len), &decoded_hello, &arena, 0U, &err)
-        == REX_OK
-    );
-    rex_buf_clear(&out);
-
     tlv_put_bytes(&nested, 1U, "echo", 4U);
     tlv_put_u64(&nested, 4U, 0U);
     tlv_put_u64(&nested, 99U, 7U);
@@ -1159,24 +1124,20 @@ static void test_generated_size_write_agreement_all(void)
     CHECK_GENERATED_SIZE_WRITE_FROM(TransferDestinationSymlinkMode, value = 1U, 1U);
 }
 
-#define CHECK_GENERATED_ROUNDTRIP_IMPL(Name, setup, first_minor, check_unknown, check_malformed) \
+#define CHECK_GENERATED_ROUNDTRIP_IMPL(Name, setup, first_minor, check_malformed) \
     do { \
         rex_wire_##Name value; \
         rex_wire_##Name decoded; \
-        rex_wire_##Name unknown_decoded; \
         rex_buf output; \
         rex_buf roundtrip; \
-        rex_buf with_unknown; \
         rex_arena arena; \
         rex_error error; \
         rex_u16 minor; \
-        rex_u8 unknown_payload = 0xA5U; \
-        volatile int check_unknown_fields = (check_unknown); \
+        volatile int check_malformed_fields = (check_malformed); \
         memset(&value, 0, sizeof(value)); \
         setup; \
         rex_buf_init(&output); \
         rex_buf_init(&roundtrip); \
-        rex_buf_init(&with_unknown); \
         rex_error_clear(&error); \
         for (minor = (first_minor); minor <= 2U; ++minor) { \
             rex_view encoded; \
@@ -1212,7 +1173,7 @@ static void test_generated_size_write_agreement_all(void)
                     CHECK(memcmp(roundtrip.data, output.data, output.len) == 0); \
             } \
             rex_arena_reset(&arena); \
-            if (check_malformed && output.len != 0U) { \
+            if (check_malformed_fields && output.len != 0U) { \
                 rex_view malformed; \
                 rex_u8 saved; \
                 memset(&decoded, 0, sizeof(decoded)); \
@@ -1233,68 +1194,26 @@ static void test_generated_size_write_agreement_all(void)
                     output.data[0] = (char)saved; \
                 rex_arena_reset(&arena); \
             } \
-            if (check_unknown_fields) { \
-                rex_buf_clear(&with_unknown); \
-                result = rex_buf_append(&with_unknown, output.data, output.len, &error); \
-                if (result == REX_OK) \
-                    result = rex_wire_field_header(&with_unknown, 0x7FFFFFF0U, 1U, &error); \
-                if (result == REX_OK) \
-                    result = rex_buf_append(&with_unknown, &unknown_payload, 1U, &error); \
-                CHECK(result == REX_OK); \
-                if (result == REX_OK) { \
-                    rex_view unknown_view; \
-                    memset(&unknown_decoded, 0, sizeof(unknown_decoded)); \
-                    rex_arena_init(&arena); \
-                    unknown_view.data = (const rex_u8 *)with_unknown.data; \
-                    unknown_view.len = with_unknown.len; \
-                    result = rex_wire_##Name##_decode( \
-                        unknown_view, \
-                        &unknown_decoded, \
-                        &arena, \
-                        minor, \
-                        &error \
-                    ); \
-                    if (result != REX_OK) \
-                        fprintf( \
-                            stderr, \
-                            "unknown field %s minor %u: %s\n", \
-                            #Name, \
-                            minor, \
-                            error.message \
-                        ); \
-                    CHECK(result == REX_OK); \
-                    if (result == REX_OK) { \
-                        CHECK(rex_wire_##Name##_size(&unknown_decoded, minor) == output.len); \
-                        rex_buf_clear(&roundtrip); \
-                        CHECK( \
-                            rex_wire_##Name##_write(&roundtrip, &unknown_decoded, minor, &error) \
-                            == REX_OK \
-                        ); \
-                        CHECK(roundtrip.len == output.len); \
-                        if (roundtrip.len == output.len) \
-                            CHECK(memcmp(roundtrip.data, output.data, output.len) == 0); \
-                    } \
-                    rex_arena_reset(&arena); \
-                } \
-            } \
+            failures += rex_test_generated_wire_record(#Name, &output, minor); \
         } \
-        rex_buf_free(&with_unknown); \
         rex_buf_free(&roundtrip); \
         rex_buf_free(&output); \
     } while (0)
 
 #define CHECK_GENERATED_ROUNDTRIP_FROM(Name, setup, first_minor) \
-    CHECK_GENERATED_ROUNDTRIP_IMPL(Name, setup, first_minor, 1, 1)
+    CHECK_GENERATED_ROUNDTRIP_IMPL(Name, setup, first_minor, 1)
 #define CHECK_GENERATED_NO_UNKNOWN_FROM(Name, setup, first_minor) \
-    CHECK_GENERATED_ROUNDTRIP_IMPL(Name, setup, first_minor, 0, 1)
+    CHECK_GENERATED_ROUNDTRIP_IMPL(Name, setup, first_minor, 1)
 #define CHECK_GENERATED_ROUNDTRIP(Name) CHECK_GENERATED_ROUNDTRIP_FROM(Name, (void)0, 0U);
 #define CHECK_GENERATED_ROUNDTRIP_ENUM(Name) \
-    CHECK_GENERATED_ROUNDTRIP_IMPL(Name, value = 1U, 0U, 0, 1);
+    CHECK_GENERATED_ROUNDTRIP_IMPL(Name, value = 1U, 0U, 1);
 #define CHECK_GENERATED_ROUNDTRIP_ENUM_FROM(Name, setup, first_minor) \
-    CHECK_GENERATED_ROUNDTRIP_IMPL(Name, setup, first_minor, 0, 1)
+    CHECK_GENERATED_ROUNDTRIP_IMPL(Name, setup, first_minor, 1)
 
 static void test_generated_roundtrip_all(void)
 {
+    failures += rex_test_generated_wire_inventory();
+
     REX_GENERATED_PLAIN_WIRE_TYPES(CHECK_GENERATED_ROUNDTRIP);
     CHECK_GENERATED_ROUNDTRIP_ENUM(DestinationState);
     CHECK_GENERATED_ROUNDTRIP_ENUM(ExecLossReason);
