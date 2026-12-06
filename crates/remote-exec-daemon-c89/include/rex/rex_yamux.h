@@ -156,6 +156,8 @@ const char *rex_yamux_last_error(const rex_yamux *connection);
 #if defined(REX_YAMUX_TEST)
 void rex_yamux_test_fail_events(int enabled);
 void rex_yamux_test_fail_data(int enabled);
+void rex_yamux_test_fail_frames(int enabled);
+void rex_yamux_test_fail_pending(int enabled);
 rex_size rex_yamux_test_event_count(const rex_yamux *connection);
 /* Seed otherwise unreachable receive-accounting states for defensive checks. */
 rex_result rex_yamux_test_set_receive_state(

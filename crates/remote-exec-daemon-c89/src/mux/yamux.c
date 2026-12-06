@@ -83,6 +83,8 @@ struct rex_yamux {
 #if defined(REX_YAMUX_TEST)
 static int yamux_test_fail_events;
 static int yamux_test_fail_data;
+static int yamux_test_fail_frames;
+static int yamux_test_fail_pending;
 
 void rex_yamux_test_fail_events(int enabled)
 {
@@ -92,6 +94,16 @@ void rex_yamux_test_fail_events(int enabled)
 void rex_yamux_test_fail_data(int enabled)
 {
     yamux_test_fail_data = enabled;
+}
+
+void rex_yamux_test_fail_frames(int enabled)
+{
+    yamux_test_fail_frames = enabled;
+}
+
+void rex_yamux_test_fail_pending(int enabled)
+{
+    yamux_test_fail_pending = enabled;
 }
 
 rex_size rex_yamux_test_event_count(const rex_yamux *connection)
@@ -359,6 +371,12 @@ static rex_bool ensure_frames(rex_yamux *connection, rex_error *err)
         if (connection->frame_count < connection->frame_cap)
             return REX_TRUE;
     }
+#if defined(REX_YAMUX_TEST)
+    if (yamux_test_fail_frames) {
+        rex_error_set(err, REX_ERR_NOMEM, "yamux frame allocation failed");
+        return REX_FALSE;
+    }
+#endif
     capacity = (connection->frame_cap == 0U) ? 8U : connection->frame_cap * 2U;
     frames = (rex_yamux_queued_frame *)realloc(connection->frames, capacity * sizeof(*frames));
     if (frames == NULL) {
@@ -392,6 +410,12 @@ static rex_bool ensure_pending(rex_yamux *connection, rex_error *err)
         if (connection->pending_count < connection->pending_cap)
             return REX_TRUE;
     }
+#if defined(REX_YAMUX_TEST)
+    if (yamux_test_fail_pending) {
+        rex_error_set(err, REX_ERR_NOMEM, "yamux pending update allocation failed");
+        return REX_FALSE;
+    }
+#endif
     capacity = (connection->pending_cap == 0U) ? 8U : connection->pending_cap * 2U;
     pending = (rex_yamux_pending_update *)realloc(connection->pending, capacity * sizeof(*pending));
     if (pending == NULL) {
