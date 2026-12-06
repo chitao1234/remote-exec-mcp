@@ -34,7 +34,7 @@
 ### runtime / transfer / fs / main
 
 - exec 拒绝矩阵见 B4.5。
-- 更深 transfer import/export 状态机与 exclude glob。
+- 更深 transfer import/export 状态机。
 - OS/2 `fs_os2`/`encoding_os2` 见 B4.5。
 
 ## P1（功能边界 / 故障注入）
@@ -47,13 +47,12 @@
 - yamux：config 归一化（initial_window/max_frame_data/max_streams 0 或超限）、
   stream id 耗尽。
 - runtime：interrupt 文本大小写/长度 2/6/0、content_bytes mismatch、超 8 字节；
-  transfer exclude glob（`?`/`[]`/`[!]`/`**`/转义/非法 bracket）；
   export 深度/symlink cycle/opendir/readdir/realpath 失败；import 状态机违规；
   liveness ping AGAIN/missed_pongs/wrap；retention TTL 等值/expiry；
   direct candidate 失败/超时。
 - transfer：mode restore 警告、目录 mode >16、plan/terminal reserve/envelope cap/
   max_path_bytes 边界、ensure-dir/remove-tree 失败、UNSENDABLE/expire/touch/free 契约。
-- fs：errno→reason 全表、`rex_fs_opendir/readdir/close_dir` 错误注入、`rmdir/symlink` 直接错误。
+- fs：`rex_fs_opendir/readdir/close_dir` 错误注入、`rmdir/symlink` 直接错误。
 - OS/2 相关项见 B4.5。
 
 ## P2（死代码 / 可访问性）
@@ -222,9 +221,8 @@
 
 #### 4. native error boundaries（共享 `core` / `net` suites）
 
-- 计划在共享 `core` suite 中对 POSIX errno 与 OS/2 APIRET 的 `reason_from_*` 全表做
-  host-agnostic 表驱动断言；真实 filesystem 操作验证 native domain/code；`net` 覆盖无效参数
-  与 NULL API 入参。
+- 共享 `core` suite 对 POSIX errno 与 OS/2 APIRET 的 `reason_from_*` 全表做 host-agnostic
+  表驱动断言；真实 filesystem 操作验证 native domain/code；`net` 覆盖无效参数与 NULL API 入参。
 - 网络 `SO_ERROR` / bind / listen / getsockname 故障仍待补。
 - `doserror` 只覆盖弹窗抑制，不覆盖错误映射。
 
@@ -283,6 +281,8 @@
 - loop/spawner 初始化故障由 `os2-port` 自身覆盖，不再通过 peer 的 `fault` 命令重复运行。
 - 共享测试应共享行为断言；平台触发器可以不同：`test_net.c` 用相同 EINTR 注入断言验证两端
   send 重试，POSIX 的 SIGALRM 与 OS/2 的辅助线程分别触发 accept/recv stop。
+- config/request shell 与 binary file output 在 peer suite 两端都执行；OS/2 用 CMD `type`，POSIX
+  用 `cat`。config shell 的额外 marker 只用于验证 POSIX 测试 wrapper 的选择行为。
 - symlink/ELOOP 与特殊文件是 POSIX 文件系统语义；OS/2 没有对应对象，必须由共享 suite
   显式 skip，不能为凑对等增加模拟的 OS/2 用例。
 - 每个共享测试的 OS/2 路径必须实际执行，不能只编译。
@@ -307,7 +307,7 @@
 
 - retention/drain/TTL 等值、过期、direct candidate 失败/超时。
 - backoff 边界。
-- transfer exclude glob、import/export 深状态机。
+- import/export 深状态机。
 - fs 超长名与路径转换边界。
 
 ## 剩余缺口（B4.5 后）
@@ -332,6 +332,6 @@
 
 ### 其他批次
 
-- B5：生成 codec 全量 round-trip、`_size`/`_write` 一致性、25 个死类型取舍。
+- B5：生成 codec 全量合法/畸形 round-trip、未知字段/missing/duplicate、25 个死类型取舍。
 - B6：main CLI 边界、retention/drain/TTL、direct candidate 失败/超时、backoff 边界、
-  transfer exclude glob、import/export 深状态机、fs errno/APIRET 全映射。
+  import/export 深状态机、fs 超长名与路径转换边界。
