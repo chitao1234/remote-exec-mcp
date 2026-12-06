@@ -2005,6 +2005,27 @@ static void test_direct_candidate_timeout(void)
     fixture_close(&fixture);
 }
 
+static void test_direct_candidate_transport_failure(void)
+{
+    runtime_fixture fixture;
+    link_state candidate;
+    rex_bool made_progress;
+
+    fixture_open(&fixture);
+    fixture.link.state = REVERSE_DONE;
+    candidate_open(&fixture, &candidate);
+    snprintf(candidate.connection, sizeof(candidate.connection), "candidate");
+    recv_eof = REX_TRUE;
+
+    CHECK(process_direct_candidate(&fixture.daemon, &made_progress) == REX_OK);
+    CHECK(!made_progress);
+    CHECK(fixture.daemon.broker.candidate_link == NULL);
+    CHECK(candidate.mux == NULL);
+    CHECK(fixture.daemon.broker.active_link == &fixture.link);
+    CHECK(fixture.link.mux != NULL);
+    fixture_close(&fixture);
+}
+
 static void test_retire_after_candidate_turn(void)
 {
     runtime_fixture fixture;
@@ -3257,6 +3278,7 @@ int main(void)
     test_export_continues_without_input();
     test_cached_import_continues_without_input();
     test_direct_candidate_timeout();
+    test_direct_candidate_transport_failure();
     test_retire_after_candidate_turn();
     test_source_output_after_candidate_turn();
     test_detached_source_maintenance();

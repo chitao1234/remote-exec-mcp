@@ -329,9 +329,10 @@
 
 ### B6：CLI / retention / 深水区
 
-- retention/drain/TTL 等值与过期、direct candidate handshake timeout；候选连接在
-  setup/transport 阶段失败的独立分支仍待补。handshake timeout 用 fake clock 检查 deadline 前
-  保留 candidate、等值 deadline 清理 candidate 且 active link 不变。
+- retention/drain/TTL 等值与过期、direct candidate handshake timeout/peer-close failure；
+  candidate setup failure 仍待补。handshake timeout 用 fake clock 检查 deadline 前保留 candidate、
+  等值 deadline 清理 candidate 且 active link 不变；peer-close failure 检查只清理 candidate，
+  active link 保持不变。
 - backoff 边界。
 - import/export 深状态机。
 - fs 超长名与路径转换边界。
@@ -360,5 +361,5 @@
 
 - B5：生成 codec 全类型畸形、未知字段/missing/duplicate 覆盖；死类型项经 reachability audit
   证明不适用，所有生成 decoder 均有协议入口或 handshake 入口。
-- B6：main CLI 边界、retention/drain/TTL、direct candidate setup/transport 失败、backoff 边界、
+- B6：main CLI 边界、retention/drain/TTL、direct candidate setup failure、backoff 边界、
   import/export 深状态机、fs 超长名与路径转换边界。

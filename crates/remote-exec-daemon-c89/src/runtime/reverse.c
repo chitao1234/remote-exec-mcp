@@ -3857,6 +3857,28 @@ failed: {
     return result;
 }
 
+static rex_result process_direct_candidate(daemon_state *daemon, rex_bool *made_progress)
+{
+    link_state *candidate = daemon->broker.candidate_link;
+    rex_bool lost = REX_FALSE;
+    rex_result result;
+
+    *made_progress = REX_FALSE;
+    if (candidate == NULL)
+        return REX_OK;
+    result = direct_process_link(daemon, candidate, made_progress, &lost);
+    if (result != REX_OK || !lost)
+        return result;
+    {
+        rex_log_line line;
+        rex_log_begin(&line, REX_LOG_INFO, "direct", "candidate link lost");
+        rex_log_str(&line, "connection", candidate->connection);
+        rex_log_flush(&line);
+    }
+    disconnect_link(daemon, candidate);
+    return REX_OK;
+}
+
 static rex_result run_direct(rex_core *core, rex_error *err)
 {
     daemon_state daemon;
@@ -4019,22 +4041,14 @@ static rex_result run_direct(rex_core *core, rex_error *err)
             }
         }
 
-        if (daemon.broker.candidate_link != NULL) {
-            link_state *candidate = daemon.broker.candidate_link;
-            result = direct_process_link(&daemon, candidate, &step_progress, &lost);
-            if (stop_result(core, result)) {
-                result = REX_OK;
-                break;
-            }
-            made_progress |= step_progress;
-            if (lost) {
-                rex_log_line line;
-                rex_log_begin(&line, REX_LOG_INFO, "direct", "candidate link lost");
-                rex_log_str(&line, "connection", candidate->connection);
-                rex_log_flush(&line);
-                disconnect_link(&daemon, candidate);
-            }
+        result = process_direct_candidate(&daemon, &step_progress);
+        if (stop_result(core, result)) {
+            result = REX_OK;
+            break;
         }
+        if (result != REX_OK)
+            break;
+        made_progress |= step_progress;
 
         if (made_progress)
             continue;
