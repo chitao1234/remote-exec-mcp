@@ -571,6 +571,7 @@ int main(int argc, char **argv)
     } else {
         for (argument = 1; argument < argc; ++argument) {
             int found;
+            unsigned previous;
 
             if (strcmp(argv[argument], "--list") == 0)
                 continue;
@@ -578,6 +579,16 @@ int main(int argc, char **argv)
             if (found < 0) {
                 fprintf(stderr, "run-tests: unknown test %s\n", argv[argument]);
                 return 2;
+            }
+            for (previous = 0U; previous < selected_count; ++previous) {
+                if (selected[previous] == (unsigned)found) {
+                    fprintf(
+                        stderr,
+                        "run-tests: test %s was selected more than once\n",
+                        argv[argument]
+                    );
+                    return 2;
+                }
             }
             selected[selected_count++] = (unsigned)found;
         }

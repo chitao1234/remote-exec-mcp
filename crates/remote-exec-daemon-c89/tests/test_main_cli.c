@@ -26,6 +26,7 @@
 #define CLI_POOL_BLOCK_BYTES 4096U
 #define CLI_POOL_BLOCK_COUNT 4U
 #define CLI_CAPTURE_BYTES 8192U
+#define CLI_MANIFEST "tests.txt"
 
 static unsigned failures;
 
@@ -37,7 +38,13 @@ static unsigned failures;
         } \
     } while (0)
 
-static int run_program_case(const char *program, const char *arguments, int expected_exit)
+static int run_program_case_capture(
+    const char *program,
+    const char *arguments,
+    int expected_exit,
+    char *output,
+    size_t output_capacity
+)
 {
     rex_loop *loop = NULL;
     rex_spawner *spawner = NULL;
@@ -52,6 +59,8 @@ static int run_program_case(const char *program, const char *arguments, int expe
     rex_time deadline;
     int ok = 0;
 
+    if (output != NULL && output_capacity != 0U)
+        output[0] = '\0';
     if (snprintf(command, sizeof(command), "%s %s", program, arguments) < 0
         || strlen(command) >= sizeof(command))
         return 0;
@@ -91,6 +100,11 @@ static int run_program_case(const char *program, const char *arguments, int expe
     }
     ok = view.process == REX_PROCESS_EXITED && view.capture == REX_CAPTURE_EOF
          && view.exit_signal == 0 && view.exit_code == expected_exit;
+    if (output != NULL && output_capacity != 0U) {
+        rex_size copied = rex_source_read(source, 0U, output, output_capacity - 1U, &view);
+
+        output[copied] = '\0';
+    }
 
 done_proc:
     rex_proc_release(proc);
@@ -103,6 +117,11 @@ done_loop:
 done_pool:
     rex_block_pool_free(&pool);
     return ok;
+}
+
+static int run_program_case(const char *program, const char *arguments, int expected_exit)
+{
+    return run_program_case_capture(program, arguments, expected_exit, NULL, 0U);
 }
 
 static int run_cli_case(const char *arguments, int expected_exit)
@@ -136,6 +155,108 @@ static int write_self_test_failure_config(void)
     return ok;
 }
 
+static int read_runner_manifest(char *contents, size_t capacity, size_t *length)
+{
+    FILE *file = fopen(CLI_MANIFEST, "rb");
+    size_t got;
+    int ok;
+
+    if (file == NULL)
+        return 0;
+    got = fread(contents, 1U, capacity, file);
+    ok = !ferror(file) && got < capacity;
+    if (fclose(file) != 0)
+        ok = 0;
+    if (!ok)
+        return 0;
+    *length = got;
+    return 1;
+}
+
+static int write_runner_manifest(const char *contents)
+{
+    FILE *file = fopen(CLI_MANIFEST, "wb");
+    size_t length = strlen(contents);
+    int ok;
+
+    if (file == NULL)
+        return 0;
+    ok = fwrite(contents, 1U, length, file) == length;
+    if (fclose(file) != 0)
+        ok = 0;
+    return ok;
+}
+
+static int write_long_runner_manifest(void)
+{
+    FILE *file = fopen(CLI_MANIFEST, "wb");
+    size_t index;
+    int ok = 1;
+
+    if (file == NULL)
+        return 0;
+    if (fputs("long ", file) == EOF)
+        ok = 0;
+    for (index = 0U; ok && index < 1100U; ++index) {
+        if (fputc('x', file) == EOF)
+            ok = 0;
+    }
+    if (ok && fputc('\n', file) == EOF)
+        ok = 0;
+    if (fclose(file) != 0)
+        ok = 0;
+    return ok;
+}
+
+static int restore_runner_manifest(const char *contents, size_t length)
+{
+    FILE *file = fopen(CLI_MANIFEST, "wb");
+    int ok;
+
+    if (file == NULL)
+        return 0;
+    ok = fwrite(contents, 1U, length, file) == length;
+    if (fclose(file) != 0)
+        ok = 0;
+    return ok;
+}
+
+static void test_runner_cli(void)
+{
+    char saved_manifest[4096];
+    size_t saved_length = 0U;
+    char output[CLI_CAPTURE_BYTES];
+
+    if (!read_runner_manifest(saved_manifest, sizeof(saved_manifest), &saved_length)) {
+        CHECK(0);
+        return;
+    }
+    CHECK(saved_length != 0U);
+    if (saved_length == 0U)
+        return;
+
+    CHECK(run_program_case_capture(CLI_RUNNER, "--help", 0, output, sizeof(output)));
+    CHECK(strstr(output, "usage:") != NULL);
+    CHECK(run_program_case_capture(CLI_RUNNER, "--list", 0, output, sizeof(output)));
+    CHECK(strstr(output, "runtime") != NULL);
+    CHECK(run_program_case_capture(CLI_RUNNER, "unknown-test", 2, output, sizeof(output)));
+    CHECK(strstr(output, "unknown test unknown-test") != NULL);
+    CHECK(run_program_case_capture(CLI_RUNNER, "runtime runtime", 2, output, sizeof(output)));
+    CHECK(strstr(output, "selected more than once") != NULL);
+
+    CHECK(write_runner_manifest("broken\n"));
+    CHECK(run_program_case_capture(CLI_RUNNER, "--list", 2, output, sizeof(output)));
+    CHECK(strstr(output, "has no command") != NULL);
+    CHECK(write_runner_manifest("repeat echo first\nrepeat echo second\n"));
+    CHECK(run_program_case_capture(CLI_RUNNER, "--list", 2, output, sizeof(output)));
+    CHECK(strstr(output, "repeats repeat") != NULL);
+    CHECK(write_long_runner_manifest());
+    CHECK(run_program_case_capture(CLI_RUNNER, "--list", 2, output, sizeof(output)));
+    CHECK(strstr(output, "is too long") != NULL);
+
+    CHECK(restore_runner_manifest(saved_manifest, saved_length));
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--spawn-helper") == 0)
@@ -152,6 +273,7 @@ int main(int argc, char **argv)
     CHECK(run_cli_case("--self-test cli-self-test-fail.ini", 1));
     CHECK(run_cli_case("--spawn-helper", 1));
     CHECK(run_program_case(CLI_RUNNER, "--spawn-helper", 1));
+    test_runner_cli();
     remove("cli-invalid.ini");
     remove("cli-self-test-fail.ini");
     if (failures != 0U) {
