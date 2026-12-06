@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "rex/rex_encoding.h"
+#include "rex/rex_encoding_test.h"
 #include "rex/rex_platform.h"
 #include "rex/rex_time.h"
 #include "rex/rex_time_raw.h"
@@ -66,6 +67,183 @@ static int utf8_valid(const rex_u8 *data, rex_size len)
         index += need + 1U;
     }
     return 1;
+}
+
+static void test_plan_failures_and_query_fallback(void)
+{
+    static const unsigned long codepages[] = {99999UL, 99998UL, 1208UL};
+    rex_encoding *encoding = NULL;
+    rex_error err;
+
+    rex_encoding_test_reset_plan();
+    rex_encoding_test_fail_query(1);
+    rex_error_clear(&err);
+    CHECK(rex_encoding_create(&encoding, &err) == REX_OK);
+    CHECK(rex_encoding_test_primary_codepage() == 850UL);
+    CHECK(rex_encoding_test_fallback_count() == 0U);
+    rex_encoding_destroy(encoding);
+    rex_encoding_test_reset_plan();
+    rex_encoding_test_fail_query(0);
+
+    rex_encoding_test_set_codepages(codepages, REX_ARRAY_SIZE(codepages));
+    rex_encoding_test_fail_plan_alloc(1);
+    rex_error_clear(&err);
+    encoding = (rex_encoding *)1;
+    CHECK(rex_encoding_create(&encoding, &err) == REX_ERR_NOMEM);
+    CHECK(encoding == NULL);
+    CHECK(strcmp(err.message, "encoding plan allocation failed") == 0);
+    rex_encoding_test_fail_plan_alloc(2);
+    rex_error_clear(&err);
+    encoding = (rex_encoding *)1;
+    CHECK(rex_encoding_create(&encoding, &err) == REX_ERR_NOMEM);
+    CHECK(encoding == NULL);
+    CHECK(strcmp(err.message, "encoding plan allocation failed") == 0);
+
+    rex_encoding_test_reset_plan();
+    rex_encoding_test_set_codepages(NULL, 0U);
+}
+
+static void test_forced_utf8_identity_plan(void)
+{
+    static const unsigned long codepages[] = {1208UL};
+    static const rex_u8 head[] = {0xE2U, 0x82U};
+    static const rex_u8 tail[] = {0xACU};
+    rex_encoding *encoding = NULL;
+    rex_error err;
+    rex_buf carry;
+    rex_buf output;
+    rex_bool used_fallback = REX_TRUE;
+
+    rex_encoding_test_reset_plan();
+    rex_encoding_test_set_codepages(codepages, REX_ARRAY_SIZE(codepages));
+    rex_error_clear(&err);
+    CHECK(rex_encoding_create(&encoding, &err) == REX_OK);
+    CHECK(rex_encoding_test_primary_codepage() == 1208UL);
+    CHECK(rex_encoding_is_identity(encoding));
+    rex_buf_init(&carry);
+    rex_buf_init(&output);
+    CHECK(
+        rex_encoding_output(encoding, "ascii", 5U, &carry, &output, REX_TRUE, &used_fallback, &err)
+        == REX_OK
+    );
+    CHECK(!used_fallback);
+    CHECK(output.len == 5U && memcmp(output.data, "ascii", 5U) == 0);
+    rex_buf_clear(&output);
+    CHECK(
+        rex_encoding_output(encoding, head, sizeof(head), &carry, &output, REX_FALSE, NULL, &err)
+        == REX_OK
+    );
+    CHECK(output.len == 0U && carry.len == sizeof(head));
+    CHECK(
+        rex_encoding_output(encoding, tail, sizeof(tail), &carry, &output, REX_TRUE, NULL, &err)
+        == REX_OK
+    );
+    CHECK(carry.len == 0U);
+    CHECK(output.len == 3U && memcmp(output.data, "\xE2\x82\xAC", 3U) == 0);
+    rex_encoding_destroy(encoding);
+    rex_buf_free(&output);
+    rex_buf_free(&carry);
+    rex_encoding_test_reset_plan();
+    rex_encoding_test_set_codepages(NULL, 0U);
+}
+
+static void test_forced_fallback_selection_and_flush(void)
+{
+    static const unsigned long codepages[] = {99999UL, 99998UL, 850UL, 1208UL, 850UL};
+    static const rex_u8 complete[] = {0x82U};
+    static const rex_u8 carry_head[] = {0xE2U, 0x82U};
+    static const rex_u8 carry_tail[] = {0xACU};
+    rex_encoding *encoding = NULL;
+    rex_error err;
+    rex_buf carry;
+    rex_buf output;
+    rex_bool used_fallback = REX_FALSE;
+
+    rex_encoding_test_reset_plan();
+    rex_encoding_test_set_codepages(codepages, REX_ARRAY_SIZE(codepages));
+    rex_error_clear(&err);
+    CHECK(rex_encoding_create(&encoding, &err) == REX_OK);
+    CHECK(!rex_encoding_is_identity(encoding));
+    CHECK(rex_encoding_test_primary_codepage() == 99999UL);
+    CHECK(rex_encoding_test_fallback_count() == 3U);
+    CHECK(rex_encoding_test_fallback_codepage(0U) == 99998UL);
+    CHECK(rex_encoding_test_fallback_codepage(1U) == 850UL);
+    CHECK(rex_encoding_test_fallback_codepage(2U) == 1208UL);
+
+    rex_buf_init(&carry);
+    rex_buf_init(&output);
+    CHECK(
+        rex_encoding_output(
+            encoding,
+            complete,
+            sizeof(complete),
+            &carry,
+            &output,
+            REX_TRUE,
+            &used_fallback,
+            &err
+        )
+        == REX_OK
+    );
+    CHECK(used_fallback);
+    CHECK(output.len == 2U && memcmp(output.data, "\xC3\xA9", 2U) == 0);
+    rex_buf_clear(&output);
+
+    rex_encoding_destroy(encoding);
+    rex_buf_free(&output);
+    rex_buf_free(&carry);
+    rex_encoding_test_reset_plan();
+    {
+        static const unsigned long unavailable_codepages[] = {99999UL, 99998UL};
+
+        rex_encoding_test_set_codepages(
+            unavailable_codepages,
+            REX_ARRAY_SIZE(unavailable_codepages)
+        );
+    }
+    encoding = NULL;
+    CHECK(rex_encoding_create(&encoding, &err) == REX_OK);
+    rex_buf_init(&carry);
+    rex_buf_init(&output);
+    used_fallback = REX_FALSE;
+    CHECK(
+        rex_encoding_output(
+            encoding,
+            carry_head,
+            sizeof(carry_head),
+            &carry,
+            &output,
+            REX_FALSE,
+            &used_fallback,
+            &err
+        )
+        == REX_OK
+    );
+    CHECK(used_fallback);
+    CHECK(output.len == 0U && carry.len == sizeof(carry_head));
+    used_fallback = REX_FALSE;
+    CHECK(
+        rex_encoding_output(
+            encoding,
+            carry_tail,
+            sizeof(carry_tail),
+            &carry,
+            &output,
+            REX_TRUE,
+            &used_fallback,
+            &err
+        )
+        == REX_OK
+    );
+    CHECK(used_fallback);
+    CHECK(carry.len == 0U);
+    CHECK(output.len == 3U && memcmp(output.data, "\xE2\x82\xAC", 3U) == 0);
+
+    rex_encoding_destroy(encoding);
+    rex_buf_free(&output);
+    rex_buf_free(&carry);
+    rex_encoding_test_reset_plan();
+    rex_encoding_test_set_codepages(NULL, 0U);
 }
 
 static void test_input(void)
@@ -253,6 +431,9 @@ static void test_pool_stress(void)
 
 int main(void)
 {
+    test_plan_failures_and_query_fallback();
+    test_forced_utf8_identity_plan();
+    test_forced_fallback_selection_and_flush();
     test_input();
     test_output_ascii();
     test_output_invalid_byte();

@@ -1,4 +1,5 @@
 #include "rex/rex_encoding.h"
+#include "rex/rex_encoding_test.h"
 #include "rex/rex_log.h"
 
 #include <stdio.h>
@@ -71,6 +72,64 @@ static rex_pool_entry *pool_free;
 static unsigned pool_free_count;
 static HMTX pool_mutex;
 static int pool_mutex_ready;
+
+#if defined(REX_OS2_ENCODING_TEST)
+static ULONG test_codepages[REX_PLAN_MAX_CODEPAGES];
+static unsigned test_codepage_count;
+static int test_codepages_set;
+static int test_fail_query;
+static int test_fail_plan_alloc;
+
+void rex_encoding_test_set_codepages(const unsigned long *codepages, unsigned count)
+{
+    unsigned index;
+
+    if (codepages == NULL)
+        count = 0U;
+    if (count > REX_PLAN_MAX_CODEPAGES)
+        count = REX_PLAN_MAX_CODEPAGES;
+    test_codepage_count = count;
+    test_codepages_set = codepages != NULL;
+    for (index = 0U; index < count; ++index)
+        test_codepages[index] = (ULONG)codepages[index];
+}
+
+void rex_encoding_test_fail_query(int enabled)
+{
+    test_fail_query = enabled;
+}
+
+void rex_encoding_test_fail_plan_alloc(int stage)
+{
+    test_fail_plan_alloc = stage;
+}
+
+void rex_encoding_test_reset_plan(void)
+{
+    if (encoding_plan != NULL) {
+        free(encoding_plan->fallbacks);
+        free(encoding_plan);
+        encoding_plan = NULL;
+    }
+}
+
+unsigned long rex_encoding_test_primary_codepage(void)
+{
+    return encoding_plan != NULL ? (unsigned long)encoding_plan->primary : 0UL;
+}
+
+unsigned rex_encoding_test_fallback_count(void)
+{
+    return encoding_plan != NULL ? encoding_plan->fallback_count : 0U;
+}
+
+unsigned long rex_encoding_test_fallback_codepage(unsigned index)
+{
+    if (encoding_plan == NULL || index >= encoding_plan->fallback_count)
+        return 0UL;
+    return (unsigned long)encoding_plan->fallbacks[index];
+}
+#endif
 
 static rex_bool all_ascii(const rex_u8 *data, rex_size len)
 {
@@ -289,7 +348,26 @@ static void pool_put(ULONG codepage, UconvObject object, int poolable)
 static ULONG *query_codepages(ULONG *count)
 {
     ULONG capacity = 4UL;
-    ULONG *list = (ULONG *)malloc(capacity * sizeof(ULONG));
+    ULONG *list;
+
+#if defined(REX_OS2_ENCODING_TEST)
+    if (test_fail_query) {
+        *count = 0UL;
+        return NULL;
+    }
+    if (test_codepages_set) {
+        list = NULL;
+
+        if (test_codepage_count != 0U) {
+            list = (ULONG *)malloc((rex_size)test_codepage_count * sizeof(ULONG));
+            if (list != NULL)
+                memcpy(list, test_codepages, (rex_size)test_codepage_count * sizeof(ULONG));
+        }
+        *count = list != NULL ? (ULONG)test_codepage_count : 0UL;
+        return list;
+    }
+#endif
+    list = (ULONG *)malloc(capacity * sizeof(ULONG));
 
     if (list == NULL) {
         *count = 0UL;
@@ -356,7 +434,13 @@ static int ensure_plan(rex_error *err)
     codepages = query_codepages(&count);
     if (codepages != NULL && count != 0UL)
         primary = codepages[0];
-    plan = (rex_encoding_plan *)calloc(1U, sizeof(*plan));
+#if defined(REX_OS2_ENCODING_TEST)
+    if (test_fail_plan_alloc == 1) {
+        test_fail_plan_alloc = 0;
+        plan = NULL;
+    } else
+#endif
+        plan = (rex_encoding_plan *)calloc(1U, sizeof(*plan));
     if (plan == NULL) {
         free(codepages);
         rex_error_set(err, REX_ERR_NOMEM, "encoding plan allocation failed");
@@ -365,7 +449,13 @@ static int ensure_plan(rex_error *err)
     plan->primary = primary;
     plan->primary_utf8 = (primary == REX_CP_UTF8) ? 1 : 0;
     if (count > 1UL) {
-        plan->fallbacks = (ULONG *)calloc((rex_size)(count - 1UL), sizeof(ULONG));
+#if defined(REX_OS2_ENCODING_TEST)
+        if (test_fail_plan_alloc == 2) {
+            test_fail_plan_alloc = 0;
+            plan->fallbacks = NULL;
+        } else
+#endif
+            plan->fallbacks = (ULONG *)calloc((rex_size)(count - 1UL), sizeof(ULONG));
         if (plan->fallbacks == NULL) {
             free(codepages);
             free(plan);
@@ -590,6 +680,7 @@ rex_result rex_encoding_create(rex_encoding **out, rex_error *err)
         rex_error_set(err, REX_ERR_INVALID, "invalid encoding output");
         return REX_ERR_INVALID;
     }
+    *out = NULL;
     if (!ensure_plan(err))
         return REX_ERR_NOMEM;
     encoding = (rex_encoding *)calloc(1U, sizeof(*encoding));
