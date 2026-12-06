@@ -76,6 +76,7 @@ static void test_stop_api(void)
     rex_error err;
 
     rex_error_clear(&err);
+    rex_stop_reset();
     CHECK(rex_stop_install(&err) == REX_OK);
     CHECK(!rex_stop_requested());
     CHECK(raise(SIGTERM) == 0);
@@ -86,6 +87,8 @@ static void test_stop_api(void)
     CHECK(rex_stop_requested());
     rex_stop_reset();
     rex_stop_request();
+    CHECK(rex_stop_requested());
+    CHECK(rex_stop_install(&err) == REX_OK);
     CHECK(rex_stop_requested());
     rex_stop_reset();
     CHECK(!rex_stop_requested());
@@ -279,6 +282,26 @@ static void test_spawn_helper_failures(void)
     CHECK(strncmp(status, "Espawn request is too large", 27U) == 0);
     CHECK(rex_os2_test_interrupt_count() == interrupts_before + 1U);
 
+    memset(request, 0, sizeof(request));
+    rex_stop_reset();
+    interrupts_before = rex_os2_test_interrupt_count();
+    CHECK(
+        run_helper_request(
+            REX_OS2_TEST_FAIL_NONE,
+            REX_OS2_TEST_INTERRUPT_STOP_READ,
+            request,
+            NULL,
+            0U,
+            status,
+            sizeof(status)
+        )
+        == 127
+    );
+    CHECK(strncmp(status, "Ecannot read spawn request", 26U) == 0);
+    CHECK(rex_stop_requested());
+    CHECK(rex_os2_test_interrupt_count() == interrupts_before + 1U);
+    rex_stop_reset();
+
     request[0] = 0U;
     request[1] = 7U;
     request[2] = 6U;
@@ -298,7 +321,7 @@ static void test_spawn_helper_failures(void)
     CHECK(strncmp(status, "Ecannot start shell", 19U) == 0);
 }
 
-static void test_spawn_write_interrupt_retry(void)
+static void test_spawn_interrupt_retry(int interrupt_api)
 {
     rex_loop *loop = NULL;
     rex_spawner *spawner = NULL;
@@ -320,7 +343,7 @@ static void test_spawn_write_interrupt_retry(void)
     request.workdir = ".";
     request.spawn_timeout_ms = 1000U;
     request.source = source;
-    rex_os2_test_interrupt_api(REX_OS2_TEST_INTERRUPT_WRITE);
+    rex_os2_test_interrupt_api(interrupt_api);
     CHECK(rex_spawn(spawner, &blocks, &request, 0U, &proc, &err) == REX_OK);
     rex_os2_test_interrupt_api(REX_OS2_TEST_INTERRUPT_NONE);
     CHECK(proc != NULL);
@@ -331,6 +354,50 @@ static void test_spawn_write_interrupt_retry(void)
     rex_spawner_close(spawner);
     rex_block_pool_free(&blocks);
     rex_loop_close(loop);
+}
+
+static void test_spawn_stop_interrupt(int interrupt_api)
+{
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
+    rex_block_pool blocks;
+    rex_source *source = NULL;
+    rex_spawn_req request;
+    rex_proc *proc = NULL;
+    rex_error err;
+    rex_result result;
+    unsigned interrupts_before = rex_os2_test_interrupt_count();
+
+    rex_error_clear(&err);
+    memset(&blocks, 0, sizeof(blocks));
+    rex_stop_reset();
+    CHECK(rex_stop_install(&err) == REX_OK);
+    CHECK(rex_loop_open(&loop, &err) == REX_OK);
+    CHECK(rex_spawner_open(&spawner, &err) == REX_OK);
+    CHECK(rex_block_pool_init(&blocks, 4096U, 4U, &err) == REX_OK);
+    CHECK(rex_source_open(&source, loop, 0U, 4096U, &err) == REX_OK);
+    memset(&request, 0, sizeof(request));
+    request.shell = "cmd.exe";
+    request.command = "exit 0";
+    request.workdir = ".";
+    request.spawn_timeout_ms = 5000U;
+    request.source = source;
+    rex_os2_test_interrupt_api(interrupt_api);
+    result = rex_spawn(spawner, &blocks, &request, 0U, &proc, &err);
+    rex_os2_test_interrupt_api(REX_OS2_TEST_INTERRUPT_NONE);
+    CHECK(result == REX_ERR_INTERRUPTED);
+    CHECK(proc == NULL);
+    CHECK(rex_stop_requested());
+    CHECK(strcmp(err.message, "stop requested during OS/2 spawn") == 0);
+    CHECK(rex_os2_test_interrupt_count() == interrupts_before + 1U);
+    rex_stop_reset();
+    if (source != NULL)
+        rex_source_release(source);
+    if (spawner != NULL)
+        rex_spawner_close(spawner);
+    rex_block_pool_free(&blocks);
+    if (loop != NULL)
+        rex_loop_close(loop);
 }
 
 static rex_proc *spawn_short_child(
@@ -650,7 +717,10 @@ int main(int argc, char **argv)
     test_sync_creation_failures();
     test_spawn_api_failures();
     test_spawn_helper_failures();
-    test_spawn_write_interrupt_retry();
+    test_spawn_interrupt_retry(REX_OS2_TEST_INTERRUPT_WRITE);
+    test_spawn_interrupt_retry(REX_OS2_TEST_INTERRUPT_STATUS_READ);
+    test_spawn_stop_interrupt(REX_OS2_TEST_INTERRUPT_STOP_WRITE);
+    test_spawn_stop_interrupt(REX_OS2_TEST_INTERRUPT_STOP_STATUS_READ);
     test_wait_child_interrupt_retry();
     test_wait_child_error();
     test_spawn_watchdog_failure();

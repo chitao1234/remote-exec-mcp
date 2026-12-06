@@ -176,7 +176,6 @@ rex_result rex_stop_install(rex_error *err)
         posix_fail(err, "signal(SIGCHLD) installation failed");
         return REX_ERR_IO;
     }
-    rex_stop_flag = 0;
     return REX_OK;
 }
 

@@ -1817,6 +1817,8 @@ static rex_result handle_exec_open(
         int invalid = (result == REX_ERR_INVALID);
         int timed_out = (result == REX_ERR_TIMEOUT);
         remove_session(daemon, session, EXEC_DISPOSE_TERMINATE);
+        if (result == REX_ERR_INTERRUPTED)
+            return REX_ERR_INTERRUPTED;
         return finish_stream_error(
             daemon,
             link,

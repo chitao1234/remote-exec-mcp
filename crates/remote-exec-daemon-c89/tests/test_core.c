@@ -824,9 +824,12 @@ static void test_stop_state(void)
     rex_error err;
 
     rex_error_clear(&err);
+    rex_stop_reset();
     CHECK(rex_stop_install(&err) == REX_OK);
     CHECK(rex_stop_requested() == 0);
     rex_stop_request();
+    CHECK(rex_stop_requested() == 1);
+    CHECK(rex_stop_install(&err) == REX_OK);
     CHECK(rex_stop_requested() == 1);
     /* Opening a loop must not reset process-global stop state. */
     CHECK(rex_loop_open(&loop, &err) == REX_OK);

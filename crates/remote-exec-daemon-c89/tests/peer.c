@@ -7723,6 +7723,7 @@ int main(int argc, char **argv)
     EXCEPTIONREGISTRATIONRECORD record;
     rex_crash_install(&record);
 #endif
+    rex_stop_reset();
     if (rex_stop_install(NULL) != REX_OK) {
         fprintf(stderr, "peer: stop installation failed\n");
         return 1;

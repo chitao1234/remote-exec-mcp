@@ -4,8 +4,8 @@
 #include "rex/rex_types.h"
 #include "rex/rex_error.h"
 
-/* Process-global graceful-stop state. Install once during startup, before
-   opening the loop; opening a loop must not reset or install signals. */
+/* Process-global graceful-stop state. Reset explicitly at process startup,
+   then install handlers; installation and loop creation preserve the flag. */
 rex_result rex_stop_install(rex_error *err);
 void rex_stop_reset(void);
 void rex_stop_request(void);

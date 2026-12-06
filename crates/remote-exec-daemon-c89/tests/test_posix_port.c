@@ -147,6 +147,7 @@ static void test_stop_interrupts_wait(int signal_number)
 
         close(ready[0]);
         rex_error_clear(&err);
+        rex_stop_reset();
         if (rex_stop_install(&err) != REX_OK)
             _exit(10);
         if (rex_loop_open(&loop, &err) != REX_OK)
@@ -315,6 +316,7 @@ int main(void)
     action.sa_handler = SIG_DFL;
     sigemptyset(&action.sa_mask);
     CHECK(sigaction(SIGPIPE, &action, NULL) == 0);
+    rex_stop_reset();
     CHECK(rex_stop_install(&err) == REX_OK);
     memset(&action, 0, sizeof(action));
     CHECK(sigaction(SIGINT, NULL, &action) == 0);
@@ -325,10 +327,12 @@ int main(void)
     memset(&action, 0, sizeof(action));
     CHECK(sigaction(SIGPIPE, NULL, &action) == 0);
     CHECK(action.sa_handler == SIG_IGN);
+    rex_stop_request();
+    CHECK(rex_stop_install(&err) == REX_OK);
+    CHECK(rex_stop_requested());
     /* Opening a loop must not touch process signal state or stop state. */
     action.sa_handler = SIG_DFL;
     CHECK(sigaction(SIGPIPE, &action, NULL) == 0);
-    rex_stop_request();
     CHECK(rex_loop_open(&loop, &err) == REX_OK);
     CHECK(rex_stop_requested());
     memset(&action, 0, sizeof(action));

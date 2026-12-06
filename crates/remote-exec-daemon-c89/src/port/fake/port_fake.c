@@ -151,7 +151,6 @@ rex_result rex_platform_self_path(char *path, rex_size capacity, rex_error *err)
 rex_result rex_stop_install(rex_error *err)
 {
     REX_UNUSED(err);
-    fake_stop_flag = 0;
     return REX_OK;
 }
 

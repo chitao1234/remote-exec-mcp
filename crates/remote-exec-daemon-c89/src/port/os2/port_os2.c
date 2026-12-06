@@ -36,6 +36,12 @@ typedef struct {
     ULONG flags;
 } rex_helper_request;
 
+typedef enum {
+    EXACT_IO_OK = 0,
+    EXACT_IO_FAILED,
+    EXACT_IO_INTERRUPTED
+} exact_io_result;
+
 enum {
     REX_HELPER_LOGIN = 1U
 };
@@ -217,7 +223,6 @@ log_os2_failure(const char *file, int line, const char *api, APIRET rc, unsigned
 
 rex_result rex_stop_install(rex_error *err)
 {
-    rex_stop_flag = 0;
     if (signal(SIGTERM, stop_handler) == SIG_ERR) {
         log_os2_failure(__FILE__, __LINE__, "signal(SIGTERM)", (APIRET)errno, 0UL);
         rex_error_set(err, REX_ERR_IO, "signal(SIGTERM) installation failed");
@@ -540,7 +545,7 @@ static rex_bool wait_workers(rex_proc *proc)
     }
 }
 
-static rex_bool read_exact(HFILE handle, void *data, ULONG len)
+static exact_io_result read_exact(HFILE handle, void *data, ULONG len)
 {
     char *bytes = (char *)data;
     ULONG offset = 0U;
@@ -549,28 +554,43 @@ static rex_bool read_exact(HFILE handle, void *data, ULONG len)
         ULONG got = 0U;
         APIRET rc;
 
+        if (rex_stop_requested())
+            return EXACT_IO_INTERRUPTED;
 #if defined(REX_OS2_TEST)
         if (test_fail_api == REX_OS2_TEST_FAIL_READ)
-            return REX_FALSE;
+            return EXACT_IO_FAILED;
 #endif
-        do {
+        for (;;) {
+            if (rex_stop_requested())
+                return EXACT_IO_INTERRUPTED;
 #if defined(REX_OS2_TEST)
-            if (test_interrupt_api == REX_OS2_TEST_INTERRUPT_READ) {
+            if (test_interrupt_api == REX_OS2_TEST_INTERRUPT_READ
+                || test_interrupt_api == REX_OS2_TEST_INTERRUPT_STOP_READ) {
+                int request_stop = test_interrupt_api == REX_OS2_TEST_INTERRUPT_STOP_READ;
+
                 test_interrupt_api = REX_OS2_TEST_INTERRUPT_NONE;
                 ++test_interrupt_count;
+                if (request_stop)
+                    rex_stop_request();
                 rc = ERROR_INTERRUPT;
             } else
 #endif
                 rc = DosRead(handle, bytes + offset, len - offset, &got);
-        } while (rc == ERROR_INTERRUPT);
+            if (rc != ERROR_INTERRUPT)
+                break;
+            if (rex_stop_requested())
+                return EXACT_IO_INTERRUPTED;
+        }
+        if (rex_stop_requested())
+            return EXACT_IO_INTERRUPTED;
         if (rc != NO_ERROR || got == 0U)
-            return REX_FALSE;
+            return EXACT_IO_FAILED;
         offset += got;
     }
-    return REX_TRUE;
+    return EXACT_IO_OK;
 }
 
-static rex_bool write_exact(HFILE handle, const void *data, ULONG len)
+static exact_io_result write_exact(HFILE handle, const void *data, ULONG len)
 {
     const char *bytes = (const char *)data;
     ULONG offset = 0U;
@@ -579,25 +599,40 @@ static rex_bool write_exact(HFILE handle, const void *data, ULONG len)
         ULONG written = 0U;
         APIRET rc;
 
+        if (rex_stop_requested())
+            return EXACT_IO_INTERRUPTED;
 #if defined(REX_OS2_TEST)
         if (test_fail_api == REX_OS2_TEST_FAIL_WRITE)
-            return REX_FALSE;
+            return EXACT_IO_FAILED;
 #endif
-        do {
+        for (;;) {
+            if (rex_stop_requested())
+                return EXACT_IO_INTERRUPTED;
 #if defined(REX_OS2_TEST)
-            if (test_interrupt_api == REX_OS2_TEST_INTERRUPT_WRITE) {
+            if (test_interrupt_api == REX_OS2_TEST_INTERRUPT_WRITE
+                || test_interrupt_api == REX_OS2_TEST_INTERRUPT_STOP_WRITE) {
+                int request_stop = test_interrupt_api == REX_OS2_TEST_INTERRUPT_STOP_WRITE;
+
                 test_interrupt_api = REX_OS2_TEST_INTERRUPT_NONE;
                 ++test_interrupt_count;
+                if (request_stop)
+                    rex_stop_request();
                 rc = ERROR_INTERRUPT;
             } else
 #endif
                 rc = DosWrite(handle, (void *)(bytes + offset), len - offset, &written);
-        } while (rc == ERROR_INTERRUPT);
+            if (rc != ERROR_INTERRUPT)
+                break;
+            if (rex_stop_requested())
+                return EXACT_IO_INTERRUPTED;
+        }
+        if (rex_stop_requested())
+            return EXACT_IO_INTERRUPTED;
         if (rc != NO_ERROR || written == 0U)
-            return REX_FALSE;
+            return EXACT_IO_FAILED;
         offset += written;
     }
-    return REX_TRUE;
+    return EXACT_IO_OK;
 }
 
 static rex_bool text_equal_ci(const char *left, const char *right)
@@ -783,7 +818,7 @@ int rex_spawn_helper(int argc, char **argv)
     stdin_read = (HFILE)atoi(argv[3]);
     output_write = (HFILE)atoi(argv[4]);
     status_write = (HFILE)atoi(argv[5]);
-    if (!read_exact(request_read, &request, (ULONG)sizeof(request))) {
+    if (read_exact(request_read, &request, (ULONG)sizeof(request)) != EXACT_IO_OK) {
         helper_failure(status_write, "cannot read spawn request");
         return 127;
     }
@@ -799,20 +834,23 @@ int rex_spawn_helper(int argc, char **argv)
         helper_failure(status_write, "spawn request allocation failed");
         return 127;
     }
-    if (request.workdir_len != 0U && !read_exact(request_read, payload, request.workdir_len)) {
+    if (request.workdir_len != 0U
+        && read_exact(request_read, payload, request.workdir_len) != EXACT_IO_OK) {
         helper_failure(status_write, "cannot read workdir");
         return 127;
     }
     workdir = payload;
     workdir[request.workdir_len] = '\0';
     shell = payload + request.workdir_len + 1U;
-    if (request.shell_len != 0U && !read_exact(request_read, shell, request.shell_len)) {
+    if (request.shell_len != 0U
+        && read_exact(request_read, shell, request.shell_len) != EXACT_IO_OK) {
         helper_failure(status_write, "cannot read shell");
         return 127;
     }
     shell[request.shell_len] = '\0';
     command = shell + request.shell_len + 1U;
-    if (request.command_len != 0U && !read_exact(request_read, command, request.command_len)) {
+    if (request.command_len != 0U
+        && read_exact(request_read, command, request.command_len) != EXACT_IO_OK) {
         helper_failure(status_write, "cannot read command");
         return 127;
     }
@@ -1274,6 +1312,32 @@ static rex_result create_named_pipe(
     return REX_OK;
 }
 
+static APIRET read_spawn_status(HFILE handle, void *buffer, ULONG capacity, ULONG *got)
+{
+    APIRET rc;
+
+    for (;;) {
+        if (rex_stop_requested())
+            return ERROR_INTERRUPT;
+        *got = 0U;
+#if defined(REX_OS2_TEST)
+        if (test_interrupt_api == REX_OS2_TEST_INTERRUPT_STATUS_READ
+            || test_interrupt_api == REX_OS2_TEST_INTERRUPT_STOP_STATUS_READ) {
+            int request_stop = test_interrupt_api == REX_OS2_TEST_INTERRUPT_STOP_STATUS_READ;
+
+            test_interrupt_api = REX_OS2_TEST_INTERRUPT_NONE;
+            ++test_interrupt_count;
+            if (request_stop)
+                rex_stop_request();
+            rc = ERROR_INTERRUPT;
+        } else
+#endif
+            rc = DosRead(handle, buffer, capacity, got);
+        if (rc != ERROR_INTERRUPT || rex_stop_requested())
+            return rc;
+    }
+}
+
 static rex_result spawn_helper(
     rex_spawner *spawner,
     const rex_spawn_req *req,
@@ -1310,12 +1374,17 @@ static rex_result spawn_helper(
     ULONG got = 0U;
     ULONG status_len = 0U;
     rex_bool locked = REX_FALSE;
+    exact_io_result io_result;
     spawn_watch watch;
     HEV watch_done = 0U;
     int watch_tid = -1;
     int watch_started = SPAWN_WATCH_DISABLED;
     rex_result result = REX_ERR_IO;
 
+    if (rex_stop_requested()) {
+        rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested during OS/2 spawn");
+        return REX_ERR_INTERRUPTED;
+    }
     shell = (req->shell != NULL && req->shell[0] != '\0') ? req->shell : getenv("COMSPEC");
     if (shell == NULL || shell[0] == '\0')
         shell = "cmd.exe";
@@ -1334,6 +1403,11 @@ static rex_result spawn_helper(
         return REX_ERR_IO;
     }
     locked = REX_TRUE;
+    if (rex_stop_requested()) {
+        rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested during OS/2 spawn");
+        result = REX_ERR_INTERRUPTED;
+        goto done;
+    }
     if (!own_module_path(module, sizeof(module), err))
         goto done;
     rc = DosCreatePipe(&request_read, &request_write, REX_OS2_PIPE_BYTES);
@@ -1398,6 +1472,11 @@ static rex_result spawn_helper(
         (int)output_client,
         (int)status_write
     );
+    if (rex_stop_requested()) {
+        rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested during OS/2 spawn");
+        result = REX_ERR_INTERRUPTED;
+        goto done;
+    }
     memset(object, 0, sizeof(object));
     memset(&result_codes, 0, sizeof(result_codes));
     rc = DosGetInfoBlocks(&tib, &pib);
@@ -1420,6 +1499,11 @@ static rex_result spawn_helper(
             module
         );
     if (rc != NO_ERROR) {
+        if (rex_stop_requested()) {
+            rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested during OS/2 spawn");
+            result = REX_ERR_INTERRUPTED;
+            goto done;
+        }
         snprintf(
             spawn_error_text,
             sizeof(spawn_error_text),
@@ -1437,6 +1521,8 @@ static rex_result spawn_helper(
     release_mutex(spawner->spawn_mutex);
     locked = REX_FALSE;
     memset(&watch, 0, sizeof(watch));
+    if (rex_stop_requested())
+        goto stop_requested;
     watch_started =
         start_spawn_watch(&watch, *pid_out, &watch_done, &watch_tid, req->spawn_timeout_ms);
     if (watch_started == SPAWN_WATCH_FAILED) {
@@ -1451,11 +1537,16 @@ static rex_result spawn_helper(
     request.shell_len = (ULONG)strlen(shell);
     request.command_len = (ULONG)strlen(command);
     request.flags = req->login ? REX_HELPER_LOGIN : 0U;
-    if (!write_exact(request_write, &request, (ULONG)sizeof(request))
-        || (request.workdir_len != 0U && !write_exact(request_write, workdir, request.workdir_len))
-        || (request.shell_len != 0U && !write_exact(request_write, shell, request.shell_len))
-        || (request.command_len != 0U
-            && !write_exact(request_write, command, request.command_len))) {
+    io_result = write_exact(request_write, &request, (ULONG)sizeof(request));
+    if (io_result == EXACT_IO_OK && request.workdir_len != 0U)
+        io_result = write_exact(request_write, workdir, request.workdir_len);
+    if (io_result == EXACT_IO_OK && request.shell_len != 0U)
+        io_result = write_exact(request_write, shell, request.shell_len);
+    if (io_result == EXACT_IO_OK && request.command_len != 0U)
+        io_result = write_exact(request_write, command, request.command_len);
+    if (io_result != EXACT_IO_OK) {
+        if (io_result == EXACT_IO_INTERRUPTED || rex_stop_requested())
+            goto stop_requested;
         rex_error_set(err, REX_ERR_IO, "cannot send the OS/2 spawn request");
         kill_process_tree(*pid_out);
         reap_pid(*pid_out);
@@ -1463,7 +1554,12 @@ static rex_result spawn_helper(
     }
     close_handle(&request_write);
 
-    if (DosRead(status_read, status, 1U, &got) != NO_ERROR || got == 0U) {
+    if (rex_stop_requested())
+        goto stop_requested;
+    rc = read_spawn_status(status_read, status, 1U, &got);
+    if (rex_stop_requested())
+        goto stop_requested;
+    if (rc != NO_ERROR || got == 0U) {
         if (watch.timed_out) {
             rex_error_set(err, REX_ERR_TIMEOUT, "shell start timed out");
             result = REX_ERR_TIMEOUT;
@@ -1480,13 +1576,15 @@ static rex_result spawn_helper(
         for (;;) {
             if (status_len >= sizeof(status))
                 break;
-            if (DosRead(
-                    status_read,
-                    status + status_len,
-                    (ULONG)(sizeof(status) - status_len),
-                    &got
-                ) != NO_ERROR
-                || got == 0U)
+            rc = read_spawn_status(
+                status_read,
+                status + status_len,
+                (ULONG)(sizeof(status) - status_len),
+                &got
+            );
+            if (rex_stop_requested())
+                goto stop_requested;
+            if (rc != NO_ERROR || got == 0U)
                 break;
             status_len += got;
         }
@@ -1499,6 +1597,8 @@ static rex_result spawn_helper(
         goto done;
     }
     close_handle(&status_read);
+    if (rex_stop_requested())
+        goto stop_requested;
     if (watch.timed_out) {
         rex_error_set(err, REX_ERR_TIMEOUT, "shell start timed out");
         kill_process_tree(*pid_out);
@@ -1510,6 +1610,27 @@ static rex_result spawn_helper(
     stdin_write = REX_OS2_NO_HANDLE;
     output_read = REX_OS2_NO_HANDLE;
     result = REX_OK;
+    goto done;
+
+stop_requested:
+    rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested during OS/2 spawn");
+    result = REX_ERR_INTERRUPTED;
+    stop_spawn_watch(&watch, watch_done, watch_tid, watch_started);
+    watch_started = SPAWN_WATCH_DISABLED;
+    kill_process_tree(*pid_out);
+    close_handle(&request_read);
+    close_handle(&request_write);
+    close_handle(&stdin_client);
+    close_handle(&output_client);
+    close_handle(&stdin_write);
+    close_handle(&output_read);
+    close_handle(&status_read);
+    close_handle(&status_write);
+    if (stdin_server != 0U)
+        close_handle((HFILE *)&stdin_server);
+    if (output_server != 0U)
+        close_handle((HFILE *)&output_server);
+    reap_pid(*pid_out);
 
 done:
     stop_spawn_watch(&watch, watch_done, watch_tid, watch_started);
@@ -2180,8 +2301,6 @@ static void waiter_main(void *argument)
     } else {
         code = 1;
     }
-    post_event(wait->done);
-
     rc = lock_mutex(wait->mutex);
     if (rc == NO_ERROR) {
         rex_proc *proc = wait->proc;
@@ -2212,6 +2331,10 @@ static void waiter_main(void *argument)
         log_os2_failure(__FILE__, __LINE__, "DosRequestMutexSem(wait)", rc, 0UL);
     }
 
+    /* Completion means the child has been reaped and the waiter has finished
+       all access to the process record. The owner still holds one reference
+       until it observes this event and detaches. */
+    post_event(wait->done);
     if (free_here)
         wait_free(wait);
 #if defined(REX_PLATFORM_OS2)
@@ -2567,12 +2690,18 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
         proc_cancel(proc);
     else
         proc_cancel_io(proc);
-    /* Wait at least once for the root process before detaching its waiter. */
+    /* Keep the process record alive until its child waiter has reaped the
+       helper and finished publishing the exit result. */
     if (proc->wait != NULL && proc->wait->done_valid) {
-        APIRET rc = DosWaitEventSem(proc->wait->done, REX_OS2_WAIT_SLICE);
+        APIRET rc;
 
-        if (rc != NO_ERROR && rc != ERROR_TIMEOUT && rc != ERROR_INTERRUPT)
+        do {
+            rc = DosWaitEventSem(proc->wait->done, SEM_INDEFINITE_WAIT);
+        } while (rc == ERROR_INTERRUPT);
+        if (rc != NO_ERROR) {
             log_os2_failure(__FILE__, __LINE__, "DosWaitEventSem(proc exit)", rc, 0UL);
+            return;
+        }
     }
     if (!wait_detach(proc->wait)) {
         port_log(REX_LOG_ERROR, "proc release could not detach waiter");
