@@ -15,7 +15,13 @@
 #include "rex/rex_platform.h"
 
 #if defined(REX_PLATFORM_POSIX)
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
 #include <signal.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 #elif defined(REX_PLATFORM_OS2)
@@ -647,9 +653,12 @@ static void test_send_eintr_retry(void)
 }
 
 #if defined(REX_PLATFORM_POSIX)
+static volatile sig_atomic_t alarm_count;
+
 static void alarm_handler(int signal_number)
 {
     (void)signal_number;
+    ++alarm_count;
     net_stop_flag = 1;
 }
 
@@ -677,6 +686,157 @@ static long elapsed_ms(const struct timeval *start, const struct timeval *end)
            + (long)(end->tv_usec - start->tv_usec) / 1000L;
 }
 
+static void test_connect_eintr_stop(void)
+{
+    int pending_clients[32];
+    unsigned pending_count = 0U;
+    int listener_fd = -1;
+    int fd;
+    int flags;
+    unsigned index;
+    int saw_pending = 0;
+    struct sockaddr_in address;
+    socklen_t address_len = (socklen_t)sizeof(address);
+    rex_net *net = NULL;
+    rex_error err;
+    rex_result result;
+    struct timeval start;
+    struct timeval end;
+
+    memset(pending_clients, 0xFF, sizeof(pending_clients));
+    memset(&address, 0, sizeof(address));
+    listener_fd = socket(AF_INET, SOCK_STREAM, 0);
+    check(listener_fd >= 0, "connect EINTR listener socket");
+    if (listener_fd < 0)
+        goto cleanup;
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0U;
+    if (bind(listener_fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+        check(0, "connect EINTR listener bind");
+        goto cleanup;
+    }
+    check(1, "connect EINTR listener bind");
+    if (getsockname(listener_fd, (struct sockaddr *)&address, &address_len) != 0) {
+        check(0, "connect EINTR listener address");
+        goto cleanup;
+    }
+    if (listen(listener_fd, 1) != 0) {
+        check(0, "connect EINTR listener listen");
+        goto cleanup;
+    }
+
+    /* Leave the accept queue full so rex_net_connect must wait for a
+       non-blocking connection that cannot complete until the listener drains. */
+    for (index = 0U; index < sizeof(pending_clients) / sizeof(pending_clients[0]); ++index) {
+        struct timeval poll_timeout;
+        fd_set writable;
+        int poll_result;
+
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0)
+            continue;
+        flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            (void)close(fd);
+            continue;
+        }
+        result =
+            connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0 ? REX_OK : REX_ERR_IO;
+        if (result != REX_OK && errno != EINPROGRESS && errno != EALREADY && errno != EWOULDBLOCK) {
+            (void)close(fd);
+            continue;
+        }
+        pending_clients[pending_count++] = fd;
+        FD_ZERO(&writable);
+        FD_SET(fd, &writable);
+        poll_timeout.tv_sec = 0L;
+        poll_timeout.tv_usec = 0L;
+        poll_result = select(fd + 1, NULL, &writable, NULL, &poll_timeout);
+        if (poll_result == 0)
+            saw_pending = 1;
+    }
+    check(saw_pending, "connect EINTR fills local accept queue");
+    if (!saw_pending)
+        goto cleanup;
+
+    reset_stop();
+    alarm_count = 0;
+    rex_error_clear(&err);
+    gettimeofday(&start, NULL);
+    start_alarm(100U);
+    result = rex_net_connect("127.0.0.1", ntohs(address.sin_port), 5000U, &net, &err);
+    stop_alarm();
+    gettimeofday(&end, NULL);
+    check(result == REX_ERR_INTERRUPTED, "connect select EINTR observes stop");
+    check(net == NULL, "connect EINTR output is null");
+    check(alarm_count != 0, "connect EINTR delivered asynchronous signal");
+    check(elapsed_ms(&start, &end) >= 50L, "connect waited for asynchronous signal");
+    check(elapsed_ms(&start, &end) < 1000L, "connect EINTR prompt");
+
+cleanup:
+    stop_alarm();
+    reset_stop();
+    rex_net_close(net);
+    for (index = 0U; index < pending_count; ++index)
+        (void)close(pending_clients[index]);
+    if (listener_fd >= 0)
+        (void)close(listener_fd);
+}
+
+static void test_wait_writable_eintr_stop(void)
+{
+    rex_net *client = NULL;
+    rex_net *server = NULL;
+    rex_error err;
+    rex_result result;
+    unsigned char payload[32768];
+    unsigned attempt;
+    rex_size sent;
+    int reached_backpressure = 0;
+    struct timeval start;
+    struct timeval end;
+
+    memset(payload, 0x5AU, sizeof(payload));
+    if (!make_pair(&client, &server))
+        return;
+    rex_error_clear(&err);
+    check(rex_net_test_set_send_buffer(client, 4096U), "writable EINTR reduce send buffer");
+    check(
+        rex_net_test_set_receive_buffer(server, 4096U),
+        "writable EINTR reduce peer receive buffer"
+    );
+    for (attempt = 0U; attempt < 64U; ++attempt) {
+        sent = 0U;
+        result = rex_net_send_partial(client, payload, sizeof(payload), &sent, &err);
+        if (result == REX_ERR_AGAIN) {
+            reached_backpressure = 1;
+            break;
+        }
+        if (result != REX_OK)
+            break;
+    }
+    check(reached_backpressure, "writable EINTR reaches send backpressure");
+    if (reached_backpressure) {
+        reset_stop();
+        alarm_count = 0;
+        rex_error_clear(&err);
+        gettimeofday(&start, NULL);
+        start_alarm(100U);
+        result = rex_net_wait_writable(client, 5000U, &err);
+        stop_alarm();
+        gettimeofday(&end, NULL);
+        check(result == REX_ERR_INTERRUPTED, "wait_writable select EINTR observes stop");
+        check(alarm_count != 0, "wait_writable delivered asynchronous signal");
+        check(elapsed_ms(&start, &end) >= 50L, "wait_writable waited for asynchronous signal");
+        check(elapsed_ms(&start, &end) < 1000L, "wait_writable EINTR prompt");
+    }
+    stop_alarm();
+    reset_stop();
+    rex_net_close(client);
+    rex_net_close(server);
+}
+
 static void test_eintr_stop(void)
 {
     struct sigaction action;
@@ -696,6 +856,8 @@ static void test_eintr_stop(void)
     sigemptyset(&action.sa_mask);
     action.sa_flags = 0;
     check(sigaction(SIGALRM, &action, NULL) == 0, "install SIGALRM");
+    test_connect_eintr_stop();
+    test_wait_writable_eintr_stop();
     reset_stop();
     rex_error_clear(&err);
 
