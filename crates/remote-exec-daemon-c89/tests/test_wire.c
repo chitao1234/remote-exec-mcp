@@ -1055,20 +1055,13 @@ static void test_generated_size_write_agreement(void)
     X(Activated) \
     X(SystemContext) \
     X(QuotaContext) \
-    X(DestinationState) \
     X(TransferWarning) \
-    X(TransferComplete) \
     X(TransferUnconfirmed) \
     X(ErrorReply) \
     X(CaptureFailure) \
-    X(ExecLossReason) \
-    X(ExecSourceLost) \
     X(DaemonIdentity) \
     X(DatagramHeader) \
     X(EntryEnd) \
-    X(EntryKind) \
-    X(EntryStart) \
-    X(ExecCloseCause) \
     X(ExecWarning) \
     X(ExecControlResponse) \
     X(ExecStartRequest) \
@@ -1078,15 +1071,11 @@ static void test_generated_size_write_agreement(void)
     X(ExecPtySize) \
     X(ExecReadFailure) \
     X(ExecReleased) \
-    X(ExecStop) \
     X(ExecStopped) \
     X(ExecTakeover) \
     X(ExecWriteStart) \
     X(ExecYieldTime) \
     X(ExecYieldPolicy) \
-    X(TransferSymlinkMode) \
-    X(TransferCompression) \
-    X(ExportOpen) \
     X(FileEditRequest) \
     X(FileEditResponse) \
     X(FileReadComplete) \
@@ -1094,23 +1083,12 @@ static void test_generated_size_write_agreement(void)
     X(FileWriteResponse) \
     X(FileWriteStart) \
     X(ForwardAccept) \
-    X(ForwardDial) \
-    X(ForwardProtocol) \
-    X(ForwardRole) \
-    X(ForwardRegister) \
     X(ForwardRegisterAck) \
     X(ForwardRemove) \
     X(ForwardRemoveAck) \
-    X(GapReason) \
-    X(GapInfo) \
     X(Hello) \
     X(ImageReadComplete) \
     X(ImageReadRequest) \
-    X(TransferMode) \
-    X(TransferOverwrite) \
-    X(RootKind) \
-    X(Root) \
-    X(ImportOpen) \
     X(InstanceId) \
     X(PatchApplyRequest) \
     X(PatchApplyResponse) \
@@ -1118,18 +1096,14 @@ static void test_generated_size_write_agreement(void)
     X(ReverseRegistration) \
     X(ReverseRegistrationAck) \
     X(RootStart) \
-    X(Roots) \
     X(TargetCapabilities) \
     X(TargetInfoResponse) \
     X(TranscriptAck) \
     X(TranscriptAppendHeader) \
-    X(TranscriptOpenMode) \
-    X(TranscriptOpen) \
     X(TranscriptOpenResult) \
     X(TranscriptRead) \
     X(TranscriptReadResult) \
     X(TranscriptSealed) \
-    X(TransferAccept) \
     X(Welcome)
 
 #define CHECK_GENERATED_SIZE_WRITE_FROM(Name, setup, first_minor) \
@@ -1186,7 +1160,138 @@ static void test_generated_size_write_agreement_all(void)
     CHECK_GENERATED_SIZE_WRITE_FROM(TransferDestinationSymlinkMode, value = 1U, 1U);
 }
 
+#define CHECK_GENERATED_ROUNDTRIP_FROM(Name, setup, first_minor) \
+    do { \
+        rex_wire_##Name value; \
+        rex_wire_##Name decoded; \
+        rex_buf output; \
+        rex_buf roundtrip; \
+        rex_arena arena; \
+        rex_error error; \
+        rex_u16 minor; \
+        memset(&value, 0, sizeof(value)); \
+        setup; \
+        rex_buf_init(&output); \
+        rex_buf_init(&roundtrip); \
+        rex_error_clear(&error); \
+        for (minor = (first_minor); minor <= 2U; ++minor) { \
+            rex_view encoded; \
+            rex_result result; \
+            rex_buf_clear(&output); \
+            result = rex_wire_##Name##_write(&output, &value, minor, &error); \
+            if (result != REX_OK) \
+                fprintf(stderr, "roundtrip write %s minor %u: %s\n", #Name, minor, error.message); \
+            CHECK(result == REX_OK); \
+            if (result != REX_OK) \
+                continue; \
+            memset(&decoded, 0, sizeof(decoded)); \
+            rex_arena_init(&arena); \
+            encoded.data = (const rex_u8 *)output.data; \
+            encoded.len = output.len; \
+            result = rex_wire_##Name##_decode(encoded, &decoded, &arena, minor, &error); \
+            if (result != REX_OK) \
+                fprintf( \
+                    stderr, \
+                    "roundtrip decode %s minor %u: %s\n", \
+                    #Name, \
+                    minor, \
+                    error.message \
+                ); \
+            CHECK(result == REX_OK); \
+            if (result == REX_OK) { \
+                CHECK(rex_wire_##Name##_size(&decoded, minor) == output.len); \
+                rex_buf_clear(&roundtrip); \
+                result = rex_wire_##Name##_write(&roundtrip, &decoded, minor, &error); \
+                CHECK(result == REX_OK); \
+                CHECK(roundtrip.len == output.len); \
+                if (roundtrip.len == output.len) \
+                    CHECK(memcmp(roundtrip.data, output.data, output.len) == 0); \
+            } \
+            rex_arena_reset(&arena); \
+        } \
+        rex_buf_free(&roundtrip); \
+        rex_buf_free(&output); \
+    } while (0)
+
+#define CHECK_GENERATED_ROUNDTRIP(Name) CHECK_GENERATED_ROUNDTRIP_FROM(Name, (void)0, 0U);
+#define CHECK_GENERATED_ROUNDTRIP_ENUM(Name) CHECK_GENERATED_ROUNDTRIP_FROM(Name, value = 1U, 0U);
+
+static void test_generated_roundtrip_all(void)
+{
+    REX_GENERATED_PLAIN_WIRE_TYPES(CHECK_GENERATED_ROUNDTRIP);
+    CHECK_GENERATED_ROUNDTRIP_ENUM(DestinationState);
+    CHECK_GENERATED_ROUNDTRIP_ENUM(ExecLossReason);
+    CHECK_GENERATED_ROUNDTRIP_ENUM(EntryKind);
+    CHECK_GENERATED_ROUNDTRIP_ENUM(ExecCloseCause);
+    CHECK_GENERATED_ROUNDTRIP_ENUM(TransferSymlinkMode);
+    CHECK_GENERATED_ROUNDTRIP_ENUM(TransferCompression);
+    CHECK_GENERATED_ROUNDTRIP_ENUM(ForwardProtocol);
+    CHECK_GENERATED_ROUNDTRIP_ENUM(ForwardRole);
+    CHECK_GENERATED_ROUNDTRIP_ENUM(GapReason);
+    CHECK_GENERATED_ROUNDTRIP_ENUM(TransferMode);
+    CHECK_GENERATED_ROUNDTRIP_ENUM(TransferOverwrite);
+    CHECK_GENERATED_ROUNDTRIP_ENUM(RootKind);
+    CHECK_GENERATED_ROUNDTRIP_ENUM(TranscriptOpenMode);
+    CHECK_GENERATED_ROUNDTRIP_FROM(ProcessExit, value.kind = 1U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(
+        TransferOutcome, value.kind = 1U; value.value.as_snapshot.destination_state = 1U, 0U
+    );
+    CHECK_GENERATED_ROUNDTRIP_FROM(
+        SourceOutcome, value.kind = 1U; value.value.as_exited.kind = 1U, 0U
+    );
+    CHECK_GENERATED_ROUNDTRIP_FROM(
+        BrokerCompletion, value.kind = 1U; value.value.as_captured.outcome.kind = 1U;
+        value.value.as_captured.outcome.value.as_exited.kind = 1U, 0U
+    );
+    CHECK_GENERATED_ROUNDTRIP_FROM(ExecOpen, value.kind = 1U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(ExecReleaseMode, value.kind = 1U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(ProcessExit, value.kind = 2U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(TransferOutcome, value.kind = 2U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(SourceOutcome, value.kind = 2U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(
+        BrokerCompletion, value.kind = 2U; value.value.as_source_lost.reason = 1U, 0U
+    );
+    CHECK_GENERATED_ROUNDTRIP_FROM(ExecOpen, value.kind = 2U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(
+        ExecReleaseMode, value.kind = 2U; value.value.as_abandon = 1U, 0U
+    );
+    CHECK_GENERATED_ROUNDTRIP_FROM(TransferComplete, value.destination_state = 1U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(EntryStart, value.kind = 1U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(ExecSourceLost, value.reason = 1U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(ExecStop, value.cause = 1U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(ExportOpen, value.symlink_mode = 1U; value.compression = 1U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(ForwardDial, (void)0, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(ForwardRegister, value.role = 1U; value.protocol = 1U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(GapInfo, value.reason = 1U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(Root, value.kind = 1U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(
+        ImportOpen, value.mode = 1U; value.overwrite = 1U; value.compression = 1U, 0U
+    );
+    CHECK_GENERATED_ROUNDTRIP_FROM(Roots, value.compression = 1U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(TranscriptOpen, value.mode = 1U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(
+        TransferAccept, value.destination_mode = 1U; value.compression = 1U, 0U
+    );
+    CHECK_GENERATED_ROUNDTRIP_FROM(
+        TransferResult, value.outcome.kind = 1U;
+        value.outcome.value.as_snapshot.destination_state = 1U, 0U
+    );
+    CHECK_GENERATED_ROUNDTRIP_FROM(
+        SourceTerminal, value.outcome.kind = 1U; value.outcome.value.as_exited.kind = 1U, 0U
+    );
+    CHECK_GENERATED_ROUNDTRIP_FROM(ExecRelease, value.mode.kind = 1U, 0U);
+    CHECK_GENERATED_ROUNDTRIP_FROM(
+        TranscriptSeal, value.completion.kind = 1U;
+        value.completion.value.as_captured.outcome.kind = 1U;
+        value.completion.value.as_captured.outcome.value.as_exited.kind = 1U, 0U
+    );
+    CHECK_GENERATED_ROUNDTRIP_FROM(TransferDestinationSymlinkMode, value = 1U, 1U);
+}
+
 #undef CHECK_GENERATED_PLAIN
+#undef CHECK_GENERATED_ROUNDTRIP
+#undef CHECK_GENERATED_ROUNDTRIP_ENUM
+#undef CHECK_GENERATED_ROUNDTRIP_FROM
 #undef CHECK_GENERATED_SIZE_WRITE
 #undef CHECK_GENERATED_SIZE_WRITE_FROM
 #undef REX_GENERATED_PLAIN_WIRE_TYPES
@@ -1225,6 +1330,7 @@ int main(void)
     test_envelope_encode_limits();
     test_generated_size_write_agreement();
     test_generated_size_write_agreement_all();
+    test_generated_roundtrip_all();
     test_contract_lookup_edges();
     if (failures != 0) {
         fprintf(stderr, "%d wire test failure(s)\n", failures);

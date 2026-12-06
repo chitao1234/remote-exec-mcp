@@ -300,7 +300,8 @@
 
 ### B5：生成 codec
 
-- 91 个类型全部 round-trip（合法 + 畸形 + 未知字段 + missing/duplicate）。
+- 91 个类型的合法 round-trip 与 `_size`/`_write` 一致性已由共享 `wire` suite 覆盖。
+- 全类型畸形、未知字段、missing/duplicate 覆盖仍待补；当前只有代表性类型用例。
 - 25 个死类型：删除或补测试，二选一并记录理由。
 
 ### B6：CLI / retention / 深水区
@@ -332,6 +333,6 @@
 
 ### 其他批次
 
-- B5：生成 codec 全量合法/畸形 round-trip、未知字段/missing/duplicate、25 个死类型取舍。
+- B5：生成 codec 全类型畸形、未知字段/missing/duplicate 覆盖与 25 个死类型取舍。
 - B6：main CLI 边界、retention/drain/TTL、direct candidate 失败/超时、backoff 边界、
   import/export 深状态机、fs 超长名与路径转换边界。
