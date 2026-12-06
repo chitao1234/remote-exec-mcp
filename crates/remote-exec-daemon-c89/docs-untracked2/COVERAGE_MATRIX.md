@@ -35,8 +35,6 @@
 
 - exec 拒绝矩阵见 B4.5。
 - 更深 transfer import/export 状态机与 exclude glob。
-- `main`：无参数 usage(2)、`--help`(0)、未知/重复 config(2)、非法 config(1)、
-  self-test 失败、`--spawn-helper`。
 - OS/2 `fs_os2`/`encoding_os2` 见 B4.5。
 
 ## P1（功能边界 / 故障注入）
@@ -308,12 +306,10 @@
 
 ### B6：CLI / retention / 深水区
 
-- main：无参数、`--help`、未知/重复 config、非法 config 已加入两端共享 CLI suite；仍需直接覆盖
-  `--spawn-helper` 参数拒绝与真实 self-test 失败 CLI exit。
 - retention/drain/TTL 等值、过期、direct candidate 失败/超时。
 - backoff 边界。
 - transfer exclude glob、import/export 深状态机。
-- fs errno/APIRET 全映射与路径边界。
+- fs 超长名与路径转换边界。
 
 ## 剩余缺口（B4.5 后）
 

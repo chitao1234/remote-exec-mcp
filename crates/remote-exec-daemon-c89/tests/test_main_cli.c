@@ -12,10 +12,12 @@
 #include <os2.h>
 #define CLI_DAEMON "remote-exec-daemon-c89.exe"
 #define CLI_SHELL "cmd.exe"
+#define CLI_BAD_SHELL "C:\\C89NOEXE\\SHELL.EXE"
 #else
 #include <unistd.h>
 #define CLI_DAEMON "./remote-exec-daemon-c89"
 #define CLI_SHELL "/bin/sh"
+#define CLI_BAD_SHELL "/c89-no-executable/shell"
 #endif
 
 #define CLI_TIMEOUT_MS 5000U
@@ -114,21 +116,35 @@ static int write_invalid_config(void)
     return ok;
 }
 
+static int write_self_test_failure_config(void)
+{
+    FILE *file = fopen("cli-self-test-fail.ini", "w");
+    int ok;
+
+    if (file == NULL)
+        return 0;
+    ok = fprintf(file, "default_shell = %s\n", CLI_BAD_SHELL) > 0;
+    if (fclose(file) != 0)
+        ok = 0;
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--spawn-helper") == 0)
         return rex_spawn_helper(argc, argv);
     CHECK(write_invalid_config());
+    CHECK(write_self_test_failure_config());
     CHECK(run_cli_case("", 2));
     CHECK(run_cli_case("--help", 0));
     CHECK(run_cli_case("--unknown", 2));
     CHECK(run_cli_case("daemon-c89.example.ini daemon-c89.example.ini", 2));
     CHECK(run_cli_case("cli-invalid.ini", 1));
     CHECK(run_cli_case("--self-test cli-invalid.ini", 1));
-#if !defined(REX_PLATFORM_OS2)
+    CHECK(run_cli_case("--self-test cli-self-test-fail.ini", 1));
     CHECK(run_cli_case("--spawn-helper", 1));
-#endif
     remove("cli-invalid.ini");
+    remove("cli-self-test-fail.ini");
     if (failures != 0U) {
         fprintf(stderr, "%u CLI test failure(s)\n", failures);
         return 1;

@@ -136,7 +136,9 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
         }
         return REX_OK;
     }
-    shell = (strcmp(port_name, "os2") == 0) ? "cmd.exe" : "/bin/sh";
+    shell = core->config.default_shell[0] != '\0'
+                ? core->config.default_shell
+                : ((strcmp(port_name, "os2") == 0) ? "cmd.exe" : "/bin/sh");
     memset(&request, 0, sizeof(request));
 #if defined(REX_PORT_TEST)
     request.command =
