@@ -5,6 +5,7 @@
 #include "rex/rex_block.h"
 #include "rex/rex_build_version.h"
 #include "rex/rex_config.h"
+#include "rex/rex_config_test.h"
 #include "rex/rex_core.h"
 #include "rex/rex_fs.h"
 #include "rex/rex_fs_test.h"
@@ -919,6 +920,22 @@ static void test_config(void)
         CHECK(rex_config_load(&config, path, &err) == REX_OK);
         CHECK(strcmp(config.target, "quoted-target") == 0);
         CHECK(strcmp(config.default_shell, "/bin/sh") == 0);
+    }
+
+    file = fopen(path, "w");
+    CHECK(file != NULL);
+    if (file != NULL) {
+        fprintf(file, "# stdio failure injection fixture\n");
+        CHECK(fclose(file) == 0);
+        rex_config_defaults(&config);
+        rex_config_test_force_io_failures(1, 0);
+        CHECK(rex_config_load(&config, path, &err) == REX_ERR_IO);
+        CHECK(strstr(err.message, "config read failed") != NULL);
+
+        rex_config_test_force_io_failures(0, 1);
+        CHECK(rex_config_load(&config, path, &err) == REX_ERR_IO);
+        CHECK(strstr(err.message, "config close failed") != NULL);
+        rex_config_test_force_io_failures(0, 0);
     }
     remove(path);
 }

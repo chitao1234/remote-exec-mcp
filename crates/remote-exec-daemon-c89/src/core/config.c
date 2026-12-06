@@ -1,4 +1,5 @@
 #include "rex/rex_config.h"
+#include "rex/rex_config_test.h"
 #include "rex/rex_buf.h"
 #include "rex/rex_fs.h"
 
@@ -7,6 +8,40 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(REX_CONFIG_TEST)
+static int config_test_read_failure;
+static int config_test_close_failure;
+
+void rex_config_test_force_io_failures(int read_failure, int close_failure)
+{
+    config_test_read_failure = read_failure;
+    config_test_close_failure = close_failure;
+}
+
+static int config_file_error(FILE *file)
+{
+    if (config_test_read_failure) {
+        config_test_read_failure = 0;
+        return 1;
+    }
+    return ferror(file);
+}
+
+static int config_file_close(FILE *file)
+{
+    int result = fclose(file);
+
+    if (config_test_close_failure) {
+        config_test_close_failure = 0;
+        return EOF;
+    }
+    return result;
+}
+#else
+#define config_file_error(file) ferror(file)
+#define config_file_close(file) fclose(file)
+#endif
 
 static char *rex_trim(char *text)
 {
@@ -535,7 +570,7 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
             }
         }
     }
-    if (result == REX_OK && ferror(file)) {
+    if (result == REX_OK && config_file_error(file)) {
         rex_log_line log;
 
         rex_log_begin(&log, REX_LOG_ERROR, "config", "read failed");
@@ -545,7 +580,7 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
         rex_error_set(err, REX_ERR_IO, "config read failed");
         result = REX_ERR_IO;
     }
-    if (fclose(file) != 0) {
+    if (config_file_close(file) != 0) {
         rex_log_line log;
 
         rex_log_begin(

@@ -8,8 +8,8 @@
 
 ### core / source / config
 
-- `rex_config_load`：数值键为 0 已覆盖；带引号值和 511 字节 EOF 无换行边界由共享 `core`
-  suite 覆盖；`ferror`/`fclose` 失败仍需测试注入。
+- `rex_config_load`：数值键为 0、带引号值和 511 字节 EOF 无换行边界由共享 `core` suite
+  覆盖；`ferror`/`fclose` 失败由仅测试构建的 stdio hook 覆盖。
 - `rex_core_self_test`：fake 跳过、source/spawn/wait 失败、超时、缺 marker/EOF/exit、非零退出。
 
 ### net / port / stop
