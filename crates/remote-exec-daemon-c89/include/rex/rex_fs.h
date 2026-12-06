@@ -97,6 +97,7 @@ rex_result rex_fs_readdir(
     int *has_entry,
     rex_fs_error *err
 );
-void rex_fs_close_dir(rex_fs_dir *dir);
+/* Consumes the handle even when close fails. NULL is a successful no-op. */
+rex_result rex_fs_close_dir(rex_fs_dir *dir, rex_fs_error *err);
 
 #endif

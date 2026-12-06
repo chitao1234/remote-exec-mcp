@@ -19,6 +19,8 @@ static int fail_entry_decode;
 static int fail_peer_decode;
 static unsigned close_calls;
 static int fail_close;
+static unsigned close_dir_calls;
+static int fail_close_dir;
 static unsigned read_calls;
 static unsigned fail_read_call;
 static unsigned injected_write_calls;
@@ -44,6 +46,8 @@ static void reset_fault_state(void)
     fail_peer_decode = 0;
     close_calls = 0U;
     fail_close = 0;
+    close_dir_calls = 0U;
+    fail_close_dir = 0;
     read_calls = 0U;
     fail_read_call = 0U;
     injected_write_calls = 0U;
@@ -78,6 +82,7 @@ static rex_result
 test_peer_decode(rex_view, rex_wire_ErrorReply *, rex_arena *, rex_u16, rex_error *);
 static void decode_error(rex_transfer *, rex_wire_ErrorReply *, rex_arena *, const char *);
 static rex_result test_close(rex_fs_file *, rex_fs_error *);
+static rex_result test_close_dir(rex_fs_dir *, rex_fs_error *);
 static rex_result test_read(rex_fs_file *, void *, rex_size, rex_size *, rex_fs_error *);
 static rex_result test_write(rex_fs_file *, const void *, rex_size, rex_size *, rex_fs_error *);
 static rex_result test_unlink(const char *, rex_fs_error *);
@@ -299,6 +304,7 @@ static int fixture_paths_equal(const char *left, const char *right)
 #define realloc test_realloc
 #define rex_arena_alloc test_arena_alloc
 #define rex_fs_close_file test_close
+#define rex_fs_close_dir test_close_dir
 #define rex_fs_read test_read
 #define rex_fs_write test_write
 #define rex_fs_unlink test_unlink
@@ -315,6 +321,7 @@ static int fixture_paths_equal(const char *left, const char *right)
 #undef realloc
 #undef rex_arena_alloc
 #undef rex_fs_close_file
+#undef rex_fs_close_dir
 #undef rex_fs_read
 #undef rex_fs_write
 #undef rex_fs_unlink
@@ -451,6 +458,18 @@ static rex_result fs_failure(rex_fs_error *err)
         err->native = EIO;
     }
     return REX_ERR_IO;
+}
+
+static rex_result test_close_dir(rex_fs_dir *dir, rex_fs_error *err)
+{
+    rex_result result = rex_fs_close_dir(dir, err);
+
+    if (dir != NULL) {
+        ++close_dir_calls;
+        if (fail_close_dir)
+            return fs_failure(err);
+    }
+    return result;
 }
 
 static rex_result test_close(rex_fs_file *file, rex_fs_error *err)
@@ -1562,6 +1581,74 @@ static void test_source_read_failures(void)
     CHECK(fixture_rmdir(directory) == 0);
 }
 
+static void test_source_directory_close_failure(void)
+{
+    char directory[200];
+    unsigned cleanup;
+
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
+    for (cleanup = 0U; cleanup < 2U; ++cleanup) {
+        rex_transfer transfer;
+        test_io io;
+        rex_wire_ErrorReply error;
+        rex_arena arena;
+        rex_fs_error cause;
+        char relative[1] = {0};
+        int progress = 0;
+
+        memset(&transfer, 0, sizeof(transfer));
+        memset(&io, 0, sizeof(io));
+        transfer.side = RT_SIDE_EXPORT;
+        transfer.phase = RT_PHASE_STREAM;
+        transfer.io.ctx = &io;
+        transfer.io.send = send_frame;
+        transfer.path_buf = directory;
+        transfer.rel_buf = relative;
+        transfer.work.export.depth = 1U;
+        transfer.work.export.frames[0].path_len = strlen(directory);
+        CHECK(rex_fs_opendir(directory, &transfer.work.export.frames[0].dir, &cause) == REX_OK);
+        rex_buf_init(&transfer.pending_body);
+        rex_arena_init(&arena);
+        close_dir_calls = 0U;
+        fail_close_dir = 1;
+        if (cleanup) {
+            cause.reason = REX_FS_REASON_NOT_FOUND;
+            cause.domain = REX_FS_NATIVE_ERRNO;
+            cause.native = ENOENT;
+            CHECK(
+                rt_operation_failure(
+                    &transfer,
+                    REX_ERR_IO,
+                    "internal_error",
+                    "source_readdir",
+                    directory,
+                    &cause
+                )
+                == REX_ERR_IO
+            );
+        } else {
+            CHECK(rt_export_step(&transfer, &progress, NULL) == REX_ERR_IO);
+        }
+        fail_close_dir = 0;
+        CHECK(close_dir_calls == 1U);
+        CHECK(transfer.work.export.depth == 0U && transfer.work.export.frames[0].dir == NULL);
+        decode_error(
+            &transfer,
+            &error,
+            &arena,
+            cleanup ? "transfer_source_missing" : "internal_error"
+        );
+        CHECK(error.has_system && error.system.has_os_code);
+        CHECK(error.system.os_code == (cleanup ? ENOENT : EIO));
+        CHECK(bytes_contain(error.details, cleanup ? "source_readdir" : "source_close_directory"));
+        rex_transfer_abort(&transfer);
+        CHECK(close_dir_calls == 1U && io.completions == 0U);
+        rex_arena_reset(&arena);
+        rex_buf_free(&transfer.pending_body);
+    }
+    CHECK(fixture_rmdir(directory) == 0);
+}
+
 static void test_export_entry_limit(void)
 {
     rex_transfer transfer;
@@ -1766,6 +1853,55 @@ static void test_replace_partial_removal(void)
     if (fixture_exists(b))
         CHECK(fixture_remove(b) == 0);
     CHECK(fixture_rmdir(root) == 0 && fixture_rmdir(directory) == 0);
+}
+
+static void test_destination_directory_close_failure(void)
+{
+    char directory[200], root[256], child[280];
+    unsigned changed;
+
+    CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
+    snprintf(root, sizeof(root), "%s/root", directory);
+    snprintf(child, sizeof(child), "%s/child", root);
+    for (changed = 0U; changed < 2U; ++changed) {
+        rex_transfer *transfer;
+        test_io io;
+        rex_wire_ErrorReply error;
+        rex_arena arena;
+
+        CHECK(fixture_mkdir(root) == 0);
+        if (changed)
+            CHECK(fixture_create_file(child) == 0);
+        memset(&io, 0, sizeof(io));
+        transfer = open_import(
+            &io,
+            root,
+            REX_WIRE_TRANSFER_OVERWRITE_REPLACE,
+            1U,
+            REX_WIRE_ROOT_KIND_DIRECTORY
+        );
+        close_dir_calls = 0U;
+        fail_close_dir = 1;
+        start_root(transfer, 0U);
+        fail_close_dir = 0;
+        CHECK(close_dir_calls == 1U && fixture_exists(root));
+        CHECK(!fixture_exists(child));
+        rex_arena_init(&arena);
+        decode_error(transfer, &error, &arena, "internal_error");
+        CHECK(error.has_system && error.system.os_code == EIO);
+        CHECK(bytes_contain(error.details, "destination_remove"));
+        check_partial(
+            &error,
+            changed ? REX_WIRE_DESTINATION_STATE_PARTIAL : REX_WIRE_DESTINATION_STATE_UNCHANGED,
+            0U
+        );
+        CHECK(io.completions == 0U);
+        rex_arena_reset(&arena);
+        rex_transfer_free(transfer);
+        CHECK(close_dir_calls == 1U);
+        CHECK(fixture_rmdir(root) == 0);
+    }
+    CHECK(fixture_rmdir(directory) == 0);
 }
 
 static void test_committed_and_warnings_without_allocations(void)
@@ -2393,6 +2529,7 @@ int main(void)
     RUN_TEST(test_conversion_error_classification);
     RUN_TEST(test_decode_error_classification);
     RUN_TEST(test_source_read_failures);
+    RUN_TEST(test_source_directory_close_failure);
     RUN_TEST(test_export_entry_size_change_warns);
     RUN_TEST(test_export_entry_limit);
     RUN_TEST(test_import_entry_limit);
@@ -2401,6 +2538,7 @@ int main(void)
     RUN_TEST(test_parent_creation_failure);
     RUN_TEST(test_destination_path_normalization);
     RUN_TEST(test_replace_partial_removal);
+    RUN_TEST(test_destination_directory_close_failure);
     RUN_TEST(test_entry_size_is_an_initial_hint);
     RUN_TEST(test_committed_and_warnings_without_allocations);
     RUN_TEST(test_completion_snapshot_without_allocations);

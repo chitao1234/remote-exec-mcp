@@ -26,6 +26,15 @@ struct rex_fs_dir {
     char *path;
 };
 
+#if defined(REX_PORT_TEST)
+static int fs_test_fail_close_dir;
+
+void rex_fs_test_fail_close_dir(int enabled)
+{
+    fs_test_fail_close_dir = enabled;
+}
+#endif
+
 void rex_fs_error_clear(rex_fs_error *err)
 {
     if (err == NULL)
@@ -580,20 +589,27 @@ rex_result rex_fs_readdir(
     }
 }
 
-void rex_fs_close_dir(rex_fs_dir *dir)
+rex_result rex_fs_close_dir(rex_fs_dir *dir, rex_fs_error *err)
 {
-    if (dir == NULL)
-        return;
-    if (dir->dir != NULL && closedir(dir->dir) != 0) {
-        rex_log_line log;
+    int result = 0;
+    int saved = 0;
 
-        rex_log_begin(&log, REX_LOG_WARN, "fs", "closedir failed");
-        rex_log_str(&log, "path", dir->path != NULL ? dir->path : "");
-        rex_log_errno(&log, errno);
-        rex_log_flush(&log);
+    rex_fs_error_clear(err);
+    if (dir == NULL)
+        return REX_OK;
+    if (dir->dir != NULL) {
+        result = closedir(dir->dir);
+        saved = errno;
+#if defined(REX_PORT_TEST)
+        if (result == 0 && fs_test_fail_close_dir) {
+            result = -1;
+            saved = EIO;
+        }
+#endif
     }
     free(dir->path);
     free(dir);
+    return result == 0 ? REX_OK : fail_errno(err, saved);
 }
 
 int rex_fs_name_equal(const char *left, const char *right)

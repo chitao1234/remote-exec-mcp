@@ -513,6 +513,23 @@ static rex_result rt_close_file(rex_transfer *transfer, rex_fs_error *err)
     return rex_fs_close_file(file, err);
 }
 
+/* Secondary cleanup failures must not replace the original transfer error. */
+static void rt_cleanup_dir(rex_transfer *transfer, rex_fs_dir *dir)
+{
+    rex_fs_error error;
+    rex_result result = rex_fs_close_dir(dir, &error);
+
+    if (result != REX_OK) {
+        rex_log_line log;
+
+        rex_log_begin(&log, REX_LOG_WARN, "transfer", "cleanup directory close failed");
+        rex_log_uint(&log, "stream", transfer->stream_id);
+        rex_log_int(&log, "native", error.native);
+        rex_log_result(&log, result);
+        rex_log_flush(&log);
+    }
+}
+
 static void rt_close_dirs(rex_transfer *transfer)
 {
     if (transfer->side != RT_SIDE_EXPORT)
@@ -520,7 +537,7 @@ static void rt_close_dirs(rex_transfer *transfer)
     while (transfer->work.export.depth > 0U) {
         --transfer->work.export.depth;
         if (transfer->work.export.frames[transfer->work.export.depth].dir != NULL)
-            rex_fs_close_dir(transfer->work.export.frames[transfer->work.export.depth].dir);
+            rt_cleanup_dir(transfer, transfer->work.export.frames[transfer->work.export.depth].dir);
         transfer->work.export.frames[transfer->work.export.depth].dir = NULL;
     }
 }
@@ -661,6 +678,8 @@ static const char *rt_failure_phase_text(const char *phase)
         return "could not inspect the source";
     if (strcmp(phase, "source_read") == 0)
         return "could not read the source";
+    if (strcmp(phase, "source_close_directory") == 0)
+        return "could not close the source directory";
     if (strcmp(phase, "filename_encoding") == 0)
         return "the path cannot be represented in the host encoding";
     return phase;
@@ -1419,7 +1438,7 @@ rt_export_push_dir(rex_transfer *transfer, unsigned root_index, const char *path
         }
         for (index = 0U; index < transfer->work.export.depth; ++index) {
             if (transfer->work.export.frames[index].canonical_hash == hash) {
-                rex_fs_close_dir(dir);
+                rt_cleanup_dir(transfer, dir);
                 return rt_source_failure(
                     transfer,
                     "transfer_source_unsupported",
@@ -1428,7 +1447,7 @@ rt_export_push_dir(rex_transfer *transfer, unsigned root_index, const char *path
             }
         }
     } else {
-        rex_fs_close_dir(dir);
+        rt_cleanup_dir(transfer, dir);
         return rt_operation_failure(
             transfer,
             REX_ERR_IO,
@@ -1808,9 +1827,21 @@ static rex_result rt_export_step(rex_transfer *transfer, int *progress, rex_erro
         }
         *progress = 1;
         if (!has_entry) {
-            rex_fs_close_dir(frame->dir);
+            rex_fs_dir *dir = frame->dir;
+            rex_result result;
+
             frame->dir = NULL;
             --transfer->work.export.depth;
+            result = rex_fs_close_dir(dir, &fs_error);
+            if (result != REX_OK)
+                return rt_operation_failure(
+                    transfer,
+                    result,
+                    "internal_error",
+                    "source_close_directory",
+                    transfer->path_buf,
+                    &fs_error
+                );
             if (transfer->work.export.depth == 0U) {
                 transfer->path_buf[0] = '\0';
                 transfer->rel_buf[0] = '\0';
@@ -2032,7 +2063,7 @@ static rex_result rt_remove_tree(rex_transfer *transfer, const char *path)
             rex_fs_error_clear(&fs_error);
             if (rex_fs_readdir(dir, name, sizeof(name), &child_meta, &has_entry, &fs_error)
                 != REX_OK) {
-                rex_fs_close_dir(dir);
+                rt_cleanup_dir(transfer, dir);
                 return rt_operation_failure(
                     transfer,
                     REX_ERR_IO,
@@ -2046,12 +2077,12 @@ static rex_result rt_remove_tree(rex_transfer *transfer, const char *path)
                 break;
             child = (char *)malloc(transfer->path_cap);
             if (child == NULL) {
-                rex_fs_close_dir(dir);
+                rt_cleanup_dir(transfer, dir);
                 return REX_ERR_NOMEM;
             }
             if (strlen(path) + strlen(name) + 2U > transfer->path_cap) {
                 free(child);
-                rex_fs_close_dir(dir);
+                rt_cleanup_dir(transfer, dir);
                 return rt_operation_failure(
                     transfer,
                     REX_ERR_INVALID,
@@ -2065,11 +2096,19 @@ static rex_result rt_remove_tree(rex_transfer *transfer, const char *path)
             result = rt_remove_tree(transfer, child);
             free(child);
             if (result != REX_OK) {
-                rex_fs_close_dir(dir);
+                rt_cleanup_dir(transfer, dir);
                 return result;
             }
         }
-        rex_fs_close_dir(dir);
+        if (rex_fs_close_dir(dir, &fs_error) != REX_OK)
+            return rt_operation_failure(
+                transfer,
+                REX_ERR_IO,
+                "internal_error",
+                "destination_remove",
+                path,
+                &fs_error
+            );
         rex_fs_error_clear(&fs_error);
         if (rex_fs_rmdir(path, &fs_error) != REX_OK)
             return rt_operation_failure(

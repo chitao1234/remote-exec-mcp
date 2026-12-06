@@ -24,6 +24,15 @@ struct rex_fs_dir {
     char *spec;
 };
 
+#if defined(REX_PORT_TEST)
+static int fs_test_fail_close_dir;
+
+void rex_fs_test_fail_close_dir(int enabled)
+{
+    fs_test_fail_close_dir = enabled;
+}
+#endif
+
 void rex_fs_error_clear(rex_fs_error *err)
 {
     if (err == NULL)
@@ -503,16 +512,22 @@ rex_result rex_fs_readdir(
     memset(&dir->buffer, 0, sizeof(dir->buffer));
     dir->count = 1U;
     if (dir->first) {
+        HDIR hdir = (HDIR)0xFFFF;
+
         rc = DosFindFirst(
             dir->spec,
-            &dir->hdir,
+            &hdir,
             FILE_READONLY | FILE_HIDDEN | FILE_SYSTEM | FILE_DIRECTORY | FILE_ARCHIVED,
             &dir->buffer,
             sizeof(dir->buffer),
             &dir->count,
             FIL_STANDARD
         );
-        dir->first = 0;
+        /* A failed DosFindFirst does not publish a valid search handle. */
+        if (rc == NO_ERROR) {
+            dir->hdir = hdir;
+            dir->first = 0;
+        }
     } else {
         dir->count = 1U;
         rc = DosFindNext(dir->hdir, &dir->buffer, sizeof(dir->buffer), &dir->count);
@@ -538,25 +553,23 @@ rex_result rex_fs_readdir(
     return REX_OK;
 }
 
-void rex_fs_close_dir(rex_fs_dir *dir)
+rex_result rex_fs_close_dir(rex_fs_dir *dir, rex_fs_error *err)
 {
-    APIRET rc;
+    APIRET rc = NO_ERROR;
 
+    rex_fs_error_clear(err);
     if (dir == NULL)
-        return;
+        return REX_OK;
     if (dir->hdir != (HDIR)0 && dir->hdir != (HDIR)0xFFFF) {
         rc = DosFindClose(dir->hdir);
-        if (rc != NO_ERROR) {
-            rex_log_line log;
-
-            rex_log_begin(&log, REX_LOG_WARN, "fs", "DosFindClose failed");
-            rex_log_str(&log, "path", dir->spec != NULL ? dir->spec : "");
-            rex_log_apiret(&log, (unsigned long)rc);
-            rex_log_flush(&log);
-        }
+#if defined(REX_PORT_TEST)
+        if (rc == NO_ERROR && fs_test_fail_close_dir)
+            rc = ERROR_ACCESS_DENIED;
+#endif
     }
     free(dir->spec);
     free(dir);
+    return rc == NO_ERROR ? REX_OK : fail_os2(err, rc);
 }
 
 static int

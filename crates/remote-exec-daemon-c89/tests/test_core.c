@@ -279,7 +279,8 @@ static void test_log_level_and_fields(void)
         strcmp(line.data, " text=`value` unsigned=42 signed=-7 result=`again` errno=5 apiret=123")
         == 0
     );
-    memset(oversized, 'x', sizeof(oversized));
+    memset(oversized, 'x', sizeof(oversized) - 1U);
+    oversized[sizeof(oversized) - 1U] = '\0';
     rex_log_str(&line, "overflow", oversized);
     CHECK(line.failed);
     rex_log_str(&line, "ignored", "after-overflow");
@@ -1087,7 +1088,7 @@ static void test_fs_errors(void)
         CHECK(rex_fs_opendir("rex-fs-test-core/file", &dir, &fs_err) == REX_ERR_IO);
         CHECK(fs_err.reason == REX_FS_REASON_NOT_DIRECTORY);
         if (dir != NULL)
-            rex_fs_close_dir(dir);
+            CHECK(rex_fs_close_dir(dir, NULL) == REX_OK);
     }
     CHECK(rex_fs_close_file(NULL, &fs_err) == REX_OK);
 
@@ -1179,7 +1180,7 @@ static void test_fs_directory_and_path_helpers(void)
         result = rex_fs_readdir(missing_dir, name, sizeof(name), &meta, &has_entry, &error);
         CHECK(result == REX_ERR_IO);
         CHECK(error.reason == REX_FS_REASON_NOT_FOUND);
-        rex_fs_close_dir(missing_dir);
+        CHECK(rex_fs_close_dir(missing_dir, NULL) == REX_OK);
         missing_dir = NULL;
     } else {
         CHECK(result == REX_ERR_IO);
@@ -1204,7 +1205,7 @@ static void test_fs_directory_and_path_helpers(void)
     CHECK(rex_fs_readdir(dir, name, 1U, &meta, &has_entry, &error) == REX_ERR_IO);
     CHECK(error.reason == REX_FS_REASON_NAME_TOO_LONG);
     CHECK(has_entry == 0);
-    rex_fs_close_dir(dir);
+    CHECK(rex_fs_close_dir(dir, NULL) == REX_OK);
     dir = NULL;
     CHECK(rex_fs_opendir("rex-fs-walk-core", &dir, &error) == REX_OK);
     CHECK(dir != NULL);
@@ -1216,7 +1217,25 @@ static void test_fs_directory_and_path_helpers(void)
         ++count;
     }
     CHECK(count == 1U);
-    rex_fs_close_dir(dir);
+    CHECK(rex_fs_close_dir(dir, NULL) == REX_OK);
+
+    dir = NULL;
+    CHECK(rex_fs_opendir("rex-fs-walk-core", &dir, &error) == REX_OK);
+    CHECK(rex_fs_readdir(dir, name, sizeof(name), &meta, &has_entry, &error) == REX_OK);
+    rex_fs_test_fail_close_dir(1);
+    CHECK(rex_fs_close_dir(dir, &error) == REX_ERR_IO);
+    rex_fs_test_fail_close_dir(0);
+    dir = NULL;
+#if defined(REX_PLATFORM_OS2)
+    CHECK(error.reason == REX_FS_REASON_DENIED);
+    CHECK(error.domain == REX_FS_NATIVE_OS2 && error.native == ERROR_ACCESS_DENIED);
+#else
+    CHECK(error.reason == REX_FS_REASON_OTHER);
+    CHECK(error.domain == REX_FS_NATIVE_ERRNO && error.native == EIO);
+#endif
+    CHECK(rex_fs_opendir("rex-fs-walk-core", &dir, &error) == REX_OK);
+    CHECK(rex_fs_close_dir(dir, &error) == REX_OK);
+    CHECK(error.reason == REX_FS_REASON_NONE && error.domain == REX_FS_NATIVE_NONE);
 
     CHECK(rex_fs_realpath(".", base, sizeof(base), &error) == REX_OK);
     CHECK(rex_fs_resolve_absolute(base, absolute, sizeof(absolute), &error) == REX_OK);
@@ -1241,7 +1260,8 @@ static void test_fs_directory_and_path_helpers(void)
 
     CHECK(rex_fs_unlink("rex-fs-walk-core/file", &error) == REX_OK);
     CHECK(rex_fs_rmdir("rex-fs-walk-core", &error) == REX_OK);
-    rex_fs_close_dir(NULL);
+    CHECK(rex_fs_close_dir(NULL, &error) == REX_OK);
+    CHECK(error.reason == REX_FS_REASON_NONE && error.domain == REX_FS_NATIVE_NONE);
 }
 
 int main(void)
