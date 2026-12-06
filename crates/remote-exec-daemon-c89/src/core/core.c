@@ -117,9 +117,6 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
     rex_time deadline;
     const char *port_name;
     const char *shell;
-    int saw_eof = 0;
-    int saw_exit = 0;
-    int exit_code = 0;
 
     if (core == NULL || core->loop == NULL || core->spawner == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid self-test core");
@@ -201,10 +198,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
             result = REX_ERR_IO;
             break;
         }
-        saw_eof = (view.capture == REX_CAPTURE_EOF);
-        saw_exit = (view.process == REX_PROCESS_EXITED);
-        exit_code = view.exit_code;
-        if (saw_eof && saw_exit)
+        if (view.capture == REX_CAPTURE_EOF && view.process == REX_PROCESS_EXITED)
             break;
         if (rex_time_reached(rex_time_now(), deadline)) {
             rex_error_set(err, REX_ERR_TIMEOUT, "self-test timed out");
@@ -222,13 +216,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
         if (!self_test_contains(&output, "c89-self-test")) {
             rex_error_set(err, REX_ERR_INVALID, "self-test output marker missing");
             result = REX_ERR_INVALID;
-        } else if (!saw_eof) {
-            rex_error_set(err, REX_ERR_INVALID, "self-test output EOF missing");
-            result = REX_ERR_INVALID;
-        } else if (!saw_exit) {
-            rex_error_set(err, REX_ERR_INVALID, "self-test process exit missing");
-            result = REX_ERR_INVALID;
-        } else if (exit_code != 0 || view.exit_signal != 0) {
+        } else if (view.exit_code != 0 || view.exit_signal != 0) {
             rex_error_set(err, REX_ERR_INVALID, "self-test command failed");
             result = REX_ERR_INVALID;
         }
