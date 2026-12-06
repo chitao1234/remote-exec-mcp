@@ -359,6 +359,12 @@ static void test_set_nonblocking(void)
     if (!make_pair(&client, &server))
         return;
     rex_error_clear(&err);
+    rex_net_test_force_nonblocking_failure(1);
+    check(
+        rex_net_set_nonblocking(client, &err) == REX_ERR_IO,
+        "set nonblocking reports injected syscall failure"
+    );
+    rex_error_clear(&err);
     check(rex_net_set_nonblocking(client, &err) == REX_OK, "set nonblocking");
     rex_net_close(client);
     rex_net_close(server);

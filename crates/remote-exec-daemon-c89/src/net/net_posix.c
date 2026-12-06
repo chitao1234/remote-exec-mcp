@@ -119,6 +119,7 @@ static int net_test_force_send_eintr;
 static int net_test_force_so_error_query_failure;
 static int net_test_force_so_error_value;
 static int net_test_force_getsockname_failure;
+static int net_test_force_nonblocking_failure;
 
 void rex_net_test_force_pending(int enabled)
 {
@@ -139,6 +140,11 @@ void rex_net_test_force_so_error(int query_failed, int so_error)
 void rex_net_test_force_getsockname_failure(int enabled)
 {
     net_test_force_getsockname_failure = enabled;
+}
+
+void rex_net_test_force_nonblocking_failure(int enabled)
+{
+    net_test_force_nonblocking_failure = enabled;
 }
 
 int rex_net_test_set_send_buffer(rex_net *net, rex_u32 bytes)
@@ -453,6 +459,13 @@ rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err)
         rex_error_set(err, REX_ERR_INVALID, "invalid net socket");
         return REX_ERR_INVALID;
     }
+#if defined(REX_NET_TEST)
+    if (net_test_force_nonblocking_failure) {
+        net_test_force_nonblocking_failure = 0;
+        rex_error_set(err, REX_ERR_IO, "cannot set the socket non-blocking");
+        return REX_ERR_IO;
+    }
+#endif
     flags = fcntl(net->fd, F_GETFL, 0);
     if (flags < 0 || fcntl(net->fd, F_SETFL, flags | O_NONBLOCK) < 0) {
         rex_error_set(err, REX_ERR_IO, "cannot set the socket non-blocking");

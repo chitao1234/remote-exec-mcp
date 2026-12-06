@@ -17,7 +17,7 @@
 - `accept`/`recv` 真超时和 `send_partial` 背压/`wait_writable` 真超时由共享 `net` suite 覆盖；
   `SO_ERROR` 非零与查询失败由同 suite 注入覆盖。POSIX 与 OS/2 的异步 stop 触发方式分别见
   B2/B4.5。
-- `rex_net_set_nonblocking` 成功/失败；重复监听同一地址/端口触发 bind/listen 错误；NULL/空
+- `rex_net_set_nonblocking` 成功和注入失败；重复监听同一地址/端口触发 bind/listen 错误；NULL/空
   listen host 的 wildcard 语义；注入 `getsockname` 失败并检查清理；invalid IPv4；`rex_net_close(NULL)`。
 - POSIX spawn 的 pipe/fork/pthread 失败、stop/EINTR 组合。
 - OS/2 相关项见 B4.5。
@@ -42,7 +42,7 @@
 ## P1（功能边界 / 故障注入）
 
 - block/buf：NULL/0/overflow/NOMEM；log flush 字段顺序/截断。
-- net：`rex_net_set_nonblocking` 成功/失败；listen bind/listen/getsockname 失败；
+- net：`rex_net_set_nonblocking` 成功和注入失败；listen bind/listen/getsockname 失败；
   invalid IPv4/空 host；`rex_net_close(NULL)`。
 - port：stdin closed/full、writer 失败、`rex_proc_finish_output`、spawn timeout、
   wait/release/pipe 边界。
@@ -246,7 +246,7 @@
 
 - accept/recv 真超时。
 - send 成功、nonblocking 背压、`send_partial`/`send_all` 和 `wait_writable` 成功/超时。
-- `set_nonblocking` 成功/失败。
+- `set_nonblocking` 成功/注入失败。
 - `rex_net_close(NULL)`。
 - `SO_ERROR` 非零和查询失败已由共享 `net` suite 覆盖。
 - 重复 bind/listen 失败、`getsockname` 注入失败、invalid IPv4、NULL/空 wildcard host。
