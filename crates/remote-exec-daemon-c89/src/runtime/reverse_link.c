@@ -288,7 +288,7 @@ static rex_result write_envelope_stream(
     return result;
 }
 
-rex_result send_message(
+rex_result reverse_link_send_message(
     link_state *link,
     rex_u32 stream_id,
     rex_message_kind kind,
@@ -297,6 +297,24 @@ rex_result send_message(
 )
 {
     return write_envelope_stream(link, stream_id, kind, body, err);
+}
+
+int reverse_link_has_mux(const link_state *link)
+{
+    return link != NULL && link->mux != NULL;
+}
+
+int reverse_link_stream_is_open(const link_state *link, rex_u32 stream_id)
+{
+    return reverse_link_has_mux(link) && stream_id != 0U
+           && rex_yamux_has_stream(link->mux, stream_id);
+}
+
+rex_u32 reverse_link_stream_send_window(const link_state *link, rex_u32 stream_id)
+{
+    if (!reverse_link_stream_is_open(link, stream_id))
+        return 0U;
+    return rex_yamux_send_window(link->mux, stream_id);
 }
 
 static rex_result flush_reply(link_state *link, exec_stream *stream, rex_error *err)

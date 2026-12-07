@@ -236,7 +236,7 @@ send_exec_opened(daemon_state *daemon, link_state *link, exec_session *session, 
     rex_buf_init(&body);
     result = rex_wire_ExecControlResponse_write(&body, &response, link->protocol_minor, err);
     if (result == REX_OK)
-        result = send_message(
+        result = reverse_link_send_message(
             link,
             session->state.attachment.stream_id,
             REX_MSG_EXEC_OPENED,
@@ -1003,15 +1003,15 @@ rex_result send_terminal(link_state *link, exec_session *session, rex_error *err
     if (!reverse_exec_state_has_terminal(&session->state)
         || session->state.attachment.terminal_sent)
         return REX_OK;
-    if (link == NULL || link->mux == NULL || session->state.attachment.stream_id == 0U)
+    if (link == NULL || session->state.attachment.stream_id == 0U)
         return REX_OK;
-    if (!rex_yamux_has_stream(link->mux, session->state.attachment.stream_id))
+    if (!reverse_link_stream_is_open(link, session->state.attachment.stream_id))
         return REX_OK;
     rex_buf_init(&body);
     result =
         rex_wire_SourceTerminal_write(&body, &session->state.terminal, link->protocol_minor, err);
     if (result == REX_OK)
-        result = send_message(
+        result = reverse_link_send_message(
             link,
             session->state.attachment.stream_id,
             REX_MSG_EXEC_TERMINAL,
@@ -1062,8 +1062,10 @@ static rex_result send_session_output(
     rex_source_view view;
 
     *made_progress = REX_FALSE;
-    if (session->state.retire.phase != EXEC_RETIRE_NONE || link == NULL || link->mux == NULL
+    if (session->state.retire.phase != EXEC_RETIRE_NONE || link == NULL
         || session->state.attachment.stream_id == 0U)
+        return REX_OK;
+    if (!reverse_link_has_mux(link))
         return REX_OK;
     if (!session->state.attachment.opened) {
         result = send_exec_opened(daemon, link, session, err);
@@ -1087,7 +1089,7 @@ static rex_result send_session_output(
         rex_buf_init(&body);
         result = rex_wire_ReplayInfo_write(&body, &replay, link->protocol_minor, err);
         if (result == REX_OK)
-            result = send_message(
+            result = reverse_link_send_message(
                 link,
                 session->state.attachment.stream_id,
                 REX_MSG_REPLAY_INFO,
@@ -1110,11 +1112,11 @@ static rex_result send_session_output(
         rex_wire_ExecOutputChunk text;
         rex_buf body;
 
-        if (!rex_yamux_has_stream(link->mux, session->state.attachment.stream_id)) {
+        if (!reverse_link_stream_is_open(link, session->state.attachment.stream_id)) {
             detach_session(daemon, session);
             return REX_OK;
         }
-        window = rex_yamux_send_window(link->mux, session->state.attachment.stream_id);
+        window = reverse_link_stream_send_window(link, session->state.attachment.stream_id);
         chunk = window > REVERSE_OUTPUT_WINDOW_MARGIN ? window - REVERSE_OUTPUT_WINDOW_MARGIN : 0U;
         if (chunk > budget)
             chunk = budget;
@@ -1156,7 +1158,7 @@ static rex_result send_session_output(
             rex_buf_init(&body);
             result = rex_wire_GapInfo_write(&body, &gap, link->protocol_minor, err);
             if (result == REX_OK)
-                result = send_message(
+                result = reverse_link_send_message(
                     link,
                     session->state.attachment.stream_id,
                     REX_MSG_EXEC_GAP,
@@ -1182,7 +1184,7 @@ static rex_result send_session_output(
         rex_buf_init(&body);
         result = rex_wire_ExecOutputChunk_write(&body, &text, link->protocol_minor, err);
         if (result == REX_OK)
-            result = send_message(
+            result = reverse_link_send_message(
                 link,
                 session->state.attachment.stream_id,
                 REX_MSG_EXEC_OUTPUT_CHUNK,
