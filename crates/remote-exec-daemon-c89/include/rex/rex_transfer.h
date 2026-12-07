@@ -22,6 +22,8 @@ typedef rex_result (*rex_transfer_send_fn)(
 );
 typedef rex_u32 (*rex_transfer_window_fn)(void *ctx, rex_u32 stream_id);
 
+/* The transfer copies this table but borrows ctx. ctx must outlive the
+   transfer and every callback invocation. */
 typedef struct {
     void *ctx;
     rex_transfer_send_fn send;
@@ -59,8 +61,9 @@ rex_result rex_transfer_import_open(
     const rex_transfer_limits *limits,
     rex_error *err
 );
-/* Operation failures are queued as typed terminal replies (including the
-   destination's partial outcome). OK may mean such a reply is pending.
+/* The caller retains input; complete frames are consumed synchronously.
+   Operation failures are queued as typed terminal replies, including the
+   destination's partial outcome. OK may mean such a reply is pending.
    Non-OK means protocol progress cannot continue: the stream owner must abort.
    Send AGAIN retains the exact pending frame and never repeats filesystem work. */
 rex_result rex_transfer_process(

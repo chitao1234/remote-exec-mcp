@@ -2094,6 +2094,9 @@ static rex_result rt_remove_tree(rex_transfer *transfer, const char *path)
             char *child;
             rex_fs_meta child_meta;
             rex_result result;
+            rex_size path_len;
+            rex_size name_len;
+            rex_size child_capacity;
 
             rex_fs_error_clear(&fs_error);
             if (rex_fs_readdir(dir, name, sizeof(name), &child_meta, &has_entry, &fs_error)
@@ -2110,13 +2113,10 @@ static rex_result rt_remove_tree(rex_transfer *transfer, const char *path)
             }
             if (!has_entry)
                 break;
-            child = (char *)malloc(transfer->path_cap);
-            if (child == NULL) {
-                rt_cleanup_dir(transfer, dir);
-                return REX_ERR_NOMEM;
-            }
-            if (strlen(path) + strlen(name) + 2U > transfer->path_cap) {
-                free(child);
+            path_len = strlen(path);
+            name_len = strlen(name);
+            if (path_len > transfer->path_cap - 2U
+                || name_len > transfer->path_cap - path_len - 2U) {
                 rt_cleanup_dir(transfer, dir);
                 return rt_operation_failure(
                     transfer,
@@ -2127,7 +2127,13 @@ static rex_result rt_remove_tree(rex_transfer *transfer, const char *path)
                     NULL
                 );
             }
-            snprintf(child, transfer->path_cap, "%s%c%s", path, rt_separator(), name);
+            child_capacity = path_len + name_len + 2U;
+            child = (char *)malloc(child_capacity);
+            if (child == NULL) {
+                rt_cleanup_dir(transfer, dir);
+                return REX_ERR_NOMEM;
+            }
+            snprintf(child, child_capacity, "%s%c%s", path, rt_separator(), name);
             result = rt_remove_tree(transfer, child);
             free(child);
             if (result != REX_OK) {
