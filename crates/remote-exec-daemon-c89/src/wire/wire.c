@@ -1,4 +1,5 @@
 #include "rex/rex_wire.h"
+#include "rex/rex_utf8.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -400,57 +401,11 @@ rex_result rex_wire_f64_write(rex_buf *out, double value, rex_error *err)
     return REX_OK;
 }
 
-rex_bool rex_wire_utf8_valid(const rex_u8 *data, rex_size len)
-{
-    rex_size index = 0U;
-
-    while (index < len) {
-        rex_u8 first = data[index];
-        rex_u32 code;
-        rex_u32 minimum;
-        rex_size need;
-        rex_size i;
-
-        ++index;
-        if (first < 0x80U)
-            continue;
-        if ((first & 0xE0U) == 0xC0U) {
-            code = (rex_u32)(first & 0x1FU);
-            minimum = 0x80U;
-            need = 1U;
-        } else if ((first & 0xF0U) == 0xE0U) {
-            code = (rex_u32)(first & 0x0FU);
-            minimum = 0x800U;
-            need = 2U;
-        } else if ((first & 0xF8U) == 0xF0U) {
-            code = (rex_u32)(first & 0x07U);
-            minimum = 0x10000U;
-            need = 3U;
-        } else {
-            return REX_FALSE;
-        }
-        if (len - index < need)
-            return REX_FALSE;
-        for (i = 0U; i < need; ++i) {
-            rex_u8 next = data[index + i];
-            if ((next & 0xC0U) != 0x80U)
-                return REX_FALSE;
-            code = (code << 6U) | (rex_u32)(next & 0x3FU);
-        }
-        index += need;
-        if (code < minimum || code > 0x10FFFFU)
-            return REX_FALSE;
-        if (code >= 0xD800U && code <= 0xDFFFU)
-            return REX_FALSE;
-    }
-    return REX_TRUE;
-}
-
 rex_result rex_wire_string_decode(rex_view bytes, rex_str *out, rex_arena *arena, rex_error *err)
 {
     char *copy;
 
-    if (!rex_wire_utf8_valid(bytes.data, bytes.len)) {
+    if (!rex_utf8_valid(bytes.data, bytes.len)) {
         rex_error_set(err, REX_ERR_INVALID, "invalid UTF-8 string");
         return REX_ERR_INVALID;
     }
@@ -539,7 +494,7 @@ static rex_bool rex_extension_value(rex_u8 kind, rex_view payload, int depth, re
         }
         return REX_TRUE;
     case 5U:
-        if (!rex_wire_utf8_valid(payload.data, payload.len)) {
+        if (!rex_utf8_valid(payload.data, payload.len)) {
             rex_error_set(err, REX_ERR_INVALID, "invalid extension UTF-8");
             return REX_FALSE;
         }
@@ -624,7 +579,7 @@ static rex_bool rex_extension_map(rex_view bytes, rex_size *offset, int depth, r
         key.data = bytes.data + *offset;
         key.len = (rex_size)key_len;
         *offset += key.len;
-        if (!rex_wire_utf8_valid(key.data, key.len)) {
+        if (!rex_utf8_valid(key.data, key.len)) {
             rex_error_set(err, REX_ERR_INVALID, "invalid extension key UTF-8");
             return REX_FALSE;
         }

@@ -1,4 +1,5 @@
 #include "rex/rex_transfer.h"
+#include "rex/rex_utf8.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -357,7 +358,7 @@ rt_convert_from_local(rex_transfer *transfer, const char *local, char **out, rex
             &fallback,
             err
         );
-        if (result == REX_OK && (fallback || !rex_wire_utf8_valid(text.data, text.len))) {
+        if (result == REX_OK && (fallback || !rex_utf8_valid(text.data, text.len))) {
             rex_error_set(err, REX_ERR_INVALID, "transfer path is not valid UTF-8");
             result = REX_ERR_INVALID;
         }
@@ -376,7 +377,7 @@ rt_convert_from_local(rex_transfer *transfer, const char *local, char **out, rex
         return result;
     }
 #else
-    if (!rex_wire_utf8_valid((const rex_u8 *)local, strlen(local))) {
+    if (!rex_utf8_valid((const rex_u8 *)local, strlen(local))) {
         rex_error_set(err, REX_ERR_INVALID, "transfer path is not valid UTF-8");
         return REX_ERR_INVALID;
     }
@@ -395,7 +396,7 @@ rt_convert_to_local(rex_transfer *transfer, const char *text, char **out, rex_er
 {
     REX_UNUSED(transfer);
     *out = NULL;
-    if (!rex_wire_utf8_valid((const rex_u8 *)text, strlen(text))) {
+    if (!rex_utf8_valid((const rex_u8 *)text, strlen(text))) {
         rex_error_set(err, REX_ERR_INVALID, "transfer path is not valid UTF-8");
         return REX_ERR_INVALID;
     }
@@ -815,7 +816,7 @@ static void rt_error_details(
     rt_detail_string(&details, "side", transfer->side == RT_SIDE_EXPORT ? "source" : "destination");
     if (domain != NULL)
         rt_detail_string(&details, "native_error_domain", domain);
-    if (path != NULL && rex_wire_utf8_valid((const rex_u8 *)path, strlen(path))) {
+    if (path != NULL && rex_utf8_valid((const rex_u8 *)path, strlen(path))) {
         /* Very long paths may be omitted; never emit invalid UTF-8 or truncate
            a native pathname into a different, apparently complete path. */
         rt_detail_string(&details, "path", path);
@@ -1332,7 +1333,7 @@ static rex_result rt_export_process_accept(
         rex_size pos;
 
         if (plans[index].len == 0U || plans[index].len > transfer->limits.max_path_bytes
-            || !rex_wire_utf8_valid((const rex_u8 *)plans[index].data, plans[index].len)) {
+            || !rex_utf8_valid((const rex_u8 *)plans[index].data, plans[index].len)) {
             rex_arena_reset(&arena);
             return rt_source_failure(transfer, "bad_request", "invalid transfer root plan name");
         }
@@ -2401,7 +2402,7 @@ rt_import_build_full_path(rex_transfer *transfer, const rex_str *rel_utf8, char 
         *out = transfer->path_buf;
         return REX_OK;
     }
-    if (!rex_wire_utf8_valid((const rex_u8 *)rel_utf8->data, rel_utf8->len))
+    if (!rex_utf8_valid((const rex_u8 *)rel_utf8->data, rel_utf8->len))
         return rt_destination_failure(
             transfer,
             "invalid_input",
@@ -3399,7 +3400,7 @@ rex_result rex_transfer_export_open(
         char *copy;
 
         if (patterns[index].len == 0U || patterns[index].len > limits->max_path_bytes
-            || !rex_wire_utf8_valid((const rex_u8 *)patterns[index].data, patterns[index].len)) {
+            || !rex_utf8_valid((const rex_u8 *)patterns[index].data, patterns[index].len)) {
             rt_fail(
                 transfer,
                 "invalid_input",
@@ -3447,7 +3448,7 @@ rex_result rex_transfer_export_open(
         rex_u64 size;
         rex_u32 mode;
 
-        if (!rex_wire_utf8_valid((const rex_u8 *)sources[index].data, sources[index].len)) {
+        if (!rex_utf8_valid((const rex_u8 *)sources[index].data, sources[index].len)) {
             rt_fail(
                 transfer,
                 "invalid_input",
@@ -3872,7 +3873,7 @@ rex_result rex_transfer_import_open(
         *out = transfer;
         return REX_OK;
     }
-    if (!rex_wire_utf8_valid((const rex_u8 *)open->destination.data, open->destination.len)) {
+    if (!rex_utf8_valid((const rex_u8 *)open->destination.data, open->destination.len)) {
         rt_fail(
             transfer,
             "invalid_input",
@@ -4095,7 +4096,7 @@ rex_result rex_transfer_import_open(
             *out = transfer;
             return REX_OK;
         }
-        if (!rex_wire_utf8_valid((const rex_u8 *)roots[index].name.data, roots[index].name.len)
+        if (!rex_utf8_valid((const rex_u8 *)roots[index].name.data, roots[index].name.len)
             || roots[index].name.len == 0U || roots[index].name.len > limits->max_path_bytes) {
             free(destination_utf8);
             rt_fail(
@@ -4271,7 +4272,7 @@ rex_result rex_transfer_import_open(
                     *out = transfer;
                     return REX_OK;
                 }
-                if (!rex_wire_utf8_valid(
+                if (!rex_utf8_valid(
                         (const rex_u8 *)roots[index].source_path.data,
                         roots[index].source_path.len
                     )) {

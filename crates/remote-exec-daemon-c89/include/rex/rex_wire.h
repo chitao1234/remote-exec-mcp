@@ -103,7 +103,6 @@ rex_wire_extensions_decode(rex_view bytes, rex_extensions *out, rex_arena *arena
 rex_size rex_wire_extensions_size(const rex_extensions *value);
 rex_result rex_wire_extensions_write(rex_buf *out, const rex_extensions *value, rex_error *err);
 
-rex_bool rex_wire_utf8_valid(const rex_u8 *data, rex_size len);
 rex_size rex_wire_field_size(rex_u32 id, rex_size payload);
 rex_result rex_wire_field_header(rex_buf *out, rex_u32 id, rex_size payload_len, rex_error *err);
 

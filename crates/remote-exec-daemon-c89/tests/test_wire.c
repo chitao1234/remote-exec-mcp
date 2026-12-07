@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "rex/rex_envelope.h"
+#include "rex/rex_utf8.h"
 #include "rex/rex_wire.h"
 #include "rex/generated/messages.h"
 #include "rex/generated/wire_types.h"
@@ -768,6 +769,8 @@ static void test_wire_scalar_edges(void)
     static const rex_u8 invalid_utf8[] = {0xC0U, 0x80U};
     static const rex_u8 valid_utf8[] = {0xE2U, 0x82U, 0xACU};
     static const rex_u8 truncated_utf8[] = {0xE2U, 0x82U};
+    static const rex_u8 surrogate_utf8[] = {0xEDU, 0xA0U, 0x80U};
+    static const rex_u8 above_unicode_utf8[] = {0xF4U, 0x90U, 0x80U, 0x80U};
     static const rex_u8 bool_two[] = {0x02U};
     static const rex_u8 bool_true[] = {0x01U};
     static const rex_u8 bool_false[] = {0x00U};
@@ -776,9 +779,13 @@ static void test_wire_scalar_edges(void)
 
     rex_arena_init(&arena);
     rex_error_clear(&err);
-    CHECK(rex_wire_utf8_valid(valid_utf8, sizeof(valid_utf8)));
-    CHECK(!rex_wire_utf8_valid(invalid_utf8, sizeof(invalid_utf8)));
-    CHECK(!rex_wire_utf8_valid(truncated_utf8, sizeof(truncated_utf8)));
+    CHECK(rex_utf8_valid(valid_utf8, sizeof(valid_utf8)));
+    CHECK(!rex_utf8_valid(invalid_utf8, sizeof(invalid_utf8)));
+    CHECK(!rex_utf8_valid(truncated_utf8, sizeof(truncated_utf8)));
+    CHECK(!rex_utf8_valid(surrogate_utf8, sizeof(surrogate_utf8)));
+    CHECK(!rex_utf8_valid(above_unicode_utf8, sizeof(above_unicode_utf8)));
+    CHECK(rex_utf8_valid(NULL, 0U));
+    CHECK(!rex_utf8_valid(NULL, 1U));
     CHECK(
         rex_wire_string_decode(view_of(invalid_utf8, sizeof(invalid_utf8)), &str, &arena, &err)
         == REX_ERR_INVALID

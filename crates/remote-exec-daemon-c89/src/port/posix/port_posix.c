@@ -4,6 +4,7 @@
 #include "rex/rex_log.h"
 #include "rex/rex_runtime.h"
 #include "rex/rex_time_raw.h"
+#include "rex/rex_utf8.h"
 #include "rex/rex_posix_test.h"
 
 #include <errno.h>
@@ -576,24 +577,6 @@ static rex_bool output_utf8_sequence_byte(rex_u8 lead, rex_size offset, rex_u8 b
     return (byte & 0xC0U) == 0x80U;
 }
 
-static rex_bool output_utf8_valid(const rex_u8 *data, rex_size len)
-{
-    rex_size offset = 0U;
-    while (offset < len) {
-        rex_u8 lead = data[offset];
-        rex_size sequence = output_utf8_sequence_length(lead);
-        rex_size index;
-        if (sequence == 0U || sequence > len - offset)
-            return REX_FALSE;
-        for (index = 1U; index < sequence; ++index) {
-            if (!output_utf8_sequence_byte(lead, index, data[offset + index]))
-                return REX_FALSE;
-        }
-        offset += sequence;
-    }
-    return REX_TRUE;
-}
-
 static rex_u8
 output_utf8_raw_byte(const rex_proc *proc, const rex_u8 *data, rex_size carry_len, rex_size offset)
 {
@@ -623,7 +606,7 @@ static rex_result sanitize_output_utf8(
 
     *output = data;
     *output_len = len;
-    if (carry_len == 0U && output_utf8_valid(data, len))
+    if (carry_len == 0U && rex_utf8_valid(data, len))
         return REX_OK;
     if (len > REX_SIZE_MAX - carry_len) {
         rex_error_set(err, REX_ERR_NOMEM, "output decoding size overflow");

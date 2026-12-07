@@ -18,6 +18,7 @@
 #include "rex/rex_log.h"
 #include "rex/rex_runtime.h"
 #include "rex/rex_time_raw.h"
+#include "rex/rex_utf8.h"
 
 /* Stack painting across the peer suite peaked near 4 KiB in the reader
    thread; keep the normal thread stack with room to spare. */
@@ -1822,44 +1823,6 @@ static rex_bool output_all_ascii(const rex_u8 *data, rex_size len)
     return REX_TRUE;
 }
 
-static rex_bool output_valid_utf8(const rex_u8 *data, rex_size len)
-{
-    rex_size offset = 0U;
-
-    while (offset < len) {
-        rex_u8 lead = data[offset];
-        rex_size sequence;
-        rex_size index;
-
-        if (lead < 0x80U) {
-            ++offset;
-            continue;
-        }
-        if (lead >= 0xC2U && lead <= 0xDFU)
-            sequence = 2U;
-        else if (lead >= 0xE0U && lead <= 0xEFU)
-            sequence = 3U;
-        else if (lead >= 0xF0U && lead <= 0xF4U)
-            sequence = 4U;
-        else
-            return REX_FALSE;
-        if (sequence > len - offset)
-            return REX_FALSE;
-        for (index = 1U; index < sequence; ++index) {
-            rex_u8 byte = data[offset + index];
-
-            if ((byte & 0xC0U) != 0x80U)
-                return REX_FALSE;
-            if (index == 1U
-                && ((lead == 0xE0U && byte < 0xA0U) || (lead == 0xEDU && byte > 0x9FU)
-                    || (lead == 0xF0U && byte < 0x90U) || (lead == 0xF4U && byte > 0x8FU)))
-                return REX_FALSE;
-        }
-        offset += sequence;
-    }
-    return REX_TRUE;
-}
-
 static rex_bool write_output_bytes(rex_proc *proc, const rex_u8 *data, rex_size len)
 {
     rex_size offset = 0U;
@@ -2076,7 +2039,7 @@ static void reader_main(void *argument)
             if (proc->encoding == NULL
                 || (proc->output_carry.len == 0U
                     && (rex_encoding_is_identity(proc->encoding)
-                            ? output_valid_utf8(block->data, (rex_size)got)
+                            ? rex_utf8_valid(block->data, (rex_size)got)
                             : output_all_ascii(block->data, (rex_size)got)))) {
                 rex_bool written = write_output_bytes(proc, block->data, (rex_size)got);
 

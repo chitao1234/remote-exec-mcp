@@ -91,6 +91,7 @@ CORE_SRCS = \
 	src/core/crash.c
 
 WIRE_SRCS = \
+	src/core/utf8.c \
 	src/wire/wire.c \
 	src/wire/envelope.c \
 	src/generated/contract.c \
@@ -122,6 +123,7 @@ CORE_TEST_SRCS = \
 	src/core/log.c \
 	src/core/config.c \
 	$(FS_SRCS) \
+	src/core/utf8.c \
 	src/wire/wire.c \
 	src/port/fake/port_fake.c
 
@@ -161,7 +163,7 @@ RUNNER_COMMON_SRCS = \
 	src/core/block.c \
 	src/core/log.c \
 	src/core/crash.c
-RUNNER_SRCS = $(RUNNER_COMMON_SRCS) $(PORT_SRCS) $(ENC_SRCS) $(NET_SRCS)
+RUNNER_SRCS = $(RUNNER_COMMON_SRCS) src/core/utf8.c $(PORT_SRCS) $(ENC_SRCS) $(NET_SRCS)
 
 POSIX_PORT_TEST_SRCS = \
 	src/core/source.c \
@@ -173,16 +175,19 @@ POSIX_PORT_TEST_SRCS = \
 	src/core/block.c \
 	src/core/mutex_posix.c \
 	src/core/log.c \
+	src/core/utf8.c \
 	src/port/posix/port_posix.c
 
 MAIN_CLI_TEST_SRCS = tests/test_main_cli.c src/core/source.c src/core/time.c \
 	src/core/error.c src/core/buf.c src/core/block.c src/core/log.c src/core/crash.c \
+	src/core/utf8.c \
 	$(BACKEND_SRCS)
 
 YAMUX_PEER_SRCS = \
 	tests/yamux_peer.c \
 	src/core/error.c \
 	src/core/buf.c \
+	src/core/utf8.c \
 	$(MUX_SRCS) \
 	src/wire/wire.c \
 	src/wire/envelope.c \
@@ -386,7 +391,7 @@ $(OS2_ENCODING_BIN): $(OS2_ENCODING_OBJS) $(SYS_LIBS)
 OS2_PORT_TEST_SRCS = tests/test_os2_port.c src/core/source.c src/core/time.c \
 	tests/test_port_shared.c \
 	src/core/error.c src/core/buf.c src/core/block.c src/core/log.c \
-	src/core/crash.c src/core/mutex_os2.c src/core/core.c src/core/config.c \
+	src/core/crash.c src/core/utf8.c src/core/mutex_os2.c src/core/core.c src/core/config.c \
 	src/port/os2/fs_os2.c src/port/os2/port_os2.c src/port/os2/encoding_os2.c
 OS2_PORT_OBJS = $(patsubst %.c,$(OBJ_DIR)/os2-port/%.o,$(OS2_PORT_TEST_SRCS))
 OS2_PORT_BIN = $(BIN_DIR)/test-os2-port$(EXE)
