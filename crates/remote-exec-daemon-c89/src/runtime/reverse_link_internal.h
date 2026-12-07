@@ -49,6 +49,7 @@ const char *reverse_link_connection(const link_state *link);
 rex_u32 reverse_link_wait_timeout_ms(daemon_state *daemon, link_state *link);
 int reverse_link_needs_socket_input(daemon_state *daemon, link_state *link);
 rex_result reverse_link_reset_stream_id(link_state *link, rex_u32 stream_id, rex_error *err);
+/* Borrowed for the current event-loop turn; callers may consume but not retain it. */
 rex_buf *reverse_link_stream_input(link_state *link, rex_u32 stream_id);
 rex_result finish_stream_error(
     daemon_state *daemon,

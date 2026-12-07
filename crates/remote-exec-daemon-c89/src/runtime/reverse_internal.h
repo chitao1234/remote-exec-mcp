@@ -158,6 +158,7 @@ struct link_state {
     rex_buf control_input;
     rex_buf control_reply;
     rex_message_kind control_reply_kind;
+    /* Link-owned decode scratch, borrowed by one synchronous handler at a time. */
     rex_arena arena;
     char connection[17];
     char observed_connection[17];
