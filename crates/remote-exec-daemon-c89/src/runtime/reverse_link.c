@@ -316,6 +316,16 @@ int reverse_link_has_mux(const link_state *link)
     return link != NULL && link->mux != NULL;
 }
 
+rex_bool reverse_link_is_ready(const link_state *link)
+{
+    return link != NULL && link->state == REVERSE_DONE;
+}
+
+const char *reverse_link_connection(const link_state *link)
+{
+    return (link != NULL) ? link->connection : "";
+}
+
 int reverse_link_stream_is_open(const link_state *link, rex_u32 stream_id)
 {
     return reverse_link_has_mux(link) && stream_id != 0U
@@ -1443,4 +1453,31 @@ rex_result reverse_link_connect(daemon_state *daemon, link_state *link, rex_erro
         return REX_ERR_NOMEM;
     }
     return REX_OK;
+}
+
+rex_u32 reverse_link_wait_timeout_ms(daemon_state *daemon, link_state *link)
+{
+    if (reverse_transport_pending(link) != 0U)
+        return REVERSE_WAIT_BUSY;
+    if (link->state != REVERSE_DONE)
+        return REVERSE_WAIT_ACTIVE;
+    if (reverse_exec_has_sessions(daemon))
+        return REVERSE_WAIT_ACTIVE;
+    if (reverse_transfer_active(link))
+        return REVERSE_WAIT_ACTIVE;
+    return REVERSE_WAIT_IDLE;
+}
+
+int reverse_link_needs_socket_input(daemon_state *daemon, link_state *link)
+{
+    if (link == NULL || link->mux == NULL || rex_yamux_input_blocked(link->mux))
+        return 0;
+    if (link->state != REVERSE_DONE || reverse_transfer_active(link)
+        || rex_yamux_output_bytes(link->mux) != 0U || reverse_transport_pending(link) != 0U)
+        return 1;
+    if (reverse_link_has_pending_replies(link))
+        return 1;
+    if (daemon->links.active != link)
+        return 0;
+    return reverse_exec_has_output(daemon);
 }

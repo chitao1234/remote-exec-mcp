@@ -133,35 +133,9 @@ pump_transport(daemon_state *daemon, link_state *link, rex_bool *made_progress, 
     return result;
 }
 
-static rex_u32 wait_timeout_ms(daemon_state *daemon, link_state *link)
-{
-    if (reverse_transport_pending(link) != 0U)
-        return REVERSE_WAIT_BUSY;
-    if (link->state != REVERSE_DONE)
-        return REVERSE_WAIT_ACTIVE;
-    if (reverse_exec_has_sessions(daemon))
-        return REVERSE_WAIT_ACTIVE;
-    if (reverse_transfer_active(link))
-        return REVERSE_WAIT_ACTIVE;
-    return REVERSE_WAIT_IDLE;
-}
-
 /* At idle, wait for the owner that can make progress. Protocol credit
    arrives on the socket; source output arrives through the event loop. This is
    derived work, not another saved credit or wakeup state. */
-static int link_needs_input(daemon_state *daemon, link_state *link)
-{
-    if (link == NULL || link->mux == NULL || rex_yamux_input_blocked(link->mux))
-        return 0;
-    if (link->state != REVERSE_DONE || reverse_transfer_active(link)
-        || rex_yamux_output_bytes(link->mux) != 0U || reverse_transport_pending(link) != 0U)
-        return 1;
-    if (reverse_link_has_pending_replies(link))
-        return 1;
-    if (daemon->links.active != link)
-        return 0;
-    return reverse_exec_has_output(daemon);
-}
 
 static rex_result drain_transport(daemon_state *daemon, link_state *link, rex_u32 timeout_ms)
 {
@@ -295,10 +269,10 @@ static rex_result run_link_loop(daemon_state *daemon, link_state *link, rex_erro
         made_progress |= step_progress;
         if (made_progress)
             continue;
-        if (link_needs_input(daemon, link)) {
+        if (reverse_link_needs_socket_input(daemon, link)) {
             result = reverse_transport_poll(
                 link,
-                wait_timeout_ms(daemon, link),
+                reverse_link_wait_timeout_ms(daemon, link),
                 &got_input,
                 &peer_closed,
                 err
@@ -310,8 +284,12 @@ static rex_result run_link_loop(daemon_state *daemon, link_state *link, rex_erro
         memset(&event, 0, sizeof(event));
         {
             rex_bool has_event = REX_FALSE;
-            rex_result got =
-                rex_loop_wait_event(core->loop, &event, wait_timeout_ms(daemon, link), &has_event);
+            rex_result got = rex_loop_wait_event(
+                core->loop,
+                &event,
+                reverse_link_wait_timeout_ms(daemon, link),
+                &has_event
+            );
 
             if (got != REX_OK)
                 return got;
@@ -398,7 +376,7 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
             result = REX_OK;
             break;
         }
-        if (link.state == REVERSE_DONE)
+        if (reverse_link_is_ready(&link))
             backoff = REVERSE_RECONNECT_MIN_MS;
         if (rex_stop_requested()) {
             core->stop_reason = REX_STOP_SIGNAL;
@@ -439,7 +417,7 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
     if (core->stop_reason == REX_STOP_NONE)
         core->stop_reason = REX_STOP_SHUTDOWN;
 
-    if (link.mux != NULL) {
+    if (reverse_link_has_mux(&link)) {
         rex_result drain = drain_transport(&daemon, &link, 200U);
 
         if (stop_result(core, drain)) {
@@ -511,7 +489,7 @@ failed: {
         return REX_ERR_INTERRUPTED;
     }
     rex_log_begin(&line, REX_LOG_WARN, "direct", "link transport failed");
-    rex_log_str(&line, "connection", link->connection);
+    rex_log_str(&line, "connection", reverse_link_connection(link));
     rex_log_result(&line, result);
     rex_log_str(&line, "message", link_error.message);
     rex_log_flush(&line);
@@ -537,7 +515,7 @@ static rex_result process_direct_candidate(daemon_state *daemon, rex_bool *made_
     {
         rex_log_line line;
         rex_log_begin(&line, REX_LOG_INFO, "direct", "candidate link lost");
-        rex_log_str(&line, "connection", candidate->connection);
+        rex_log_str(&line, "connection", reverse_link_connection(candidate));
         if (result != REX_OK) {
             rex_log_result(&line, result);
             rex_log_str(&line, "message", "candidate protocol or transport failed");
@@ -687,7 +665,7 @@ static rex_result run_direct(rex_core *core, rex_error *err)
             if (lost) {
                 rex_log_line line;
                 rex_log_begin(&line, REX_LOG_INFO, "direct", "active link lost");
-                rex_log_str(&line, "connection", active->connection);
+                rex_log_str(&line, "connection", reverse_link_connection(active));
                 rex_log_flush(&line);
                 reverse_link_disconnect(&daemon, active);
             }
@@ -707,9 +685,9 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         {
             link_state *waiting = daemon.links.active;
 
-            if (!link_needs_input(&daemon, waiting))
+            if (!reverse_link_needs_socket_input(&daemon, waiting))
                 waiting = daemon.links.candidate;
-            if (link_needs_input(&daemon, waiting)) {
+            if (reverse_link_needs_socket_input(&daemon, waiting)) {
                 rex_bool input;
                 rex_bool closed;
                 rex_error wait_error;
@@ -727,7 +705,7 @@ static rex_result run_direct(rex_core *core, rex_error *err)
                 if (result != REX_OK || closed) {
                     rex_log_line line;
                     rex_log_begin(&line, REX_LOG_INFO, "direct", "link lost");
-                    rex_log_str(&line, "connection", waiting->connection);
+                    rex_log_str(&line, "connection", reverse_link_connection(waiting));
                     rex_log_str(
                         &line,
                         "message",
@@ -783,7 +761,7 @@ static rex_result run_direct(rex_core *core, rex_error *err)
 done:
     if (listener != NULL)
         rex_net_close(listener);
-    if (daemon.links.active != NULL && daemon.links.active->mux != NULL) {
+    if (daemon.links.active != NULL && reverse_link_has_mux(daemon.links.active)) {
         rex_result drain = drain_transport(&daemon, daemon.links.active, 200U);
 
         if (stop_result(core, drain)) {
