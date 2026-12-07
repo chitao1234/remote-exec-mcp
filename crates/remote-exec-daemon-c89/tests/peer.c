@@ -96,6 +96,7 @@ static rex_result feed_yamux(rex_yamux *connection, const rex_u8 *data, rex_size
 #define PEER_LARGE_BYTES 307200U
 #define PEER_RESUME_BYTES 200000U
 #define PEER_SESSION_LIMIT 8U
+#define PEER_TRACKED_SESSION_CAPACITY (PEER_SESSION_LIMIT * 2U)
 
 typedef struct {
     rex_u32 id;
@@ -145,6 +146,8 @@ typedef struct peer {
     unsigned failures;
     int dumped_streams;
     unsigned checks;
+    char tracked_sessions[PEER_TRACKED_SESSION_CAPACITY][PEER_MAX_ID];
+    unsigned tracked_session_count;
 } peer;
 
 static rex_view view_of(const void *data, rex_size len)
@@ -1168,6 +1171,10 @@ done:
     return ok;
 }
 
+static int exec_release(peer *self, const char *session_id);
+static int
+exec_release_abandon_error(peer *self, const char *session_id, const char *expected_code);
+
 static int open_exec_full(
     peer *self,
     const char *command,
@@ -1182,7 +1189,100 @@ static int open_exec_full(
     session_id[0] = '\0';
     if (!send_exec_open(self, command, workdir, shell, REX_FALSE, stream_id))
         return 0;
-    return read_exec_opened(self, *stream_id, session_id, session_capacity);
+    if (!read_exec_opened(self, *stream_id, session_id, session_capacity))
+        return 0;
+    {
+        peer *owner = self->daemon_owner != NULL ? self->daemon_owner : self;
+        unsigned index;
+
+        for (index = 0U; index < owner->tracked_session_count; ++index) {
+            if (strcmp(owner->tracked_sessions[index], session_id) == 0)
+                return 1;
+        }
+        if (owner->tracked_session_count >= PEER_TRACKED_SESSION_CAPACITY) {
+            failf_at(
+                self,
+                __FILE__,
+                __LINE__,
+                "tracked session capacity exceeded (%u)",
+                PEER_TRACKED_SESSION_CAPACITY
+            );
+            return 0;
+        }
+        snprintf(
+            owner->tracked_sessions[owner->tracked_session_count],
+            sizeof(owner->tracked_sessions[owner->tracked_session_count]),
+            "%s",
+            session_id
+        );
+        ++owner->tracked_session_count;
+    }
+    return 1;
+}
+
+static void forget_tracked_session(peer *self, const char *session_id)
+{
+    peer *owner = self->daemon_owner != NULL ? self->daemon_owner : self;
+    unsigned index;
+
+    for (index = 0U; index < owner->tracked_session_count; ++index) {
+        if (strcmp(owner->tracked_sessions[index], session_id) == 0) {
+            --owner->tracked_session_count;
+            if (index != owner->tracked_session_count) {
+                memcpy(
+                    owner->tracked_sessions[index],
+                    owner->tracked_sessions[owner->tracked_session_count],
+                    sizeof(owner->tracked_sessions[index])
+                );
+            }
+            owner->tracked_sessions[owner->tracked_session_count][0] = '\0';
+            return;
+        }
+    }
+}
+
+static int cleanup_tracked_sessions(peer *self)
+{
+    peer *owner = self->daemon_owner != NULL ? self->daemon_owner : self;
+
+    capture_daemon_log(self);
+    if (owner->daemon_exited) {
+        /* Process exit is authoritative cleanup for its in-memory sessions. */
+        owner->tracked_session_count = 0U;
+        return 1;
+    }
+    while (owner->tracked_session_count != 0U) {
+        char session_id[PEER_MAX_ID];
+
+        snprintf(
+            session_id,
+            sizeof(session_id),
+            "%s",
+            owner->tracked_sessions[owner->tracked_session_count - 1U]
+        );
+        if (exec_release(self, session_id))
+            continue;
+        capture_daemon_log(self);
+        if (owner->daemon_exited) {
+            owner->tracked_session_count = 0U;
+            return 1;
+        }
+        /* A test may have observed server-side expiry or release after losing
+           its reply. Confirm that the recorded resource is already gone. */
+        if (exec_release_abandon_error(self, session_id, "unknown_session")) {
+            forget_tracked_session(self, session_id);
+            continue;
+        }
+        failf_at(
+            self,
+            __FILE__,
+            __LINE__,
+            "case cleanup could not release daemon session %s",
+            session_id
+        );
+        return 0;
+    }
+    return 1;
 }
 
 static int open_exec(
@@ -1558,6 +1658,8 @@ static int exec_release(peer *self, const char *session_id)
     ok = rex_wire_ExecRelease_write(&body, &release, self->protocol_minor, NULL) == REX_OK
          && send_control_stream(self, REX_MSG_EXEC_RELEASE, &body, REX_MSG_EXEC_RELEASED);
     rex_buf_free(&body);
+    if (ok)
+        forget_tracked_session(self, session_id);
     return ok;
 }
 
@@ -1582,6 +1684,8 @@ static int exec_release_abandon_error(peer *self, const char *session_id, const 
         && read_error_code(self, stream_id, code, sizeof(code)))
         ok = CHECK_TEXT(self, "abandon release error", expected_code, code);
     rex_buf_free(&body);
+    if (ok && strcmp(expected_code, "unknown_session") == 0)
+        forget_tracked_session(self, session_id);
     return ok;
 }
 
@@ -1605,7 +1709,7 @@ static int exec_abandon_open(peer *self, const char *session_id, rex_u32 *stream
     return ok;
 }
 
-static int read_released(peer *self, rex_u32 stream_id)
+static int read_released(peer *self, rex_u32 stream_id, const char *session_id)
 {
     rex_message_kind reply = REX_MSG_ERROR;
     rex_buf body;
@@ -1617,6 +1721,8 @@ static int read_released(peer *self, rex_u32 stream_id)
     rex_buf_free(&body);
     if (ok)
         read_stream_close(self, stream_id, PEER_EXEC_TIMEOUT_MS);
+    if (ok)
+        forget_tracked_session(self, session_id);
     return ok;
 }
 
@@ -1638,6 +1744,8 @@ static int exec_stop_unknown(peer *self, const char *session_id)
         && read_error_code(self, stream_id, code, sizeof(code)))
         ok = CHECK_TEXT(self, "abandoned stop error", "unknown_session", code);
     rex_buf_free(&body);
+    if (ok)
+        forget_tracked_session(self, session_id);
     return ok;
 }
 
@@ -1655,6 +1763,8 @@ static int exec_release_committed(peer *self, const char *session_id, rex_u64 fi
     ok = rex_wire_ExecRelease_write(&body, &release, self->protocol_minor, NULL) == REX_OK
          && send_control_stream(self, REX_MSG_EXEC_RELEASE, &body, REX_MSG_EXEC_RELEASED);
     rex_buf_free(&body);
+    if (ok)
+        forget_tracked_session(self, session_id);
     return ok;
 }
 
@@ -1682,6 +1792,8 @@ static int exec_release_committed_error(
         && read_error_code(self, stream_id, code, sizeof(code)))
         ok = CHECK_TEXT(self, "committed release error", expected_code, code);
     rex_buf_free(&body);
+    if (ok && strcmp(expected_code, "unknown_session") == 0)
+        forget_tracked_session(self, session_id);
     return ok;
 }
 
@@ -6725,8 +6837,8 @@ static void test_abandon_duplicate(peer *self)
         return;
     if (!exec_abandon_open(self, session_id, &second))
         return;
-    (void)read_released(self, first);
-    (void)read_released(self, second);
+    (void)read_released(self, first, session_id);
+    (void)read_released(self, second, session_id);
     (void)exec_stop_unknown(self, session_id);
 }
 
@@ -7695,14 +7807,19 @@ static int program_main(int argc, char **argv)
                 /* Keep going, but do not carry the failed transport state
                    into the next case. */
                 if (reconnect_daemon(&self, self.connection_id, sizeof(self.connection_id))) {
+                    self.transport_failed = 0;
                     reset_case_state(&self);
                 } else {
                     self.transport_failed = 1;
                     fprintf(stderr, "CASE %s: transport reset failed\n", self.case_name);
                 }
-            } else {
-                reset_case_state(&self);
             }
+            if (!self.transport_failed && !cleanup_tracked_sessions(&self)) {
+                self.transport_failed = 1;
+                fprintf(stderr, "CASE %s: session cleanup failed\n", self.case_name);
+            }
+            if (!self.transport_failed)
+                reset_case_state(&self);
         }
     }
     close_peer(&self, config_path);
