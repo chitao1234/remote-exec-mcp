@@ -6,6 +6,7 @@
 #include "rex/rex_time_raw.h"
 #include "rex/rex_utf8.h"
 #include "rex/rex_posix_test.h"
+#include "native_posix_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -124,27 +125,6 @@ static void stop_handler(int signal_number)
 
 static char posix_error_text[160];
 
-static void
-log_posix_failure(const char *file, int line, const char *api, int error, unsigned long value)
-{
-    rex_log_line log;
-
-    rex_log_begin(&log, REX_LOG_WARN, "posix", "operation failed");
-    rex_log_str(&log, "api", api);
-    rex_log_errno(&log, error);
-    rex_log_uint(&log, "value", value);
-    rex_log_str(&log, "file", file);
-    rex_log_int(&log, "source_line", line);
-    rex_log_flush(&log);
-}
-
-static void posix_fail(rex_error *err, const char *stage)
-{
-    int saved = errno;
-    snprintf(posix_error_text, sizeof(posix_error_text), "%s (errno=%d)", stage, saved);
-    rex_error_set(err, REX_ERR_IO, posix_error_text);
-}
-
 rex_result rex_stop_install(rex_error *err)
 {
     struct sigaction action;
@@ -154,11 +134,11 @@ rex_result rex_stop_install(rex_error *err)
     sigemptyset(&action.sa_mask);
     action.sa_flags = 0;
     if (sigaction(SIGTERM, &action, NULL) != 0) {
-        posix_fail(err, "signal(SIGTERM) installation failed");
+        rex_posix_fail(err, "signal(SIGTERM) installation failed");
         return REX_ERR_IO;
     }
     if (sigaction(SIGINT, &action, NULL) != 0) {
-        posix_fail(err, "signal(SIGINT) installation failed");
+        rex_posix_fail(err, "signal(SIGINT) installation failed");
         return REX_ERR_IO;
     }
     memset(&action, 0, sizeof(action));
@@ -166,7 +146,7 @@ rex_result rex_stop_install(rex_error *err)
     sigemptyset(&action.sa_mask);
     action.sa_flags = 0;
     if (sigaction(SIGPIPE, &action, NULL) != 0) {
-        posix_fail(err, "signal(SIGPIPE) installation failed");
+        rex_posix_fail(err, "signal(SIGPIPE) installation failed");
         return REX_ERR_IO;
     }
     memset(&action, 0, sizeof(action));
@@ -174,7 +154,7 @@ rex_result rex_stop_install(rex_error *err)
     sigemptyset(&action.sa_mask);
     action.sa_flags = 0;
     if (sigaction(SIGCHLD, &action, NULL) != 0) {
-        posix_fail(err, "signal(SIGCHLD) installation failed");
+        rex_posix_fail(err, "signal(SIGCHLD) installation failed");
         return REX_ERR_IO;
     }
     return REX_OK;
@@ -195,138 +175,10 @@ int rex_stop_requested(void)
     return rex_stop_flag != 0;
 }
 
-struct rex_loop {
-    rex_source_queue sources;
-    int wake_read;
-    int wake_write;
-    rex_bool wake_valid;
-    pthread_t owner_thread;
-    rex_loop_reaper_fn reaper;
-    void *reaper_ctx;
-    rex_bool pending_children;
-};
-
 struct rex_spawner {
     rex_proc *processes;
     pthread_t owner_thread;
 };
-
-static void set_nonblocking(int fd)
-{
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0) {
-        log_posix_failure(__FILE__, __LINE__, "fcntl(F_GETFL)", errno, (unsigned long)fd);
-        return;
-    }
-    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
-        log_posix_failure(__FILE__, __LINE__, "fcntl(O_NONBLOCK)", errno, (unsigned long)fd);
-}
-
-static void set_cloexec(int fd)
-{
-    int flags = fcntl(fd, F_GETFD, 0);
-    if (flags < 0) {
-        log_posix_failure(__FILE__, __LINE__, "fcntl(F_GETFD)", errno, (unsigned long)fd);
-        return;
-    }
-    if (fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0)
-        log_posix_failure(__FILE__, __LINE__, "fcntl(FD_CLOEXEC)", errno, (unsigned long)fd);
-}
-
-static void wake_byte(rex_loop *loop)
-{
-    char byte = 1;
-    ssize_t result;
-
-    if (loop == NULL || !loop->wake_valid)
-        return;
-    do {
-        result = write(loop->wake_write, &byte, 1U);
-    } while (result < 0 && errno == EINTR);
-    if (result < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
-        log_posix_failure(
-            __FILE__,
-            __LINE__,
-            "write(loop wake)",
-            errno,
-            (unsigned long)loop->wake_write
-        );
-}
-
-rex_result rex_loop_open(rex_loop **out, rex_error *err)
-{
-    rex_loop *loop;
-    int pipe_fds[2];
-    rex_result result;
-
-    if (out == NULL) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid loop output");
-        return REX_ERR_INVALID;
-    }
-    loop = (rex_loop *)calloc(1U, sizeof(*loop));
-    if (loop == NULL) {
-        rex_error_set(err, REX_ERR_NOMEM, "loop allocation failed");
-        return REX_ERR_NOMEM;
-    }
-    if (pipe(pipe_fds) != 0) {
-        posix_fail(err, "loop wake pipe failed");
-        free(loop);
-        return REX_ERR_IO;
-    }
-    loop->wake_read = pipe_fds[0];
-    loop->wake_write = pipe_fds[1];
-    set_nonblocking(loop->wake_read);
-    set_nonblocking(loop->wake_write);
-    set_cloexec(loop->wake_read);
-    set_cloexec(loop->wake_write);
-    result = rex_source_queue_init(&loop->sources, err);
-    if (result != REX_OK) {
-        if (close(loop->wake_read) != 0)
-            log_posix_failure(__FILE__, __LINE__, "close(wake_read)", errno, 0UL);
-        if (close(loop->wake_write) != 0)
-            log_posix_failure(__FILE__, __LINE__, "close(wake_write)", errno, 0UL);
-        free(loop);
-        return result;
-    }
-    loop->wake_valid = REX_TRUE;
-    loop->owner_thread = pthread_self();
-    *out = loop;
-    return REX_OK;
-}
-
-void rex_loop_close(rex_loop *loop)
-{
-    if (loop == NULL)
-        return;
-    rex_source_queue_free(&loop->sources);
-    if (loop->wake_valid) {
-        if (close(loop->wake_read) != 0)
-            log_posix_failure(
-                __FILE__,
-                __LINE__,
-                "close(wake_read)",
-                errno,
-                (unsigned long)loop->wake_read
-            );
-        if (close(loop->wake_write) != 0)
-            log_posix_failure(
-                __FILE__,
-                __LINE__,
-                "close(wake_write)",
-                errno,
-                (unsigned long)loop->wake_write
-            );
-    }
-    free(loop);
-}
-
-void rex_loop_set_reaper(rex_loop *loop, rex_loop_reaper_fn reaper, void *ctx)
-{
-    if (loop == NULL)
-        return;
-    loop->reaper = reaper;
-    loop->reaper_ctx = ctx;
-}
 
 const char *rex_platform_name(void)
 {
@@ -374,16 +226,6 @@ rex_time rex_time_now(void)
     return rex_time_from_ms(raw);
 }
 
-rex_source_queue *rex_loop_sources(rex_loop *loop)
-{
-    return loop != NULL ? &loop->sources : NULL;
-}
-
-void rex_loop_wake(rex_loop *loop)
-{
-    wake_byte(loop);
-}
-
 struct rex_proc {
     rex_proc *next;
     rex_spawner *spawner;
@@ -413,7 +255,7 @@ static void proc_lock(rex_proc *proc)
     int rc = pthread_mutex_lock(&proc->mutex);
 
     if (rc != 0)
-        log_posix_failure(__FILE__, __LINE__, "pthread_mutex_lock", rc, 0UL);
+        rex_posix_log_failure(__FILE__, __LINE__, "pthread_mutex_lock", rc, 0UL);
 }
 
 static void proc_unlock(rex_proc *proc)
@@ -421,7 +263,7 @@ static void proc_unlock(rex_proc *proc)
     int rc = pthread_mutex_unlock(&proc->mutex);
 
     if (rc != 0)
-        log_posix_failure(__FILE__, __LINE__, "pthread_mutex_unlock", rc, 0UL);
+        rex_posix_log_failure(__FILE__, __LINE__, "pthread_mutex_unlock", rc, 0UL);
 }
 
 static void proc_cond_wait(rex_proc *proc)
@@ -429,7 +271,7 @@ static void proc_cond_wait(rex_proc *proc)
     int rc = pthread_cond_wait(&proc->cond, &proc->mutex);
 
     if (rc != 0)
-        log_posix_failure(__FILE__, __LINE__, "pthread_cond_wait", rc, 0UL);
+        rex_posix_log_failure(__FILE__, __LINE__, "pthread_cond_wait", rc, 0UL);
 }
 
 static void proc_cond_broadcast(rex_proc *proc)
@@ -437,7 +279,7 @@ static void proc_cond_broadcast(rex_proc *proc)
     int rc = pthread_cond_broadcast(&proc->cond);
 
     if (rc != 0)
-        log_posix_failure(__FILE__, __LINE__, "pthread_cond_broadcast", rc, 0UL);
+        rex_posix_log_failure(__FILE__, __LINE__, "pthread_cond_broadcast", rc, 0UL);
 }
 
 static void proc_cond_signal(rex_proc *proc)
@@ -445,7 +287,7 @@ static void proc_cond_signal(rex_proc *proc)
     int rc = pthread_cond_signal(&proc->cond);
 
     if (rc != 0)
-        log_posix_failure(__FILE__, __LINE__, "pthread_cond_signal", rc, 0UL);
+        rex_posix_log_failure(__FILE__, __LINE__, "pthread_cond_signal", rc, 0UL);
 }
 
 static void proc_mutex_destroy(rex_proc *proc)
@@ -453,7 +295,7 @@ static void proc_mutex_destroy(rex_proc *proc)
     int rc = pthread_mutex_destroy(&proc->mutex);
 
     if (rc != 0)
-        log_posix_failure(__FILE__, __LINE__, "pthread_mutex_destroy", rc, 0UL);
+        rex_posix_log_failure(__FILE__, __LINE__, "pthread_mutex_destroy", rc, 0UL);
 }
 
 /* LinuxThreads associates a child with the thread that forked it. Reap on
@@ -492,7 +334,7 @@ static int reap_children(rex_spawner *spawner)
         if (waited == child_pid)
             rex_source_exited(proc->source, code, signal_number, REX_OK, 0UL);
         else {
-            log_posix_failure(__FILE__, __LINE__, "waitpid", saved, (unsigned long)child_pid);
+            rex_posix_log_failure(__FILE__, __LINE__, "waitpid", saved, (unsigned long)child_pid);
             rex_source_exited(proc->source, 0, 0, REX_ERR_IO, (unsigned long)saved);
         }
     }
@@ -777,7 +619,7 @@ static int write_batch(rex_proc *proc, const rex_u8 *data, rex_size len)
             ready = poll(&pfd, 1, 100);
         } while (ready < 0 && errno == EINTR);
         if (ready < 0) {
-            log_posix_failure(
+            rex_posix_log_failure(
                 __FILE__,
                 __LINE__,
                 "poll(stdin)",
@@ -794,7 +636,7 @@ static int write_batch(rex_proc *proc, const rex_u8 *data, rex_size len)
                 continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK)
                 continue;
-            log_posix_failure(
+            rex_posix_log_failure(
                 __FILE__,
                 __LINE__,
                 "write(stdin)",
@@ -804,7 +646,7 @@ static int write_batch(rex_proc *proc, const rex_u8 *data, rex_size len)
             return 0;
         }
         if (written == 0) {
-            log_posix_failure(
+            rex_posix_log_failure(
                 __FILE__,
                 __LINE__,
                 "write(stdin)",
@@ -953,7 +795,7 @@ static void *reader_main(void *argument)
     }
     if (proc->output_fd >= 0) {
         if (close(proc->output_fd) != 0)
-            log_posix_failure(__FILE__, __LINE__, "close(output_fd)", errno, 0UL);
+            rex_posix_log_failure(__FILE__, __LINE__, "close(output_fd)", errno, 0UL);
         proc->output_fd = -1;
     }
     return NULL;
@@ -992,7 +834,7 @@ static void *writer_main(void *argument)
         if (closed && batch.len == 0U) {
             if (proc->stdin_fd >= 0) {
                 if (close(proc->stdin_fd) != 0)
-                    log_posix_failure(__FILE__, __LINE__, "close(stdin_fd)", errno, 0UL);
+                    rex_posix_log_failure(__FILE__, __LINE__, "close(stdin_fd)", errno, 0UL);
                 proc->stdin_fd = -1;
             }
             break;
@@ -1008,7 +850,7 @@ static void kill_group(pid_t pid)
     if (kill(-pid, SIGKILL) != 0) {
         int group_error = errno;
         if (kill(pid, SIGKILL) != 0)
-            log_posix_failure(
+            rex_posix_log_failure(
                 __FILE__,
                 __LINE__,
                 "kill(proc group and pid)",
@@ -1016,7 +858,7 @@ static void kill_group(pid_t pid)
                 (unsigned long)pid
             );
         else
-            log_posix_failure(
+            rex_posix_log_failure(
                 __FILE__,
                 __LINE__,
                 "kill(proc group)",
@@ -1140,7 +982,7 @@ static void close_fd(int *fd)
 {
     if (*fd >= 0) {
         if (close(*fd) != 0)
-            log_posix_failure(__FILE__, __LINE__, "close", errno, (unsigned long)*fd);
+            rex_posix_log_failure(__FILE__, __LINE__, "close", errno, (unsigned long)*fd);
         *fd = -1;
     }
 }
@@ -1245,33 +1087,33 @@ rex_result rex_spawn(
     argv[argc] = NULL;
 
     if (spawn_pipe(stdin_pipe) != 0) {
-        posix_fail(err, "stdin pipe creation failed");
+        rex_posix_fail(err, "stdin pipe creation failed");
         return REX_ERR_IO;
     }
     if (spawn_pipe(output_pipe) != 0) {
-        posix_fail(err, "output pipe creation failed");
+        rex_posix_fail(err, "output pipe creation failed");
         close_fd(&stdin_pipe[0]);
         close_fd(&stdin_pipe[1]);
         return REX_ERR_IO;
     }
     if (spawn_pipe(error_pipe) != 0) {
-        posix_fail(err, "exec status pipe creation failed");
+        rex_posix_fail(err, "exec status pipe creation failed");
         close_fd(&stdin_pipe[0]);
         close_fd(&stdin_pipe[1]);
         close_fd(&output_pipe[0]);
         close_fd(&output_pipe[1]);
         return REX_ERR_IO;
     }
-    set_cloexec(stdin_pipe[0]);
-    set_cloexec(stdin_pipe[1]);
-    set_cloexec(output_pipe[0]);
-    set_cloexec(output_pipe[1]);
-    set_cloexec(error_pipe[0]);
-    set_cloexec(error_pipe[1]);
+    rex_posix_set_cloexec(stdin_pipe[0]);
+    rex_posix_set_cloexec(stdin_pipe[1]);
+    rex_posix_set_cloexec(output_pipe[0]);
+    rex_posix_set_cloexec(output_pipe[1]);
+    rex_posix_set_cloexec(error_pipe[0]);
+    rex_posix_set_cloexec(error_pipe[1]);
 
     pid = spawn_fork();
     if (pid < 0) {
-        posix_fail(err, "process fork failed");
+        rex_posix_fail(err, "process fork failed");
         close_fd(&stdin_pipe[0]);
         close_fd(&stdin_pipe[1]);
         close_fd(&output_pipe[0]);
@@ -1306,7 +1148,7 @@ rex_result rex_spawn(
         child_fail(error_pipe[1], 127);
     }
     if (setpgid(pid, pid) != 0 && errno != EACCES)
-        log_posix_failure(__FILE__, __LINE__, "setpgid(parent)", errno, (unsigned long)pid);
+        rex_posix_log_failure(__FILE__, __LINE__, "setpgid(parent)", errno, (unsigned long)pid);
     close_fd(&stdin_pipe[0]);
     close_fd(&output_pipe[1]);
     close_fd(&error_pipe[1]);
@@ -1327,7 +1169,7 @@ rex_result rex_spawn(
             close_fd(&stdin_pipe[1]);
             close_fd(&output_pipe[0]);
             if (kill(-pid, SIGKILL) != 0 && kill(pid, SIGKILL) != 0)
-                log_posix_failure(
+                rex_posix_log_failure(
                     __FILE__,
                     __LINE__,
                     "kill(spawn cleanup)",
@@ -1358,7 +1200,7 @@ rex_result rex_spawn(
         close_fd(&stdin_pipe[1]);
         close_fd(&output_pipe[0]);
         if (kill(-pid, SIGKILL) != 0 && kill(pid, SIGKILL) != 0)
-            log_posix_failure(
+            rex_posix_log_failure(
                 __FILE__,
                 __LINE__,
                 "kill(spawn alloc cleanup)",
@@ -1380,7 +1222,7 @@ rex_result rex_spawn(
         int rc = pthread_mutex_init(&proc->mutex, NULL);
         if (rc != 0) {
             if (kill(-pid, SIGKILL) != 0 && kill(pid, SIGKILL) != 0)
-                log_posix_failure(
+                rex_posix_log_failure(
                     __FILE__,
                     __LINE__,
                     "kill(mutex init cleanup)",
@@ -1404,7 +1246,7 @@ rex_result rex_spawn(
         rc = pthread_cond_init(&proc->cond, NULL);
         if (rc != 0) {
             if (kill(-pid, SIGKILL) != 0 && kill(pid, SIGKILL) != 0)
-                log_posix_failure(
+                rex_posix_log_failure(
                     __FILE__,
                     __LINE__,
                     "kill(cond init cleanup)",
@@ -1427,7 +1269,7 @@ rex_result rex_spawn(
             return REX_ERR_IO;
         }
     }
-    set_nonblocking(proc->stdin_fd);
+    rex_posix_set_nonblocking(proc->stdin_fd);
     rex_source_retain(proc->source);
     proc->next = spawner->processes;
     spawner->processes = proc;
@@ -1518,7 +1360,7 @@ void rex_proc_interrupt(rex_proc *proc)
     if (kill(-pid, SIGINT) != 0) {
         int group_error = errno;
         if (kill(pid, SIGINT) != 0)
-            log_posix_failure(
+            rex_posix_log_failure(
                 __FILE__,
                 __LINE__,
                 "kill(interrupt group and pid)",
@@ -1526,7 +1368,7 @@ void rex_proc_interrupt(rex_proc *proc)
                 (unsigned long)pid
             );
         else
-            log_posix_failure(
+            rex_posix_log_failure(
                 __FILE__,
                 __LINE__,
                 "kill(interrupt group)",
@@ -1555,21 +1397,21 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
     if (proc->writer_started) {
         rc = pthread_join(proc->writer, NULL);
         if (rc != 0) {
-            log_posix_failure(__FILE__, __LINE__, "pthread_join(writer)", rc, 0UL);
+            rex_posix_log_failure(__FILE__, __LINE__, "pthread_join(writer)", rc, 0UL);
             joined = REX_FALSE;
         }
     }
     if (proc->reader_started) {
         rc = pthread_join(proc->reader, NULL);
         if (rc != 0) {
-            log_posix_failure(__FILE__, __LINE__, "pthread_join(reader)", rc, 0UL);
+            rex_posix_log_failure(__FILE__, __LINE__, "pthread_join(reader)", rc, 0UL);
             joined = REX_FALSE;
         }
     }
     if (!joined) {
         /* A worker still references this process; leave it allocated rather
            than freeing memory the worker may still touch. */
-        log_posix_failure(
+        rex_posix_log_failure(
             __FILE__,
             __LINE__,
             "proc release abandoned",
@@ -1587,7 +1429,7 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
             waited = waitpid(child_pid, &status, 0);
         } while (waited < 0 && errno == EINTR);
         if (waited < 0 && errno != ECHILD)
-            log_posix_failure(
+            rex_posix_log_failure(
                 __FILE__,
                 __LINE__,
                 "waitpid(proc release)",
@@ -1598,7 +1440,7 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
     }
     unlink_proc(proc);
     if (proc->stdin_fd >= 0 && close(proc->stdin_fd) != 0)
-        log_posix_failure(
+        rex_posix_log_failure(
             __FILE__,
             __LINE__,
             "close(stdin_fd)",
@@ -1606,7 +1448,7 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
             (unsigned long)proc->stdin_fd
         );
     if (proc->output_fd >= 0 && close(proc->output_fd) != 0)
-        log_posix_failure(
+        rex_posix_log_failure(
             __FILE__,
             __LINE__,
             "close(output_fd)",
@@ -1619,10 +1461,10 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
     rex_buf_free(&proc->output_utf8);
     rc = pthread_cond_destroy(&proc->cond);
     if (rc != 0)
-        log_posix_failure(__FILE__, __LINE__, "pthread_cond_destroy", rc, 0UL);
+        rex_posix_log_failure(__FILE__, __LINE__, "pthread_cond_destroy", rc, 0UL);
     rc = pthread_mutex_destroy(&proc->mutex);
     if (rc != 0)
-        log_posix_failure(__FILE__, __LINE__, "pthread_mutex_destroy", rc, 0UL);
+        rex_posix_log_failure(__FILE__, __LINE__, "pthread_mutex_destroy", rc, 0UL);
     rex_source_release(proc->source);
     free(proc);
 }
@@ -1635,85 +1477,4 @@ void rex_proc_release(rex_proc *proc)
 void rex_proc_release_retired(rex_proc *proc)
 {
     proc_release_common(proc, REX_FALSE);
-}
-
-rex_result rex_loop_poll_event(rex_loop *loop, rex_event *event, rex_bool *has_event)
-{
-    if (has_event != NULL)
-        *has_event = REX_FALSE;
-    if (loop == NULL || event == NULL || has_event == NULL) {
-        rex_log_fatal_error("loop", "invalid poll arguments");
-        return REX_ERR_INVALID;
-    }
-    if (!pthread_equal(loop->owner_thread, pthread_self())) {
-        rex_log_fatal_error("loop", "poll from non-owner thread");
-        return REX_ERR_INVALID;
-    }
-    if (loop->reaper != NULL)
-        loop->pending_children = loop->reaper(loop->reaper_ctx) != 0;
-    if (rex_source_queue_poll(&loop->sources, &event->source, &event->token)) {
-        *has_event = REX_TRUE;
-    }
-    return REX_OK;
-}
-
-rex_result
-rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms, rex_bool *has_event)
-{
-    struct pollfd pfd;
-    char drain[64];
-    int result;
-    rex_result polled;
-
-    if (has_event != NULL)
-        *has_event = REX_FALSE;
-    if (loop == NULL || event == NULL || has_event == NULL) {
-        rex_log_fatal_error("loop", "invalid wait arguments");
-        return REX_ERR_INVALID;
-    }
-    polled = rex_loop_poll_event(loop, event, has_event);
-    if (polled != REX_OK || *has_event)
-        return polled;
-    if (timeout_ms == 0U)
-        return REX_OK;
-    if (timeout_ms > 2147483647U)
-        timeout_ms = 2147483647U;
-    /* Legacy LinuxThreads cannot wait for a child from a different thread.
-       Poll promptly on the fork owner while it owns live children. */
-    if (loop->pending_children && timeout_ms > 10U)
-        timeout_ms = 10U;
-    pfd.fd = loop->wake_read;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    {
-        rex_time deadline = rex_time_add(rex_time_now(), rex_duration_ms(timeout_ms));
-
-        for (;;) {
-            rex_u32 remaining;
-
-            if (rex_stop_requested())
-                return REX_ERR_INTERRUPTED;
-            remaining = rex_duration_timeout_ms(rex_time_remaining(rex_time_now(), deadline));
-            pfd.revents = 0;
-            result = poll(&pfd, 1, (int)remaining);
-            if (result >= 0)
-                break;
-            if (errno != EINTR) {
-                log_posix_failure(__FILE__, __LINE__, "poll(loop wake)", errno, 0UL);
-                return REX_ERR_IO;
-            }
-        }
-    }
-    if (result == 0)
-        return rex_loop_poll_event(loop, event, has_event);
-    for (;;) {
-        ssize_t count = read(loop->wake_read, drain, sizeof(drain));
-
-        if (count > 0)
-            continue;
-        if (count < 0 && errno == EINTR)
-            continue;
-        break;
-    }
-    return rex_loop_poll_event(loop, event, has_event);
 }

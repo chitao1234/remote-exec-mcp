@@ -46,7 +46,8 @@ SYS_STAMP =
 SYS_LIBS =
 FS_SRCS = src/port/posix/fs_posix.c
 NET_SRCS = src/net/net_posix.c
-PORT_SRCS = src/port/posix/port_posix.c src/core/mutex_posix.c
+PORT_SRCS = src/port/posix/port_posix.c src/port/posix/loop_posix.c \
+	src/port/posix/native_posix.c src/core/mutex_posix.c
 ENC_SRCS =
 PEER_EXTRA_CFLAGS = -DREX_PORT_TEST
 RUNNER_EXTRA_CFLAGS =
@@ -177,7 +178,7 @@ POSIX_PORT_TEST_SRCS = \
 	src/core/mutex_posix.c \
 	src/core/log.c \
 	src/core/utf8.c \
-	src/port/posix/port_posix.c
+	src/port/posix/port_posix.c src/port/posix/loop_posix.c src/port/posix/native_posix.c
 
 MAIN_CLI_TEST_SRCS = tests/test_main_cli.c src/core/source.c src/core/time.c \
 	src/core/error.c src/core/buf.c src/core/block.c src/core/log.c src/core/crash.c \
