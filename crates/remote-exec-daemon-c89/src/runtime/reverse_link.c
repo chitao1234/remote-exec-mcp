@@ -21,7 +21,7 @@
 
 static const char *active_connection_id(const daemon_state *daemon)
 {
-    return (daemon->active_link != NULL) ? daemon->active_link->connection : "";
+    return (daemon->links.active != NULL) ? daemon->links.active->connection : "";
 }
 
 static rex_bool str_equal(rex_str value, const char *expected)
@@ -88,6 +88,67 @@ void clear_stream(exec_stream *stream)
     stream->input_rejected = 0;
     stream->deadline = rex_time_from_ms(0U);
     stream->session = NULL;
+}
+
+void reverse_link_clear_stream(link_state *link, exec_stream *stream)
+{
+    REX_UNUSED(link);
+    clear_stream(stream);
+}
+
+rex_result reverse_link_finish_stream(link_state *link, rex_u32 stream_id, rex_error *err)
+{
+    if (link == NULL || link->mux == NULL) {
+        rex_error_set(err, REX_ERR_CLOSED, "link is closed");
+        return REX_ERR_CLOSED;
+    }
+    return rex_yamux_finish_stream(link->mux, stream_id, err);
+}
+
+void reverse_link_attach_exec(exec_stream *stream, exec_session *session, rex_time deadline)
+{
+    stream->role = REVERSE_STREAM_EXEC;
+    stream->session = session;
+    stream->deadline = deadline;
+}
+
+void reverse_link_begin_request(exec_stream *stream)
+{
+    stream->role = REVERSE_STREAM_REQUEST;
+    stream->session = NULL;
+}
+
+void reverse_link_wait_release(exec_stream *stream, exec_session *session)
+{
+    stream->role = REVERSE_STREAM_RELEASE_WAIT;
+    stream->session = session;
+}
+
+void reverse_link_begin_input(
+    exec_stream *stream,
+    exec_session *session,
+    rex_time deadline,
+    rex_u64 content_bytes
+)
+{
+    stream->role = REVERSE_STREAM_INPUT;
+    stream->session = session;
+    stream->deadline = deadline;
+    stream->content_bytes = content_bytes;
+    stream->received = 0U;
+    stream->interrupt_len = 0U;
+    stream->input_rejected = 0;
+}
+
+void reverse_link_reject_input(exec_stream *stream)
+{
+    stream->input_rejected = 1;
+}
+
+void reverse_link_attach_transfer(exec_stream *stream, rex_time deadline)
+{
+    stream->role = REVERSE_STREAM_TRANSFER;
+    stream->deadline = deadline;
 }
 
 void reverse_link_clear_session_streams(link_state *link, exec_session *session)
@@ -523,18 +584,42 @@ rex_result reverse_link_recv_registration_ack(
 
 void reverse_link_disconnect(daemon_state *daemon, link_state *link)
 {
-    if (daemon->active_link == link) {
+    if (daemon->links.active == link) {
         detach_sessions(daemon, rex_time_now());
-        daemon->active_link = NULL;
+        daemon->links.active = NULL;
     }
-    if (daemon->candidate_link == link)
-        daemon->candidate_link = NULL;
+    if (daemon->links.candidate == link)
+        daemon->links.candidate = NULL;
     reverse_link_teardown(link);
+}
+
+void reverse_link_set_active(daemon_state *daemon, link_state *link)
+{
+    daemon->links.active = link;
+}
+
+void reverse_link_reset_stream(link_state *link, exec_stream *stream, const char *component)
+{
+    if (stream == NULL)
+        return;
+    if (stream->id != 0U && link->mux != NULL) {
+        rex_result reset = rex_yamux_reset_stream(link->mux, stream->id, NULL);
+
+        if (reset != REX_OK && reset != REX_ERR_CLOSED) {
+            rex_log_line line;
+
+            rex_log_begin(&line, REX_LOG_WARN, component, "stream reset failed");
+            rex_log_uint(&line, "stream", stream->id);
+            rex_log_result(&line, reset);
+            rex_log_flush(&line);
+        }
+    }
+    clear_stream(stream);
 }
 
 void reverse_link_expire_candidate(daemon_state *daemon, rex_time now)
 {
-    link_state *candidate = daemon->candidate_link;
+    link_state *candidate = daemon->links.candidate;
     rex_log_line line;
 
     if (candidate == NULL || rex_time_is_unset(candidate->handshake_deadline)
@@ -549,7 +634,7 @@ void reverse_link_expire_candidate(daemon_state *daemon, rex_time now)
 static int link_is_candidate(daemon_state *daemon, link_state *link)
 {
     return daemon->core->config.connection_mode == REX_CONNECTION_DIRECT
-           && daemon->candidate_link == link;
+           && daemon->links.candidate == link;
 }
 
 rex_result reverse_link_flush_control_reply(daemon_state *daemon, link_state *link, rex_error *err)
@@ -564,12 +649,12 @@ rex_result reverse_link_flush_control_reply(daemon_state *daemon, link_state *li
         return REX_OK;
     /* A candidate may have waited while the old active connection changed. */
     if (kind == REX_MSG_ACTIVATED && direct) {
-        if (daemon->candidate_link != link
+        if (daemon->links.candidate != link
             || strcmp(link->observed_connection, active_connection_id(daemon)) != 0) {
             rex_error_set(err, REX_ERR_INVALID, "candidate activation became stale");
             return REX_ERR_INVALID;
         }
-        previous = daemon->active_link;
+        previous = daemon->links.active;
     }
     result = rex_yamux_write_stream(
         link->mux,
@@ -597,8 +682,8 @@ rex_result reverse_link_flush_control_reply(daemon_state *daemon, link_state *li
             reverse_link_disconnect(daemon, previous);
         }
         if (direct) {
-            daemon->active_link = link;
-            daemon->candidate_link = NULL;
+            daemon->links.active = link;
+            daemon->links.candidate = NULL;
         }
         link->state = REVERSE_DONE;
         reattach_owned_sessions(daemon, link);
@@ -725,7 +810,7 @@ handle_activate(daemon_state *daemon, link_state *link, rex_view body, rex_error
         rex_error_set(err, REX_ERR_INVALID, "activation connection id mismatch");
         return REX_ERR_INVALID;
     }
-    if (direct && daemon->candidate_link != link) {
+    if (direct && daemon->links.candidate != link) {
         rex_error_set(err, REX_ERR_INVALID, "activation is not for a candidate link");
         return REX_ERR_INVALID;
     }
@@ -1256,7 +1341,7 @@ rex_bool reverse_link_setup_candidate(
         reverse_link_teardown(slot);
         return REX_FALSE;
     }
-    daemon->candidate_link = slot;
+    daemon->links.candidate = slot;
     {
         rex_log_line line;
 

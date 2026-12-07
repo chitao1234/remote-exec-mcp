@@ -47,7 +47,22 @@ void reverse_link_make_connection(daemon_state *daemon, link_state *link);
 void reverse_link_init(link_state *link);
 void reverse_link_teardown(link_state *link);
 void reverse_link_disconnect(daemon_state *daemon, link_state *link);
+void reverse_link_set_active(daemon_state *daemon, link_state *link);
 void reverse_link_expire_candidate(daemon_state *daemon, rex_time now);
+void reverse_link_reset_stream(link_state *link, exec_stream *stream, const char *component);
+void reverse_link_clear_stream(link_state *link, exec_stream *stream);
+rex_result reverse_link_finish_stream(link_state *link, rex_u32 stream_id, rex_error *err);
+void reverse_link_attach_exec(exec_stream *stream, exec_session *session, rex_time deadline);
+void reverse_link_begin_request(exec_stream *stream);
+void reverse_link_wait_release(exec_stream *stream, exec_session *session);
+void reverse_link_begin_input(
+    exec_stream *stream,
+    exec_session *session,
+    rex_time deadline,
+    rex_u64 content_bytes
+);
+void reverse_link_reject_input(exec_stream *stream);
+void reverse_link_attach_transfer(exec_stream *stream, rex_time deadline);
 rex_bool reverse_link_setup_candidate(
     daemon_state *daemon,
     link_state *slot,

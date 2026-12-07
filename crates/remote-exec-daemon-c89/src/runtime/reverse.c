@@ -158,7 +158,7 @@ static int link_needs_input(daemon_state *daemon, link_state *link)
         return 1;
     if (reverse_link_has_pending_replies(link))
         return 1;
-    if (daemon->active_link != link)
+    if (daemon->links.active != link)
         return 0;
     return reverse_exec_has_output(daemon);
 }
@@ -377,8 +377,7 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
             rex_log_str(&line, "message", (err != NULL) ? err->message : "");
             rex_log_uint(&line, "backoff_ms", backoff);
             rex_log_flush(&line);
-            reverse_link_teardown(&link);
-            daemon.active_link = NULL;
+            reverse_link_disconnect(&daemon, &link);
             result = wait_backoff(&daemon, backoff, err);
             if (stop_result(core, result)) {
                 result = REX_OK;
@@ -393,7 +392,7 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
             backoff = next_backoff(backoff);
             continue;
         }
-        daemon.active_link = &link;
+        reverse_link_set_active(&daemon, &link);
         result = run_link_loop(&daemon, &link, err);
         if (stop_result(core, result)) {
             result = REX_OK;
@@ -523,7 +522,7 @@ failed: {
 
 static rex_result process_direct_candidate(daemon_state *daemon, rex_bool *made_progress)
 {
-    link_state *candidate = daemon->candidate_link;
+    link_state *candidate = daemon->links.candidate;
     rex_bool lost = REX_FALSE;
     rex_result result;
 
@@ -638,14 +637,14 @@ static rex_result run_direct(rex_core *core, rex_error *err)
                     break;
                 }
                 ++accepted;
-                if (daemon.candidate_link != NULL) {
+                if (daemon.links.candidate != NULL) {
                     rex_log_line line;
                     rex_log_begin(&line, REX_LOG_WARN, "direct", "extra connection closed");
                     rex_log_flush(&line);
                     rex_net_close(net);
                     continue;
                 }
-                slot = (daemon.active_link == &links[0]) ? &links[1] : &links[0];
+                slot = (daemon.links.active == &links[0]) ? &links[1] : &links[0];
                 if (!reverse_link_setup_candidate(&daemon, slot, net, now, err))
                     result = REX_OK;
             }
@@ -657,28 +656,28 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         if (result != REX_OK)
             break;
         now = rex_time_now();
-        result = reverse_link_expire_timers(&daemon, daemon.active_link, now, err);
+        result = reverse_link_expire_timers(&daemon, daemon.links.active, now, err);
         if (result != REX_OK)
             break;
         result = reverse_exec_expire_sessions(&daemon, now, err);
         if (result != REX_OK)
             break;
-        result = reverse_link_flush_replies(daemon.active_link, err);
+        result = reverse_link_flush_replies(daemon.links.active, err);
         if (result != REX_OK)
             break;
         result = reverse_exec_flush_sessions(&daemon, &step_progress, err);
         if (result != REX_OK)
             break;
         made_progress |= step_progress;
-        result = reverse_transfer_flush(&daemon, daemon.active_link, &step_progress, err);
+        result = reverse_transfer_flush(&daemon, daemon.links.active, &step_progress, err);
         if (result != REX_OK)
             break;
         made_progress |= step_progress;
 
         reverse_link_expire_candidate(&daemon, rex_time_now());
 
-        if (daemon.active_link != NULL) {
-            link_state *active = daemon.active_link;
+        if (daemon.links.active != NULL) {
+            link_state *active = daemon.links.active;
             result = direct_process_link(&daemon, active, &step_progress, &lost);
             if (stop_result(core, result)) {
                 result = REX_OK;
@@ -706,10 +705,10 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         if (made_progress)
             continue;
         {
-            link_state *waiting = daemon.active_link;
+            link_state *waiting = daemon.links.active;
 
             if (!link_needs_input(&daemon, waiting))
-                waiting = daemon.candidate_link;
+                waiting = daemon.links.candidate;
             if (link_needs_input(&daemon, waiting)) {
                 rex_bool input;
                 rex_bool closed;
@@ -784,8 +783,8 @@ static rex_result run_direct(rex_core *core, rex_error *err)
 done:
     if (listener != NULL)
         rex_net_close(listener);
-    if (daemon.active_link != NULL && daemon.active_link->mux != NULL) {
-        rex_result drain = drain_transport(&daemon, daemon.active_link, 200U);
+    if (daemon.links.active != NULL && daemon.links.active->mux != NULL) {
+        rex_result drain = drain_transport(&daemon, daemon.links.active, 200U);
 
         if (stop_result(core, drain)) {
             drain = REX_OK;

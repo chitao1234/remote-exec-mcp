@@ -257,7 +257,7 @@ static void fixture_open(runtime_fixture *fixture)
     CHECK(rex_core_init(&fixture->core, loop, spawner, &config, NULL) == REX_OK);
     fixture->daemon.core = &fixture->core;
     fixture->daemon.exec.max_open_sessions = config.max_open_sessions;
-    fixture->daemon.active_link = &fixture->link;
+    fixture->daemon.links.active = &fixture->link;
     reverse_link_init(&fixture->link);
     fixture->link.mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
     CHECK(fixture->link.mux != NULL);
@@ -1682,7 +1682,7 @@ static void test_activate_rejections(void)
     memset(&activate, 0, sizeof(activate));
     activate.connection_id = str_of("candidate");
     CHECK(rex_wire_Activate_write(&body, &activate, 0U, NULL) == REX_OK);
-    fixture.daemon.candidate_link = NULL;
+    fixture.daemon.links.candidate = NULL;
     strcpy(candidate.observed_connection, active_connection_id(&fixture.daemon));
     result = handle_activate(&fixture.daemon, &candidate, view_of(body.data, body.len), &err);
     CHECK(result == REX_ERR_INVALID);
@@ -1711,8 +1711,8 @@ static void test_activate_reply_backpressure(void)
     reverse_link_init(&previous);
     snprintf(previous.connection, sizeof(previous.connection), "previous");
     previous.state = REVERSE_DONE;
-    fixture.daemon.active_link = &previous;
-    fixture.daemon.candidate_link = &fixture.link;
+    fixture.daemon.links.active = &previous;
+    fixture.daemon.links.candidate = &fixture.link;
     fixture.link.control_id = id;
     fixture.link.state = REVERSE_WAIT_ACTIVATE;
     snprintf(fixture.link.connection, sizeof(fixture.link.connection), "candidate");
@@ -1745,7 +1745,7 @@ static void test_activate_reply_backpressure(void)
     CHECK(fixture.link.control_input.len == 0U);
     for (index = 0U; index < 4U; ++index) {
         CHECK(reverse_link_flush_control_reply(&fixture.daemon, &fixture.link, NULL) == REX_OK);
-        CHECK(fixture.daemon.active_link == &previous);
+        CHECK(fixture.daemon.links.active == &previous);
         CHECK(previous.state == REVERSE_DONE);
         CHECK(session->state.attachment.opened);
     }
@@ -1753,8 +1753,8 @@ static void test_activate_reply_backpressure(void)
     CHECK(reverse_link_flush_control_reply(&fixture.daemon, &fixture.link, NULL) == REX_OK);
     CHECK(fixture.link.control_reply_kind == 0);
     CHECK(fixture.link.state == REVERSE_DONE);
-    CHECK(fixture.daemon.active_link == &fixture.link);
-    CHECK(fixture.daemon.candidate_link == NULL);
+    CHECK(fixture.daemon.links.active == &fixture.link);
+    CHECK(fixture.daemon.links.candidate == NULL);
     CHECK(!session->state.attachment.opened);
     CHECK(rex_time_is_unset(session->state.detached_since));
     CHECK(rex_time_ms(foreign->state.detached_since) == 1234U);
@@ -2301,7 +2301,7 @@ static void candidate_open(runtime_fixture *fixture, link_state *candidate)
     candidate->mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
     CHECK(candidate->mux != NULL);
     fixture->core.config.connection_mode = REX_CONNECTION_DIRECT;
-    fixture->daemon.candidate_link = candidate;
+    fixture->daemon.links.candidate = candidate;
 }
 
 static void test_direct_candidate_timeout(void)
@@ -2316,14 +2316,14 @@ static void test_direct_candidate_timeout(void)
     candidate.handshake_deadline = rex_time_from_ms(1000U);
 
     reverse_link_expire_candidate(&fixture.daemon, rex_time_from_ms(999U));
-    CHECK(fixture.daemon.candidate_link == &candidate);
+    CHECK(fixture.daemon.links.candidate == &candidate);
     CHECK(candidate.mux != NULL);
-    CHECK(fixture.daemon.active_link == &fixture.link);
+    CHECK(fixture.daemon.links.active == &fixture.link);
 
     reverse_link_expire_candidate(&fixture.daemon, rex_time_from_ms(1000U));
-    CHECK(fixture.daemon.candidate_link == NULL);
+    CHECK(fixture.daemon.links.candidate == NULL);
     CHECK(candidate.mux == NULL);
-    CHECK(fixture.daemon.active_link == &fixture.link);
+    CHECK(fixture.daemon.links.active == &fixture.link);
     fixture_close(&fixture);
 }
 
@@ -2341,9 +2341,9 @@ static void test_direct_candidate_transport_failure(void)
 
     CHECK(process_direct_candidate(&fixture.daemon, &made_progress) == REX_OK);
     CHECK(!made_progress);
-    CHECK(fixture.daemon.candidate_link == NULL);
+    CHECK(fixture.daemon.links.candidate == NULL);
     CHECK(candidate.mux == NULL);
-    CHECK(fixture.daemon.active_link == &fixture.link);
+    CHECK(fixture.daemon.links.active == &fixture.link);
     CHECK(fixture.link.mux != NULL);
     fixture_close(&fixture);
 }
@@ -2358,7 +2358,7 @@ static void test_direct_candidate_setup_failure(void)
 
     fixture_open(&fixture);
     fixture.core.config.connection_mode = REX_CONNECTION_DIRECT;
-    fixture.daemon.active_link = &fixture.link;
+    fixture.daemon.links.active = &fixture.link;
     memset(&candidate, 0xA5, sizeof(candidate));
     memset(&error, 0, sizeof(error));
     fail_next_yamux_create = 1;
@@ -2371,8 +2371,8 @@ static void test_direct_candidate_setup_failure(void)
         &error
     ));
     CHECK(error.code == REX_ERR_NOMEM);
-    CHECK(fixture.daemon.candidate_link == NULL);
-    CHECK(fixture.daemon.active_link == &fixture.link);
+    CHECK(fixture.daemon.links.candidate == NULL);
+    CHECK(fixture.daemon.links.active == &fixture.link);
     CHECK(fixture.link.mux != NULL);
     CHECK(candidate.mux == NULL && candidate.transport.net == NULL);
     CHECK(candidate.state == REVERSE_WAIT_HELLO);
@@ -2415,8 +2415,8 @@ static void test_retire_after_candidate_turn(void)
         if (mode != 0U)
             reverse_link_disconnect(&fixture.daemon, &fixture.link);
         if (mode == 2U) {
-            fixture.daemon.candidate_link = NULL;
-            fixture.daemon.active_link = &candidate;
+            fixture.daemon.links.candidate = NULL;
+            fixture.daemon.links.active = &candidate;
             candidate.state = REVERSE_DONE;
         }
         post_event(&fixture, token, TEST_PROCESS_EXIT, 0);
@@ -2490,7 +2490,7 @@ static void test_detached_source_maintenance(void)
     CHECK(!rex_time_is_unset(deadline));
     candidate_open(&fixture, &candidate);
     reverse_link_disconnect(&fixture.daemon, &fixture.link);
-    CHECK(fixture.daemon.active_link == NULL);
+    CHECK(fixture.daemon.links.active == NULL);
     CHECK(reverse_exec_expire_sessions(&fixture.daemon, deadline, NULL) == REX_OK);
     CHECK(rex_time_is_unset(session->state.drain_deadline));
     /* Source facts can become complete without an output attachment. */
@@ -2508,7 +2508,7 @@ static void test_detached_source_maintenance(void)
     );
     CHECK(reverse_exec_expire_sessions(&fixture.daemon, deadline, NULL) == REX_OK);
     CHECK(fixture.daemon.exec.sessions == NULL);
-    CHECK(fixture.daemon.candidate_link == &candidate);
+    CHECK(fixture.daemon.links.candidate == &candidate);
     CHECK(rex_yamux_output_bytes(candidate.mux) == 0U);
     reverse_link_disconnect(&fixture.daemon, &candidate);
     fixture_close(&fixture);
@@ -2552,13 +2552,13 @@ static void test_candidate_activated_then_disconnected(void)
     recv_eof = REX_TRUE;
     direct_process_link(&fixture.daemon, &candidate, &progress, &lost);
     CHECK(lost && progress);
-    CHECK(fixture.daemon.active_link == &candidate);
-    CHECK(fixture.daemon.candidate_link == NULL);
+    CHECK(fixture.daemon.links.active == &candidate);
+    CHECK(fixture.daemon.links.candidate == NULL);
     CHECK(fixture.link.mux == NULL);
     /* The caller entered as candidate; disconnect must use its new role. */
     reverse_link_disconnect(&fixture.daemon, &candidate);
-    CHECK(fixture.daemon.active_link == NULL);
-    CHECK(fixture.daemon.candidate_link == NULL);
+    CHECK(fixture.daemon.links.active == NULL);
+    CHECK(fixture.daemon.links.candidate == NULL);
     CHECK(candidate.mux == NULL && !rex_time_is_unset(session->state.detached_since));
     CHECK(session->state.attachment.stream_id == 0U);
     CHECK(reverse_exec_flush_sessions(&fixture.daemon, &progress, NULL) == REX_OK);

@@ -410,9 +410,10 @@ rex_result reverse_transfer_open(
     link->transfer.slots[slot].transfer = transfer;
     link->transfer.slots[slot].stream_id = stream->id;
     ++link->transfer.count;
-    stream->role = REVERSE_STREAM_TRANSFER;
-    stream->deadline =
-        rex_time_add(rex_time_now(), rex_duration_ms((rex_u64)(core->config.request_timeout_ms)));
+    reverse_link_attach_transfer(
+        stream,
+        rex_time_add(rex_time_now(), rex_duration_ms((rex_u64)(core->config.request_timeout_ms)))
+    );
     rex_transfer_touch(transfer, rex_time_now());
     return REX_OK;
 }

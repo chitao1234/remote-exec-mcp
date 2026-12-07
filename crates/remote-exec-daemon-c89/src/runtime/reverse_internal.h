@@ -92,6 +92,8 @@ typedef struct {
     exec_retire retire;
 } reverse_exec_state;
 
+/* The link owns stream slots and their buffers/references. Exec and transfer
+   handlers borrow a slot only during the owning event-loop turn. */
 typedef struct {
     rex_u32 id;
     reverse_stream_role role;
@@ -142,6 +144,12 @@ typedef struct {
     unsigned count;
 } reverse_transfer_state;
 
+/* Non-owning selections; reverse_link.c owns activation and replacement. */
+typedef struct {
+    link_state *active;
+    link_state *candidate;
+} reverse_link_registry;
+
 struct link_state {
     reverse_transport_state transport;
     rex_yamux *mux;
@@ -173,9 +181,7 @@ typedef struct {
     rex_wire_InstanceId instance_id;
     unsigned long session_counter;
     exec_broker_state exec;
-    /* Non-owning link selections; reverse.c changes these pointers. */
-    link_state *active_link;
-    link_state *candidate_link;
+    reverse_link_registry links;
 } daemon_state;
 
 #endif
