@@ -1,4 +1,5 @@
 #include "rex/rex_wire.h"
+#include "rex/rex_wire_test.h"
 #include "rex/rex_utf8.h"
 
 #include <stdlib.h>
@@ -6,6 +7,15 @@
 
 #define REX_ARENA_BLOCK_SIZE 8192U
 #define REX_EXTENSION_MAX_DEPTH 64
+
+#if defined(REX_PORT_TEST)
+static int arena_test_fail_alloc;
+
+void rex_arena_test_fail_alloc(int enabled)
+{
+    arena_test_fail_alloc = enabled;
+}
+#endif
 
 struct rex_arena_block {
     rex_arena_block *next;
@@ -55,6 +65,12 @@ void *rex_arena_alloc(rex_arena *arena, rex_size size, rex_size align, rex_error
     }
     if (size == 0U)
         return NULL;
+#if defined(REX_PORT_TEST)
+    if (arena_test_fail_alloc) {
+        rex_error_set(err, REX_ERR_NOMEM, "injected arena allocation failure");
+        return NULL;
+    }
+#endif
     if (align < 1U)
         align = 1U;
     if ((align & (align - 1U)) != 0U) {

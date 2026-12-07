@@ -82,7 +82,13 @@ struct rex_yamux {
 };
 
 #if defined(REX_YAMUX_TEST)
+static int yamux_test_fail_create;
 static int yamux_test_fail_events;
+
+void rex_yamux_test_fail_create(int enabled)
+{
+    yamux_test_fail_create = enabled;
+}
 static int yamux_test_fail_data;
 static int yamux_test_fail_frames;
 static int yamux_test_fail_pending;
@@ -499,6 +505,13 @@ rex_yamux *rex_yamux_create(rex_yamux_mode mode, const rex_yamux_config *config,
     rex_yamux *connection;
     rex_yamux_config defaults;
 
+#if defined(REX_YAMUX_TEST)
+    if (yamux_test_fail_create) {
+        yamux_test_fail_create = 0;
+        rex_error_set(err, REX_ERR_NOMEM, "injected yamux allocation failure");
+        return NULL;
+    }
+#endif
     rex_yamux_default_config(&defaults);
     connection = (rex_yamux *)calloc(1U, sizeof(*connection));
     if (connection == NULL) {

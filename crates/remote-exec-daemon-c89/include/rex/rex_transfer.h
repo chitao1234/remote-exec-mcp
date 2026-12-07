@@ -87,9 +87,4 @@ int rex_transfer_failed(const rex_transfer *transfer);
 void rex_transfer_abort(rex_transfer *transfer);
 void rex_transfer_free(rex_transfer *transfer);
 
-#if defined(REX_PORT_TEST)
-int rex_transfer_test_exclude_match(const char *pattern, const char *path);
-int rex_transfer_test_exclude_pattern_valid(const char *pattern);
-#endif
-
 #endif

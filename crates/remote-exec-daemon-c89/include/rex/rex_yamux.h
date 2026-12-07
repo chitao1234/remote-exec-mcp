@@ -173,6 +173,7 @@ rex_bool rex_yamux_failed(const rex_yamux *connection);
 const char *rex_yamux_last_error(const rex_yamux *connection);
 
 #if defined(REX_YAMUX_TEST)
+void rex_yamux_test_fail_create(int enabled);
 void rex_yamux_test_fail_events(int enabled);
 void rex_yamux_test_fail_data(int enabled);
 void rex_yamux_test_fail_frames(int enabled);

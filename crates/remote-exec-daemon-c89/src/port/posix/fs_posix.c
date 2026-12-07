@@ -35,6 +35,50 @@ void rex_fs_test_fail_close_dir(int enabled)
 }
 #endif
 
+#if defined(REX_TRANSFER_TEST)
+static int fs_transfer_fail_read;
+static int fs_transfer_fail_close;
+static int fs_transfer_write_stage;
+static rex_size fs_transfer_write_prefix;
+static unsigned fs_transfer_unlink_remaining;
+static unsigned fs_transfer_read_calls;
+static unsigned fs_transfer_close_calls;
+
+void rex_fs_test_transfer_reset(void)
+{
+    fs_transfer_fail_read = fs_transfer_fail_close = fs_transfer_write_stage = 0;
+    fs_transfer_write_prefix = 0U;
+    fs_transfer_unlink_remaining = 0U;
+    fs_transfer_read_calls = fs_transfer_close_calls = 0U;
+}
+
+void rex_fs_test_fail_next_read(void)
+{
+    fs_transfer_fail_read = 1;
+}
+void rex_fs_test_fail_next_close_file(void)
+{
+    fs_transfer_fail_close = 1;
+}
+void rex_fs_test_write_prefix_then_fail(rex_size prefix)
+{
+    fs_transfer_write_prefix = prefix;
+    fs_transfer_write_stage = 1;
+}
+void rex_fs_test_fail_unlink_after(unsigned successful)
+{
+    fs_transfer_unlink_remaining = successful + 1U;
+}
+unsigned rex_fs_test_read_calls(void)
+{
+    return fs_transfer_read_calls;
+}
+unsigned rex_fs_test_close_file_calls(void)
+{
+    return fs_transfer_close_calls;
+}
+#endif
+
 void rex_fs_error_clear(rex_fs_error *err)
 {
     if (err == NULL)
@@ -370,6 +414,13 @@ rex_fs_read(rex_fs_file *file, void *data, rex_size capacity, rex_size *got, rex
         return REX_ERR_INVALID;
     }
     *got = 0U;
+#if defined(REX_TRANSFER_TEST)
+    ++fs_transfer_read_calls;
+    if (fs_transfer_fail_read) {
+        fs_transfer_fail_read = 0;
+        return fail_errno(err, EIO);
+    }
+#endif
     do {
         result = read(file->fd, data, capacity);
     } while (result < 0 && errno == EINTR);
@@ -395,6 +446,17 @@ rex_result rex_fs_write(
         return REX_ERR_INVALID;
     }
     *written = 0U;
+#if defined(REX_TRANSFER_TEST)
+    if (fs_transfer_write_stage == 2) {
+        fs_transfer_write_stage = 0;
+        return fail_errno(err, ENOSPC);
+    }
+    if (fs_transfer_write_stage == 1) {
+        if (len > fs_transfer_write_prefix)
+            len = fs_transfer_write_prefix;
+        fs_transfer_write_stage = 2;
+    }
+#endif
     do {
         result = write(file->fd, data, len);
     } while (result < 0 && errno == EINTR);
@@ -415,6 +477,14 @@ rex_result rex_fs_close_file(rex_fs_file *file, rex_fs_error *err)
     /* close may have consumed the descriptor even on EINTR. Never retry it. */
     result = close(file->fd);
     saved = errno;
+#if defined(REX_TRANSFER_TEST)
+    ++fs_transfer_close_calls;
+    if (result == 0 && fs_transfer_fail_close) {
+        fs_transfer_fail_close = 0;
+        result = -1;
+        saved = EIO;
+    }
+#endif
     free(file);
     return result == 0 ? REX_OK : fail_errno(err, saved);
 }
@@ -450,6 +520,10 @@ rex_result rex_fs_unlink(const char *path, rex_fs_error *err)
         fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
     }
+#if defined(REX_TRANSFER_TEST)
+    if (fs_transfer_unlink_remaining != 0U && --fs_transfer_unlink_remaining == 0U)
+        return fail_errno(err, EIO);
+#endif
     if (unlink(path) != 0)
         return fail_errno(err, errno);
     return REX_OK;

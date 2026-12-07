@@ -15,6 +15,8 @@ SYS_DIR := $(BUILD_ROOT)/sys
 
 META := $(GEN_DIR)/rex/rex_build_metadata.h
 META_SCRIPT := scripts/write_build_version_header.sh
+FLAGS_SCRIPT := scripts/write_if_changed.sh
+MANIFEST_SCRIPT := scripts/write_test_manifest.sh
 
 WATCOM ?= /opt/openwatcom-v2
 WCC = $(WATCOM)/binl64/wcc386
@@ -36,6 +38,8 @@ OS2TK_INCLUDE := $(SYS_DIR)/os2tk-h
 ifneq ($(filter posix fake,$(TARGET)),)
 PLATFORM_CFLAGS = -std=gnu89 $(WARN_FLAGS) -O2 -g -I$(GEN_DIR) -Iinclude \
 	-D_GNU_SOURCE -D_POSIX_C_SOURCE=200112L -pthread
+BUILD_CC = $(CC)
+BUILD_LD = $(CC)
 COMPILE_LINE = $(CC) $(PLATFORM_CFLAGS) $(DEP_FLAGS) -c -o $@
 define LINK
 	@mkdir -p $(dir $@)
@@ -49,13 +53,16 @@ NET_SRCS = src/net/net_posix.c
 PORT_SRCS = src/port/posix/port_posix.c src/port/posix/loop_posix.c \
 	src/port/posix/native_posix.c src/core/mutex_posix.c
 ENC_SRCS =
-PEER_EXTRA_CFLAGS = -DREX_PORT_TEST
-RUNNER_EXTRA_CFLAGS =
+PEER_PROFILE = port-test
+PEER_HOOK_SRCS = $(PEER_SRCS)
+RUNNER_PROFILE = plain
 else
 PLATFORM_CFLAGS = -bt=OS2 -q -w4 -ox -of+ -i=$(GEN_DIR) -i=include \
 	-i=$(OS2TK_INCLUDE) -i=$(WATCOM)/h -i=$(WATCOM)/h/os2 \
 	-DTCPV40HDRS -DBSD_SELECT -DINCL_NOPMAPI
 OS2_DEP_FLAGS = -ad=$(@:.o=.d) -adt=$@ -add=$< -adfs
+BUILD_CC = $(WCC)
+BUILD_LD = $(WLINK)
 COMPILE_LINE = $(WCC) $(PLATFORM_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@
 define LINK
 	@mkdir -p $(dir $@)
@@ -72,8 +79,9 @@ NET_SRCS = src/net/net_os2.c
 PORT_SRCS = src/port/os2/port_os2.c src/port/os2/helper_os2.c \
 	src/port/os2/native_os2.c src/core/mutex_os2.c
 ENC_SRCS = src/port/os2/encoding_os2.c
-PEER_EXTRA_CFLAGS = -DREX_OS2_TEST
-RUNNER_EXTRA_CFLAGS = -DREX_PORT_TEST
+PEER_PROFILE = os2-test
+PEER_HOOK_SRCS = tests/peer.c $(PORT_SRCS)
+RUNNER_PROFILE = port-test
 endif
 
 define COMPILE
@@ -117,6 +125,7 @@ endif
 CORE_TEST_SRCS = \
 	src/core/source.c \
 	tests/test_core.c \
+	tests/support/test_case.c \
 	src/core/core.c \
 	src/core/time.c \
 	src/core/error.c \
@@ -134,13 +143,19 @@ SELF_TEST_SRCS = tests/test_self_test.c tests/support/self_test_backend.c \
 	src/core/core.c src/core/block.c src/core/buf.c src/core/time.c \
 	src/core/error.c src/core/log.c src/core/mutex_fake.c
 
-RUNTIME_TEST_SRCS = tests/test_runtime.c $(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) \
-	src/runtime/reverse_transfer.c src/runtime/transfer.c \
-	src/port/fake/port_fake.c src/core/mutex_fake.c \
-	$(FS_SRCS) $(ENC_SRCS) $(NET_SRCS)
+RUNTIME_TEST_SRCS = tests/test_runtime.c tests/support/test_case.c \
+	tests/support/runtime_fixture.c tests/support/runtime_backend.c \
+	tests/support/runtime_net.c tests/runtime/exec.c tests/runtime/output.c \
+	tests/runtime/link.c \
+	tests/runtime/transport.c tests/runtime/transfer.c \
+	$(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) $(RUNTIME_SRCS) \
+	src/core/mutex_fake.c $(FS_SRCS) $(ENC_SRCS)
 
-TRANSFER_TEST_SRCS = tests/test_transfer.c src/core/error.c src/core/buf.c \
-	src/core/log.c src/core/time.c $(WIRE_SRCS) $(FS_SRCS) $(ENC_SRCS)
+TRANSFER_TEST_SRCS = tests/test_transfer.c tests/support/test_case.c \
+	tests/support/transfer_fixture.c tests/transfer/export.c tests/transfer/import.c \
+	tests/transfer/delivery.c tests/transfer/rules.c src/runtime/transfer.c \
+	src/core/error.c src/core/buf.c src/core/log.c src/core/time.c \
+	$(WIRE_SRCS) $(FS_SRCS) $(ENC_SRCS)
 
 WIRE_TEST_SRCS = tests/test_wire.c tests/test_wire_generated.c src/core/error.c \
 	src/core/buf.c $(WIRE_SRCS)
@@ -206,22 +221,54 @@ SUPERVISOR_PROBE_SRCS = tools/supervisor/probe_av.c
 SUPERVISOR_TEST_SRCS = tools/supervisor/test_os2.c
 SUPERVISOR_HOST_SRCS = tests/test_supervisor.c tools/supervisor/sup_core.c
 
-DAEMON_OBJS = $(patsubst %.c,$(OBJ_DIR)/daemon/%.o,$(DAEMON_SRCS))
-CORE_OBJS = $(patsubst %.c,$(OBJ_DIR)/core/%.o,$(CORE_TEST_SRCS))
-SELF_TEST_OBJS = $(patsubst %.c,$(OBJ_DIR)/self-test/%.o,$(SELF_TEST_SRCS))
-RUNTIME_OBJS = $(patsubst %.c,$(OBJ_DIR)/runtime/%.o,$(RUNTIME_TEST_SRCS))
-TRANSFER_OBJS = $(patsubst %.c,$(OBJ_DIR)/transfer/%.o,$(TRANSFER_TEST_SRCS))
-WIRE_OBJS = $(patsubst %.c,$(OBJ_DIR)/wire/%.o,$(WIRE_TEST_SRCS))
-YAMUX_OBJS = $(patsubst %.c,$(OBJ_DIR)/yamux/%.o,$(YAMUX_TEST_SRCS))
-NET_OBJS = $(patsubst %.c,$(OBJ_DIR)/net/%.o,$(NET_TEST_SRCS))
-PEER_OBJS = $(patsubst %.c,$(OBJ_DIR)/peer/%.o,$(PEER_SRCS))
-RUNNER_OBJS = $(patsubst %.c,$(OBJ_DIR)/runner/%.o,$(RUNNER_SRCS))
-POSIX_PORT_OBJS = $(patsubst %.c,$(OBJ_DIR)/posix-port/%.o,$(POSIX_PORT_TEST_SRCS))
-MAIN_CLI_OBJS = $(patsubst %.c,$(OBJ_DIR)/main-cli/%.o,$(MAIN_CLI_TEST_SRCS))
-YAMUX_PEER_OBJS = $(patsubst %.c,$(OBJ_DIR)/yamux-peer/%.o,$(YAMUX_PEER_SRCS))
-SUPERVISOR_OBJS = $(patsubst %.c,$(OBJ_DIR)/supervisor/%.o,$(SUPERVISOR_SRCS))
-SUPERVISOR_PROBE_OBJS = $(patsubst %.c,$(OBJ_DIR)/supervisor-probe/%.o,$(SUPERVISOR_PROBE_SRCS))
-SUPERVISOR_TEST_OBJS = $(patsubst %.c,$(OBJ_DIR)/supervisor-test/%.o,$(SUPERVISOR_TEST_SRCS))
+# Share objects by compiler flags. Extra test hooks affect only the sources
+# listed here; the rest of each suite reuses the common port-test profile.
+PORT_TEST_CFLAGS = -DREX_PORT_TEST
+CONFIG_TEST_CFLAGS = $(PORT_TEST_CFLAGS) -DREX_CONFIG_TEST
+RUNTIME_TEST_CFLAGS = $(PORT_TEST_CFLAGS) -DREX_RUNTIME_TEST -DREX_YAMUX_TEST
+TRANSFER_TEST_CFLAGS = $(PORT_TEST_CFLAGS) -DREX_TRANSFER_TEST
+YAMUX_TEST_CFLAGS = -DREX_YAMUX_TEST
+NET_TEST_CFLAGS = -DREX_NET_TEST
+OS2_TEST_CFLAGS = $(PORT_TEST_CFLAGS) -DREX_OS2_TEST
+ENCODING_TEST_CFLAGS = -DREX_OS2_ENCODING_TEST
+
+CONFIG_HOOK_SRCS = tests/test_core.c src/core/config.c
+RUNTIME_HOOK_SRCS = $(filter-out tests/support/test_case.c,\
+	$(filter tests/%,$(RUNTIME_TEST_SRCS))) \
+	src/runtime/reverse.c src/runtime/reverse_link.c
+TRANSFER_HOOK_SRCS = $(filter-out tests/support/test_case.c,\
+	$(filter tests/%,$(TRANSFER_TEST_SRCS))) $(FS_SRCS)
+OS2_PORT_HOOK_SRCS = tests/test_os2_port.c $(PORT_SRCS)
+
+DAEMON_OBJS = $(patsubst %.c,$(OBJ_DIR)/plain/%.o,$(DAEMON_SRCS))
+CORE_OBJS = $(patsubst %.c,$(OBJ_DIR)/port-test/%.o,\
+	$(filter-out $(CONFIG_HOOK_SRCS),$(CORE_TEST_SRCS))) \
+	$(patsubst %.c,$(OBJ_DIR)/config-test/%.o,$(CONFIG_HOOK_SRCS))
+SELF_TEST_OBJS = $(patsubst %.c,$(OBJ_DIR)/plain/%.o,$(SELF_TEST_SRCS))
+RUNTIME_OBJS = $(patsubst %.c,$(OBJ_DIR)/port-test/%.o,\
+	$(filter-out $(RUNTIME_HOOK_SRCS) $(MUX_SRCS),$(RUNTIME_TEST_SRCS))) \
+	$(patsubst %.c,$(OBJ_DIR)/runtime-test/%.o,$(RUNTIME_HOOK_SRCS)) \
+	$(patsubst %.c,$(OBJ_DIR)/yamux-test/%.o,$(MUX_SRCS))
+TRANSFER_OBJS = $(patsubst %.c,$(OBJ_DIR)/port-test/%.o,\
+	$(filter-out $(TRANSFER_HOOK_SRCS),$(TRANSFER_TEST_SRCS))) \
+	$(patsubst %.c,$(OBJ_DIR)/transfer-test/%.o,$(TRANSFER_HOOK_SRCS))
+WIRE_OBJS = $(patsubst %.c,$(OBJ_DIR)/port-test/%.o,$(WIRE_TEST_SRCS))
+YAMUX_OBJS = $(patsubst %.c,$(OBJ_DIR)/plain/%.o,\
+	$(filter-out tests/test_yamux.c $(MUX_SRCS),$(YAMUX_TEST_SRCS))) \
+	$(patsubst %.c,$(OBJ_DIR)/yamux-test/%.o,tests/test_yamux.c $(MUX_SRCS))
+NET_OBJS = $(patsubst %.c,$(OBJ_DIR)/plain/%.o,\
+	$(filter-out tests/test_net.c $(NET_SRCS),$(NET_TEST_SRCS))) \
+	$(patsubst %.c,$(OBJ_DIR)/net-test/%.o,tests/test_net.c $(NET_SRCS))
+PEER_OBJS = $(patsubst %.c,$(OBJ_DIR)/port-test/%.o,\
+	$(filter-out $(PEER_HOOK_SRCS),$(PEER_SRCS))) \
+	$(patsubst %.c,$(OBJ_DIR)/$(PEER_PROFILE)/%.o,$(PEER_HOOK_SRCS))
+RUNNER_OBJS = $(patsubst %.c,$(OBJ_DIR)/$(RUNNER_PROFILE)/%.o,$(RUNNER_SRCS))
+POSIX_PORT_OBJS = $(patsubst %.c,$(OBJ_DIR)/port-test/%.o,$(POSIX_PORT_TEST_SRCS))
+MAIN_CLI_OBJS = $(patsubst %.c,$(OBJ_DIR)/port-test/%.o,$(MAIN_CLI_TEST_SRCS))
+YAMUX_PEER_OBJS = $(patsubst %.c,$(OBJ_DIR)/port-test/%.o,$(YAMUX_PEER_SRCS))
+SUPERVISOR_OBJS = $(patsubst %.c,$(OBJ_DIR)/plain/%.o,$(SUPERVISOR_SRCS))
+SUPERVISOR_PROBE_OBJS = $(patsubst %.c,$(OBJ_DIR)/plain/%.o,$(SUPERVISOR_PROBE_SRCS))
+SUPERVISOR_TEST_OBJS = $(patsubst %.c,$(OBJ_DIR)/plain/%.o,$(SUPERVISOR_TEST_SRCS))
 SUPERVISOR_HOST_OBJS = $(patsubst %.c,$(BUILD_DIR)/host/obj/%.o,$(SUPERVISOR_HOST_SRCS))
 
 DAEMON_BIN = $(BIN_DIR)/$(DAEMON_NAME)$(EXE)
@@ -251,11 +298,8 @@ else
 TEST_BINS += $(DOSERROR_BIN) $(DOSERROR_PROBE_BIN)
 endif
 
-ifneq ($(TARGET),os2)
-MANIFEST_SRC = tests/posix-tests.txt
-else
-MANIFEST_SRC = tests/os2/tests.txt
-endif
+MANIFEST_SRC = tests/suites.txt
+
 MANIFEST = $(BIN_DIR)/tests.txt
 TEST_CONFIG = $(BIN_DIR)/daemon-c89.example.ini
 TEST_BUNDLE = $(DAEMON_BIN) $(TEST_BINS) $(RUNNER_BIN) $(MANIFEST) $(TEST_CONFIG)
@@ -268,7 +312,7 @@ SUPERVISOR_DIST_DIR = $(BUILD_DIR)/os2-supervisor
 	test-yamux-peer test-fake test-supervisor supervisor supervisor-test \
 	build-supervisor build-supervisor-test dist-os2-tests dist-os2-supervisor \
 	stage-os2-tests \
-	os2-tests format format-check clean force-build-version \
+	os2-tests format format-check clean force-build-version force-build-flags \
 	run-core run-runtime run-transfer run-posix-port run-wire run-yamux \
 	run-net run-peer build-yamux-peer
 
@@ -279,9 +323,9 @@ posix os2 fake:
 
 $(META): $(META_SCRIPT) force-build-version
 	@mkdir -p $(dir $@)
-	-@sh $(META_SCRIPT) "$@"
+	@sh $(META_SCRIPT) "$@"
 
-force-build-version:
+force-build-version force-build-flags:
 
 ifeq ($(TARGET),os2)
 $(SYS_STAMP):
@@ -292,81 +336,87 @@ $(SYS_STAMP):
 	@touch $@
 endif
 
-$(DAEMON_OBJS): $(OBJ_DIR)/daemon/%.o: %.c $(SYS_STAMP) $(META)
+# Flags are checked on every invocation, but unchanged content preserves the
+# stamp timestamp. A compiler/flags change therefore invalidates its profile.
+define WRITE_FLAGS
+	@sh $(FLAGS_SCRIPT) "$@" compiler $(BUILD_CC) flags $(PLATFORM_CFLAGS) \
+		linker $(BUILD_LD) libraries $(SYS_LIBS) hooks
+endef
+
+$(OBJ_DIR)/plain/.flags: $(FLAGS_SCRIPT) force-build-flags
+	$(WRITE_FLAGS)
+$(OBJ_DIR)/port-test/.flags: $(FLAGS_SCRIPT) force-build-flags
+	$(WRITE_FLAGS) $(PORT_TEST_CFLAGS)
+$(OBJ_DIR)/config-test/.flags: $(FLAGS_SCRIPT) force-build-flags
+	$(WRITE_FLAGS) $(CONFIG_TEST_CFLAGS)
+$(OBJ_DIR)/runtime-test/.flags: $(FLAGS_SCRIPT) force-build-flags
+	$(WRITE_FLAGS) $(RUNTIME_TEST_CFLAGS)
+$(OBJ_DIR)/transfer-test/.flags: $(FLAGS_SCRIPT) force-build-flags
+	$(WRITE_FLAGS) $(TRANSFER_TEST_CFLAGS)
+$(OBJ_DIR)/yamux-test/.flags: $(FLAGS_SCRIPT) force-build-flags
+	$(WRITE_FLAGS) $(YAMUX_TEST_CFLAGS)
+$(OBJ_DIR)/net-test/.flags: $(FLAGS_SCRIPT) force-build-flags
+	$(WRITE_FLAGS) $(NET_TEST_CFLAGS)
+$(OBJ_DIR)/os2-test/.flags: $(FLAGS_SCRIPT) force-build-flags
+	$(WRITE_FLAGS) $(OS2_TEST_CFLAGS)
+$(OBJ_DIR)/encoding-test/.flags: $(FLAGS_SCRIPT) force-build-flags
+	$(WRITE_FLAGS) $(ENCODING_TEST_CFLAGS)
+
+$(OBJ_DIR)/plain/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/plain/.flags
 	$(COMPILE) $<
+$(OBJ_DIR)/port-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/port-test/.flags
+	$(COMPILE) $(PORT_TEST_CFLAGS) $<
+$(OBJ_DIR)/config-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/config-test/.flags
+	$(COMPILE) $(CONFIG_TEST_CFLAGS) $<
+$(OBJ_DIR)/runtime-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/runtime-test/.flags
+	$(COMPILE) $(RUNTIME_TEST_CFLAGS) $<
+$(OBJ_DIR)/transfer-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/transfer-test/.flags
+	$(COMPILE) $(TRANSFER_TEST_CFLAGS) $<
+$(OBJ_DIR)/yamux-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/yamux-test/.flags
+	$(COMPILE) $(YAMUX_TEST_CFLAGS) $<
+$(OBJ_DIR)/net-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/net-test/.flags
+	$(COMPILE) $(NET_TEST_CFLAGS) $<
+$(OBJ_DIR)/os2-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/os2-test/.flags
+	$(COMPILE) $(OS2_TEST_CFLAGS) $<
+$(OBJ_DIR)/encoding-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/encoding-test/.flags
+	$(COMPILE) $(ENCODING_TEST_CFLAGS) $<
 
 $(DAEMON_BIN): $(DAEMON_OBJS) $(SYS_LIBS)
 	$(LINK)
 
-$(CORE_OBJS): $(OBJ_DIR)/core/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) -DREX_PORT_TEST -DREX_CONFIG_TEST $<
-
 $(CORE_BIN): $(CORE_OBJS) $(SYS_LIBS)
 	$(LINK)
-
-$(SELF_TEST_OBJS): $(OBJ_DIR)/self-test/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) $<
 
 $(SELF_TEST_BIN): $(SELF_TEST_OBJS) $(SYS_LIBS)
 	$(LINK)
 
-$(RUNTIME_OBJS): $(OBJ_DIR)/runtime/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) -DREX_PORT_TEST $<
-
 $(RUNTIME_BIN): $(RUNTIME_OBJS) $(SYS_LIBS)
 	$(LINK)
-
-$(TRANSFER_OBJS): $(OBJ_DIR)/transfer/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) -DREX_PORT_TEST $<
 
 $(TRANSFER_BIN): $(TRANSFER_OBJS) $(SYS_LIBS)
 	$(LINK)
 
-$(WIRE_OBJS): $(OBJ_DIR)/wire/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) -DREX_PORT_TEST $<
-
 $(WIRE_BIN): $(WIRE_OBJS) $(SYS_LIBS)
 	$(LINK)
-
-$(YAMUX_OBJS): $(OBJ_DIR)/yamux/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) -DREX_YAMUX_TEST $<
 
 $(YAMUX_BIN): $(YAMUX_OBJS) $(SYS_LIBS)
 	$(LINK)
 
-$(NET_OBJS): $(OBJ_DIR)/net/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) -DREX_NET_TEST $<
-
 $(NET_BIN): $(NET_OBJS) $(SYS_LIBS)
 	$(LINK)
-
-$(PEER_OBJS): $(OBJ_DIR)/peer/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) $(PEER_EXTRA_CFLAGS) $<
 
 $(PEER_BIN): $(PEER_OBJS) $(SYS_LIBS)
 	$(LINK)
 
-$(RUNNER_OBJS): $(OBJ_DIR)/runner/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) $(RUNNER_EXTRA_CFLAGS) $<
-
 $(RUNNER_BIN): $(RUNNER_OBJS) $(SYS_LIBS)
 	$(LINK)
-
-$(MAIN_CLI_OBJS): $(OBJ_DIR)/main-cli/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) -DREX_PORT_TEST $<
 
 $(MAIN_CLI_BIN): $(MAIN_CLI_OBJS) $(SYS_LIBS)
 	$(LINK)
 
 ifneq ($(TARGET),os2)
-$(POSIX_PORT_OBJS): $(OBJ_DIR)/posix-port/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) -DREX_PORT_TEST $<
-
 $(POSIX_PORT_BIN): $(POSIX_PORT_OBJS) $(SYS_LIBS)
 	$(LINK)
-
-$(YAMUX_PEER_OBJS): $(OBJ_DIR)/yamux-peer/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) -DREX_PORT_TEST $<
 
 $(YAMUX_PEER_BIN): $(YAMUX_PEER_OBJS) $(SYS_LIBS)
 	$(LINK)
@@ -375,19 +425,13 @@ endif
 ifeq ($(TARGET),os2)
 DOSERROR_TEST_SRCS = tests/doserror_test.c
 DOSERROR_PROBE_SRCS = tests/doserror_probe.c
-DOSERROR_OBJS = $(patsubst %.c,$(OBJ_DIR)/doserror/%.o,$(DOSERROR_TEST_SRCS))
-DOSERROR_PROBE_OBJS = $(patsubst %.c,$(OBJ_DIR)/doserror-probe/%.o,$(DOSERROR_PROBE_SRCS))
+DOSERROR_OBJS = $(patsubst %.c,$(OBJ_DIR)/port-test/%.o,$(DOSERROR_TEST_SRCS))
+DOSERROR_PROBE_OBJS = $(patsubst %.c,$(OBJ_DIR)/plain/%.o,$(DOSERROR_PROBE_SRCS))
 DOSERROR_BIN = $(BIN_DIR)/test-doserror$(EXE)
 DOSERROR_PROBE_BIN = $(BIN_DIR)/doserror-probe$(EXE)
 
-$(DOSERROR_OBJS): $(OBJ_DIR)/doserror/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) -DREX_PORT_TEST $<
-
 $(DOSERROR_BIN): $(DOSERROR_OBJS) $(SYS_LIBS)
 	$(LINK)
-
-$(DOSERROR_PROBE_OBJS): $(OBJ_DIR)/doserror-probe/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) $<
 
 $(DOSERROR_PROBE_BIN): $(DOSERROR_PROBE_OBJS) $(SYS_LIBS)
 	$(LINK)
@@ -396,11 +440,10 @@ OS2_ENCODING_TEST_SRCS = tests/test_os2_encoding.c src/core/error.c src/core/buf
 	src/core/log.c src/core/time.c src/core/mutex_os2.c \
 	src/port/os2/encoding_os2.c
 OS2_ENCODING_OBJS = \
-	$(patsubst %.c,$(OBJ_DIR)/os2-encoding/%.o,$(OS2_ENCODING_TEST_SRCS))
+	$(patsubst %.c,$(OBJ_DIR)/plain/%.o,\
+	$(filter-out tests/test_os2_encoding.c $(ENC_SRCS),$(OS2_ENCODING_TEST_SRCS))) \
+	$(patsubst %.c,$(OBJ_DIR)/encoding-test/%.o,tests/test_os2_encoding.c $(ENC_SRCS))
 OS2_ENCODING_BIN = $(BIN_DIR)/test-os2-encoding$(EXE)
-
-$(OS2_ENCODING_OBJS): $(OBJ_DIR)/os2-encoding/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) -DREX_OS2_ENCODING_TEST $<
 
 $(OS2_ENCODING_BIN): $(OS2_ENCODING_OBJS) $(SYS_LIBS)
 	$(LINK)
@@ -411,37 +454,43 @@ OS2_PORT_TEST_SRCS = tests/test_os2_port.c src/core/source.c src/core/time.c \
 	src/core/crash.c src/core/utf8.c src/core/mutex_os2.c src/core/core.c src/core/config.c \
 	src/port/os2/fs_os2.c src/port/os2/port_os2.c src/port/os2/helper_os2.c \
 	src/port/os2/native_os2.c src/port/os2/encoding_os2.c
-OS2_PORT_OBJS = $(patsubst %.c,$(OBJ_DIR)/os2-port/%.o,$(OS2_PORT_TEST_SRCS))
+OS2_PORT_OBJS = $(patsubst %.c,$(OBJ_DIR)/port-test/%.o,\
+	$(filter-out $(OS2_PORT_HOOK_SRCS),$(OS2_PORT_TEST_SRCS))) \
+	$(patsubst %.c,$(OBJ_DIR)/os2-test/%.o,$(OS2_PORT_HOOK_SRCS))
 OS2_PORT_BIN = $(BIN_DIR)/test-os2-port$(EXE)
-
-$(OS2_PORT_OBJS): $(OBJ_DIR)/os2-port/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) -DREX_OS2_TEST -DREX_PORT_TEST $<
 
 $(OS2_PORT_BIN): $(OS2_PORT_OBJS) $(SYS_LIBS)
 	$(LINK)
 
 TEST_BINS += $(OS2_ENCODING_BIN) $(OS2_PORT_BIN)
 
-$(SUPERVISOR_OBJS): $(OBJ_DIR)/supervisor/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) $<
-
 $(SUPERVISOR_BIN): $(SUPERVISOR_OBJS) $(SYS_LIBS)
 	$(LINK)
 
-$(SUPERVISOR_PROBE_OBJS): $(OBJ_DIR)/supervisor-probe/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) $<
-
 $(SUPERVISOR_PROBE_BIN): $(SUPERVISOR_PROBE_OBJS) $(SYS_LIBS)
 	$(LINK)
-
-$(SUPERVISOR_TEST_OBJS): $(OBJ_DIR)/supervisor-test/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) $<
 
 $(SUPERVISOR_TEST_BIN): $(SUPERVISOR_TEST_OBJS) $(SYS_LIBS)
 	$(LINK)
 endif
 
-$(SUPERVISOR_HOST_OBJS): $(BUILD_DIR)/host/obj/%.o: %.c
+# Only these translation units include the generated version header. Explicit
+# prerequisites also make the first build work before compiler .d files exist.
+ALL_OBJS = $(DAEMON_OBJS) $(CORE_OBJS) $(SELF_TEST_OBJS) $(RUNTIME_OBJS) \
+	$(TRANSFER_OBJS) $(WIRE_OBJS) $(YAMUX_OBJS) $(NET_OBJS) $(PEER_OBJS) \
+	$(RUNNER_OBJS) $(POSIX_PORT_OBJS) $(MAIN_CLI_OBJS) $(YAMUX_PEER_OBJS) \
+	$(DOSERROR_OBJS) $(DOSERROR_PROBE_OBJS) $(OS2_ENCODING_OBJS) $(OS2_PORT_OBJS) \
+	$(SUPERVISOR_OBJS) $(SUPERVISOR_PROBE_OBJS) $(SUPERVISOR_TEST_OBJS)
+VERSION_OBJS = $(filter %/src/runtime/reverse_link.o \
+	%/tests/test_core.o,$(ALL_OBJS))
+$(VERSION_OBJS): $(META)
+
+HOST_FLAGS = $(BUILD_DIR)/host/obj/.flags
+$(HOST_FLAGS): $(FLAGS_SCRIPT) force-build-flags
+	@sh $(FLAGS_SCRIPT) "$@" compiler $(CC) flags -std=gnu89 $(WARN_FLAGS) \
+		-O2 -g -Itools/supervisor
+
+$(SUPERVISOR_HOST_OBJS): $(BUILD_DIR)/host/obj/%.o: %.c $(HOST_FLAGS)
 	@mkdir -p $(dir $@)
 	$(CC) -std=gnu89 $(WARN_FLAGS) -O2 -g -Itools/supervisor $(DEP_FLAGS) -c -o $@ $<
 
@@ -449,9 +498,8 @@ $(SUPERVISOR_HOST_BIN): $(SUPERVISOR_HOST_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) -std=gnu89 $(WARN_FLAGS) -O2 -g -Itools/supervisor -o $@ $^
 
-$(MANIFEST): $(MANIFEST_SRC)
-	@mkdir -p $(dir $@)
-	@cp $< $@
+$(MANIFEST): $(MANIFEST_SRC) $(MANIFEST_SCRIPT) $(FLAGS_SCRIPT) Makefile
+	@sh $(MANIFEST_SCRIPT) "$@" "$(TARGET)" "$(MANIFEST_SRC)"
 
 $(TEST_CONFIG): config/daemon-c89.example.ini
 	@mkdir -p $(dir $@)

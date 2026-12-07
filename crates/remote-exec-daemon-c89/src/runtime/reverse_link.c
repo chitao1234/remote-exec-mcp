@@ -19,6 +19,31 @@
 #include "reverse_transfer_internal.h"
 #include "reverse_transport_internal.h"
 
+rex_result
+reverse_link_pump(daemon_state *daemon, link_state *link, rex_bool *made_progress, rex_error *err)
+{
+    rex_bool step_progress;
+    rex_result result;
+
+    /* Only socket progress warrants another transport turn. Queued output
+       on a blocked socket must reach the wait. */
+    *made_progress = REX_FALSE;
+    result = reverse_transport_flush(daemon, link, &step_progress, err);
+    if (result != REX_OK)
+        return result;
+    *made_progress |= step_progress;
+    result = reverse_link_flush_control_reply(daemon, link, err);
+    if (result != REX_OK)
+        return result;
+    result = reverse_link_process_control(daemon, link, err);
+    if (result != REX_OK)
+        return result;
+    result = reverse_transport_flush(daemon, link, &step_progress, err);
+    if (result == REX_OK)
+        *made_progress |= step_progress;
+    return result;
+}
+
 static const char *active_connection_id(const daemon_state *daemon)
 {
     return (daemon->links.active != NULL) ? daemon->links.active->connection : "";
@@ -275,6 +300,13 @@ static int broker_allowed(const rex_config *config, rex_str broker_id)
     }
     return 0;
 }
+
+#if defined(REX_RUNTIME_TEST)
+int reverse_test_broker_allowed(const rex_config *config, rex_str id)
+{
+    return broker_allowed(config, id);
+}
+#endif
 
 rex_result reverse_link_begin_message(rex_buf *body, rex_size size, rex_error *err)
 {
@@ -1214,8 +1246,12 @@ append_input(rex_core *core, rex_buf *input, const void *data, rex_size len, rex
     return rex_buf_append(input, data, len, err);
 }
 
-static rex_result
-handle_stream_event(daemon_state *daemon, link_state *link, rex_yamux_event *event, rex_error *err)
+rex_result reverse_link_handle_event(
+    daemon_state *daemon,
+    link_state *link,
+    rex_yamux_event *event,
+    rex_error *err
+)
 {
     rex_core *core = daemon->core;
     exec_stream *stream;
@@ -1323,7 +1359,7 @@ rex_result reverse_link_process_yamux_events(
     unsigned count = 0U;
 
     while (count < REVERSE_EVENT_BUDGET && rex_yamux_next_event(link->mux, &event)) {
-        rex_result result = handle_stream_event(daemon, link, &event, err);
+        rex_result result = reverse_link_handle_event(daemon, link, &event, err);
         rex_yamux_event_release(&event);
         if (result != REX_OK) {
             *processed = count;

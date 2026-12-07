@@ -1,4 +1,5 @@
 #include "rex/rex_transfer.h"
+#include "rex/rex_transfer_test.h"
 #include "rex/rex_utf8.h"
 
 #include <stdio.h>
@@ -21,6 +22,28 @@
 #define RT_MAX_EXCLUDES 64U
 #define RT_PLAN_BYTES (64U * 1024U)
 #define RT_WINDOW_MARGIN 64U
+
+#if defined(REX_PORT_TEST)
+static int test_terminal_kind;
+
+void rex_transfer_test_fail_terminal(rex_message_kind kind)
+{
+    test_terminal_kind = (int)kind;
+}
+
+void rex_transfer_test_reset(void)
+{
+    test_terminal_kind = 0;
+}
+
+static int test_terminal_failure(rex_message_kind kind)
+{
+    if (test_terminal_kind != (int)kind)
+        return 0;
+    test_terminal_kind = 0;
+    return 1;
+}
+#endif
 
 typedef enum {
     RT_PHASE_WAIT_ACCEPT = 0,
@@ -844,6 +867,10 @@ static rex_result rt_encode_error(rex_transfer *transfer, const rex_wire_ErrorRe
                                                               : REX_MAX_MESSAGE_BYTES;
     if ((rex_u64)size + 10U > limit)
         return REX_ERR_INVALID;
+#if defined(REX_PORT_TEST)
+    if (test_terminal_failure(REX_MSG_ERROR))
+        return REX_ERR_NOMEM;
+#endif
     return rex_wire_ErrorReply_write(
         &transfer->pending_body,
         error,
@@ -1068,6 +1095,10 @@ static rex_result rt_queue_complete(
         && (rex_u64)rex_wire_TransferComplete_size(&complete, transfer->protocol_minor) + 10U
                > transfer->limits.max_envelope_bytes)
         return REX_ERR_INVALID;
+#if defined(REX_PORT_TEST)
+    if (test_terminal_failure(REX_MSG_TRANSFER_COMPLETE))
+        return REX_ERR_NOMEM;
+#endif
     result = rex_wire_TransferComplete_write(
         &transfer->pending_body,
         &complete,
@@ -1185,6 +1216,16 @@ static int rt_exclude_pattern_valid(const char *pattern)
 }
 
 #if defined(REX_PORT_TEST)
+int rex_transfer_test_component_valid(const char *name)
+{
+    return name != NULL && rt_component_valid(name, 0);
+}
+
+int rex_transfer_test_reserved_name(const char *name)
+{
+    return name != NULL && rt_reserved_name(name);
+}
+
 int rex_transfer_test_exclude_match(const char *pattern, const char *path)
 {
     return pattern != NULL && path != NULL && rt_exclude_match_one(pattern, path);

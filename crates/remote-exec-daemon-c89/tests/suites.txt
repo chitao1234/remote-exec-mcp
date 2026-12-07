@@ -1,0 +1,18 @@
+# platform  suite name     executable                 arguments
+# Shared suites are declared once; platform-only executables stay explicit.
+all         self-test      remote-exec-daemon-c89       --self-test @SELF_CONFIG@
+all         main           test-main-cli
+all         core           test-core
+all         self-test-unit test-self-test
+all         runtime        test-runtime
+all         transfer       test-transfer
+posix       port           test-posix-port
+all         wire           test-wire
+all         yamux          test-yamux
+all         peer           test-peer
+all         direct         test-peer                    --direct
+all         stop           test-peer                    --stop-self
+os2         doserror       test-doserror
+os2         os2-encoding   test-os2-encoding
+os2         port           test-os2-port
+all         net            test-net

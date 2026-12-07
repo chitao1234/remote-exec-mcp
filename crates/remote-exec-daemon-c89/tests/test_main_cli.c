@@ -13,6 +13,7 @@
 #define CLI_DAEMON "remote-exec-daemon-c89.exe"
 #define CLI_RUNNER "run-tests.exe"
 #define CLI_PEER "test-peer.exe"
+#define CLI_CORE "test-core.exe"
 #define CLI_SHELL "cmd.exe"
 #define CLI_BAD_SHELL "C:\\C89NOEXE\\SHELL.EXE"
 #else
@@ -20,6 +21,7 @@
 #define CLI_DAEMON "./remote-exec-daemon-c89"
 #define CLI_RUNNER "./run-tests"
 #define CLI_PEER "./test-peer"
+#define CLI_CORE "./test-core"
 #define CLI_SHELL "/bin/sh"
 #define CLI_BAD_SHELL "/c89-no-executable/shell"
 #endif
@@ -266,6 +268,18 @@ static void test_runner_cli(void)
     CHECK(restore_runner_manifest(saved_manifest, saved_length));
 }
 
+static void test_case_selection(void)
+{
+    char output[CLI_CAPTURE_BYTES];
+
+    CHECK(run_program_case_capture(CLI_CORE, "--list", 0, output, sizeof(output)));
+    CHECK(strstr(output, "block-pool") != NULL);
+    CHECK(strstr(output, "CASE ") == NULL);
+    CHECK(run_program_case_capture(CLI_CORE, "--case block-pool", 0, output, sizeof(output)));
+    CHECK(strstr(output, "1 passed, 0 failed") != NULL);
+    CHECK(run_program_case(CLI_CORE, "--case missing-case", 2));
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--spawn-helper") == 0)
@@ -283,6 +297,7 @@ int main(int argc, char **argv)
     CHECK(run_cli_case("--spawn-helper", 1));
     CHECK(run_program_case(CLI_RUNNER, "--spawn-helper", 1));
     test_runner_cli();
+    test_case_selection();
     remove("cli-invalid.ini");
     remove("cli-self-test-fail.ini");
     if (failures != 0U) {

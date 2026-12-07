@@ -16,6 +16,7 @@
 #include "rex/rex_time_test.h"
 #include "rex/rex_spawn.h"
 #include "rex/rex_wire.h"
+#include "support/test_case.h"
 
 #if defined(REX_PLATFORM_OS2)
 #define INCL_DOSERRORS
@@ -25,8 +26,6 @@
 #if defined(REX_PLATFORM_POSIX)
 #include <unistd.h>
 #endif
-
-static int failures;
 
 #define TEST_UUID_A "00000000-0000-4000-8000-0000000000a1"
 #define TEST_UUID_B "00000000-0000-4000-8000-0000000000a2"
@@ -41,8 +40,7 @@ static int failures;
 #define CHECK(cond) \
     do { \
         if (!(cond)) { \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-            ++failures; \
+            test_case_fail(__FILE__, __LINE__, #cond); \
         } \
     } while (0)
 
@@ -1314,34 +1312,96 @@ static void test_fs_directory_and_path_helpers(void)
     CHECK(error.reason == REX_FS_REASON_NONE && error.domain == REX_FS_NATIVE_NONE);
 }
 
-int main(void)
+static void test_fs_resolve_destination_entry(void)
 {
-    test_block_pool();
-    test_fault_allocation();
-    test_arena();
-    test_buf_reuse();
-    test_buf_consume();
-    test_buf_edges();
-    test_endian_helpers();
-    test_result_names_and_error_edges();
-    test_log_level_and_fields();
-    test_build_version();
-    test_stop_reason_names();
-    test_stop_state();
-    test_time();
-    test_sources();
-    test_source_error_paths();
-    test_source_write_edges_and_cancel();
-    test_config();
-    test_workdir_error_bounds();
-    test_fs_errors();
-    test_fs_native_reason_mapping();
-    test_fs_directory_and_path_helpers();
-    test_fake_backend_contract();
-    if (failures != 0) {
-        fprintf(stderr, "%d core test failure(s)\n", failures);
-        return 1;
+#if defined(REX_PLATFORM_OS2)
+    test_case_skip("native backend has no symlink support");
+#else
+    static const char *fixture = "rex-fs-resolve-core";
+    char directory[512];
+    char target[768];
+    char parent[768];
+    char link[768];
+    char path[1024];
+    char resolved[1024];
+    char expected[1024];
+
+    CHECK(rex_fs_mkdir(fixture, 0755U, NULL) == REX_OK);
+    if (rex_fs_realpath(fixture, directory, sizeof(directory), NULL) != REX_OK) {
+        CHECK(0);
+        return;
     }
-    printf("core tests passed\n");
-    return 0;
+    snprintf(parent, sizeof(parent), "%s/actual", directory);
+    CHECK(rex_fs_mkdir(parent, 0755U, NULL) == REX_OK);
+    snprintf(target, sizeof(target), "%s/actual/nested", directory);
+    CHECK(rex_fs_mkdir(target, 0755U, NULL) == REX_OK);
+    snprintf(link, sizeof(link), "%s/link", directory);
+    CHECK(rex_fs_symlink("actual/nested", link, NULL) == REX_OK);
+    snprintf(path, sizeof(path), "%s/link/../missing", directory);
+    snprintf(expected, sizeof(expected), "%s/missing", parent);
+    CHECK(rex_fs_resolve_entry(path, resolved, sizeof(resolved), NULL) == REX_OK);
+    CHECK(strcmp(resolved, expected) == 0);
+    snprintf(path, sizeof(path), "%s/link/missing/../leaf", directory);
+    snprintf(expected, sizeof(expected), "%s/leaf", target);
+    CHECK(rex_fs_resolve_entry(path, resolved, sizeof(resolved), NULL) == REX_OK);
+    CHECK(strcmp(resolved, expected) == 0);
+    snprintf(path, sizeof(path), "%s/missing/../link/leaf", directory);
+    CHECK(rex_fs_resolve_entry(path, resolved, sizeof(resolved), NULL) == REX_OK);
+    CHECK(strcmp(resolved, expected) == 0);
+    CHECK(rex_fs_resolve_absolute(path, resolved, sizeof(resolved), NULL) == REX_OK);
+    CHECK(strcmp(resolved, expected) == 0);
+    strcpy(resolved, path);
+    CHECK(rex_fs_resolve_entry(resolved, resolved, sizeof(resolved), NULL) == REX_OK);
+    CHECK(strcmp(resolved, expected) == 0);
+    CHECK(rex_fs_resolve_entry(link, resolved, sizeof(resolved), NULL) == REX_OK);
+    CHECK(strcmp(resolved, link) == 0);
+    CHECK(rex_fs_resolve_absolute("/", resolved, 2U, NULL) == REX_OK);
+    CHECK(strcmp(resolved, "/") == 0);
+    CHECK(rex_fs_resolve_absolute("/.", resolved, 3U, NULL) == REX_OK);
+    CHECK(rex_fs_resolve_entry("/.", resolved, 3U, NULL) == REX_OK);
+    CHECK(rex_fs_resolve_absolute("/a", resolved, 3U, NULL) == REX_OK);
+    CHECK(strcmp(resolved, "/a") == 0);
+    CHECK(rex_fs_resolve_entry("/a", resolved, 3U, NULL) == REX_OK);
+    CHECK(strcmp(resolved, "/a") == 0);
+    CHECK(rex_fs_resolve_entry("/a", resolved, 2U, NULL) != REX_OK);
+    CHECK(rex_fs_unlink(link, NULL) == REX_OK);
+    CHECK(rex_fs_rmdir(target, NULL) == REX_OK);
+    CHECK(rex_fs_rmdir(parent, NULL) == REX_OK);
+    CHECK(rex_fs_rmdir(directory, NULL) == REX_OK);
+#endif
+}
+
+static const test_case core_cases[] = {
+    {"block-pool", test_block_pool},
+    {"fault-allocation", test_fault_allocation},
+    {"arena", test_arena},
+    {"buf-reuse", test_buf_reuse},
+    {"buf-consume", test_buf_consume},
+    {"buf-edges", test_buf_edges},
+    {"endian-helpers", test_endian_helpers},
+    {"result-names-and-error-edges", test_result_names_and_error_edges},
+    {"log-level-and-fields", test_log_level_and_fields},
+    {"build-version", test_build_version},
+    {"stop-reason-names", test_stop_reason_names},
+    {"stop-state", test_stop_state},
+    {"time", test_time},
+    {"sources", test_sources},
+    {"source-error-paths", test_source_error_paths},
+    {"source-write-edges-and-cancel", test_source_write_edges_and_cancel},
+    {"config", test_config},
+    {"workdir-error-bounds", test_workdir_error_bounds},
+    {"fs-errors", test_fs_errors},
+    {"fs-native-reason-mapping", test_fs_native_reason_mapping},
+    {"fs-directory-and-path-helpers", test_fs_directory_and_path_helpers},
+    {"fake-backend-contract", test_fake_backend_contract},
+    {"fs-resolve-destination-entry", test_fs_resolve_destination_entry},
+};
+
+static const test_case_group core_group = {core_cases, REX_ARRAY_SIZE(core_cases)};
+
+int main(int argc, char **argv)
+{
+    const test_case_group *groups[] = {&core_group};
+
+    return test_cases_main(argc, argv, groups, REX_ARRAY_SIZE(groups));
 }
