@@ -12,12 +12,14 @@
 #include <os2.h>
 #define CLI_DAEMON "remote-exec-daemon-c89.exe"
 #define CLI_RUNNER "run-tests.exe"
+#define CLI_PEER "test-peer.exe"
 #define CLI_SHELL "cmd.exe"
 #define CLI_BAD_SHELL "C:\\C89NOEXE\\SHELL.EXE"
 #else
 #include <unistd.h>
 #define CLI_DAEMON "./remote-exec-daemon-c89"
 #define CLI_RUNNER "./run-tests"
+#define CLI_PEER "./test-peer"
 #define CLI_SHELL "/bin/sh"
 #define CLI_BAD_SHELL "/c89-no-executable/shell"
 #endif
@@ -253,6 +255,13 @@ static void test_runner_cli(void)
     CHECK(write_long_runner_manifest());
     CHECK(run_program_case_capture(CLI_RUNNER, "--list", 2, output, sizeof(output)));
     CHECK(strstr(output, "is too long") != NULL);
+
+    CHECK(write_runner_manifest("probe " CLI_PEER " --exit 7\n"));
+    CHECK(run_program_case_capture(CLI_RUNNER, "probe", 1, output, sizeof(output)));
+    CHECK(strstr(output, "exit=7") != NULL);
+    CHECK(write_runner_manifest("probe " CLI_PEER " --exit 0\n"));
+    CHECK(run_program_case_capture(CLI_RUNNER, "probe", 0, output, sizeof(output)));
+    CHECK(strstr(output, "1 passed, 0 failed") != NULL);
 
     CHECK(restore_runner_manifest(saved_manifest, saved_length));
 }

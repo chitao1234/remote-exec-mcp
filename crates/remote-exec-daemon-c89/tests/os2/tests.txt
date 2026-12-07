@@ -2,6 +2,7 @@
 self-test remote-exec-daemon-c89.exe --self-test
 main test-main-cli.exe
 core  test-core.exe
+self-test-unit test-self-test.exe
 runtime test-runtime.exe
 transfer test-transfer.exe
 wire  test-wire.exe

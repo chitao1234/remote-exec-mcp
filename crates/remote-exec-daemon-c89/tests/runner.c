@@ -12,12 +12,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #if defined(REX_PLATFORM_OS2)
 #include <direct.h>
 #define runner_mkdir(path) mkdir(path)
 #else
-#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 #define runner_mkdir(path) mkdir((path), 0755)
@@ -237,6 +237,7 @@ static int enter_module_directory(const char *argv0)
 static int prepare_log_dir(char *out, rex_size capacity, char separator)
 {
     const char *temp = getenv("TMP");
+    struct stat info;
 
     if (temp == NULL || temp[0] == '\0')
         temp = getenv("TEMP");
@@ -255,8 +256,9 @@ static int prepare_log_dir(char *out, rex_size capacity, char separator)
         out[0] = '\0';
         return 0;
     }
-    runner_mkdir(out);
-    return 1;
+    if (runner_mkdir(out) == 0)
+        return 1;
+    return stat(out, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR;
 }
 
 static int
@@ -595,6 +597,11 @@ int main(int argc, char **argv)
     }
 
     rex_error_clear(&error);
+    rex_stop_reset();
+    if (rex_stop_install(&error) != REX_OK) {
+        fprintf(stderr, "run-tests: %s\n", error.message);
+        return 2;
+    }
     if (rex_loop_open(&loop, &error) != REX_OK) {
         fprintf(stderr, "run-tests: %s\n", error.message);
         return 2;
@@ -646,6 +653,8 @@ int main(int argc, char **argv)
             print_log_tail(log_path);
             fprintf(stderr, "    log: %s\n", log_path);
         }
+        if (interrupted)
+            break;
     }
 
     {

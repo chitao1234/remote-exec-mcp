@@ -3,6 +3,7 @@
 self-test  ./remote-exec-daemon-c89 --self-test ./daemon-c89.example.ini
 main       ./test-main-cli
 core       ./test-core
+self-test-unit ./test-self-test
 runtime    ./test-runtime
 transfer   ./test-transfer
 port       ./test-posix-port

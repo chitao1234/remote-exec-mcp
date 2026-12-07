@@ -117,6 +117,7 @@ endif
 CORE_TEST_SRCS = \
 	src/core/source.c \
 	tests/test_core.c \
+	src/core/core.c \
 	src/core/time.c \
 	src/core/error.c \
 	src/core/buf.c \
@@ -128,6 +129,10 @@ CORE_TEST_SRCS = \
 	src/core/utf8.c \
 	src/wire/wire.c \
 	src/port/fake/port_fake.c
+
+SELF_TEST_SRCS = tests/test_self_test.c tests/support/self_test_backend.c \
+	src/core/core.c src/core/block.c src/core/buf.c src/core/time.c \
+	src/core/error.c src/core/log.c src/core/mutex_fake.c
 
 RUNTIME_TEST_SRCS = tests/test_runtime.c $(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) \
 	src/runtime/reverse_transfer.c src/runtime/transfer.c \
@@ -203,6 +208,7 @@ SUPERVISOR_HOST_SRCS = tests/test_supervisor.c tools/supervisor/sup_core.c
 
 DAEMON_OBJS = $(patsubst %.c,$(OBJ_DIR)/daemon/%.o,$(DAEMON_SRCS))
 CORE_OBJS = $(patsubst %.c,$(OBJ_DIR)/core/%.o,$(CORE_TEST_SRCS))
+SELF_TEST_OBJS = $(patsubst %.c,$(OBJ_DIR)/self-test/%.o,$(SELF_TEST_SRCS))
 RUNTIME_OBJS = $(patsubst %.c,$(OBJ_DIR)/runtime/%.o,$(RUNTIME_TEST_SRCS))
 TRANSFER_OBJS = $(patsubst %.c,$(OBJ_DIR)/transfer/%.o,$(TRANSFER_TEST_SRCS))
 WIRE_OBJS = $(patsubst %.c,$(OBJ_DIR)/wire/%.o,$(WIRE_TEST_SRCS))
@@ -220,6 +226,7 @@ SUPERVISOR_HOST_OBJS = $(patsubst %.c,$(BUILD_DIR)/host/obj/%.o,$(SUPERVISOR_HOS
 
 DAEMON_BIN = $(BIN_DIR)/$(DAEMON_NAME)$(EXE)
 CORE_BIN = $(BIN_DIR)/test-core$(EXE)
+SELF_TEST_BIN = $(BIN_DIR)/test-self-test$(EXE)
 RUNTIME_BIN = $(BIN_DIR)/test-runtime$(EXE)
 TRANSFER_BIN = $(BIN_DIR)/test-transfer$(EXE)
 WIRE_BIN = $(BIN_DIR)/test-wire$(EXE)
@@ -235,7 +242,7 @@ SUPERVISOR_PROBE_BIN = $(BIN_DIR)/supervisor-probe$(EXE)
 SUPERVISOR_TEST_BIN = $(BIN_DIR)/supervisor-test$(EXE)
 SUPERVISOR_HOST_BIN = $(BUILD_DIR)/host/bin/test-supervisor
 
-TEST_BINS = $(CORE_BIN) $(RUNTIME_BIN) $(TRANSFER_BIN) $(WIRE_BIN) \
+TEST_BINS = $(CORE_BIN) $(SELF_TEST_BIN) $(RUNTIME_BIN) $(TRANSFER_BIN) $(WIRE_BIN) \
 	$(YAMUX_BIN) $(NET_BIN) $(PEER_BIN)
 TEST_BINS += $(MAIN_CLI_BIN)
 ifneq ($(TARGET),os2)
@@ -251,6 +258,7 @@ MANIFEST_SRC = tests/os2/tests.txt
 endif
 MANIFEST = $(BIN_DIR)/tests.txt
 TEST_CONFIG = $(BIN_DIR)/daemon-c89.example.ini
+TEST_BUNDLE = $(DAEMON_BIN) $(TEST_BINS) $(RUNNER_BIN) $(MANIFEST) $(TEST_CONFIG)
 
 DIST_OS2_DIR = $(BUILD_DIR)/os2-tests
 SUPERVISOR_DIST_DIR = $(BUILD_DIR)/os2-supervisor
@@ -259,6 +267,7 @@ SUPERVISOR_DIST_DIR = $(BUILD_DIR)/os2-supervisor
 	test-transfer test-posix-port test-wire test-yamux test-net test-peer \
 	test-yamux-peer test-fake test-supervisor supervisor supervisor-test \
 	build-supervisor build-supervisor-test dist-os2-tests dist-os2-supervisor \
+	stage-os2-tests \
 	os2-tests format format-check clean force-build-version \
 	run-core run-runtime run-transfer run-posix-port run-wire run-yamux \
 	run-net run-peer build-yamux-peer
@@ -293,6 +302,12 @@ $(CORE_OBJS): $(OBJ_DIR)/core/%.o: %.c $(SYS_STAMP) $(META)
 	$(COMPILE) -DREX_PORT_TEST -DREX_CONFIG_TEST $<
 
 $(CORE_BIN): $(CORE_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(SELF_TEST_OBJS): $(OBJ_DIR)/self-test/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) $<
+
+$(SELF_TEST_BIN): $(SELF_TEST_OBJS) $(SYS_LIBS)
 	$(LINK)
 
 $(RUNTIME_OBJS): $(OBJ_DIR)/runtime/%.o: %.c $(SYS_STAMP) $(META)
@@ -442,10 +457,10 @@ $(TEST_CONFIG): config/daemon-c89.example.ini
 	@mkdir -p $(dir $@)
 	@cp $< $@
 
-all-tests: $(DAEMON_BIN) $(TEST_BINS) $(RUNNER_BIN) $(MANIFEST) $(TEST_CONFIG)
+all-tests: build-tests
 	$(RUNNER_BIN)
 
-build-tests: $(TEST_BINS) $(RUNNER_BIN) $(MANIFEST)
+build-tests: $(TEST_BUNDLE)
 
 test:
 	$(MAKE) TARGET=posix all-tests
@@ -453,20 +468,20 @@ test:
 test-core:
 	$(MAKE) TARGET=posix run-core
 
-run-core: $(CORE_BIN) $(RUNNER_BIN) $(MANIFEST)
-	$(RUNNER_BIN) core
+run-core: $(CORE_BIN) $(SELF_TEST_BIN) $(RUNNER_BIN) $(MANIFEST)
+	$(RUNNER_BIN) core self-test-unit
 
 test-runtime:
 	$(MAKE) TARGET=posix run-runtime
 
-run-runtime: $(RUNTIME_BIN)
-	$(RUNTIME_BIN)
+run-runtime: $(RUNTIME_BIN) $(RUNNER_BIN) $(MANIFEST)
+	$(RUNNER_BIN) runtime
 
 test-transfer:
 	$(MAKE) TARGET=posix run-transfer
 
-run-transfer: $(TRANSFER_BIN)
-	$(TRANSFER_BIN)
+run-transfer: $(TRANSFER_BIN) $(RUNNER_BIN) $(MANIFEST)
+	$(RUNNER_BIN) transfer
 
 test-posix-port:
 	$(MAKE) TARGET=posix run-posix-port
@@ -489,8 +504,8 @@ run-yamux: $(YAMUX_BIN) $(RUNNER_BIN) $(MANIFEST)
 test-net:
 	$(MAKE) TARGET=posix run-net
 
-run-net: $(NET_BIN)
-	$(NET_BIN)
+run-net: $(NET_BIN) $(RUNNER_BIN) $(MANIFEST)
+	$(RUNNER_BIN) net
 
 test-peer:
 	$(MAKE) TARGET=posix run-peer
@@ -524,12 +539,13 @@ supervisor-test:
 build-supervisor-test: $(SUPERVISOR_PROBE_BIN) $(SUPERVISOR_TEST_BIN)
 
 dist-os2-tests:
-	$(MAKE) TARGET=os2 all build-tests
+	$(MAKE) TARGET=os2 stage-os2-tests
+
+stage-os2-tests: build-tests
 	@mkdir -p $(DIST_OS2_DIR)
 	@rm -f $(DIST_OS2_DIR)/*.lnk $(DIST_OS2_DIR)/run-tests.cmd $(DIST_OS2_DIR)/README.txt \
 		$(DIST_OS2_DIR)/test-os2-fs.exe $(DIST_OS2_DIR)/test-os2-errors.exe
-	@cp $(DAEMON_BIN) $(TEST_BINS) $(RUNNER_BIN) $(DIST_OS2_DIR)/
-	@cp tests/os2/tests.txt $(DIST_OS2_DIR)/tests.txt
+	@cp $(TEST_BUNDLE) $(DIST_OS2_DIR)/
 	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=test-peer.exe\nrunner=run-tests.exe\ndoserror_test=test-doserror.exe\ndoserror_probe=doserror-probe.exe\nnet_test=test-net.exe\nencoding_test=test-os2-encoding.exe\nport_test=test-os2-port.exe\ncli_test=test-main-cli.exe\ntests=tests.txt\n' > $(DIST_OS2_DIR)/manifest.txt
 
 dist-os2-supervisor:

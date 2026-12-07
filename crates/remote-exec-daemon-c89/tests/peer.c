@@ -143,6 +143,8 @@ typedef struct peer {
     rex_u16 listen_port;
     peer_environment environment;
     const char *case_name;
+    const char *case_skip_reason;
+    int case_setup_failed;
     unsigned failures;
     int dumped_streams;
     unsigned checks;
@@ -464,6 +466,42 @@ static int check_exit_at(
 
 static int
 build_path(const char *directory, const char *name, char separator, char *out, rex_size capacity);
+
+static void case_setup_fail(peer *self, const char *message)
+{
+    self->case_setup_failed = 1;
+    FAIL(self, message);
+}
+
+static void case_skip(peer *self, const char *reason)
+{
+    self->case_skip_reason = reason;
+}
+
+/* Fixture failures must reach the case result even when the caller returns
+   before making any assertions. */
+static int case_path(
+    peer *self,
+    const char *directory,
+    const char *name,
+    char separator,
+    char *out,
+    rex_size capacity
+)
+{
+    if (build_path(directory, name, separator, out, capacity))
+        return 1;
+    case_setup_fail(self, "fixture path is too long");
+    return 0;
+}
+
+static int case_mkdir(peer *self, const char *path)
+{
+    if (peer_mkdir(path) == 0)
+        return 1;
+    case_setup_fail(self, "cannot create fixture directory");
+    return 0;
+}
 
 static rex_time now_time(peer *self)
 {
@@ -2149,7 +2187,7 @@ static void test_utf8_roundtrip(peer *self)
     char error_code[PEER_MAX_ID];
 
     if (self->utf8_probe[0] == '\0') {
-        printf("SKIP utf8 roundtrip (no representable probe)\n");
+        case_skip(self, "no representable probe");
         return;
     }
     snprintf(command, sizeof(command), "echo %s", self->utf8_probe);
@@ -2204,11 +2242,13 @@ static void test_binary_output_is_utf8(peer *self)
 #endif
     char separator = self->environment.os2 ? '\\' : '/';
 
-    if (!build_path(self->request_workdir, "C89BIN.BIN", separator, path, sizeof(path)))
+    if (!case_path(self, self->request_workdir, "C89BIN.BIN", separator, path, sizeof(path)))
         return;
     file = fopen(path, "wb");
-    if (file == NULL)
+    if (file == NULL) {
+        case_setup_fail(self, "cannot open binary output fixture");
         return;
+    }
     {
         int write_ok = fwrite(raw, 1U, sizeof(raw), file) == sizeof(raw);
 
@@ -2216,7 +2256,7 @@ static void test_binary_output_is_utf8(peer *self)
             write_ok = 0;
         if (!write_ok) {
             remove(path);
-            FAIL(self, "cannot prepare binary output fixture");
+            case_setup_fail(self, "cannot prepare binary output fixture");
             return;
         }
     }
@@ -2244,7 +2284,7 @@ static void test_binary_output_is_utf8(peer *self)
             rex_buf_free(&carry);
             rex_buf_free(&converted);
             remove(path);
-            FAIL(self, "cannot build native binary output expectation");
+            case_setup_fail(self, "cannot build native binary output expectation");
             return;
         }
         rex_encoding_destroy(encoding);
@@ -2363,7 +2403,7 @@ static void test_encoding_api(peer *self)
     int roundtrip_ok = 0;
 
     if (self->utf8_probe[0] == '\0') {
-        printf("SKIP encoding api (no representable probe)\n");
+        case_skip(self, "no representable probe");
         return;
     }
     rex_error_clear(&error);
@@ -2512,8 +2552,7 @@ static void test_encoding_api(peer *self)
         free(converted);
     }
 #else
-    REX_UNUSED(self);
-    printf("SKIP encoding api (OS/2 only)\n");
+    case_skip(self, "OS/2 only");
 #endif
 }
 
@@ -3938,6 +3977,13 @@ typedef struct {
     void (*run)(peer *self);
 } peer_case;
 
+typedef enum {
+    PEER_CASE_PASSED,
+    PEER_CASE_FAILED,
+    PEER_CASE_SKIPPED,
+    PEER_CASE_SETUP_FAILED
+} peer_case_result;
+
 static void test_session_limit(peer *self)
 {
     rex_u32 streams[PEER_SESSION_LIMIT];
@@ -4071,8 +4117,10 @@ static void test_direct_retention(peer *self)
     rex_wire_SourceTerminal terminal;
     char error_code[PEER_MAX_ID];
 
-    if (!self->direct)
+    if (!self->direct) {
+        case_skip(self, "direct mode only");
         return;
+    }
     if (!open_exec(self, "echo c89-retention", &stream, session_id, sizeof(session_id)))
         return;
     if (!send_takeover(self, stream))
@@ -4112,8 +4160,10 @@ static void test_direct_rotation(peer *self)
     rex_wire_SourceTerminal terminal;
     char error_code[PEER_MAX_ID];
 
-    if (!self->direct)
+    if (!self->direct) {
+        case_skip(self, "direct mode only");
         return;
+    }
     snprintf(
         command,
         sizeof(command),
@@ -4206,8 +4256,10 @@ static void test_direct_output_disconnect(peer *self)
     rex_buf output;
     rex_wire_SourceTerminal terminal;
 
-    if (!self->direct || self->environment.os2)
+    if (!self->direct || self->environment.os2) {
+        case_skip(self, !self->direct ? "direct mode only" : "requires POSIX yes command");
         return;
+    }
     if (!open_exec(self, "yes direct-sigpipe", &stream, session_id, sizeof(session_id)))
         return;
     if (!send_takeover(self, stream))
@@ -4681,7 +4733,7 @@ static int peer_transfer_file_into_directory(
         return 0;
     if (!CHECK_INT(self, "transfer into directory files", 1, (long)complete.files))
         return 0;
-    if (!build_path(destination, basename, separator, expected, sizeof(expected))
+    if (!case_path(self, destination, basename, separator, expected, sizeof(expected))
         || !peer_read_text(expected, text, sizeof(text))) {
         FAIL(self, "cannot read the transferred file");
         return 0;
@@ -4692,27 +4744,43 @@ static int peer_transfer_file_into_directory(
     return 1;
 }
 
-static void peer_write_text(const char *path, const char *text)
+static int peer_write_text(peer *self, const char *path, const char *text)
 {
     FILE *file = fopen(path, "w");
+    int ok;
 
-    if (file == NULL)
-        return;
-    fputs(text, file);
-    fclose(file);
+    if (file == NULL) {
+        case_setup_fail(self, "cannot open text fixture");
+        return 0;
+    }
+    ok = fputs(text, file) != EOF;
+    if (fclose(file) != 0)
+        ok = 0;
+    if (!ok) {
+        case_setup_fail(self, "cannot write text fixture");
+        return 0;
+    }
+    return 1;
 }
 
 static int peer_read_text(const char *path, char *out, rex_size capacity)
 {
-    FILE *file = fopen(path, "r");
+    FILE *file;
     rex_size length;
+    int ok;
 
+    if (capacity == 0U)
+        return 0;
+    out[0] = '\0';
+    file = fopen(path, "r");
     if (file == NULL)
         return 0;
     length = (rex_size)fread(out, 1U, capacity - 1U, file);
     out[length] = '\0';
-    fclose(file);
-    return 1;
+    ok = !ferror(file);
+    if (fclose(file) != 0)
+        ok = 0;
+    return ok;
 }
 
 static void test_fs_case_equal(peer *self)
@@ -4762,25 +4830,27 @@ static void test_transfer_destination_error_partial(peer *self)
     rex_u32 source_stream = 0U;
     rex_u32 destination_stream = 0U;
 
-    if (!build_path(
+    if (!case_path(
+            self,
             self->request_workdir,
             "transfer-partial-source.txt",
             separator,
             source,
             sizeof(source)
         )
-        || !build_path(
+        || !case_path(
+            self,
             self->request_workdir,
             "transfer-partial-destination",
             separator,
             destination,
             sizeof(destination)
         )) {
-        FAIL(self, "cannot build partial transfer paths");
         return;
     }
     remove(destination);
-    peer_write_text(source, "partial transfer source");
+    if (!peer_write_text(self, source, "partial transfer source"))
+        return;
     rex_arena_init(&roots_arena);
     rex_arena_init(&accept_arena);
     rex_arena_init(&reply_arena);
@@ -5035,27 +5105,30 @@ static void test_transfer_overwrite_modes(peer *self)
     const char *single[1];
     rex_wire_TransferComplete complete;
 
-    if (!build_path(
+    if (!case_path(
+            self,
             self->request_workdir,
             "transfer-overwrite-source.txt",
             separator,
             source,
             sizeof(source)
         )
-        || !build_path(
+        || !case_path(
+            self,
             self->request_workdir,
             "transfer-overwrite-destination.txt",
             separator,
             destination,
             sizeof(destination)
         )) {
-        FAIL(self, "cannot build overwrite paths");
         return;
     }
     remove(source);
     remove(destination);
-    peer_write_text(source, "new");
-    peer_write_text(destination, "old");
+    if (!peer_write_text(self, source, "new"))
+        return;
+    if (!peer_write_text(self, destination, "old"))
+        return;
     single[0] = source;
     error_code[0] = '\0';
     CHECK_INT(
@@ -5112,14 +5185,16 @@ static void test_transfer_overwrite_modes(peer *self)
     CHECK_INT(self, "overwrite merge read", 1, peer_read_text(destination, text, sizeof(text)));
     CHECK_TEXT(self, "overwrite merge text", "new", text);
 
-    if (!build_path(
+    if (!case_path(
+            self,
             self->request_workdir,
             "transfer-replace-source-dir",
             separator,
             source_dir,
             sizeof(source_dir)
         )
-        || !build_path(
+        || !case_path(
+            self,
             self->request_workdir,
             "transfer-replace-destination-dir",
             separator,
@@ -5127,20 +5202,21 @@ static void test_transfer_overwrite_modes(peer *self)
             sizeof(destination_dir)
         ))
         return;
-    if (build_path(source_dir, "kept.txt", separator, file, sizeof(file)))
+    if (case_path(self, source_dir, "kept.txt", separator, file, sizeof(file)))
         remove(file);
-    if (build_path(destination_dir, "stale.txt", separator, file, sizeof(file)))
+    if (case_path(self, destination_dir, "stale.txt", separator, file, sizeof(file)))
         remove(file);
     peer_rmdir(source_dir);
     peer_rmdir(destination_dir);
-    if (peer_mkdir(source_dir) != 0 || peer_mkdir(destination_dir) != 0) {
-        FAIL(self, "cannot create replace directories");
+    if (!case_mkdir(self, source_dir) || !case_mkdir(self, destination_dir)) {
         return;
     }
-    if (build_path(source_dir, "kept.txt", separator, file, sizeof(file)))
-        peer_write_text(file, "kept");
-    if (build_path(destination_dir, "stale.txt", separator, file, sizeof(file)))
-        peer_write_text(file, "stale");
+    if (!case_path(self, source_dir, "kept.txt", separator, file, sizeof(file))
+        || !peer_write_text(self, file, "kept"))
+        return;
+    if (!case_path(self, destination_dir, "stale.txt", separator, file, sizeof(file))
+        || !peer_write_text(self, file, "stale"))
+        return;
     single[0] = source_dir;
     CHECK_INT(
         self,
@@ -5169,12 +5245,12 @@ static void test_transfer_overwrite_modes(peer *self)
         REX_WIRE_DESTINATION_STATE_REPLACED,
         complete.destination_state
     );
-    if (build_path(destination_dir, "kept.txt", separator, file, sizeof(file))) {
+    if (case_path(self, destination_dir, "kept.txt", separator, file, sizeof(file))) {
         CHECK_INT(self, "overwrite replace kept", 1, peer_read_text(file, text, sizeof(text)));
         CHECK_TEXT(self, "overwrite replace kept text", "kept", text);
         remove(file);
     }
-    if (build_path(destination_dir, "stale.txt", separator, file, sizeof(file))) {
+    if (case_path(self, destination_dir, "stale.txt", separator, file, sizeof(file))) {
         FILE *stale = fopen(file, "rb");
 
         CHECK_INT(self, "overwrite replace stale absent", 0, stale != NULL);
@@ -5183,7 +5259,7 @@ static void test_transfer_overwrite_modes(peer *self)
             remove(file);
         }
     }
-    if (build_path(source_dir, "kept.txt", separator, file, sizeof(file)))
+    if (case_path(self, source_dir, "kept.txt", separator, file, sizeof(file)))
         remove(file);
     peer_rmdir(source_dir);
     peer_rmdir(destination_dir);
@@ -5194,8 +5270,7 @@ static void test_transfer_overwrite_modes(peer *self)
 static void test_transfer_symlink_modes(peer *self)
 {
 #if defined(REX_PLATFORM_OS2)
-    REX_UNUSED(self);
-    printf("SKIP transfer symlink modes (OS/2 has no symlink support)\n");
+    case_skip(self, "OS/2 has no symlink support");
 #else
     static const rex_wire_TransferSymlinkMode modes[] = {
         REX_WIRE_TRANSFER_SYMLINK_MODE_FOLLOW,
@@ -5211,38 +5286,52 @@ static void test_transfer_symlink_modes(peer *self)
     unsigned index;
     unsigned mode_index;
 
-    if (!build_path(self->request_workdir, "transfer-symlink-source", '/', source, sizeof(source))
-        || !build_path(
+    if (!case_path(
+            self,
+            self->request_workdir,
+            "transfer-symlink-source",
+            '/',
+            source,
+            sizeof(source)
+        )
+        || !case_path(
+            self,
             self->request_workdir,
             "transfer-symlink-destination",
             '/',
             destination,
             sizeof(destination)
         )) {
-        FAIL(self, "cannot build symlink transfer directories");
         return;
     }
     for (index = 0U; index < REX_ARRAY_SIZE(names); ++index) {
-        if (!build_path(source, names[index], '/', source_paths[index], sizeof(source_paths[index]))
-            || !build_path(
+        if (!case_path(
+                self,
+                source,
+                names[index],
+                '/',
+                source_paths[index],
+                sizeof(source_paths[index])
+            )
+            || !case_path(
+                self,
                 destination,
                 names[index],
                 '/',
                 destination_paths[index],
                 sizeof(destination_paths[index])
             )) {
-            FAIL(self, "cannot build symlink transfer paths");
             return;
         }
     }
-    if (peer_mkdir(source) != 0 || peer_mkdir(source_paths[1]) != 0) {
-        FAIL(self, "cannot create symlink transfer source");
+    if (!case_mkdir(self, source) || !case_mkdir(self, source_paths[1])) {
         goto cleanup;
     }
-    peer_write_text(source_paths[0], "file target");
-    peer_write_text(source_paths[2], "directory target");
+    if (!peer_write_text(self, source_paths[0], "file target")
+        || !peer_write_text(self, source_paths[2], "directory target"))
+        goto cleanup;
     if (symlink("target.txt", source_paths[3]) != 0 || symlink("real", source_paths[4]) != 0) {
-        FAIL(self, "cannot create transfer source symlinks");
+        case_setup_fail(self, "cannot create transfer source symlinks");
         goto cleanup;
     }
     sources[0] = source;
@@ -5330,7 +5419,7 @@ static void test_transfer_symlink_modes(peer *self)
                         peer_read_text(destination_paths[3], text, sizeof(text))
                     ))
                     CHECK_TEXT(self, "followed file content", "file target", text);
-                if (build_path(destination_paths[4], "nested.txt", '/', nested, sizeof(nested))
+                if (case_path(self, destination_paths[4], "nested.txt", '/', nested, sizeof(nested))
                     && CHECK_INT(
                         self,
                         "followed directory child readable",
@@ -5348,7 +5437,14 @@ static void test_transfer_symlink_modes(peer *self)
 
             if (rex_fs_lstat(destination_paths[4], &meta, NULL) == REX_OK
                 && meta.kind == REX_FS_KIND_DIRECTORY) {
-                if (build_path(destination_paths[4], "nested.txt", '/', nested, sizeof(nested)))
+                if (case_path(
+                        self,
+                        destination_paths[4],
+                        "nested.txt",
+                        '/',
+                        nested,
+                        sizeof(nested)
+                    ))
                     remove(nested);
                 peer_rmdir(destination_paths[4]);
             } else {
@@ -5375,7 +5471,7 @@ cleanup:
 static void test_transfer_special_files(peer *self)
 {
 #if defined(REX_PLATFORM_OS2)
-    REX_UNUSED(self);
+    case_skip(self, "OS/2 has no FIFO support");
 #else
     char source[PEER_PATH_BYTES];
     char destination[PEER_PATH_BYTES];
@@ -5389,26 +5485,27 @@ static void test_transfer_special_files(peer *self)
     rex_wire_TransferComplete complete;
     rex_arena complete_arena;
 
-    if (!build_path(
+    if (!case_path(
+            self,
             self->request_workdir,
             "transfer-special-root.fifo",
             separator,
             source,
             sizeof(source)
         )
-        || !build_path(
+        || !case_path(
+            self,
             self->request_workdir,
             "transfer-special-root-destination",
             separator,
             destination,
             sizeof(destination)
         )) {
-        FAIL(self, "cannot build special root paths");
         return;
     }
     remove(source);
     if (mkfifo(source, 0600) != 0) {
-        FAIL(self, "cannot create special root fifo");
+        case_setup_fail(self, "cannot create special root fifo");
         return;
     }
     single[0] = source;
@@ -5437,14 +5534,16 @@ static void test_transfer_special_files(peer *self)
     CHECK_TEXT(self, "special root code", "transfer_source_unsupported", error_code);
     remove(source);
 
-    if (!build_path(
+    if (!case_path(
+            self,
             self->request_workdir,
             "transfer-special-source-dir",
             separator,
             source_dir,
             sizeof(source_dir)
         )
-        || !build_path(
+        || !case_path(
+            self,
             self->request_workdir,
             "transfer-special-destination-dir",
             separator,
@@ -5452,20 +5551,20 @@ static void test_transfer_special_files(peer *self)
             sizeof(destination_dir)
         ))
         return;
-    if (build_path(source_dir, "regular.txt", separator, file, sizeof(file)))
+    if (case_path(self, source_dir, "regular.txt", separator, file, sizeof(file)))
         remove(file);
-    if (build_path(source_dir, "skip.fifo", separator, file, sizeof(file)))
+    if (case_path(self, source_dir, "skip.fifo", separator, file, sizeof(file)))
         remove(file);
     peer_rmdir(source_dir);
-    if (peer_mkdir(source_dir) != 0) {
-        FAIL(self, "cannot create special source directory");
+    if (!case_mkdir(self, source_dir)) {
         return;
     }
-    if (build_path(source_dir, "regular.txt", separator, file, sizeof(file)))
-        peer_write_text(file, "regular");
-    if (build_path(source_dir, "skip.fifo", separator, file, sizeof(file))
+    if (!case_path(self, source_dir, "regular.txt", separator, file, sizeof(file))
+        || !peer_write_text(self, file, "regular"))
+        return;
+    if (case_path(self, source_dir, "skip.fifo", separator, file, sizeof(file))
         && mkfifo(file, 0600) != 0) {
-        FAIL(self, "cannot create skipped fifo");
+        case_setup_fail(self, "cannot create skipped fifo");
         return;
     }
     single[0] = source_dir;
@@ -5499,12 +5598,12 @@ static void test_transfer_special_files(peer *self)
         transfer_has_warning(&complete, "transfer_skipped_unsupported_entry")
     );
     CHECK_INT(self, "special warning alignment", 0, (rex_size)(void *)complete.warnings.items % 8U);
-    if (build_path(destination_dir, "regular.txt", separator, file, sizeof(file))) {
+    if (case_path(self, destination_dir, "regular.txt", separator, file, sizeof(file))) {
         CHECK_INT(self, "special child regular", 1, peer_read_text(file, text, sizeof(text)));
         CHECK_TEXT(self, "special child regular text", "regular", text);
         remove(file);
     }
-    if (build_path(destination_dir, "skip.fifo", separator, file, sizeof(file))) {
+    if (case_path(self, destination_dir, "skip.fifo", separator, file, sizeof(file))) {
         FILE *fifo = fopen(file, "rb");
 
         CHECK_INT(self, "special child fifo absent", 0, fifo != NULL);
@@ -5515,9 +5614,9 @@ static void test_transfer_special_files(peer *self)
     }
     rex_arena_reset(&complete_arena);
     peer_rmdir(destination_dir);
-    if (build_path(source_dir, "regular.txt", separator, file, sizeof(file)))
+    if (case_path(self, source_dir, "regular.txt", separator, file, sizeof(file)))
         remove(file);
-    if (build_path(source_dir, "skip.fifo", separator, file, sizeof(file)))
+    if (case_path(self, source_dir, "skip.fifo", separator, file, sizeof(file)))
         remove(file);
     peer_rmdir(source_dir);
 #endif
@@ -5543,50 +5642,70 @@ static void test_transfer_multi_root_and_parents(peer *self)
     rex_wire_TransferComplete complete;
     rex_arena complete_arena;
 
-    if (!build_path(
+    if (!case_path(
+            self,
             self->request_workdir,
             "transfer-multi-a.txt",
             separator,
             source_a,
             sizeof(source_a)
         )
-        || !build_path(
+        || !case_path(
+            self,
             self->request_workdir,
             "transfer-multi-b.txt",
             separator,
             source_b,
             sizeof(source_b)
         )
-        || !build_path(
+        || !case_path(
+            self,
             self->request_workdir,
             "transfer-multi-destination",
             separator,
             destination,
             sizeof(destination)
         )
-        || !build_path(
+        || !case_path(
+            self,
             self->request_workdir,
             "transfer-missing-parent",
             separator,
             missing_parent,
             sizeof(missing_parent)
         )
-        || !build_path(missing_parent, "child", separator, missing_child, sizeof(missing_child))
-        || !build_path(missing_child, "file.txt", separator, missing, sizeof(missing))
-        || !build_path(
+        || !case_path(
+            self,
+            missing_parent,
+            "child",
+            separator,
+            missing_child,
+            sizeof(missing_child)
+        )
+        || !case_path(self, missing_child, "file.txt", separator, missing, sizeof(missing))
+        || !case_path(
+            self,
             self->request_workdir,
             "transfer-created-parent",
             separator,
             created_parent,
             sizeof(created_parent)
         )
-        || !build_path(created_parent, "child", separator, created_child, sizeof(created_child))
-        || !build_path(created_child, "file.txt", separator, created, sizeof(created))) {
-        FAIL(self, "cannot build multi-root paths");
+        || !case_path(
+            self,
+            created_parent,
+            "child",
+            separator,
+            created_child,
+            sizeof(created_child)
+        )
+        || !case_path(self, created_child, "file.txt", separator, created, sizeof(created))) {
         return;
     }
-    peer_write_text(source_a, "a");
-    peer_write_text(source_b, "b");
+    if (!peer_write_text(self, source_a, "a"))
+        return;
+    if (!peer_write_text(self, source_b, "b"))
+        return;
     remove(missing);
     peer_rmdir(missing_child);
     peer_rmdir(missing_parent);
@@ -5645,15 +5764,13 @@ static void test_transfer_multi_root_and_parents(peer *self)
     peer_rmdir(created_child);
     peer_rmdir(created_parent);
 
-    if (build_path(destination, "transfer-multi-a.txt", separator, file, sizeof(file)))
+    if (case_path(self, destination, "transfer-multi-a.txt", separator, file, sizeof(file)))
         remove(file);
-    if (build_path(destination, "transfer-multi-b.txt", separator, file, sizeof(file)))
+    if (case_path(self, destination, "transfer-multi-b.txt", separator, file, sizeof(file)))
         remove(file);
     peer_rmdir(destination);
-    if (peer_mkdir(destination) != 0) {
-        FAIL(self, "cannot create multi-root destination");
+    if (!case_mkdir(self, destination))
         return;
-    }
     sources[0] = source_a;
     sources[1] = source_b;
     rex_arena_init(&complete_arena);
@@ -5686,12 +5803,12 @@ static void test_transfer_multi_root_and_parents(peer *self)
         0,
         (rex_size)(void *)complete.committed_roots.items % 8U
     );
-    if (build_path(destination, "transfer-multi-a.txt", separator, file, sizeof(file))) {
+    if (case_path(self, destination, "transfer-multi-a.txt", separator, file, sizeof(file))) {
         CHECK_INT(self, "multi-root a read", 1, peer_read_text(file, text, sizeof(text)));
         CHECK_TEXT(self, "multi-root a text", "a", text);
         remove(file);
     }
-    if (build_path(destination, "transfer-multi-b.txt", separator, file, sizeof(file))) {
+    if (case_path(self, destination, "transfer-multi-b.txt", separator, file, sizeof(file))) {
         CHECK_INT(self, "multi-root b read", 1, peer_read_text(file, text, sizeof(text)));
         CHECK_TEXT(self, "multi-root b text", "b", text);
         remove(file);
@@ -5702,7 +5819,7 @@ static void test_transfer_multi_root_and_parents(peer *self)
     remove(source_b);
 }
 
-static void peer_write_pattern(const char *path, rex_size length);
+static int peer_write_pattern(peer *self, const char *path, rex_size length);
 
 static void test_transfer_direct_abort(peer *self)
 {
@@ -5729,20 +5846,23 @@ static void test_transfer_direct_abort(peer *self)
     const char *expected_output =
         self->environment.os2 ? "direct-transfer-recovered\r\n" : "direct-transfer-recovered";
 
-    if (!self->direct)
+    if (!self->direct) {
+        case_skip(self, "direct mode only");
         return;
-    if (!build_path(
+    }
+    if (!case_path(
+            self,
             self->request_workdir,
             "transfer-direct-abort.bin",
             separator,
             source,
             sizeof(source)
         )) {
-        FAIL(self, "cannot build direct abort path");
         return;
     }
     remove(source);
-    peer_write_pattern(source, DIRECT_ABORT_BYTES);
+    if (!peer_write_pattern(self, source, DIRECT_ABORT_BYTES))
+        return;
     rex_arena_init(&arena);
     memset(&roots, 0, sizeof(roots));
     source_items[0] = str_of(source);
@@ -5884,14 +6004,16 @@ static void test_transfer_file(peer *self)
     char text[64];
     rex_wire_TransferComplete complete;
 
-    if (!build_path(
+    if (!case_path(
+            self,
             self->request_workdir,
             "transfer-source.txt",
             self->environment.os2 ? '\\' : '/',
             source,
             sizeof(source)
         )
-        || !build_path(
+        || !case_path(
+            self,
             self->request_workdir,
             "transfer-destination.txt",
             self->environment.os2 ? '\\' : '/',
@@ -5900,7 +6022,8 @@ static void test_transfer_file(peer *self)
         ))
         return;
     remove(destination);
-    peer_write_text(source, "c89 peer transfer");
+    if (!peer_write_text(self, source, "c89 peer transfer"))
+        return;
     if (!peer_transfer(
             self,
             source,
@@ -5931,11 +6054,12 @@ static void test_transfer_path_normalization(peer *self)
     char separator = self->environment.os2 ? '\\' : '/';
     const char *basename = "transfer-path-source.txt";
 
-    if (!build_path(self->request_workdir, basename, separator, source, sizeof(source)))
+    if (!case_path(self, self->request_workdir, basename, separator, source, sizeof(source)))
         return;
     if (self->environment.os2) {
         snprintf(base, sizeof(base), "C:\\c89-peer-path-root");
-    } else if (!build_path(
+    } else if (!case_path(
+                   self,
                    self->request_workdir,
                    "c89-peer-path-root",
                    separator,
@@ -5945,7 +6069,8 @@ static void test_transfer_path_normalization(peer *self)
         return;
     }
     snprintf(trailing, sizeof(trailing), "%s%c", base, separator);
-    peer_write_text(source, "path");
+    if (!peer_write_text(self, source, "path"))
+        return;
     peer_rmdir(base);
 
     if (!peer_transfer_file_into_directory(self, source, basename, base, "path"))
@@ -5955,8 +6080,8 @@ static void test_transfer_path_normalization(peer *self)
         goto done;
     peer_rmdir(base);
 
-    if (!build_path(base, "missing", separator, missing, sizeof(missing))
-        || !build_path(missing, "destination", separator, missing, sizeof(missing)))
+    if (!case_path(self, base, "missing", separator, missing, sizeof(missing))
+        || !case_path(self, missing, "destination", separator, missing, sizeof(missing)))
         goto done;
     if (peer_transfer_path(
             self,
@@ -5988,8 +6113,16 @@ static void test_transfer_directory_exclude(peer *self)
     rex_wire_TransferComplete complete;
     char separator = self->environment.os2 ? '\\' : '/';
 
-    if (!build_path(self->request_workdir, "transfer-source-dir", separator, source, sizeof(source))
-        || !build_path(
+    if (!case_path(
+            self,
+            self->request_workdir,
+            "transfer-source-dir",
+            separator,
+            source,
+            sizeof(source)
+        )
+        || !case_path(
+            self,
             self->request_workdir,
             "transfer-destination-dir",
             separator,
@@ -6000,18 +6133,21 @@ static void test_transfer_directory_exclude(peer *self)
     peer_rmdir(destination);
     peer_rmdir(source);
     remove(destination);
-    if (peer_mkdir(source) != 0)
+    if (!case_mkdir(self, source))
         return;
-    if (!build_path(source, "sub", separator, source_sub, sizeof(source_sub))
-        || peer_mkdir(source_sub) != 0)
+    if (!case_path(self, source, "sub", separator, source_sub, sizeof(source_sub))
+        || !case_mkdir(self, source_sub))
         return;
-    if (!build_path(source, "keep.txt", separator, file, sizeof(file))
-        || !build_path(source_sub, "nested.txt", separator, source_sub, sizeof(source_sub))
-        || !build_path(source, "skip.log", separator, skip, sizeof(skip)))
+    if (!case_path(self, source, "keep.txt", separator, file, sizeof(file))
+        || !case_path(self, source_sub, "nested.txt", separator, source_sub, sizeof(source_sub))
+        || !case_path(self, source, "skip.log", separator, skip, sizeof(skip)))
         return;
-    peer_write_text(file, "keep");
-    peer_write_text(source_sub, "nested");
-    peer_write_text(skip, "skip");
+    if (!peer_write_text(self, file, "keep"))
+        return;
+    if (!peer_write_text(self, source_sub, "nested"))
+        return;
+    if (!peer_write_text(self, skip, "skip"))
+        return;
     if (!peer_transfer(
             self,
             source,
@@ -6024,18 +6160,18 @@ static void test_transfer_directory_exclude(peer *self)
         ))
         return;
     CHECK_INT(self, "transfer directory files", 2, (long)complete.files);
-    if (!build_path(destination, "keep.txt", separator, file, sizeof(file))
+    if (!case_path(self, destination, "keep.txt", separator, file, sizeof(file))
         || !peer_read_text(file, text, sizeof(text)))
         FAIL(self, "cannot read transferred keep file");
     else
         CHECK_TEXT(self, "transfer keep text", "keep", text);
-    if (!build_path(destination, "sub", separator, destination_sub, sizeof(destination_sub))
-        || !build_path(destination_sub, "nested.txt", separator, file, sizeof(file))
+    if (!case_path(self, destination, "sub", separator, destination_sub, sizeof(destination_sub))
+        || !case_path(self, destination_sub, "nested.txt", separator, file, sizeof(file))
         || !peer_read_text(file, text, sizeof(text)))
         FAIL(self, "cannot read transferred nested file");
     else
         CHECK_TEXT(self, "transfer nested text", "nested", text);
-    if (!build_path(destination, "skip.log", separator, skip, sizeof(skip)))
+    if (!case_path(self, destination, "skip.log", separator, skip, sizeof(skip)))
         return;
     {
         FILE *excluded = fopen(skip, "rb");
@@ -6044,12 +6180,12 @@ static void test_transfer_directory_exclude(peer *self)
         if (excluded != NULL)
             fclose(excluded);
     }
-    if (build_path(destination, "keep.txt", separator, file, sizeof(file)))
+    if (case_path(self, destination, "keep.txt", separator, file, sizeof(file)))
         remove(file);
-    if (build_path(destination, "skip.log", separator, file, sizeof(file)))
+    if (case_path(self, destination, "skip.log", separator, file, sizeof(file)))
         remove(file);
-    if (build_path(destination, "sub", separator, destination_sub, sizeof(destination_sub))) {
-        if (build_path(destination_sub, "nested.txt", separator, file, sizeof(file)))
+    if (case_path(self, destination, "sub", separator, destination_sub, sizeof(destination_sub))) {
+        if (case_path(self, destination_sub, "nested.txt", separator, file, sizeof(file)))
             remove(file);
         peer_rmdir(destination_sub);
     }
@@ -6066,7 +6202,7 @@ static void test_transfer_directory_exclude(peer *self)
         ))
         return;
     CHECK_INT(self, "recursive exclude files", 2, (long)complete.files);
-    if (!build_path(destination, "skip.log", separator, file, sizeof(file))
+    if (!case_path(self, destination, "skip.log", separator, file, sizeof(file))
         || !peer_read_text(file, text, sizeof(text)))
         FAIL(self, "recursive exclude lost sibling file");
     else
@@ -6083,22 +6219,22 @@ static void test_transfer_directory_exclude(peer *self)
         char nested[PEER_PATH_BYTES];
         char sub[PEER_PATH_BYTES];
 
-        if (build_path(destination, "keep.txt", separator, file, sizeof(file)))
+        if (case_path(self, destination, "keep.txt", separator, file, sizeof(file)))
             remove(file);
-        if (build_path(destination, "skip.log", separator, file, sizeof(file)))
+        if (case_path(self, destination, "skip.log", separator, file, sizeof(file)))
             remove(file);
-        if (build_path(destination, "sub", separator, sub, sizeof(sub))) {
-            if (build_path(sub, "nested.txt", separator, nested, sizeof(nested)))
+        if (case_path(self, destination, "sub", separator, sub, sizeof(sub))) {
+            if (case_path(self, sub, "nested.txt", separator, nested, sizeof(nested)))
                 remove(nested);
             peer_rmdir(sub);
         }
         peer_rmdir(destination);
-        if (build_path(source, "keep.txt", separator, file, sizeof(file)))
+        if (case_path(self, source, "keep.txt", separator, file, sizeof(file)))
             remove(file);
-        if (build_path(source, "skip.log", separator, file, sizeof(file)))
+        if (case_path(self, source, "skip.log", separator, file, sizeof(file)))
             remove(file);
-        if (build_path(source, "sub", separator, sub, sizeof(sub))) {
-            if (build_path(sub, "nested.txt", separator, nested, sizeof(nested)))
+        if (case_path(self, source, "sub", separator, sub, sizeof(sub))) {
+            if (case_path(self, sub, "nested.txt", separator, nested, sizeof(nested)))
                 remove(nested);
             peer_rmdir(sub);
         }
@@ -6106,14 +6242,16 @@ static void test_transfer_directory_exclude(peer *self)
     }
 }
 
-static void peer_write_pattern(const char *path, rex_size length)
+static int peer_write_pattern(peer *self, const char *path, rex_size length)
 {
     static const char pattern[] = "0123456789abcdef";
     FILE *file = fopen(path, "wb");
     rex_size written = 0U;
 
-    if (file == NULL)
-        return;
+    if (file == NULL) {
+        case_setup_fail(self, "cannot open pattern fixture");
+        return 0;
+    }
     while (written < length) {
         char buffer[4096];
         rex_size chunk = length - written;
@@ -6125,11 +6263,16 @@ static void peer_write_pattern(const char *path, rex_size length)
             buffer[index] = pattern[(written + index) % 16U];
         if (fwrite(buffer, 1U, chunk, file) != chunk) {
             fclose(file);
-            return;
+            case_setup_fail(self, "cannot write pattern fixture");
+            return 0;
         }
         written += chunk;
     }
-    fclose(file);
+    if (fclose(file) != 0) {
+        case_setup_fail(self, "cannot close pattern fixture");
+        return 0;
+    }
+    return 1;
 }
 
 static int peer_check_pattern_file(const char *path, rex_size length)
@@ -6178,14 +6321,16 @@ static void test_transfer_large_file(peer *self)
     rex_wire_TransferComplete complete;
     char separator = self->environment.os2 ? '\\' : '/';
 
-    if (!build_path(
+    if (!case_path(
+            self,
             self->request_workdir,
             "transfer-large-source.bin",
             separator,
             source,
             sizeof(source)
         )
-        || !build_path(
+        || !case_path(
+            self,
             self->request_workdir,
             "transfer-large-destination.bin",
             separator,
@@ -6194,7 +6339,8 @@ static void test_transfer_large_file(peer *self)
         ))
         return;
     remove(destination);
-    peer_write_pattern(source, TRANSFER_LARGE);
+    if (!peer_write_pattern(self, source, TRANSFER_LARGE))
+        return;
     if (!peer_transfer(
             self,
             source,
@@ -6231,31 +6377,40 @@ static void test_transfer_nested_large(peer *self)
     rex_wire_TransferComplete complete;
     char separator = self->environment.os2 ? '\\' : '/';
 
-    if (!build_path(
+    if (!case_path(
+            self,
             self->request_workdir,
             "transfer-nested-source",
             separator,
             source_dir,
             sizeof(source_dir)
         )
-        || !build_path(source_dir, "sub", separator, source_sub, sizeof(source_sub))
-        || !build_path(source_sub, "large.bin", separator, source_file, sizeof(source_file))
-        || !build_path(
+        || !case_path(self, source_dir, "sub", separator, source_sub, sizeof(source_sub))
+        || !case_path(self, source_sub, "large.bin", separator, source_file, sizeof(source_file))
+        || !case_path(
+            self,
             self->request_workdir,
             "transfer-nested-destination",
             separator,
             destination_dir,
             sizeof(destination_dir)
         )
-        || !build_path(destination_dir, "sub", separator, destination_sub, sizeof(destination_sub))
-        || !build_path(
+        || !case_path(
+            self,
+            destination_dir,
+            "sub",
+            separator,
+            destination_sub,
+            sizeof(destination_sub)
+        )
+        || !case_path(
+            self,
             destination_sub,
             "large.bin",
             separator,
             destination_file,
             sizeof(destination_file)
         )) {
-        FAIL(self, "cannot build nested large paths");
         return;
     }
     remove(source_file);
@@ -6264,11 +6419,11 @@ static void test_transfer_nested_large(peer *self)
     peer_rmdir(source_dir);
     peer_rmdir(destination_sub);
     peer_rmdir(destination_dir);
-    if (peer_mkdir(source_dir) != 0 || peer_mkdir(source_sub) != 0) {
-        FAIL(self, "cannot create nested large source");
+    if (!case_mkdir(self, source_dir) || !case_mkdir(self, source_sub)) {
         return;
     }
-    peer_write_pattern(source_file, NESTED_LARGE);
+    if (!peer_write_pattern(self, source_file, NESTED_LARGE))
+        return;
     if (!peer_transfer(
             self,
             source_dir,
@@ -6430,7 +6585,7 @@ static void test_spawn_watchdog(peer *self)
         rex_proc_release(proc);
     rex_source_release(source);
 #else
-    REX_UNUSED(self);
+    case_skip(self, "OS/2 spawn test hook required");
 #endif
 }
 
@@ -6525,7 +6680,7 @@ static void test_release_after_worker_exit(peer *self)
     rex_loop_close(loop);
     rex_block_pool_free(&pool);
 #else
-    REX_UNUSED(self);
+    case_skip(self, "OS/2 worker lifecycle test hook required");
 #endif
 }
 
@@ -6590,7 +6745,7 @@ static void test_release_running_child(peer *self)
     rex_loop_close(loop);
     rex_block_pool_free(&pool);
 #else
-    REX_UNUSED(self);
+    case_skip(self, "OS/2 worker lifecycle test hook required");
 #endif
 }
 
@@ -7035,7 +7190,7 @@ static void test_native_capture_encoding_window(peer *self)
         converted = NULL;
     }
     if (probe == NULL) {
-        printf("SKIP native capture encoding window (no expanding codepage probe)\n");
+        case_skip(self, "no expanding codepage probe");
         goto done;
     }
     /* write_text only commits complete UTF-8 characters, so keep the capture
@@ -7190,8 +7345,7 @@ done:
     rex_buf_free(&expected);
     rex_buf_free(&output);
 #else
-    REX_UNUSED(self);
-    printf("SKIP native capture encoding window (OS/2 only)\n");
+    case_skip(self, "OS/2 only");
 #endif
 }
 
@@ -7408,7 +7562,7 @@ static void test_native_pipe_identity(peer *self)
     }
     rex_block_pool_free(&pool);
 #else
-    REX_UNUSED(self);
+    case_skip(self, "OS/2 pipe identity only");
 #endif
 }
 
@@ -7547,6 +7701,54 @@ static const peer_case peer_cases[] = {
     {"direct rotation", test_direct_rotation}
 };
 
+static peer_case_result run_peer_case(peer *self, const peer_case *test)
+{
+    unsigned before = self->failures;
+
+    self->case_name = test->name;
+    self->case_skip_reason = NULL;
+    self->case_setup_failed = 0;
+    if (self->transport_failed) {
+        case_skip(self, "connection closed");
+    } else {
+        printf("CASE %s\n", self->case_name);
+        fflush(stdout);
+        test->run(self);
+        if (self->failures != before) {
+            /* Recover the connection as before; this does not reset the
+               daemon or turn a failed case into a successful one. */
+            if (reconnect_daemon(self, self->connection_id, sizeof(self->connection_id))) {
+                self->transport_failed = 0;
+                reset_case_state(self);
+            } else {
+                self->transport_failed = 1;
+                fprintf(stderr, "CASE %s: transport reset failed\n", self->case_name);
+            }
+        }
+        if (!self->transport_failed && !cleanup_tracked_sessions(self)) {
+            self->transport_failed = 1;
+            if (self->failures == before)
+                FAIL(self, "session cleanup failed");
+        }
+        if (!self->transport_failed)
+            reset_case_state(self);
+    }
+    if (self->case_setup_failed) {
+        fprintf(stderr, "CASE %s: SETUP FAILURE\n", self->case_name);
+        return PEER_CASE_SETUP_FAILED;
+    }
+    if (self->failures != before) {
+        fprintf(stderr, "CASE %s: FAILED\n", self->case_name);
+        return PEER_CASE_FAILED;
+    }
+    if (self->case_skip_reason != NULL) {
+        printf("SKIP %s (%s)\n", self->case_name, self->case_skip_reason);
+        return PEER_CASE_SKIPPED;
+    }
+    printf("CASE %s: PASSED\n", self->case_name);
+    return PEER_CASE_PASSED;
+}
+
 static int run_stop_self(void)
 {
     rex_loop *loop = NULL;
@@ -7598,6 +7800,11 @@ static int program_main(int argc, char **argv)
     rex_u16 port = 0U;
     char separator;
     unsigned index;
+    int argument;
+    int list_cases = 0;
+    int direct = 0;
+    const char *case_name = NULL;
+    const peer_case *selected_case = NULL;
 
     if (argc > 1 && strcmp(argv[1], "--spawn-helper") == 0)
         return rex_spawn_helper(argc, argv);
@@ -7613,10 +7820,43 @@ static int program_main(int argc, char **argv)
         return emit_raw_bytes(argv[2]);
     if (argc == 2 && strcmp(argv[1], "--print-locale") == 0)
         return emit_locale();
+    for (argument = 1; argument < argc; ++argument) {
+        if (strcmp(argv[argument], "--direct") == 0) {
+            direct = 1;
+        } else if (strcmp(argv[argument], "--list") == 0) {
+            list_cases = 1;
+        } else if (strcmp(argv[argument], "--case") == 0 && case_name == NULL
+                   && argument + 1 < argc) {
+            case_name = argv[++argument];
+        } else {
+            fprintf(stderr, "usage: test-peer [--direct] [--list | --case <name>]\n");
+            return 2;
+        }
+    }
+    if (list_cases && case_name != NULL) {
+        fprintf(stderr, "test-peer: --list and --case cannot be combined\n");
+        return 2;
+    }
+    if (list_cases) {
+        for (index = 0U; index < REX_ARRAY_SIZE(peer_cases); ++index)
+            printf("%s\n", peer_cases[index].name);
+        return 0;
+    }
+    if (case_name != NULL) {
+        for (index = 0U; index < REX_ARRAY_SIZE(peer_cases); ++index) {
+            if (strcmp(case_name, peer_cases[index].name) == 0) {
+                selected_case = &peer_cases[index];
+                break;
+            }
+        }
+        if (selected_case == NULL) {
+            fprintf(stderr, "test-peer: unknown case: %s\n", case_name);
+            return 2;
+        }
+    }
     memset(&self, 0, sizeof(self));
     self.case_name = "setup";
-    if (argc == 2 && strcmp(argv[1], "--direct") == 0)
-        self.direct = 1;
+    self.direct = direct;
     rex_buf_init(&self.daemon_log);
     rex_buf_init(&self.tx);
     for (index = 0U; index < PEER_MAX_STREAMS; ++index)
@@ -7791,36 +8031,24 @@ static int program_main(int argc, char **argv)
 
     {
         unsigned case_index;
+        unsigned counts[4] = {0U, 0U, 0U, 0U};
+
         for (case_index = 0U; case_index < (unsigned)REX_ARRAY_SIZE(peer_cases); ++case_index) {
-            unsigned before = self.failures;
-            self.case_name = peer_cases[case_index].name;
-            if (self.transport_failed) {
-                printf("SKIP %s (connection closed)\n", self.case_name);
-                fflush(stdout);
+            peer_case_result result;
+
+            if (selected_case != NULL && selected_case != &peer_cases[case_index])
                 continue;
-            }
-            printf("CASE %s\n", self.case_name);
+            result = run_peer_case(&self, &peer_cases[case_index]);
+            ++counts[result];
             fflush(stdout);
-            peer_cases[case_index].run(&self);
-            if (self.failures != before) {
-                fprintf(stderr, "CASE %s: FAILED\n", self.case_name);
-                /* Keep going, but do not carry the failed transport state
-                   into the next case. */
-                if (reconnect_daemon(&self, self.connection_id, sizeof(self.connection_id))) {
-                    self.transport_failed = 0;
-                    reset_case_state(&self);
-                } else {
-                    self.transport_failed = 1;
-                    fprintf(stderr, "CASE %s: transport reset failed\n", self.case_name);
-                }
-            }
-            if (!self.transport_failed && !cleanup_tracked_sessions(&self)) {
-                self.transport_failed = 1;
-                fprintf(stderr, "CASE %s: session cleanup failed\n", self.case_name);
-            }
-            if (!self.transport_failed)
-                reset_case_state(&self);
         }
+        printf(
+            "peer cases: %u passed, %u failed, %u skipped, %u setup failures\n",
+            counts[PEER_CASE_PASSED],
+            counts[PEER_CASE_FAILED],
+            counts[PEER_CASE_SKIPPED],
+            counts[PEER_CASE_SETUP_FAILED]
+        );
     }
     close_peer(&self, config_path);
 
