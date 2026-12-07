@@ -127,11 +127,9 @@ typedef struct {
     rex_size output_capacity;
 } exec_broker_state;
 
-/* Socket and partial-write state belongs to reverse_transport.c. */
+/* The transport owns the socket; yamux owns all pending output and its offset. */
 typedef struct {
     rex_net *net;
-    rex_buf tx;
-    rex_size tx_offset;
 } reverse_transport_state;
 
 typedef struct {

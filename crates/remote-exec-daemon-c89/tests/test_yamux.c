@@ -999,6 +999,208 @@ static void test_output_capacity_and_owner(void)
     rex_yamux_destroy(client);
 }
 
+static void owned_buffer(rex_buf *buffer, const char *text, rex_size prefix)
+{
+    rex_size length = strlen(text);
+
+    rex_buf_init(buffer);
+    CHECK(rex_buf_reserve(buffer, prefix + length, NULL) == REX_OK);
+    buffer->data += prefix;
+    memcpy(buffer->data, text, length);
+    buffer->len = length;
+}
+
+static void test_owned_output(void)
+{
+    rex_yamux_config config;
+    rex_yamux *client;
+    rex_buf buffer;
+    rex_buf blocked;
+    const rex_u8 *data;
+    rex_u8 *payload;
+    rex_u8 *allocation;
+    rex_u8 expected[REX_YAMUX_HEADER_LEN + 8U];
+    rex_size length;
+    rex_u32 id;
+    unsigned prefix;
+
+    rex_yamux_default_config(&config);
+    config.initial_window = 32U;
+    config.max_frame_data = 8U;
+    config.max_output_bytes = sizeof(expected);
+    for (prefix = 0U; prefix <= REX_YAMUX_HEADER_LEN; prefix += REX_YAMUX_HEADER_LEN) {
+        client = make_peer(REX_YAMUX_MODE_CLIENT, &config);
+        CHECK(rex_yamux_open_stream(client, &id, NULL) == REX_OK);
+        rex_yamux_discard_output(client);
+        CHECK(rex_yamux_stream_write_capacity(client, id) == 8U);
+        owned_buffer(&buffer, "abcdefgh", prefix);
+        payload = buffer.data;
+        CHECK(rex_yamux_write_stream_owned(client, id, &buffer, NULL) == REX_OK);
+        CHECK(buffer.base == NULL && buffer.data == NULL && buffer.len == 0U && buffer.cap == 0U);
+        CHECK(rex_yamux_send_window(client, id) == 24U);
+        CHECK(rex_yamux_stream_write_capacity(client, id) == 0U);
+        CHECK(rex_yamux_output_bytes(client) == sizeof(expected));
+        owned_buffer(&blocked, "later", 0U);
+        allocation = blocked.base;
+        CHECK(rex_yamux_write_stream_owned(client, id, &blocked, NULL) == REX_ERR_AGAIN);
+        CHECK(blocked.base == allocation && blocked.data == allocation && blocked.len == 5U);
+
+        make_header(expected, REX_YAMUX_DATA, 0U, id, 8U);
+        memcpy(expected + REX_YAMUX_HEADER_LEN, "abcdefgh", 8U);
+        CHECK(rex_yamux_peek_output(client, &data, &length, NULL) == REX_OK);
+        CHECK(length == (prefix != 0U ? sizeof(expected) : REX_YAMUX_HEADER_LEN));
+        CHECK(memcmp(data, expected, length) == 0);
+        if (prefix != 0U)
+            CHECK(data == payload - REX_YAMUX_HEADER_LEN);
+        CHECK(rex_yamux_consume_output(client, 3U, NULL) == REX_OK);
+        CHECK(rex_yamux_output_bytes(client) == sizeof(expected));
+        CHECK(rex_yamux_peek_output(client, &data, &length, NULL) == REX_OK);
+        CHECK(length == (prefix != 0U ? sizeof(expected) : REX_YAMUX_HEADER_LEN) - 3U);
+        CHECK(memcmp(data, expected + 3U, length) == 0);
+        CHECK(rex_yamux_consume_output(client, REX_YAMUX_HEADER_LEN - 3U, NULL) == REX_OK);
+        CHECK(rex_yamux_peek_output(client, &data, &length, NULL) == REX_OK);
+        CHECK(data == payload && length == 8U && memcmp(data, "abcdefgh", 8U) == 0);
+        CHECK(rex_yamux_consume_output(client, 7U, NULL) == REX_OK);
+        CHECK(rex_yamux_stream_write_capacity(client, id) == 0U);
+        CHECK(rex_yamux_output_bytes(client) == sizeof(expected));
+        CHECK(rex_yamux_peek_output(client, &data, &length, NULL) == REX_OK);
+        CHECK(data == payload + 7U && length == 1U && *data == 'h');
+        CHECK(rex_yamux_consume_output(client, 1U, NULL) == REX_OK);
+        CHECK(rex_yamux_output_bytes(client) == 0U);
+        CHECK(rex_yamux_stream_write_capacity(client, id) == 8U);
+        CHECK(rex_yamux_write_stream_owned(client, id, &blocked, NULL) == REX_OK);
+        rex_yamux_discard_output(client);
+        CHECK(rex_yamux_peek_output(client, &data, &length, NULL) == REX_OK);
+        CHECK(data == NULL && length == 0U);
+        rex_buf_free(&buffer);
+        rex_buf_free(&blocked);
+        rex_yamux_destroy(client);
+    }
+}
+
+static void test_owned_frame_lifetime(void)
+{
+    rex_yamux *client = make_peer(REX_YAMUX_MODE_CLIENT, NULL);
+    rex_yamux_frame frame;
+    rex_buf buffer;
+    rex_u8 *allocation;
+    rex_u8 *payload;
+    rex_u32 id;
+
+    CHECK(rex_yamux_open_stream(client, &id, NULL) == REX_OK);
+    rex_yamux_discard_output(client);
+    owned_buffer(&buffer, "retained", REX_YAMUX_HEADER_LEN);
+    allocation = buffer.base;
+    payload = buffer.data;
+    CHECK(rex_yamux_write_stream_owned(client, id + 2U, &buffer, NULL) == REX_ERR_INVALID);
+    CHECK(buffer.base == allocation && buffer.data == payload && buffer.len == 8U);
+    CHECK(rex_yamux_write_stream_owned(client, id, &buffer, NULL) == REX_OK);
+    CHECK(rex_yamux_next_frame(client, &frame));
+    CHECK(frame.allocation == allocation && frame.body == payload && frame.body_len == 8U);
+    CHECK(rex_yamux_output_bytes(client) == 0U);
+    rex_yamux_destroy(client);
+    CHECK(memcmp(frame.body, "retained", 8U) == 0);
+    rex_yamux_frame_release(&frame);
+    CHECK(frame.allocation == NULL && frame.body == NULL && frame.body_len == 0U);
+    rex_yamux_frame_release(&frame);
+}
+
+static void test_owned_multiframe(void)
+{
+    rex_yamux_config config;
+    rex_yamux *client;
+    rex_buf buffer;
+    rex_buf wire;
+    rex_u8 expected[2U * REX_YAMUX_HEADER_LEN + 7U];
+    rex_u32 id;
+
+    rex_yamux_default_config(&config);
+    config.max_frame_data = 4U;
+    client = make_peer(REX_YAMUX_MODE_CLIENT, &config);
+    CHECK(rex_yamux_open_stream(client, &id, NULL) == REX_OK);
+    rex_yamux_discard_output(client);
+    owned_buffer(&buffer, "abcdefg", 3U);
+    CHECK(rex_yamux_write_stream_owned(client, id, &buffer, NULL) == REX_OK);
+    CHECK(buffer.base == NULL && buffer.len == 0U);
+    make_header(expected, REX_YAMUX_DATA, 0U, id, 4U);
+    memcpy(expected + REX_YAMUX_HEADER_LEN, "abcd", 4U);
+    make_header(expected + REX_YAMUX_HEADER_LEN + 4U, REX_YAMUX_DATA, 0U, id, 3U);
+    memcpy(expected + 2U * REX_YAMUX_HEADER_LEN + 4U, "efg", 3U);
+    rex_buf_init(&wire);
+    CHECK(rex_yamux_take_output(client, &wire, NULL) == REX_OK);
+    CHECK(wire.len == sizeof(expected) && memcmp(wire.data, expected, sizeof(expected)) == 0);
+    rex_buf_free(&wire);
+    rex_yamux_destroy(client);
+}
+
+static void test_peek_credit_snapshot(void)
+{
+    rex_yamux_config config;
+    rex_yamux *server;
+    rex_u8 input[REX_YAMUX_HEADER_LEN + 2U];
+    rex_u8 expected[REX_YAMUX_HEADER_LEN];
+    const rex_u8 *data;
+    rex_size length;
+    rex_u32 id;
+
+    rex_yamux_default_config(&config);
+    config.initial_window = 2U;
+    server = make_peer(REX_YAMUX_MODE_SERVER, &config);
+    CHECK(rex_yamux_open_stream(server, &id, NULL) == REX_OK);
+    rex_yamux_discard_output(server);
+    make_header(input, REX_YAMUX_DATA, 0U, id, 2U);
+    memcpy(input + REX_YAMUX_HEADER_LEN, "ab", 2U);
+    CHECK(feed_yamux(server, input, sizeof(input), NULL) == REX_OK);
+    CHECK(rex_yamux_consume_stream(server, id, 1U, NULL) == REX_OK);
+    CHECK(rex_yamux_stream_write_capacity(server, id) == 0U);
+    CHECK(rex_yamux_peek_output(server, &data, &length, NULL) == REX_OK);
+    make_header(expected, REX_YAMUX_WINDOW_UPDATE, 0U, id, 1U);
+    CHECK(length == sizeof(expected) && memcmp(data, expected, sizeof(expected)) == 0);
+    CHECK(rex_yamux_consume_stream(server, id, 1U, NULL) == REX_OK);
+    CHECK(rex_yamux_stream_write_capacity(server, id) == 0U);
+    CHECK(rex_yamux_peek_output(server, &data, &length, NULL) == REX_OK);
+    CHECK(length == sizeof(expected) && memcmp(data, expected, sizeof(expected)) == 0);
+    CHECK(rex_yamux_consume_output(server, 5U, NULL) == REX_OK);
+    CHECK(rex_yamux_output_bytes(server) == 2U * REX_YAMUX_HEADER_LEN);
+    CHECK(rex_yamux_peek_output(server, &data, &length, NULL) == REX_OK);
+    CHECK(length == sizeof(expected) - 5U && memcmp(data, expected + 5U, length) == 0);
+    CHECK(rex_yamux_consume_output(server, sizeof(expected) - 5U, NULL) == REX_OK);
+    CHECK(rex_yamux_peek_output(server, &data, &length, NULL) == REX_OK);
+    CHECK(length == sizeof(expected) && memcmp(data, expected, sizeof(expected)) == 0);
+    CHECK(rex_yamux_consume_output(server, length, NULL) == REX_OK);
+    CHECK(rex_yamux_output_bytes(server) == 0U);
+    CHECK(rex_yamux_stream_write_capacity(server, id) == 2U);
+    rex_yamux_destroy(server);
+}
+
+#if defined(REX_YAMUX_TEST)
+static void test_owned_frame_allocation_failure(void)
+{
+    rex_yamux *client = make_peer(REX_YAMUX_MODE_CLIENT, NULL);
+    rex_buf buffer;
+    rex_u8 *allocation;
+    rex_u32 id;
+    unsigned index;
+
+    CHECK(rex_yamux_open_stream(client, &id, NULL) == REX_OK);
+    rex_yamux_discard_output(client);
+    for (index = 0U; index < 8U; ++index)
+        CHECK(rex_yamux_ping(client, index, NULL) == REX_OK);
+    owned_buffer(&buffer, "retained", REX_YAMUX_HEADER_LEN);
+    allocation = buffer.base;
+    rex_yamux_test_fail_frames(1);
+    CHECK(rex_yamux_write_stream_owned(client, id, &buffer, NULL) == REX_ERR_NOMEM);
+    rex_yamux_test_fail_frames(0);
+    CHECK(buffer.base == allocation && buffer.data == allocation + REX_YAMUX_HEADER_LEN);
+    CHECK(buffer.len == 8U && memcmp(buffer.data, "retained", 8U) == 0);
+    CHECK(rex_yamux_output_bytes(client) == 8U * REX_YAMUX_HEADER_LEN);
+    CHECK(rex_yamux_send_window(client, id) == REX_YAMUX_INITIAL_WINDOW);
+    CHECK(rex_yamux_write_stream_owned(client, id, &buffer, NULL) == REX_OK);
+    rex_yamux_destroy(client);
+    rex_buf_free(&buffer);
+}
+#endif
+
 static void test_output_credit_snapshot(void)
 {
     rex_yamux_config config;
@@ -1508,6 +1710,8 @@ static void test_output_api_errors(void)
     rex_yamux_frame frame;
     rex_buf out;
     rex_size copied = 1U;
+    rex_size length = 1U;
+    const rex_u8 *data = NULL;
     rex_error err;
     rex_u8 buffer[REX_YAMUX_HEADER_LEN];
     rex_u8 input[REX_YAMUX_HEADER_LEN];
@@ -1517,6 +1721,12 @@ static void test_output_api_errors(void)
     CHECK(rex_yamux_copy_output(server, NULL, sizeof(buffer), &copied, &err) == REX_ERR_INVALID);
     CHECK(rex_yamux_copy_output(server, buffer, 0U, &copied, &err) == REX_OK);
     CHECK(copied == 0U);
+    CHECK(rex_yamux_peek_output(NULL, &data, &length, &err) == REX_ERR_INVALID);
+    CHECK(rex_yamux_peek_output(server, NULL, &length, &err) == REX_ERR_INVALID);
+    CHECK(rex_yamux_peek_output(server, &data, NULL, &err) == REX_ERR_INVALID);
+    CHECK(rex_yamux_peek_output(server, &data, &length, &err) == REX_OK);
+    CHECK(data == NULL && length == 0U);
+    CHECK(rex_yamux_stream_write_capacity(NULL, 1U) == 0U);
     CHECK(rex_yamux_consume_output(NULL, 0U, &err) == REX_ERR_INVALID);
     CHECK(rex_yamux_consume_output(server, 1U, &err) == REX_ERR_INVALID);
     CHECK(rex_yamux_next_frame(NULL, &frame) == 0);
@@ -1744,6 +1954,10 @@ int main(void)
     test_rejected_id_control_ownership();
     test_output_byte_stream();
     test_output_capacity_and_owner();
+    test_owned_output();
+    test_owned_frame_lifetime();
+    test_owned_multiframe();
+    test_peek_credit_snapshot();
     test_output_credit_snapshot();
     test_output_control_progress();
     test_invalid_header_streaming();
@@ -1754,6 +1968,7 @@ int main(void)
     test_output_frame_compaction();
     test_output_api_errors();
 #if defined(REX_YAMUX_TEST)
+    test_owned_frame_allocation_failure();
     test_frame_allocation_failure();
     test_pending_allocation_failure();
     test_pending_queue_compaction();

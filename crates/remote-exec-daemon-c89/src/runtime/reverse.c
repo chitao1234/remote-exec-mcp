@@ -110,8 +110,8 @@ pump_transport(daemon_state *daemon, link_state *link, rex_bool *made_progress, 
     rex_bool step_progress;
     rex_result result;
 
-    /* Socket progress or a newly serialized batch warrants another turn.
-       A blocked socket must still reach the wait without refilling its cache. */
+    /* Only socket progress warrants another transport turn. Queued output
+       on a blocked socket must reach the wait. */
     *made_progress = REX_FALSE;
     result = reverse_transport_flush(daemon, link, &step_progress, err);
     if (result != REX_OK)
@@ -123,10 +123,6 @@ pump_transport(daemon_state *daemon, link_state *link, rex_bool *made_progress, 
     result = reverse_link_process_control(daemon, link, err);
     if (result != REX_OK)
         return result;
-    result = reverse_transport_fill(link, &step_progress, err);
-    if (result != REX_OK)
-        return result;
-    *made_progress |= step_progress;
     result = reverse_transport_flush(daemon, link, &step_progress, err);
     if (result == REX_OK)
         *made_progress |= step_progress;

@@ -142,6 +142,25 @@ static void test_envelope(void)
     CHECK(consumed == out.len);
     CHECK(decoded.len == 2U && decoded.data[0] == 0x01U && decoded.data[1] == 0x02U);
 
+    {
+        rex_buf wrapped;
+        rex_u8 *original;
+        unsigned headroom;
+
+        for (headroom = 0U; headroom <= 24U; headroom += 24U) {
+            rex_buf_init(&wrapped);
+            CHECK(rex_buf_reserve(&wrapped, headroom + sizeof(body_bytes), NULL) == REX_OK);
+            wrapped.data += headroom;
+            CHECK(rex_buf_append(&wrapped, body_bytes, sizeof(body_bytes), NULL) == REX_OK);
+            original = wrapped.data;
+            CHECK(rex_envelope_wrap(&wrapped, REX_MSG_ACTIVATE, NULL) == REX_OK);
+            CHECK(wrapped.len == out.len && memcmp(wrapped.data, out.data, out.len) == 0);
+            if (headroom != 0U)
+                CHECK(wrapped.data + 2U == original);
+            rex_buf_free(&wrapped);
+        }
+    }
+
     CHECK(
         rex_envelope_decode(view_of(out.data, out.len - 1U), &kind, &decoded, &consumed, NULL)
         == REX_ENVELOPE_TRUNCATED

@@ -15,80 +15,39 @@ rex_result reverse_transport_flush(
     rex_error *err
 )
 {
+    rex_size budget = REVERSE_TX_BATCH_BYTES;
+
     REX_UNUSED(daemon);
     *made_progress = REX_FALSE;
-    while (link->transport.tx_offset < link->transport.tx.len) {
+    while (budget != 0U) {
+        const rex_u8 *data = NULL;
+        rex_size len = 0U;
         rex_size sent = 0U;
-        rex_result result;
+        rex_result result = rex_yamux_peek_output(link->mux, &data, &len, err);
 
-        if (link->transport.tx.data == NULL) {
-            rex_log_line line;
-            rex_log_begin(&line, REX_LOG_ERROR, "reverse", "tx buffer is null");
-            rex_log_uint(&line, "len", link->transport.tx.len);
-            rex_log_uint(&line, "offset", link->transport.tx_offset);
-            rex_log_flush(&line);
-            link->transport.tx_offset = 0U;
-            rex_buf_clear(&link->transport.tx);
-            return REX_ERR_INTERNAL;
-        }
-        result = rex_net_send_partial(
-            link->transport.net,
-            link->transport.tx.data + link->transport.tx_offset,
-            link->transport.tx.len - link->transport.tx_offset,
-            &sent,
-            err
-        );
+        if (result != REX_OK)
+            return result;
+        if (len == 0U)
+            return REX_OK;
+        if (len > budget)
+            len = budget;
+        /* The mux owns these bytes through the socket call. No borrowed
+           pointer survives consumption or the next event-loop turn. */
+        result = rex_net_send_partial(link->transport.net, data, len, &sent, err);
         if (result == REX_ERR_AGAIN)
             return REX_OK;
-        if (result != REX_OK) {
-            rex_log_line line;
-            rex_log_begin(&line, REX_LOG_ERROR, "reverse", "tx send failed");
-            rex_log_uint(&line, "len", link->transport.tx.len);
-            rex_log_uint(&line, "offset", link->transport.tx_offset);
-            rex_log_uint(&line, "cap", link->transport.tx.cap);
-            rex_log_str(&line, "message", (err != NULL) ? err->message : "");
-            rex_log_flush(&line);
+        if (result != REX_OK)
             return result;
+        if (sent == 0U || sent > len) {
+            rex_error_set(err, REX_ERR_IO, "socket send made invalid progress");
+            return REX_ERR_IO;
         }
         result = rex_yamux_consume_output(link->mux, sent, err);
         if (result != REX_OK)
             return result;
-        link->transport.tx_offset += sent;
-        if (sent != 0U)
-            *made_progress = REX_TRUE;
+        budget -= sent;
+        *made_progress = REX_TRUE;
     }
-    if (link->transport.tx_offset == link->transport.tx.len) {
-        rex_buf_clear(&link->transport.tx);
-        link->transport.tx_offset = 0U;
-    }
-    return REX_OK;
-}
-
-rex_result reverse_transport_fill(link_state *link, rex_bool *made_progress, rex_error *err)
-{
-    rex_size copied = 0U;
-    rex_result result;
-
-    *made_progress = REX_FALSE;
-    if (link->transport.tx_offset != link->transport.tx.len)
-        return REX_OK;
-    result = rex_buf_reserve(&link->transport.tx, REVERSE_TX_BATCH_BYTES, err);
-    if (result != REX_OK)
-        return result;
-    /* This is a bounded serialization cache. The mux still owns every byte
-       and keeps its capacity charged until reverse_transport_flush reports socket progress. */
-    result = rex_yamux_copy_output(
-        link->mux,
-        link->transport.tx.data,
-        REVERSE_TX_BATCH_BYTES,
-        &copied,
-        err
-    );
-    if (result != REX_OK)
-        return result;
-    link->transport.tx_offset = 0U;
-    link->transport.tx.len = copied;
-    *made_progress = copied != 0U;
     return REX_OK;
 }
 
@@ -188,7 +147,6 @@ rex_result reverse_transport_recv_exact(
 void reverse_transport_init(link_state *link)
 {
     memset(&link->transport, 0, sizeof(link->transport));
-    rex_buf_init(&link->transport.tx);
 }
 
 void reverse_transport_close(link_state *link)
@@ -197,13 +155,6 @@ void reverse_transport_close(link_state *link)
         rex_net_close(link->transport.net);
         link->transport.net = NULL;
     }
-}
-
-void reverse_transport_reset(link_state *link)
-{
-    rex_buf_free(&link->transport.tx);
-    rex_buf_init(&link->transport.tx);
-    link->transport.tx_offset = 0U;
 }
 
 void reverse_transport_set_net(link_state *link, rex_net *net)
@@ -229,9 +180,7 @@ rex_result reverse_transport_connect(
 
 rex_size reverse_transport_pending(const link_state *link)
 {
-    if (link->transport.tx.len <= link->transport.tx_offset)
-        return 0U;
-    return link->transport.tx.len - link->transport.tx_offset;
+    return link != NULL ? rex_yamux_output_bytes(link->mux) : 0U;
 }
 
 rex_result reverse_transport_send_all(

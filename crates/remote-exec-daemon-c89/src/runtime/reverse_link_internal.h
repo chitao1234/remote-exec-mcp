@@ -23,9 +23,12 @@ rex_result finish_reply_body(
     link_state *link,
     exec_stream *stream,
     rex_message_kind kind,
-    const rex_buf *body,
+    rex_buf *body,
     rex_error *err
 );
+/* Message send takes the buffer on success; failures retain the body. */
+rex_result reverse_link_begin_message(rex_buf *body, rex_size size, rex_error *err);
+rex_u32 reverse_link_output_capacity(const link_state *link, rex_u32 stream_id);
 rex_result reverse_link_send_message(
     link_state *link,
     rex_u32 stream_id,

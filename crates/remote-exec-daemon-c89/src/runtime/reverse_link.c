@@ -276,35 +276,20 @@ static int broker_allowed(const rex_config *config, rex_str broker_id)
     return 0;
 }
 
-static rex_result write_envelope_stream(
-    link_state *link,
-    rex_u32 stream_id,
-    rex_message_kind kind,
-    rex_view body,
-    rex_error *err
-)
+rex_result reverse_link_begin_message(rex_buf *body, rex_size size, rex_error *err)
 {
-    rex_buf envelope;
-    rex_size accepted = 0U;
+    /* Leave space for envelope framing and a contiguous yamux header. */
+    rex_size prefix = 11U + REX_YAMUX_HEADER_LEN;
     rex_result result;
 
-    rex_buf_init(&envelope);
-    result = rex_envelope_encode(&envelope, kind, body, err);
-    if (result == REX_OK) {
-        result = rex_yamux_write_stream(
-            link->mux,
-            stream_id,
-            envelope.data,
-            envelope.len,
-            &accepted,
-            err
-        );
-        if (result == REX_OK && accepted != envelope.len) {
-            rex_error_set(err, REX_ERR_IO, "yamux accepted a partial message");
-            result = REX_ERR_IO;
-        }
+    rex_buf_init(body);
+    if (size > REX_SIZE_MAX - prefix) {
+        rex_error_set(err, REX_ERR_NOMEM, "message capacity overflow");
+        return REX_ERR_NOMEM;
     }
-    rex_buf_free(&envelope);
+    result = rex_buf_reserve(body, size + prefix, err);
+    if (result == REX_OK)
+        body->data += prefix;
     return result;
 }
 
@@ -316,7 +301,16 @@ rex_result reverse_link_send_message(
     rex_error *err
 )
 {
-    return write_envelope_stream(link, stream_id, kind, view_of(body->data, body->len), err);
+    rex_size body_len = body->len;
+    rex_result result = rex_envelope_wrap(body, kind, err);
+
+    if (result != REX_OK)
+        return result;
+    result = rex_yamux_write_stream_owned(link->mux, stream_id, body, err);
+    /* Unaccepted messages remain caller-owned as a body, ready to retry. */
+    if (result != REX_OK)
+        rex_buf_consume(body, body->len - body_len);
+    return result;
 }
 
 rex_result reverse_link_send_payload(
@@ -328,7 +322,20 @@ rex_result reverse_link_send_payload(
     rex_error *err
 )
 {
-    return write_envelope_stream(link, stream_id, kind, view_of(data, len), err);
+    rex_buf body;
+    rex_result result = reverse_link_begin_message(&body, len, err);
+
+    if (result == REX_OK)
+        result = rex_buf_append(&body, data, len, err);
+    if (result == REX_OK)
+        result = reverse_link_send_message(link, stream_id, kind, &body, err);
+    rex_buf_free(&body);
+    return result;
+}
+
+rex_u32 reverse_link_output_capacity(const link_state *link, rex_u32 stream_id)
+{
+    return rex_yamux_stream_write_capacity(link->mux, stream_id);
 }
 
 int reverse_link_has_mux(const link_state *link)
@@ -370,29 +377,17 @@ rex_result reverse_link_reset_stream_id(link_state *link, rex_u32 stream_id, rex
 
 static rex_result flush_reply(link_state *link, exec_stream *stream, rex_error *err)
 {
-    rex_size accepted = 0U;
     rex_result result;
 
     if (!rex_yamux_has_stream(link->mux, stream->id)) {
         clear_stream(stream);
         return REX_OK;
     }
-    result = rex_yamux_write_stream(
-        link->mux,
-        stream->id,
-        stream->input.data,
-        stream->input.len,
-        &accepted,
-        err
-    );
+    result = rex_yamux_write_stream_owned(link->mux, stream->id, &stream->input, err);
     if (result == REX_ERR_AGAIN)
         return REX_OK;
     if (result != REX_OK)
         return result;
-    if (accepted != stream->input.len) {
-        rex_error_set(err, REX_ERR_IO, "yamux accepted a partial reply");
-        return REX_ERR_IO;
-    }
     result = rex_yamux_finish_stream(link->mux, stream->id, err);
     clear_stream(stream);
     return result;
@@ -403,23 +398,19 @@ rex_result finish_reply_body(
     link_state *link,
     exec_stream *stream,
     rex_message_kind kind,
-    const rex_buf *body,
+    rex_buf *body,
     rex_error *err
 )
 {
-    rex_buf envelope;
-    rex_result result;
+    rex_result result = rex_envelope_wrap(body, kind, err);
 
-    rex_buf_init(&envelope);
-    result = rex_envelope_encode(&envelope, kind, view_of(body->data, body->len), err);
-    if (result != REX_OK) {
-        rex_buf_free(&envelope);
+    if (result != REX_OK)
         return result;
-    }
     /* The handler has finished reading the request. Reuse its buffer slot
        for the reply; process_stream_input must not consume it as input. */
     rex_buf_free(&stream->input);
-    stream->input = envelope;
+    stream->input = *body;
+    rex_buf_init(body);
     stream->role = REVERSE_STREAM_REPLY;
     stream->session = NULL;
     stream->deadline = rex_time_add(
@@ -729,7 +720,6 @@ rex_result reverse_link_flush_control_reply(daemon_state *daemon, link_state *li
 {
     link_state *previous = NULL;
     rex_result result;
-    rex_size accepted = 0U;
     rex_message_kind kind = link->control_reply_kind;
     int direct = daemon->core->config.connection_mode == REX_CONNECTION_DIRECT;
 
@@ -744,22 +734,11 @@ rex_result reverse_link_flush_control_reply(daemon_state *daemon, link_state *li
         }
         previous = daemon->links.active;
     }
-    result = rex_yamux_write_stream(
-        link->mux,
-        link->control_id,
-        link->control_reply.data,
-        link->control_reply.len,
-        &accepted,
-        err
-    );
+    result = rex_yamux_write_stream_owned(link->mux, link->control_id, &link->control_reply, err);
     if (result == REX_ERR_AGAIN)
         return REX_OK;
     if (result != REX_OK)
         return result;
-    if (accepted != link->control_reply.len) {
-        rex_error_set(err, REX_ERR_IO, "yamux accepted a partial control reply");
-        return REX_ERR_IO;
-    }
     rex_buf_free(&link->control_reply);
     link->control_reply_kind = 0;
     if (kind == REX_MSG_WELCOME) {
@@ -798,14 +777,17 @@ static rex_result queue_control_reply(
     daemon_state *daemon,
     link_state *link,
     rex_message_kind kind,
-    const rex_buf *body,
+    rex_buf *body,
     rex_error *err
 )
 {
-    rex_result result =
-        rex_envelope_encode(&link->control_reply, kind, view_of(body->data, body->len), err);
+    rex_result result = rex_envelope_wrap(body, kind, err);
+
     if (result != REX_OK)
         return result;
+    rex_buf_free(&link->control_reply);
+    link->control_reply = *body;
+    rex_buf_init(body);
     link->control_reply_kind = kind;
     return reverse_link_flush_control_reply(daemon, link, err);
 }
@@ -1388,7 +1370,6 @@ static void link_invalidate(link_state *link)
     rex_buf_free(&link->control_reply);
     rex_buf_init(&link->control_reply);
     link->control_reply_kind = 0;
-    reverse_transport_reset(link);
     link->state = REVERSE_WAIT_HELLO;
     link->control_id = 0U;
     link->protocol_minor = 0U;
@@ -1512,7 +1493,7 @@ int reverse_link_needs_socket_input(daemon_state *daemon, link_state *link)
     if (link == NULL || link->mux == NULL || rex_yamux_input_blocked(link->mux))
         return 0;
     if (link->state != REVERSE_DONE || reverse_transfer_active(link)
-        || rex_yamux_output_bytes(link->mux) != 0U || reverse_transport_pending(link) != 0U)
+        || reverse_transport_pending(link) != 0U)
         return 1;
     if (reverse_link_has_pending_replies(link))
         return 1;

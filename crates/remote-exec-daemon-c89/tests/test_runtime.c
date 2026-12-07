@@ -1846,50 +1846,46 @@ static void test_transport_partial_progress(void)
     CHECK(accepted == sizeof(data));
     charge = rex_yamux_output_bytes(fixture.link.mux);
     CHECK(charge == sizeof(expected));
-    CHECK(reverse_transport_fill(&fixture.link, &progress, NULL) == REX_OK && progress);
-    CHECK(fixture.link.transport.tx.len == sizeof(expected));
+    {
+        rex_size copied;
+
+        CHECK(
+            rex_yamux_copy_output(fixture.link.mux, expected, sizeof(expected), &copied, NULL)
+            == REX_OK
+        );
+        CHECK(copied == sizeof(expected));
+    }
     CHECK(
-        rex_yamux_decode_header(
-            fixture.link.transport.tx.data,
-            fixture.link.transport.tx.len,
-            sizeof(data),
-            &header
-        )
+        rex_yamux_decode_header(expected, sizeof(expected), sizeof(data), &header)
         == REX_YAMUX_HEADER_OK
     );
     CHECK(header.type == REX_YAMUX_DATA && header.stream_id == id);
     CHECK(header.length == sizeof(data));
-    CHECK(memcmp(fixture.link.transport.tx.data + REX_YAMUX_HEADER_LEN, data, sizeof(data)) == 0);
-    memcpy(expected, fixture.link.transport.tx.data, sizeof(expected));
+    CHECK(memcmp(expected + REX_YAMUX_HEADER_LEN, data, sizeof(data)) == 0);
     CHECK(rex_yamux_output_bytes(fixture.link.mux) == charge);
 
     send_allowance = 2U;
     CHECK(pump_transport(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
-    CHECK(progress && fixture.link.transport.tx_offset == 2U);
+    CHECK(progress && captured.len == 2U);
     CHECK(captured.len == 2U && memcmp(captured.data, expected, 2U) == 0);
     CHECK(rex_yamux_output_bytes(fixture.link.mux) == charge);
     CHECK(rex_yamux_write_stream(fixture.link.mux, id, data, 1U, &accepted, NULL) == REX_ERR_AGAIN);
     CHECK(accepted == 0U);
     CHECK(pump_transport(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
-    CHECK(!progress && fixture.link.transport.tx_offset == 2U);
+    CHECK(!progress && captured.len == 2U);
     run_until_wait(&fixture);
-    CHECK(captured.len == 2U && fixture.link.transport.tx_offset == 2U);
-    CHECK(
-        fixture.link.transport.tx.len - fixture.link.transport.tx_offset == sizeof(expected) - 2U
-    );
+    CHECK(captured.len == 2U);
     CHECK(rex_yamux_output_bytes(fixture.link.mux) == charge);
 
     /* Even the last unsent body byte still owns the entire frame charge. */
     send_allowance = sizeof(expected) - 3U;
     CHECK(pump_transport(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
-    CHECK(progress && fixture.link.transport.tx_offset == sizeof(expected) - 1U);
+    CHECK(progress && captured.len == sizeof(expected) - 1U);
     CHECK(rex_yamux_output_bytes(fixture.link.mux) == charge);
     CHECK(rex_yamux_write_stream(fixture.link.mux, id, data, 1U, &accepted, NULL) == REX_ERR_AGAIN);
     send_allowance = 1U;
     CHECK(pump_transport(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
-    CHECK(
-        progress && fixture.link.transport.tx.len == 0U && fixture.link.transport.tx_offset == 0U
-    );
+    CHECK(progress && reverse_transport_pending(&fixture.link) == 0U);
     CHECK(rex_yamux_output_bytes(fixture.link.mux) == 0U);
     CHECK(captured.len == sizeof(expected));
     CHECK(memcmp(captured.data, expected, sizeof(expected)) == 0);
@@ -1953,7 +1949,7 @@ static void test_exec_continues_without_input(void)
         }
         CHECK(session->state.attachment.sent_offset == session_source(session).next_offset);
         CHECK(captured.len > 2U * REVERSE_OUTPUT_QUANTUM);
-        CHECK(fixture.link.transport.tx.len == 0U);
+        CHECK(reverse_transport_pending(&fixture.link) == 0U);
         fixture_close(&fixture);
     }
 }
@@ -2030,7 +2026,7 @@ static void test_transport_releases_reply_capacity(void)
     run_until_wait(&fixture);
     CHECK(find_stream(&fixture.link, id) == stream);
     CHECK(stream->role == REVERSE_STREAM_REPLY);
-    CHECK(captured.len == 0U && fixture.link.transport.tx.len == charge);
+    CHECK(captured.len == 0U && reverse_transport_pending(&fixture.link) == charge);
     CHECK(rex_yamux_output_bytes(fixture.link.mux) == charge);
     send_allowance = charge - 1U;
     CHECK(pump_transport(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
@@ -2048,7 +2044,7 @@ static void test_transport_releases_reply_capacity(void)
     CHECK(find_stream(&fixture.link, id) == NULL);
     send_allowance = REX_SIZE_MAX;
     CHECK(pump_transport(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
-    CHECK(progress && fixture.link.transport.tx.len == 0U);
+    CHECK(progress && reverse_transport_pending(&fixture.link) == 0U);
     rex_buf_init(&response);
     captured_stream(id, &response);
     CHECK(
@@ -2188,7 +2184,7 @@ static void test_export_continues_without_input(void)
         rex_buf_consume(&output, consumed);
     }
     CHECK(bytes == 1024U * 1024U);
-    CHECK(fixture.link.transport.tx.len == 0U);
+    CHECK(reverse_transport_pending(&fixture.link) == 0U);
     rex_buf_free(&output);
     rex_buf_free(&body);
     fixture_close(&fixture);

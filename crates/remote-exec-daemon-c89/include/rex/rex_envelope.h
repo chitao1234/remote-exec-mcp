@@ -14,6 +14,9 @@ typedef enum {
 } rex_envelope_status;
 
 rex_result rex_envelope_encode(rex_buf *out, rex_message_kind kind, rex_view body, rex_error *err);
+/* Prepend framing in the same owned buffer. Existing headroom avoids moving
+   the body; otherwise reserve and shift it once. Failure retains the body. */
+rex_result rex_envelope_wrap(rex_buf *body, rex_message_kind kind, rex_error *err);
 
 rex_envelope_status rex_envelope_decode(
     rex_view input,

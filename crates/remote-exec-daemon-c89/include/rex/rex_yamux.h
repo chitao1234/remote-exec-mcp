@@ -74,6 +74,9 @@ typedef struct {
     rex_u8 header[REX_YAMUX_HEADER_LEN];
     rex_u8 *body;
     rex_size body_len;
+    /* Allocation owner; body may point past reserved prefix bytes. Only
+       rex_yamux_frame_release releases this storage. */
+    rex_u8 *allocation;
 } rex_yamux_frame;
 
 typedef struct {
@@ -118,6 +121,16 @@ rex_result rex_yamux_write_stream(
     rex_size *accepted,
     rex_error *err
 );
+/* OK consumes buffer and resets it to empty; every failure retains it.
+   A single-frame buffer transfers its allocation without copying. Larger
+   writes use the copying stream API and free buffer only after acceptance.
+   Reserve HEADER_LEN prefix bytes to make header/payload output contiguous. */
+rex_result rex_yamux_write_stream_owned(
+    rex_yamux *connection,
+    rex_u32 stream_id,
+    rex_buf *buffer,
+    rex_error *err
+);
 /* OK accepts ownership of FIN/RST, including under DATA backpressure. Headers
    use bounded storage separate from the DATA byte limit and preserve order. */
 rex_result rex_yamux_finish_stream(rex_yamux *connection, rex_u32 stream_id, rex_error *err);
@@ -130,6 +143,12 @@ rex_result rex_yamux_ping(rex_yamux *connection, rex_u32 value, rex_error *err);
    release it with rex_yamux_event_release(). */
 int rex_yamux_next_event(rex_yamux *connection, rex_yamux_event *event);
 void rex_yamux_event_release(rex_yamux_event *event);
+/* Borrows the next contiguous wire span until the next mux mutation. The
+   caller may send synchronously, then consume exactly the accepted bytes.
+   Empty output returns OK with NULL data and zero length. Queue charge is
+   retained until consumption completes the entire frame. */
+rex_result
+rex_yamux_peek_output(rex_yamux *connection, const rex_u8 **data, rex_size *len, rex_error *err);
 /* Copy a wire prefix without releasing queue storage or control ownership.
    Repeating a copy before consumption returns the same prefix. Empty output
    returns OK with zero copied bytes. Consume only bytes accepted by the
@@ -142,7 +161,7 @@ rex_result rex_yamux_copy_output(
     rex_error *err
 );
 rex_result rex_yamux_consume_output(rex_yamux *connection, rex_size len, rex_error *err);
-/* Whole-frame consumers may instead take ownership of frame->body and
+/* Whole-frame consumers may instead take ownership of frame->allocation and
    release it with rex_yamux_frame_release(). Do not mix these APIs with
    partially consumed byte output: next_frame returns zero in that case. */
 int rex_yamux_next_frame(rex_yamux *connection, rex_yamux_frame *frame);
@@ -174,6 +193,10 @@ rex_bool rex_yamux_has_stream(const rex_yamux *connection, rex_u32 stream_id);
 rex_u32 rex_yamux_stream_count(const rex_yamux *connection);
 rex_u32 rex_yamux_send_window(const rex_yamux *connection, rex_u32 stream_id);
 rex_u32 rex_yamux_recv_window(const rex_yamux *connection, rex_u32 stream_id);
+/* Derived DATA admission limit for one frame, including stream/global
+   capacity and pending receive-credit priority. Zero means wait for output
+   or peer credit progress before preparing another payload. */
+rex_u32 rex_yamux_stream_write_capacity(const rex_yamux *connection, rex_u32 stream_id);
 rex_size rex_yamux_output_bytes(const rex_yamux *connection);
 void rex_yamux_discard_output(rex_yamux *connection);
 

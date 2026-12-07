@@ -1112,7 +1112,7 @@ static rex_result send_session_output(
             detach_session(daemon, session);
             return REX_OK;
         }
-        window = reverse_link_stream_send_window(link, session->state.attachment.stream_id);
+        window = reverse_link_output_capacity(link, session->state.attachment.stream_id);
         chunk = window > REVERSE_OUTPUT_WINDOW_MARGIN ? window - REVERSE_OUTPUT_WINDOW_MARGIN : 0U;
         if (chunk > budget)
             chunk = budget;
@@ -1177,8 +1177,13 @@ static rex_result send_session_output(
         text.from_offset = session->state.attachment.sent_offset;
         text.text.data = daemon->exec.output_buffer;
         text.text.len = copied;
-        rex_buf_init(&body);
-        result = rex_wire_ExecOutputChunk_write(&body, &text, link->protocol_minor, err);
+        result = reverse_link_begin_message(
+            &body,
+            rex_wire_ExecOutputChunk_size(&text, link->protocol_minor),
+            err
+        );
+        if (result == REX_OK)
+            result = rex_wire_ExecOutputChunk_write(&body, &text, link->protocol_minor, err);
         if (result == REX_OK)
             result = reverse_link_send_message(
                 link,

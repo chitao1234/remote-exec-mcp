@@ -5,7 +5,6 @@
 
 void reverse_transport_init(link_state *link);
 void reverse_transport_close(link_state *link);
-void reverse_transport_reset(link_state *link);
 void reverse_transport_set_net(link_state *link, rex_net *net);
 rex_result reverse_transport_connect(
     link_state *link,
@@ -21,7 +20,6 @@ rex_result reverse_transport_flush(
     rex_bool *made_progress,
     rex_error *err
 );
-rex_result reverse_transport_fill(link_state *link, rex_bool *made_progress, rex_error *err);
 rex_result reverse_transport_poll(
     link_state *link,
     rex_u32 first_timeout_ms,
