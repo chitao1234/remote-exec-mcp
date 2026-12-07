@@ -16,43 +16,13 @@ rex_result reverse_transfer_send_link(
 )
 {
     link_state *link = (link_state *)ctx;
-    rex_buf envelope;
-    rex_size expected;
-    rex_size accepted = 0U;
-    rex_result result;
 
-    if (link == NULL || link->mux == NULL) {
-        rex_error_set(err, REX_ERR_CLOSED, "transfer link is closed");
-        return REX_ERR_CLOSED;
-    }
-    rex_buf_init(&envelope);
-    result = rex_envelope_encode(&envelope, kind, view_of(data, len), err);
-    expected = envelope.len;
-    if (result == REX_OK) {
-        result = rex_yamux_write_stream(
-            link->mux,
-            stream_id,
-            envelope.data,
-            envelope.len,
-            &accepted,
-            err
-        );
-        if (result == REX_OK && accepted != expected) {
-            rex_error_set(err, REX_ERR_IO, "yamux accepted a partial transfer message");
-            result = REX_ERR_IO;
-        }
-    }
-    rex_buf_free(&envelope);
-    return result;
+    return reverse_link_send_payload(link, stream_id, kind, data, len, err);
 }
 
 rex_u32 reverse_transfer_window_link(void *ctx, rex_u32 stream_id)
 {
-    link_state *link = (link_state *)ctx;
-
-    if (link == NULL || link->mux == NULL)
-        return 0U;
-    return rex_yamux_send_window(link->mux, stream_id);
+    return reverse_link_stream_send_window((const link_state *)ctx, stream_id);
 }
 
 void reverse_transfer_abort_slots(link_state *link)
@@ -100,8 +70,8 @@ transfer_finish_slot(link_state *link, unsigned slot, int finish_stream, rex_err
 
     if (transfer == NULL)
         return REX_OK;
-    if (finish_stream && link->mux != NULL && stream_id != 0U)
-        result = rex_yamux_finish_stream(link->mux, stream_id, err);
+    if (finish_stream && stream_id != 0U)
+        result = reverse_link_finish_stream(link, stream_id, err);
     reverse_link_clear_transfer_stream(link, stream_id);
     rex_transfer_free(transfer);
     link->transfer.slots[slot].transfer = NULL;
@@ -143,7 +113,7 @@ rex_result reverse_transfer_stream_failed(
     rex_log_flush(&line);
     /* An operation/encoding/send failure ends this transfer. If even RST
        cannot be queued, leave connection teardown to the link owner. */
-    result = rex_yamux_reset_stream(link->mux, stream_id, err);
+    result = reverse_link_reset_stream_id(link, stream_id, err);
     {
         rex_result cleanup = reverse_transfer_abort_stream(link, stream_id, err);
         if (cleanup != REX_OK)
@@ -216,7 +186,7 @@ rex_result reverse_transfer_flush(
             continue;
         /* Input removes a reset mux stream before its RESET event is
            dispatched. Do not send pending transfer frames in that gap. */
-        if (!rex_yamux_has_stream(link->mux, link->transfer.slots[index].stream_id)) {
+        if (!reverse_link_stream_is_open(link, link->transfer.slots[index].stream_id)) {
             result = transfer_finish_slot(link, index, 0, NULL);
             if (result != REX_OK) {
                 rex_log_line line;

@@ -260,7 +260,7 @@ static rex_result write_envelope_stream(
     link_state *link,
     rex_u32 stream_id,
     rex_message_kind kind,
-    rex_buf *body,
+    rex_view body,
     rex_error *err
 )
 {
@@ -269,7 +269,7 @@ static rex_result write_envelope_stream(
     rex_result result;
 
     rex_buf_init(&envelope);
-    result = rex_envelope_encode(&envelope, kind, view_of(body->data, body->len), err);
+    result = rex_envelope_encode(&envelope, kind, body, err);
     if (result == REX_OK) {
         result = rex_yamux_write_stream(
             link->mux,
@@ -296,7 +296,19 @@ rex_result reverse_link_send_message(
     rex_error *err
 )
 {
-    return write_envelope_stream(link, stream_id, kind, body, err);
+    return write_envelope_stream(link, stream_id, kind, view_of(body->data, body->len), err);
+}
+
+rex_result reverse_link_send_payload(
+    link_state *link,
+    rex_u32 stream_id,
+    rex_message_kind kind,
+    const void *data,
+    rex_size len,
+    rex_error *err
+)
+{
+    return write_envelope_stream(link, stream_id, kind, view_of(data, len), err);
 }
 
 int reverse_link_has_mux(const link_state *link)
@@ -315,6 +327,15 @@ rex_u32 reverse_link_stream_send_window(const link_state *link, rex_u32 stream_i
     if (!reverse_link_stream_is_open(link, stream_id))
         return 0U;
     return rex_yamux_send_window(link->mux, stream_id);
+}
+
+rex_result reverse_link_reset_stream_id(link_state *link, rex_u32 stream_id, rex_error *err)
+{
+    if (!reverse_link_has_mux(link) || stream_id == 0U) {
+        rex_error_set(err, REX_ERR_CLOSED, "link stream is closed");
+        return REX_ERR_CLOSED;
+    }
+    return rex_yamux_reset_stream(link->mux, stream_id, err);
 }
 
 static rex_result flush_reply(link_state *link, exec_stream *stream, rex_error *err)
@@ -1243,6 +1264,8 @@ handle_stream_event(daemon_state *daemon, link_state *link, rex_yamux_event *eve
                 clear_stream(stream);
                 return REX_OK;
             }
+            if (stream->role == REVERSE_STREAM_TRANSFER)
+                return reverse_transfer_abort_stream(link, stream->id, err);
             result = reverse_exec_process_stream_closed(daemon, link, stream, err);
         }
         return result;

@@ -33,9 +33,18 @@ rex_result reverse_link_send_message(
     rex_buf *body,
     rex_error *err
 );
+rex_result reverse_link_send_payload(
+    link_state *link,
+    rex_u32 stream_id,
+    rex_message_kind kind,
+    const void *data,
+    rex_size len,
+    rex_error *err
+);
 int reverse_link_has_mux(const link_state *link);
 int reverse_link_stream_is_open(const link_state *link, rex_u32 stream_id);
 rex_u32 reverse_link_stream_send_window(const link_state *link, rex_u32 stream_id);
+rex_result reverse_link_reset_stream_id(link_state *link, rex_u32 stream_id, rex_error *err);
 rex_result finish_stream_error(
     daemon_state *daemon,
     link_state *link,

@@ -6,7 +6,6 @@
 #include "reverse_internal.h"
 #include "reverse_exec_internal.h"
 #include "reverse_link_internal.h"
-#include "reverse_transfer_internal.h"
 
 static int exec_str_equal(rex_str value, const char *expected)
 {
@@ -932,9 +931,6 @@ rex_result reverse_exec_process_stream_closed(
         return REX_OK;
     if (stream->role == REVERSE_STREAM_INPUT)
         return finish_input_stream(daemon, link, stream, err);
-    if (stream->role == REVERSE_STREAM_TRANSFER) {
-        return reverse_transfer_abort_stream(link, stream->id, err);
-    }
     if (stream->role == REVERSE_STREAM_EXEC && stream->session != NULL
         && stream->session->state.attachment.stream_id == stream->id)
         detach_session(daemon, stream->session);
