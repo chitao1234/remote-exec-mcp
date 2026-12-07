@@ -13,7 +13,7 @@ void rex_posix_log_failure(
     unsigned long value
 );
 void rex_posix_fail(rex_error *err, const char *stage);
-void rex_posix_set_nonblocking(int fd);
-void rex_posix_set_cloexec(int fd);
+rex_result rex_posix_set_nonblocking(int fd, rex_error *err);
+rex_result rex_posix_set_cloexec(int fd, rex_error *err);
 
 #endif

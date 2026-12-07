@@ -327,6 +327,7 @@ int rex_spawn_helper(int argc, char **argv)
     PPIB pib;
     char *child_env = NULL;
     APIRET rc;
+    rex_error error;
 
     if (argc != 6)
         return 1;
@@ -381,9 +382,13 @@ int rex_spawn_helper(int argc, char **argv)
         rex_os2_close_handle(&stdin_read);
     if (output_write != REX_OS2_NO_HANDLE && output_write > 2)
         rex_os2_close_handle(&output_write);
-    rex_os2_set_inheritable(0, REX_TRUE);
-    rex_os2_set_inheritable(1, REX_TRUE);
-    rex_os2_set_inheritable(2, REX_TRUE);
+    if (rex_os2_set_inheritable(0, REX_TRUE, &error) != REX_OK
+        || rex_os2_set_inheritable(1, REX_TRUE, &error) != REX_OK
+        || rex_os2_set_inheritable(2, REX_TRUE, &error) != REX_OK) {
+        free(payload);
+        helper_failure(status_write, error.message);
+        return 127;
+    }
 
     if (workdir[0] != '\0') {
         char message[160];
@@ -423,7 +428,12 @@ int rex_spawn_helper(int argc, char **argv)
      * Call DosExecPgm directly so the shell definitely inherits the pipe
      * handles rather than opening a new session.
      */
-    rex_os2_set_inheritable(status_write, REX_FALSE);
+    if (rex_os2_set_inheritable(status_write, REX_FALSE, &error) != REX_OK) {
+        free(child_command);
+        free(payload);
+        helper_failure(status_write, error.message);
+        return 127;
+    }
     memset(&child_codes, 0, sizeof(child_codes));
     rc = DosGetInfoBlocks(&tib, &pib);
     if (rc == NO_ERROR)

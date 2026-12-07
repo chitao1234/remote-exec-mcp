@@ -77,6 +77,7 @@ void rex_os2_test_fail_api(int which)
 {
     test_fail_api = which;
     rex_os2_helper_test_fail_api(which);
+    rex_os2_native_test_fail_api(which);
 }
 
 void rex_os2_test_fail_waiter(int enabled)
@@ -935,10 +936,11 @@ static rex_result spawn_helper(
     output_read = (HFILE)output_server;
     stdin_server = 0U;
     output_server = 0U;
-    rex_os2_set_inheritable(request_read, REX_TRUE);
-    rex_os2_set_inheritable(status_write, REX_TRUE);
-    rex_os2_set_inheritable(request_write, REX_FALSE);
-    rex_os2_set_inheritable(status_read, REX_FALSE);
+    if (rex_os2_set_inheritable(request_read, REX_TRUE, err) != REX_OK
+        || rex_os2_set_inheritable(status_write, REX_TRUE, err) != REX_OK
+        || rex_os2_set_inheritable(request_write, REX_FALSE, err) != REX_OK
+        || rex_os2_set_inheritable(status_read, REX_FALSE, err) != REX_OK)
+        goto done;
 
     memset(arguments, 0, sizeof(arguments));
     if (strlen(module) + 1U >= sizeof(arguments)) {

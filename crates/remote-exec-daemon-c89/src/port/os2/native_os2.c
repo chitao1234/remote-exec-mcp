@@ -1,5 +1,6 @@
 #include "native_os2_internal.h"
 
+#include <stdio.h>
 #include <string.h>
 
 static int os2_expected_failure(const char *api, APIRET rc)
@@ -40,38 +41,47 @@ void rex_os2_kill_process_tree(PID pid)
         rex_os2_log_failure(__FILE__, __LINE__, "DosKillProcess", rc, (unsigned long)pid);
 }
 
-static void set_handle_state(HFILE handle, ULONG extra, ULONG clear)
+#if defined(REX_OS2_TEST)
+#include "rex/rex_spawn.h"
+static int native_test_fail_api;
+
+void rex_os2_native_test_fail_api(int which)
+{
+    native_test_fail_api = which;
+}
+#endif
+
+rex_result rex_os2_set_inheritable(HFILE handle, rex_bool inheritable, rex_error *err)
 {
     ULONG state = 0U;
     APIRET rc;
+    char message[128];
 
-    if (handle == REX_OS2_NO_HANDLE)
-        return;
     rc = DosQueryFHState(handle, &state);
     if (rc == NO_ERROR) {
-        state = (state | extra) & ~clear;
+        if (inheritable)
+            state &= ~OPEN_FLAGS_NOINHERIT;
+        else
+            state |= OPEN_FLAGS_NOINHERIT;
         state &= (ULONG)(OPEN_FLAGS_WRITE_THROUGH | OPEN_FLAGS_FAIL_ON_ERROR | OPEN_FLAGS_NO_CACHE
                          | OPEN_FLAGS_NOINHERIT);
-        rc = DosSetFHState(handle, state);
-        if (rc != NO_ERROR)
-            rex_os2_log_failure(__FILE__, __LINE__, "DosSetFHState", rc, (unsigned long)handle);
-    } else {
-        rex_os2_log_failure(__FILE__, __LINE__, "DosQueryFHState", rc, (unsigned long)handle);
-        if (extra != 0UL) {
-            rc = DosSetFHState(handle, extra);
-            if (rc != NO_ERROR)
-                rex_os2_log_failure(__FILE__, __LINE__, "DosSetFHState", rc, (unsigned long)handle);
-        }
+#if defined(REX_OS2_TEST)
+        if (native_test_fail_api == REX_OS2_TEST_FAIL_HANDLE_STATE)
+            rc = ERROR_INVALID_HANDLE;
+        else
+#endif
+            rc = DosSetFHState(handle, state);
     }
-}
-
-void rex_os2_set_inheritable(HFILE handle, rex_bool inheritable)
-{
-    set_handle_state(
-        handle,
-        inheritable ? 0UL : OPEN_FLAGS_NOINHERIT,
-        inheritable ? OPEN_FLAGS_NOINHERIT : 0UL
+    if (rc == NO_ERROR)
+        return REX_OK;
+    snprintf(
+        message,
+        sizeof(message),
+        "cannot set OS/2 handle inheritance (error %lu)",
+        (unsigned long)rc
     );
+    rex_error_set(err, REX_ERR_IO, message);
+    return REX_ERR_IO;
 }
 
 void rex_os2_close_handle(HFILE *handle)

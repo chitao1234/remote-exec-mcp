@@ -1058,8 +1058,11 @@ rex_result rex_spawn(
     char shell_path[4096];
     char *argv[5];
     int argc = 0;
-    pid_t pid;
-    rex_proc *proc;
+    pid_t pid = -1;
+    rex_proc *proc = NULL;
+    rex_result result = REX_ERR_IO;
+    rex_bool mutex_ready = REX_FALSE;
+    rex_bool condition_ready = REX_FALSE;
     int child_error = 0;
 
     REX_UNUSED(token);
@@ -1088,39 +1091,28 @@ rex_result rex_spawn(
 
     if (spawn_pipe(stdin_pipe) != 0) {
         rex_posix_fail(err, "stdin pipe creation failed");
-        return REX_ERR_IO;
+        goto failed;
     }
     if (spawn_pipe(output_pipe) != 0) {
         rex_posix_fail(err, "output pipe creation failed");
-        close_fd(&stdin_pipe[0]);
-        close_fd(&stdin_pipe[1]);
-        return REX_ERR_IO;
+        goto failed;
     }
     if (spawn_pipe(error_pipe) != 0) {
         rex_posix_fail(err, "exec status pipe creation failed");
-        close_fd(&stdin_pipe[0]);
-        close_fd(&stdin_pipe[1]);
-        close_fd(&output_pipe[0]);
-        close_fd(&output_pipe[1]);
-        return REX_ERR_IO;
+        goto failed;
     }
-    rex_posix_set_cloexec(stdin_pipe[0]);
-    rex_posix_set_cloexec(stdin_pipe[1]);
-    rex_posix_set_cloexec(output_pipe[0]);
-    rex_posix_set_cloexec(output_pipe[1]);
-    rex_posix_set_cloexec(error_pipe[0]);
-    rex_posix_set_cloexec(error_pipe[1]);
+    if (rex_posix_set_cloexec(stdin_pipe[0], err) != REX_OK
+        || rex_posix_set_cloexec(stdin_pipe[1], err) != REX_OK
+        || rex_posix_set_cloexec(output_pipe[0], err) != REX_OK
+        || rex_posix_set_cloexec(output_pipe[1], err) != REX_OK
+        || rex_posix_set_cloexec(error_pipe[0], err) != REX_OK
+        || rex_posix_set_cloexec(error_pipe[1], err) != REX_OK)
+        goto failed;
 
     pid = spawn_fork();
     if (pid < 0) {
         rex_posix_fail(err, "process fork failed");
-        close_fd(&stdin_pipe[0]);
-        close_fd(&stdin_pipe[1]);
-        close_fd(&output_pipe[0]);
-        close_fd(&output_pipe[1]);
-        close_fd(&error_pipe[0]);
-        close_fd(&error_pipe[1]);
-        return REX_ERR_IO;
+        goto failed;
     }
     if (pid == 0) {
         close(error_pipe[0]);
@@ -1164,51 +1156,30 @@ rex_result rex_spawn(
         );
 
         if (read_result != REX_OK || has_error || timed_out) {
-            int status = 0;
-            close_fd(&error_pipe[0]);
-            close_fd(&stdin_pipe[1]);
-            close_fd(&output_pipe[0]);
-            if (kill(-pid, SIGKILL) != 0 && kill(pid, SIGKILL) != 0)
-                rex_posix_log_failure(
-                    __FILE__,
-                    __LINE__,
-                    "kill(spawn cleanup)",
-                    errno,
-                    (unsigned long)pid
-                );
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-            }
             if (read_result == REX_ERR_INTERRUPTED) {
                 rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested");
-                return REX_ERR_INTERRUPTED;
-            }
-            if (read_result != REX_OK) {
+                result = REX_ERR_INTERRUPTED;
+            } else if (read_result != REX_OK) {
                 rex_error_set(err, REX_ERR_IO, "exec status read failed");
-                return REX_ERR_IO;
-            }
-            if (timed_out) {
+            } else if (timed_out) {
                 rex_error_set(err, REX_ERR_TIMEOUT, "shell start timed out");
-                return REX_ERR_TIMEOUT;
+                result = REX_ERR_TIMEOUT;
+            } else {
+                rex_error_set(err, REX_ERR_INVALID, strerror(child_error));
+                result = REX_ERR_INVALID;
             }
-            rex_error_set(err, REX_ERR_INVALID, strerror(child_error));
-            return REX_ERR_INVALID;
+            goto failed;
         }
     }
     close_fd(&error_pipe[0]);
-    proc = (rex_proc *)calloc(1U, sizeof(*proc));
+#if defined(REX_PORT_TEST)
+    if (!spawn_test_should_fail(REX_POSIX_SPAWN_FAIL_ALLOC))
+#endif
+        proc = (rex_proc *)calloc(1U, sizeof(*proc));
     if (proc == NULL) {
-        close_fd(&stdin_pipe[1]);
-        close_fd(&output_pipe[0]);
-        if (kill(-pid, SIGKILL) != 0 && kill(pid, SIGKILL) != 0)
-            rex_posix_log_failure(
-                __FILE__,
-                __LINE__,
-                "kill(spawn alloc cleanup)",
-                errno,
-                (unsigned long)pid
-            );
         rex_error_set(err, REX_ERR_NOMEM, "process allocation failed");
-        return REX_ERR_NOMEM;
+        result = REX_ERR_NOMEM;
+        goto failed;
     }
     proc->spawner = spawner;
     proc->blocks = blocks;
@@ -1219,18 +1190,15 @@ rex_result rex_spawn(
     rex_buf_init(&proc->stdin_queue);
     rex_buf_init(&proc->output_utf8);
     {
-        int rc = pthread_mutex_init(&proc->mutex, NULL);
+        int rc;
+
+#if defined(REX_PORT_TEST)
+        if (spawn_test_should_fail(REX_POSIX_SPAWN_FAIL_MUTEX))
+            rc = EAGAIN;
+        else
+#endif
+            rc = pthread_mutex_init(&proc->mutex, NULL);
         if (rc != 0) {
-            if (kill(-pid, SIGKILL) != 0 && kill(pid, SIGKILL) != 0)
-                rex_posix_log_failure(
-                    __FILE__,
-                    __LINE__,
-                    "kill(mutex init cleanup)",
-                    errno,
-                    (unsigned long)pid
-                );
-            close_fd(&proc->stdin_fd);
-            close_fd(&proc->output_fd);
             snprintf(
                 posix_error_text,
                 sizeof(posix_error_text),
@@ -1238,24 +1206,16 @@ rex_result rex_spawn(
                 rc
             );
             rex_error_set(err, REX_ERR_IO, posix_error_text);
-            rex_buf_free(&proc->stdin_queue);
-            rex_buf_free(&proc->output_utf8);
-            free(proc);
-            return REX_ERR_IO;
+            goto failed;
         }
-        rc = pthread_cond_init(&proc->cond, NULL);
+        mutex_ready = REX_TRUE;
+#if defined(REX_PORT_TEST)
+        if (spawn_test_should_fail(REX_POSIX_SPAWN_FAIL_CONDITION))
+            rc = EAGAIN;
+        else
+#endif
+            rc = pthread_cond_init(&proc->cond, NULL);
         if (rc != 0) {
-            if (kill(-pid, SIGKILL) != 0 && kill(pid, SIGKILL) != 0)
-                rex_posix_log_failure(
-                    __FILE__,
-                    __LINE__,
-                    "kill(cond init cleanup)",
-                    errno,
-                    (unsigned long)pid
-                );
-            close_fd(&proc->stdin_fd);
-            close_fd(&proc->output_fd);
-            proc_mutex_destroy(proc);
             snprintf(
                 posix_error_text,
                 sizeof(posix_error_text),
@@ -1263,13 +1223,13 @@ rex_result rex_spawn(
                 rc
             );
             rex_error_set(err, REX_ERR_IO, posix_error_text);
-            rex_buf_free(&proc->stdin_queue);
-            rex_buf_free(&proc->output_utf8);
-            free(proc);
-            return REX_ERR_IO;
+            goto failed;
         }
+        condition_ready = REX_TRUE;
     }
-    rex_posix_set_nonblocking(proc->stdin_fd);
+    if (rex_posix_set_nonblocking(proc->stdin_fd, err) != REX_OK)
+        goto failed;
+    /* Publication transfers child/fd cleanup to the registered proc. */
     rex_source_retain(proc->source);
     proc->next = spawner->processes;
     spawner->processes = proc;
@@ -1306,6 +1266,39 @@ rex_result rex_spawn(
     proc->reader_started = REX_TRUE;
     *out = proc;
     return REX_OK;
+
+failed:
+    /* The child is not in the spawner list yet. Preserve the original error
+       and synchronously reclaim every successful startup step here. */
+    close_fd(&stdin_pipe[0]);
+    close_fd(&stdin_pipe[1]);
+    close_fd(&output_pipe[0]);
+    close_fd(&output_pipe[1]);
+    close_fd(&error_pipe[0]);
+    close_fd(&error_pipe[1]);
+    if (pid > 0) {
+        int status;
+        pid_t waited;
+
+        kill_group(pid);
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (waited < 0 && errno != ECHILD)
+            rex_posix_log_failure(
+                __FILE__,
+                __LINE__,
+                "waitpid(spawn cleanup)",
+                errno,
+                (unsigned long)pid
+            );
+    }
+    if (condition_ready)
+        pthread_cond_destroy(&proc->cond);
+    if (mutex_ready)
+        proc_mutex_destroy(proc);
+    free(proc);
+    return result;
 }
 
 rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_error *err)

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200112L
 
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -260,10 +261,21 @@ static void run_spawn_failure_case(int api, unsigned occurrence, unsigned expect
     request.spawn_timeout_ms = 2000U;
     request.source = source;
 
-    rex_posix_spawn_test_fail(api, occurrence);
+    if (api == REX_POSIX_SPAWN_FAIL_CLOEXEC || api == REX_POSIX_SPAWN_FAIL_NONBLOCKING) {
+        rex_posix_spawn_test_fail(REX_POSIX_SPAWN_FAIL_NONE, 0U);
+        rex_posix_native_test_fail(api == REX_POSIX_SPAWN_FAIL_CLOEXEC, occurrence);
+    } else {
+        rex_posix_spawn_test_fail(api, occurrence);
+    }
     result = rex_spawn(spawner, &pool, &request, 1U, &proc, &error);
-    CHECK(result == REX_ERR_IO);
+    CHECK(result == (api == REX_POSIX_SPAWN_FAIL_ALLOC ? REX_ERR_NOMEM : REX_ERR_IO));
     CHECK(proc == NULL);
+    /* The spawner list cannot reap children whose setup never completed. */
+    {
+        int status;
+        errno = 0;
+        CHECK(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD);
+    }
     CHECK(rex_posix_spawn_test_pipe_count() == expected_pipe_fds);
     CHECK(rex_posix_spawn_test_pipe_fds_closed());
     rex_source_release(source);
@@ -304,6 +316,30 @@ static void test_spawn_failure_cleanup(void)
     run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_FORK, 1U, 6U);
     run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_PTHREAD_CREATE, 1U, 6U);
     run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_PTHREAD_CREATE, 2U, 6U);
+    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_ALLOC, 1U, 6U);
+    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_MUTEX, 1U, 6U);
+    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_CONDITION, 1U, 6U);
+    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_CLOEXEC, 1U, 6U); /* close-on-exec before fork */
+    run_spawn_failure_case(
+        REX_POSIX_SPAWN_FAIL_NONBLOCKING,
+        1U,
+        6U
+    ); /* nonblocking stdin after fork */
+}
+
+static void test_loop_setup_failure(void)
+{
+    rex_loop *loop = (rex_loop *)1;
+    rex_error error;
+
+    rex_posix_native_test_fail(0, 1U);
+    CHECK(rex_loop_open(&loop, &error) == REX_ERR_IO);
+    CHECK(loop == NULL && strstr(error.message, "O_NONBLOCK") != NULL);
+    rex_posix_native_test_fail(1, 1U);
+    CHECK(rex_loop_open(&loop, &error) == REX_ERR_IO);
+    CHECK(loop == NULL && strstr(error.message, "FD_CLOEXEC") != NULL);
+    CHECK(rex_loop_open(&loop, &error) == REX_OK);
+    rex_loop_close(loop);
 }
 
 int main(void)
@@ -346,6 +382,7 @@ int main(void)
     test_stop_interrupts_wait(SIGINT);
     test_spawn_timeout();
     test_spawn_failure_cleanup();
+    test_loop_setup_failure();
     test_capture_utf8_stream();
     CHECK(rex_test_port_shared_run() == 0);
     if (failures != 0) {

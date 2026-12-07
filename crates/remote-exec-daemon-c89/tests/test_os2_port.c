@@ -157,6 +157,7 @@ static void run_spawn_failure(int api)
 static void test_spawn_api_failures(void)
 {
     run_spawn_failure(REX_OS2_TEST_FAIL_EXEC_PGM);
+    run_spawn_failure(REX_OS2_TEST_FAIL_HANDLE_STATE);
     run_spawn_failure(REX_OS2_TEST_FAIL_CREATE_PIPE);
     run_spawn_failure(REX_OS2_TEST_FAIL_WRITE);
     run_spawn_failure(REX_OS2_TEST_FAIL_THREAD);

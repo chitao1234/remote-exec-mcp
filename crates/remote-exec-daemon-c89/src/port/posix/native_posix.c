@@ -34,24 +34,51 @@ void rex_posix_fail(rex_error *err, const char *stage)
     rex_error_set(err, REX_ERR_IO, message);
 }
 
-void rex_posix_set_nonblocking(int fd)
+#if defined(REX_PORT_TEST)
+#include "rex/rex_posix_test.h"
+static int native_test_command;
+static unsigned native_test_occurrence;
+
+void rex_posix_native_test_fail(int cloexec, unsigned occurrence)
 {
-    int flags = fcntl(fd, F_GETFL, 0);
+    native_test_command = cloexec ? F_SETFD : F_SETFL;
+    native_test_occurrence = occurrence;
+}
+#endif
+
+static rex_result set_flags(int fd, int get, int set, int extra, rex_error *err)
+{
+    int flags = fcntl(fd, get, 0);
+    int result;
+
     if (flags < 0) {
-        rex_posix_log_failure(__FILE__, __LINE__, "fcntl(F_GETFL)", errno, (unsigned long)fd);
-        return;
+        rex_posix_fail(err, get == F_GETFL ? "fcntl(F_GETFL) failed" : "fcntl(F_GETFD) failed");
+        return REX_ERR_IO;
     }
-    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
-        rex_posix_log_failure(__FILE__, __LINE__, "fcntl(O_NONBLOCK)", errno, (unsigned long)fd);
+#if defined(REX_PORT_TEST)
+    if (set == native_test_command && native_test_occurrence != 0U
+        && --native_test_occurrence == 0U) {
+        errno = EIO;
+        result = -1;
+    } else
+#endif
+        result = fcntl(fd, set, flags | extra);
+    if (result < 0) {
+        rex_posix_fail(
+            err,
+            set == F_SETFL ? "fcntl(O_NONBLOCK) failed" : "fcntl(FD_CLOEXEC) failed"
+        );
+        return REX_ERR_IO;
+    }
+    return REX_OK;
 }
 
-void rex_posix_set_cloexec(int fd)
+rex_result rex_posix_set_nonblocking(int fd, rex_error *err)
 {
-    int flags = fcntl(fd, F_GETFD, 0);
-    if (flags < 0) {
-        rex_posix_log_failure(__FILE__, __LINE__, "fcntl(F_GETFD)", errno, (unsigned long)fd);
-        return;
-    }
-    if (fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0)
-        rex_posix_log_failure(__FILE__, __LINE__, "fcntl(FD_CLOEXEC)", errno, (unsigned long)fd);
+    return set_flags(fd, F_GETFL, F_SETFL, O_NONBLOCK, err);
+}
+
+rex_result rex_posix_set_cloexec(int fd, rex_error *err)
+{
+    return set_flags(fd, F_GETFD, F_SETFD, FD_CLOEXEC, err);
 }

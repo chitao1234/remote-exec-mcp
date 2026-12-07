@@ -19,7 +19,10 @@ void rex_os2_log_failure(
     unsigned long value
 );
 void rex_os2_kill_process_tree(PID pid);
-void rex_os2_set_inheritable(HFILE handle, rex_bool inheritable);
+rex_result rex_os2_set_inheritable(HFILE handle, rex_bool inheritable, rex_error *err);
+#if defined(REX_OS2_TEST)
+void rex_os2_native_test_fail_api(int which);
+#endif
 /* Consumes and clears the caller's handle, including after a close error. */
 void rex_os2_close_handle(HFILE *handle);
 

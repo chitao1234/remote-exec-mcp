@@ -54,6 +54,7 @@ rex_result rex_loop_open(rex_loop **out, rex_error *err)
         rex_error_set(err, REX_ERR_INVALID, "invalid loop output");
         return REX_ERR_INVALID;
     }
+    *out = NULL;
     loop = (rex_loop *)calloc(1U, sizeof(*loop));
     if (loop == NULL) {
         rex_error_set(err, REX_ERR_NOMEM, "loop allocation failed");
@@ -66,11 +67,15 @@ rex_result rex_loop_open(rex_loop **out, rex_error *err)
     }
     loop->wake_read = pipe_fds[0];
     loop->wake_write = pipe_fds[1];
-    rex_posix_set_nonblocking(loop->wake_read);
-    rex_posix_set_nonblocking(loop->wake_write);
-    rex_posix_set_cloexec(loop->wake_read);
-    rex_posix_set_cloexec(loop->wake_write);
-    result = rex_source_queue_init(&loop->sources, err);
+    result = rex_posix_set_nonblocking(loop->wake_read, err);
+    if (result == REX_OK)
+        result = rex_posix_set_nonblocking(loop->wake_write, err);
+    if (result == REX_OK)
+        result = rex_posix_set_cloexec(loop->wake_read, err);
+    if (result == REX_OK)
+        result = rex_posix_set_cloexec(loop->wake_write, err);
+    if (result == REX_OK)
+        result = rex_source_queue_init(&loop->sources, err);
     if (result != REX_OK) {
         if (close(loop->wake_read) != 0)
             rex_posix_log_failure(__FILE__, __LINE__, "close(wake_read)", errno, 0UL);
