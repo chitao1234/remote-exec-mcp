@@ -1075,43 +1075,68 @@ static void test_transfer_stream_isolation(void)
     exec_stream *stream;
     rex_bool progress;
     unsigned processed;
-    unsigned reset;
+    unsigned mode;
+    rex_buf body;
+    rex_u64 envelope_limit;
 
-    for (reset = 0U; reset < 2U; ++reset) {
+    for (mode = 0U; mode < 4U; ++mode) {
         fixture_open(&fixture);
         fixture.link.state = REVERSE_DONE;
+        envelope_limit = fixture.core.config.max_envelope_bytes;
         CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
         stream = open_stream(&fixture.link, id);
         CHECK(stream != NULL);
         memset(&io, 0, sizeof(io));
         io.ctx = &fixture.link;
-        io.send = reset ? reverse_transfer_send_link : fail_transfer_send;
+        io.send = mode == 0U ? fail_transfer_send : reverse_transfer_send_link;
         io.window = reverse_transfer_window_link;
         memset(&limits, 0, sizeof(limits));
         limits.max_path_bytes = 512U;
         limits.max_entries = 64U;
         memset(&open, 0, sizeof(open));
+        open.symlink_mode = REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE;
         open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
-        /* No paths queues an Error frame, still pending when RST arrives. */
-        CHECK(
-            rex_transfer_export_open(
-                &transfer,
-                &io,
-                id,
-                0U,
-                "daemon",
-                "instance",
-                &open,
-                &limits,
-                NULL
-            )
-            == REX_OK
-        );
-        stream->role = REVERSE_STREAM_TRANSFER;
-        fixture.link.transfer.slots[0].transfer = transfer;
-        fixture.link.transfer.slots[0].stream_id = id;
-        fixture.link.transfer.count = 1U;
-        if (reset) {
+        /* No paths rejects preparation; an impossible frame limit makes that
+           rejection unsendable. Exercise both the open and timer owners. */
+        if (mode >= 2U)
+            limits.max_envelope_bytes = 1U;
+        if (mode == 3U) {
+            fixture.core.config.max_envelope_bytes = limits.max_envelope_bytes;
+            rex_buf_init(&body);
+            CHECK(rex_wire_ExportOpen_write(&body, &open, 0U, NULL) == REX_OK);
+            CHECK(
+                reverse_transfer_open(
+                    &fixture.daemon,
+                    &fixture.link,
+                    id,
+                    view_of(body.data, body.len),
+                    0,
+                    NULL
+                )
+                == REX_OK
+            );
+            rex_buf_free(&body);
+        } else {
+            CHECK(
+                rex_transfer_export_open(
+                    &transfer,
+                    &io,
+                    id,
+                    0U,
+                    "daemon",
+                    "instance",
+                    &open,
+                    &limits,
+                    NULL
+                )
+                == (mode == 2U ? REX_ERR_INVALID : REX_OK)
+            );
+            stream->role = REVERSE_STREAM_TRANSFER;
+            fixture.link.transfer.slots[0].transfer = transfer;
+            fixture.link.transfer.slots[0].stream_id = id;
+            fixture.link.transfer.count = 1U;
+        }
+        if (mode == 1U) {
             memset(&header, 0, sizeof(header));
             header.type = REX_YAMUX_DATA;
             header.flags = REX_YAMUX_FLAG_RST;
@@ -1121,12 +1146,19 @@ static void test_transfer_stream_isolation(void)
             CHECK(!rex_yamux_has_stream(fixture.link.mux, id));
         }
         progress = REX_FALSE;
-        CHECK(reverse_transfer_flush(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
-        CHECK(progress);
+        if (mode == 2U)
+            CHECK(reverse_transfer_expire(&fixture.link, rex_time_now(), NULL) == REX_OK);
+        else
+            CHECK(
+                reverse_transfer_flush(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK
+            );
+        if (mode < 2U)
+            CHECK(progress);
         CHECK(fixture.link.transfer.count == 0U);
         CHECK(fixture.link.transfer.slots[0].transfer == NULL);
         CHECK(find_stream(&fixture.link, id) == NULL);
         CHECK(!rex_yamux_has_stream(fixture.link.mux, id));
+        fixture.core.config.max_envelope_bytes = envelope_limit;
         /* Dispatch the delayed RESET after cleanup; it must be harmless. */
         CHECK(
             reverse_link_process_yamux_events(&fixture.daemon, &fixture.link, &processed, NULL)

@@ -618,7 +618,7 @@ static rex_result send_frame(
     return REX_OK;
 }
 
-static rex_transfer *open_failed_export(test_io *state)
+static rex_transfer *open_failed_export(test_io *state, rex_result expected)
 {
     rex_transfer *transfer = NULL;
     rex_transfer_io io;
@@ -635,7 +635,7 @@ static rex_transfer *open_failed_export(test_io *state)
     open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
     CHECK(
         rex_transfer_export_open(&transfer, &io, 1U, 0U, "daemon", "instance", &open, &limits, NULL)
-        == REX_OK
+        == expected
     );
     CHECK(transfer != NULL);
     return transfer;
@@ -735,7 +735,7 @@ static void test_error_delivery(void)
 
     memset(&io, 0, sizeof(io));
     io.blocked = 1;
-    transfer = open_failed_export(&io);
+    transfer = open_failed_export(&io, REX_OK);
     CHECK(rex_transfer_failed(transfer));
     CHECK(!rex_transfer_finished(transfer));
     CHECK(rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(1U)), NULL) == REX_OK);
@@ -763,7 +763,7 @@ static void test_unsendable_error(void)
 
     memset(&io, 0, sizeof(io));
     fail_error_encoding = 1;
-    transfer = open_failed_export(&io);
+    transfer = open_failed_export(&io, REX_ERR_NOMEM);
     fail_error_encoding = 0;
     CHECK(rex_transfer_failed(transfer));
     CHECK(!rex_transfer_finished(transfer));
@@ -796,7 +796,7 @@ static void test_import_peer_error_encoding_failure(void)
     view.data = body.data;
     view.len = body.len;
     fail_error_encoding = 1;
-    CHECK(rt_import_peer_error(&transfer, view, NULL) == REX_OK);
+    CHECK(rt_import_peer_error(&transfer, view, NULL) == REX_ERR_NOMEM);
     fail_error_encoding = 0;
     CHECK(rex_transfer_failed(&transfer));
     CHECK(
@@ -821,7 +821,9 @@ static void test_completion_delivery(void)
     transfer.io.ctx = &io;
     transfer.io.send = send_frame;
     rex_buf_init(&transfer.pending_body);
-    rt_queue_complete(&transfer, 0U, 0U, 0U, 0U, REX_WIRE_DESTINATION_STATE_MERGED);
+    CHECK(
+        rt_queue_complete(&transfer, 0U, 0U, 0U, 0U, REX_WIRE_DESTINATION_STATE_MERGED) == REX_OK
+    );
     CHECK(!rex_transfer_finished(&transfer));
     CHECK(!rex_transfer_failed(&transfer));
     CHECK(rex_transfer_flush(&transfer, 65536U, rex_time_from_ms((rex_u64)(1U)), NULL) == REX_OK);
@@ -859,7 +861,10 @@ static void test_peer_failure_during_completion(void)
         rex_buf_init(&transfer.pending_body);
         rex_buf_init(&body);
         rex_buf_init(&input);
-        rt_queue_complete(&transfer, 0U, 0U, 0U, 0U, REX_WIRE_DESTINATION_STATE_MERGED);
+        CHECK(
+            rt_queue_complete(&transfer, 0U, 0U, 0U, 0U, REX_WIRE_DESTINATION_STATE_MERGED)
+            == REX_OK
+        );
         error.kind = rt_str("internal");
         error.code = rt_str("internal_error");
         error.message = rt_str("peer failed");
@@ -890,39 +895,58 @@ static void test_peer_failure_during_completion(void)
 
 static void test_completion_timeout(void)
 {
-    rex_transfer transfer;
-    test_io io;
-    rex_wire_ErrorReply error;
-    rex_arena arena;
-    rex_view body;
+    unsigned unsendable;
+    for (unsendable = 0U; unsendable < 2U; ++unsendable) {
+        rex_transfer transfer;
+        test_io io;
+        rex_wire_ErrorReply error;
+        rex_arena arena;
+        rex_view body;
 
-    memset(&transfer, 0, sizeof(transfer));
-    memset(&io, 0, sizeof(io));
-    transfer.side = RT_SIDE_IMPORT;
-    transfer.phase = RT_PHASE_STREAM;
-    transfer.io.ctx = &io;
-    transfer.io.send = send_frame;
-    transfer.deadline = rex_time_from_ms(100U);
-    rex_buf_init(&transfer.pending_body);
-    rt_queue_complete(&transfer, 0U, 0U, 0U, 0U, REX_WIRE_DESTINATION_STATE_MERGED);
-    CHECK(rex_transfer_expire(&transfer, rex_time_from_ms((rex_u64)(99U)), NULL) == REX_OK);
-    CHECK(!rex_transfer_failed(&transfer));
-    CHECK(rex_transfer_expire(&transfer, rex_time_from_ms((rex_u64)(100U)), NULL) == REX_OK);
-    CHECK(rex_transfer_failed(&transfer));
-    CHECK(!rex_transfer_finished(&transfer));
-    rex_arena_init(&arena);
-    body.data = transfer.pending_body.data;
-    body.len = transfer.pending_body.len;
-    CHECK(rex_wire_ErrorReply_decode(body, &error, &arena, 0U, NULL) == REX_OK);
-    CHECK(error.code.len == strlen("request_timeout"));
-    CHECK(memcmp(error.code.data, "request_timeout", error.code.len) == 0);
-    rex_arena_reset(&arena);
-    CHECK(rex_transfer_flush(&transfer, 65536U, rex_time_from_ms((rex_u64)(100U)), NULL) == REX_OK);
-    CHECK(io.sent == 1U);
-    CHECK(io.kind == REX_MSG_ERROR);
-    CHECK(rex_transfer_finished(&transfer));
-    CHECK(rex_transfer_failed(&transfer));
-    rex_buf_free(&transfer.pending_body);
+        memset(&transfer, 0, sizeof(transfer));
+        memset(&io, 0, sizeof(io));
+        transfer.side = RT_SIDE_IMPORT;
+        transfer.phase = RT_PHASE_STREAM;
+        transfer.io.ctx = &io;
+        transfer.io.send = send_frame;
+        transfer.deadline = rex_time_from_ms(100U);
+        rex_buf_init(&transfer.pending_body);
+        CHECK(
+            rt_queue_complete(&transfer, 0U, 0U, 0U, 0U, REX_WIRE_DESTINATION_STATE_MERGED)
+            == REX_OK
+        );
+        CHECK(rex_transfer_expire(&transfer, rex_time_from_ms((rex_u64)(99U)), NULL) == REX_OK);
+        CHECK(!rex_transfer_failed(&transfer));
+        fail_error_encoding = unsendable;
+        CHECK(
+            rex_transfer_expire(&transfer, rex_time_from_ms(100U), NULL)
+            == (unsendable ? REX_ERR_NOMEM : REX_OK)
+        );
+        fail_error_encoding = 0;
+        CHECK(rex_transfer_failed(&transfer));
+        CHECK(!rex_transfer_finished(&transfer));
+        if (unsendable) {
+            CHECK(io.sent == 0U && error_encodes == 1U);
+            rex_buf_free(&transfer.pending_body);
+            continue;
+        }
+        rex_arena_init(&arena);
+        body.data = transfer.pending_body.data;
+        body.len = transfer.pending_body.len;
+        CHECK(rex_wire_ErrorReply_decode(body, &error, &arena, 0U, NULL) == REX_OK);
+        CHECK(error.code.len == strlen("request_timeout"));
+        CHECK(memcmp(error.code.data, "request_timeout", error.code.len) == 0);
+        rex_arena_reset(&arena);
+        CHECK(
+            rex_transfer_flush(&transfer, 65536U, rex_time_from_ms((rex_u64)(100U)), NULL) == REX_OK
+        );
+        CHECK(io.sent == 1U);
+        CHECK(io.kind == REX_MSG_ERROR);
+        CHECK(rex_transfer_finished(&transfer));
+        CHECK(rex_transfer_failed(&transfer));
+        rex_buf_free(&transfer.pending_body);
+        error_encodes = 0U;
+    }
 }
 
 static rex_transfer *import_destination(
@@ -1657,6 +1681,8 @@ static void test_decode_error_classification(void)
             fail_entry_decode = !peer && oom;
             fail_peer_decode = peer && oom;
             process_body(&transfer, peer ? REX_MSG_ERROR : REX_MSG_ENTRY_START, &body);
+            CHECK(error_encodes == 1U);
+            error_encodes = 0U;
             fail_entry_decode = fail_peer_decode = 0;
             decode_error(&transfer, &error, &arena, oom ? "internal_error" : "bad_request");
             CHECK(text_is(error.kind, oom ? "internal" : "invalid_input"));
@@ -2269,7 +2295,7 @@ static void test_peer_error_preserved_during_cleanup(void)
     CHECK(fixture_remove(path) == 0 && fixture_rmdir(directory) == 0);
 }
 
-static void test_import_terminal_encoding_fallback(void)
+static void test_import_terminal_encoding_failure(void)
 {
     unsigned mode;
     for (mode = 0U; mode < 3U; ++mode) {
@@ -2277,12 +2303,11 @@ static void test_import_terminal_encoding_fallback(void)
         char path[256];
         test_io io;
         rex_transfer *transfer;
-        rex_wire_ErrorReply error;
-        rex_arena arena;
         rex_error cause;
         rex_wire_ErrorReply peer_error;
+        rex_wire_TransferComplete complete;
         rex_buf body, input;
-        rex_view peer_body;
+        rex_view view;
         unsigned encodes;
         CHECK(fixture_tempdir(directory, sizeof(directory)) == 0);
         snprintf(path, sizeof(path), "%s/file", directory);
@@ -2293,75 +2318,49 @@ static void test_import_terminal_encoding_fallback(void)
         start_file(transfer, 0U, 0U);
         close_calls = 0U;
         end_file(transfer);
-        CHECK(close_calls == 1U);
         rex_buf_init(&body);
         rex_buf_init(&input);
-        if (mode == 1U) {
+        if (mode == 2U) {
+            memset(&complete, 0, sizeof(complete));
+            complete.destination_state = REX_WIRE_DESTINATION_STATE_CREATED;
+            CHECK(rex_wire_TransferComplete_write(&body, &complete, 0U, NULL) == REX_OK);
+        } else {
             memset(&peer_error, 0, sizeof(peer_error));
             peer_error.kind = rt_str("internal");
             peer_error.code = rt_str("internal_error");
             peer_error.message = rt_str("source failed");
             CHECK(rex_wire_ErrorReply_write(&body, &peer_error, 0U, NULL) == REX_OK);
-            peer_body.data = body.data;
-            peer_body.len = body.len;
-            CHECK(rex_envelope_encode(&input, REX_MSG_ERROR, peer_body, NULL) == REX_OK);
         }
+        view.data = body.data;
+        view.len = body.len;
+        CHECK(
+            rex_envelope_encode(
+                &input,
+                mode == 2U ? REX_MSG_TRANSFER_COMPLETE : REX_MSG_ERROR,
+                view,
+                NULL
+            )
+            == REX_OK
+        );
         encodes = error_encodes;
-        fail_error_encoding = mode == 1U ? 1 : mode == 0U ? 2 : 0;
+        /* Reject either only Snapshot encoding, all Error encoding, or Complete.
+           None may invent another outcome or retry a different typed error. */
+        fail_error_encoding = mode == 0U ? 2 : mode == 1U ? 1 : 0;
         fail_complete_encoding = mode == 2U;
-        if (mode == 2U) {
-            CHECK(rt_import_finish(transfer) == REX_OK);
-        } else if (mode == 1U) {
-            /* Two failed terminal encodes must cross the public boundary
-               immediately so the owner can reset this stream. */
-            CHECK(
-                rex_transfer_process(transfer, &input, 4U, rex_time_from_ms((rex_u64)(1U)), &cause)
-                == REX_ERR_NOMEM
-            );
-        } else {
-            CHECK(
-                rt_destination_failure(transfer, "invalid_input", "bad_request", "terminal failure")
-                != REX_OK
-            );
-        }
+        CHECK(
+            rex_transfer_process(transfer, &input, 4U, rex_time_from_ms(1U), &cause)
+            == REX_ERR_NOMEM
+        );
         fail_error_encoding = fail_complete_encoding = 0;
-        CHECK(rex_transfer_failed(transfer));
+        CHECK(error_encodes == encodes + (mode == 2U ? 0U : 1U));
+        CHECK(rex_transfer_failed(transfer) == (mode != 2U));
+        CHECK(mode != 2U || transfer->outcome == RT_OUTCOME_COMPLETE);
         CHECK(io.completions == 0U && close_calls == 1U);
-        if (mode == 1U) {
-            CHECK(error_encodes == encodes + 2U);
-            CHECK(
-                rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(1U)), &cause)
-                == REX_ERR_NOMEM
-            );
-            CHECK(cause.code == REX_ERR_NOMEM && !rex_transfer_finished(transfer));
-            CHECK(
-                rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(2U)), &cause)
-                == REX_ERR_NOMEM
-            );
-            CHECK(io.sent == 1U); /* Only the earlier Accept was sent. */
-        } else {
-            rex_arena_init(&arena);
-            decode_error(transfer, &error, &arena, mode == 2U ? "internal_error" : "bad_request");
-            CHECK(error.has_transfer_result);
-            CHECK(
-                error.transfer_result.outcome.kind
-                == (mode == 0U ? REX_WIRE_TRANSFER_OUTCOME_KIND_UNCONFIRMED
-                               : REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT)
-            );
-            io.blocked = 1;
-            CHECK(
-                rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(1U)), NULL)
-                == REX_OK
-            );
-            CHECK(!rex_transfer_finished(transfer));
-            io.blocked = 0;
-            CHECK(
-                rex_transfer_flush(transfer, 65536U, rex_time_from_ms((rex_u64)(2U)), NULL)
-                == REX_OK
-            );
-            CHECK(rex_transfer_finished(transfer) && io.kind == REX_MSG_ERROR);
-            rex_arena_reset(&arena);
-        }
+        CHECK(rex_transfer_flush(transfer, 65536U, rex_time_from_ms(1U), &cause) == REX_ERR_NOMEM);
+        CHECK(cause.code == REX_ERR_NOMEM && !rex_transfer_finished(transfer));
+        CHECK(rex_transfer_flush(transfer, 65536U, rex_time_from_ms(2U), &cause) == REX_ERR_NOMEM);
+        CHECK(io.sent == 1U); /* Only the earlier Accept was sent. */
+        CHECK(fixture_exists(path) && transfer->roots[0].side.import.committed == (mode == 2U));
         rex_buf_free(&input);
         rex_buf_free(&body);
         rex_transfer_free(transfer);
@@ -3134,7 +3133,7 @@ int main(void)
     RUN_TEST(test_committed_and_warnings_without_allocations);
     RUN_TEST(test_completion_snapshot_without_allocations);
     RUN_TEST(test_peer_error_preserved_during_cleanup);
-    RUN_TEST(test_import_terminal_encoding_fallback);
+    RUN_TEST(test_import_terminal_encoding_failure);
     RUN_TEST(test_root_and_terminal_input_order);
     RUN_TEST(test_unsendable_error);
     RUN_TEST(test_import_peer_error_encoding_failure);

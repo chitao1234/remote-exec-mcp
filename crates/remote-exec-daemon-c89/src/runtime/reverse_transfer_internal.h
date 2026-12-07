@@ -14,12 +14,7 @@ rex_result reverse_transfer_process_input(
 rex_result reverse_transfer_expire(link_state *link, rex_time now, rex_error *err);
 int reverse_transfer_active(const link_state *link);
 rex_transfer *reverse_transfer_find(link_state *link, rex_u32 stream_id);
-rex_result reverse_transfer_stream_failed(
-    daemon_state *daemon,
-    link_state *link,
-    rex_u32 stream_id,
-    rex_error *err
-);
+rex_result reverse_transfer_stream_failed(link_state *link, rex_u32 stream_id, rex_error *err);
 rex_result reverse_transfer_send_link(
     void *ctx,
     rex_u32 stream_id,

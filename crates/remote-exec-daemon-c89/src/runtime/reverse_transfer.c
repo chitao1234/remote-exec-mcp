@@ -70,8 +70,11 @@ transfer_finish_slot(link_state *link, unsigned slot, int finish_stream, rex_err
 
     if (transfer == NULL)
         return REX_OK;
-    if (finish_stream && stream_id != 0U)
+    if (finish_stream && stream_id != 0U) {
         result = reverse_link_finish_stream(link, stream_id, err);
+        if (result == REX_ERR_AGAIN)
+            return result;
+    }
     reverse_link_clear_transfer_stream(link, stream_id);
     rex_transfer_free(transfer);
     link->transfer.slots[slot].transfer = NULL;
@@ -96,17 +99,11 @@ rex_result reverse_transfer_abort_stream(link_state *link, rex_u32 stream_id, re
     return REX_ERR_INTERNAL;
 }
 
-rex_result reverse_transfer_stream_failed(
-    daemon_state *daemon,
-    link_state *link,
-    rex_u32 stream_id,
-    rex_error *err
-)
+rex_result reverse_transfer_stream_failed(link_state *link, rex_u32 stream_id, rex_error *err)
 {
     rex_log_line line;
     rex_result result;
 
-    REX_UNUSED(daemon);
     rex_log_begin(&line, REX_LOG_WARN, "transfer", "stream failed");
     rex_log_uint(&line, "stream", stream_id);
     rex_log_str(&line, "message", err != NULL ? err->message : "");
@@ -133,6 +130,7 @@ rex_result reverse_transfer_process_input(
     rex_buf *input = reverse_link_stream_input(link, stream_id);
     rex_result result;
 
+    REX_UNUSED(daemon);
     if (transfer == NULL || input == NULL) {
         rex_error_set(err, REX_ERR_INTERNAL, "transfer stream has no owning slot");
         return REX_ERR_INTERNAL;
@@ -146,7 +144,7 @@ rex_result reverse_transfer_process_input(
     );
 
     if (result != REX_OK)
-        return reverse_transfer_stream_failed(daemon, link, stream_id, err);
+        return reverse_transfer_stream_failed(link, stream_id, err);
     return REX_OK;
 }
 
@@ -158,9 +156,17 @@ rex_result reverse_transfer_expire(link_state *link, rex_time now, rex_error *er
         return REX_OK;
     for (index = 0U; index < REVERSE_MAX_TRANSFERS; ++index) {
         rex_transfer *transfer = link->transfer.slots[index].transfer;
+        rex_result result;
 
-        if (transfer != NULL && rex_transfer_expire(transfer, now, err) != REX_OK)
-            return REX_ERR_INTERNAL;
+        if (transfer == NULL)
+            continue;
+        result = rex_transfer_expire(transfer, now, err);
+        if (result != REX_OK) {
+            result =
+                reverse_transfer_stream_failed(link, link->transfer.slots[index].stream_id, err);
+            if (result != REX_OK)
+                return result;
+        }
     }
     return REX_OK;
 }
@@ -175,6 +181,7 @@ rex_result reverse_transfer_flush(
     unsigned index;
     rex_time now = rex_time_now();
 
+    REX_UNUSED(daemon);
     *made_progress = REX_FALSE;
     if (link == NULL)
         return REX_OK;
@@ -215,7 +222,6 @@ rex_result reverse_transfer_flush(
                 );
                 if (result != REX_OK) {
                     result = reverse_transfer_stream_failed(
-                        daemon,
                         link,
                         link->transfer.slots[index].stream_id,
                         err
@@ -231,12 +237,8 @@ rex_result reverse_transfer_flush(
         }
         result = rex_transfer_flush(transfer, REVERSE_TRANSFER_FLUSH_BYTES, now, err);
         if (result != REX_OK) {
-            result = reverse_transfer_stream_failed(
-                daemon,
-                link,
-                link->transfer.slots[index].stream_id,
-                err
-            );
+            result =
+                reverse_transfer_stream_failed(link, link->transfer.slots[index].stream_id, err);
             if (result != REX_OK)
                 return result;
             *made_progress = REX_TRUE;
@@ -244,6 +246,8 @@ rex_result reverse_transfer_flush(
         }
         if (rex_transfer_finished(transfer)) {
             result = transfer_finish_slot(link, index, 1, err);
+            if (result == REX_ERR_AGAIN)
+                continue;
             if (result != REX_OK)
                 return result;
             *made_progress = REX_TRUE;
@@ -324,6 +328,15 @@ rex_result reverse_transfer_open(
             );
     }
     rex_arena_reset(&link->arena);
+    if (result != REX_OK && transfer != NULL) {
+        /* Preparation already selected a typed error, but could not encode
+           it. Do not replace its cause with a second generic reply. */
+        rex_result reset = reverse_link_reset_stream_id(link, stream_id, err);
+
+        rex_transfer_free(transfer);
+        clear_stream(find_stream(link, stream_id));
+        return reset;
+    }
     if (result != REX_OK || transfer == NULL) {
         rex_log_line log;
 

@@ -39,6 +39,10 @@ typedef struct {
     rex_u64 request_timeout_ms;
 } rex_transfer_limits;
 
+/* Open returns owned state in *out for both prepared work and typed rejection.
+   Non-OK with *out != NULL means its terminal reply cannot be encoded: free
+   the state and reset the stream, without generating another Error reply.
+   Non-OK with *out == NULL means initialization did not produce a reply. */
 rex_result rex_transfer_export_open(
     rex_transfer **out,
     const rex_transfer_io *io,
@@ -64,7 +68,8 @@ rex_result rex_transfer_import_open(
 /* The caller retains input; complete frames are consumed synchronously.
    Operation failures are queued as typed terminal replies, including the
    destination's partial outcome. OK may mean such a reply is pending.
-   Non-OK means protocol progress cannot continue: the stream owner must abort.
+   These rules also apply to expire. Non-OK means protocol progress cannot
+   continue: the stream owner must abort, without sending another typed error.
    Send AGAIN retains the exact pending frame and never repeats filesystem work. */
 rex_result rex_transfer_process(
     rex_transfer *transfer,
