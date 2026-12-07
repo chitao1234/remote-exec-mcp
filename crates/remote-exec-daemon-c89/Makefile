@@ -98,8 +98,8 @@ WIRE_SRCS = \
 	src/generated/wire_tlv.c
 
 MUX_SRCS = src/mux/yamux.c
-RUNTIME_SRCS = src/runtime/reverse.c src/runtime/reverse_exec_state.c src/runtime/reverse_exec.c \
-	src/runtime/reverse_transfer.c src/runtime/transfer.c
+RUNTIME_SRCS = src/runtime/reverse.c src/runtime/reverse_link.c src/runtime/reverse_transport.c \
+	src/runtime/reverse_exec.c src/runtime/reverse_transfer.c src/runtime/transfer.c
 COMMON_SRCS = src/main.c $(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) $(RUNTIME_SRCS)
 
 BACKEND_SRCS = $(PORT_SRCS) $(ENC_SRCS) $(FS_SRCS) $(NET_SRCS)
@@ -126,7 +126,6 @@ CORE_TEST_SRCS = \
 	src/port/fake/port_fake.c
 
 RUNTIME_TEST_SRCS = tests/test_runtime.c $(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) \
-	src/runtime/reverse_exec_state.c \
 	src/runtime/reverse_transfer.c src/runtime/transfer.c \
 	src/port/fake/port_fake.c src/core/mutex_fake.c \
 	$(FS_SRCS) $(ENC_SRCS) $(NET_SRCS)

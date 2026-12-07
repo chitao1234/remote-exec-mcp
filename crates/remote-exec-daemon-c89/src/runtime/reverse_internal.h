@@ -103,7 +103,6 @@ typedef struct {
     int input_rejected;
     rex_time deadline;
     exec_session *session;
-    rex_transfer *transfer;
 } exec_stream;
 
 struct exec_session {
@@ -117,16 +116,34 @@ struct exec_session {
     reverse_exec_state state;
 };
 
+/* Session and replay ownership belongs to reverse_exec.c. */
 typedef struct {
     exec_session *sessions;
     exec_session *flush_cursor;
     unsigned max_open_sessions;
-    link_state *active_link;
-    link_state *candidate_link;
-} broker_state;
+    char *output_buffer;
+    rex_size output_capacity;
+} exec_broker_state;
+
+/* Socket and partial-write state belongs to reverse_transport.c. */
+typedef struct {
+    rex_net *net;
+    rex_buf tx;
+    rex_size tx_offset;
+} reverse_transport_state;
+
+typedef struct {
+    rex_transfer *transfer;
+    rex_u32 stream_id;
+} reverse_transfer_slot;
+
+typedef struct {
+    reverse_transfer_slot slots[REVERSE_MAX_TRANSFERS];
+    unsigned count;
+} reverse_transfer_state;
 
 struct link_state {
-    rex_net *net;
+    reverse_transport_state transport;
     rex_yamux *mux;
     rex_u32 control_id;
     reverse_link_phase state;
@@ -138,8 +155,6 @@ struct link_state {
     char observed_connection[17];
     char broker_id[64];
     rex_u16 protocol_minor;
-    rex_buf tx;
-    rex_size tx_offset;
     rex_time handshake_deadline;
     rex_time next_ping;
     rex_time ping_deadline;
@@ -148,11 +163,7 @@ struct link_state {
     rex_bool ping_pending;
     rex_bool ping_queued;
     exec_stream streams[REVERSE_MAX_STREAMS];
-    struct {
-        rex_transfer *transfer;
-        rex_u32 stream_id;
-    } transfers[REVERSE_MAX_TRANSFERS];
-    unsigned transfer_count;
+    reverse_transfer_state transfer;
 };
 
 typedef struct {
@@ -161,177 +172,10 @@ typedef struct {
     char hostname[64];
     rex_wire_InstanceId instance_id;
     unsigned long session_counter;
-    char *send_buffer;
-    rex_size send_capacity;
-    broker_state broker;
+    exec_broker_state exec;
+    /* Non-owning link selections; reverse.c changes these pointers. */
+    link_state *active_link;
+    link_state *candidate_link;
 } daemon_state;
-
-rex_view view_of(const void *data, rex_size len);
-rex_str str_of(const char *value);
-exec_stream *find_stream(link_state *link, rex_u32 id);
-void clear_stream(exec_stream *stream);
-void log_session_event(
-    daemon_state *daemon,
-    rex_log_level level,
-    const char *event,
-    const exec_session *session
-);
-rex_source_view session_source(const exec_session *session);
-void release_output(exec_session *session);
-void remove_session(daemon_state *daemon, exec_session *session, exec_disposition disposition);
-void abandon_session(daemon_state *daemon, exec_session *session);
-void detach_session(daemon_state *daemon, exec_session *session);
-exec_session *create_session(daemon_state *daemon, rex_u32 stream_id, rex_error *err);
-exec_session *find_session_by_token(broker_state *broker, rex_u64 token);
-exec_session *find_session_by_id(broker_state *broker, rex_str id);
-exec_session *find_owned_session(broker_state *broker, const link_state *link, rex_str id);
-int session_owned_by_link(const link_state *link, const exec_session *session);
-rex_result
-send_exec_opened(daemon_state *daemon, link_state *link, exec_session *session, rex_error *err);
-rex_result reverse_exec_handle_open(
-    daemon_state *daemon,
-    link_state *link,
-    exec_stream *stream,
-    rex_view body,
-    rex_error *err
-);
-rex_result reverse_exec_handle_release(
-    daemon_state *daemon,
-    link_state *link,
-    exec_stream *stream,
-    rex_view body,
-    rex_error *err
-);
-rex_result reverse_exec_handle_stop(
-    daemon_state *daemon,
-    link_state *link,
-    exec_stream *stream,
-    rex_view body,
-    rex_error *err
-);
-rex_result reverse_exec_handle_write_start(
-    daemon_state *daemon,
-    link_state *link,
-    exec_stream *stream,
-    rex_view body,
-    rex_error *err
-);
-rex_result reverse_exec_send_control_reply(
-    daemon_state *daemon,
-    link_state *link,
-    exec_stream *stream,
-    rex_message_kind kind,
-    rex_error *err
-);
-rex_result reverse_exec_process_stream_closed(
-    daemon_state *daemon,
-    link_state *link,
-    exec_stream *stream,
-    rex_error *err
-);
-rex_result finish_session_retire(
-    daemon_state *daemon,
-    exec_session *session,
-    const char *reason,
-    rex_error *err
-);
-void begin_bounded_abandon(
-    daemon_state *daemon,
-    exec_session *session,
-    rex_time now,
-    const char *reason,
-    rex_log_level level
-);
-rex_result expire_retires(daemon_state *daemon, rex_time now, rex_error *err);
-void shutdown_sessions(daemon_state *daemon);
-void detach_sessions(daemon_state *daemon, rex_time now);
-void reattach_owned_sessions(daemon_state *daemon, link_state *link);
-rex_result finish_reply_body(
-    daemon_state *daemon,
-    link_state *link,
-    exec_stream *stream,
-    rex_message_kind kind,
-    const rex_buf *body,
-    rex_error *err
-);
-rex_result send_message(
-    link_state *link,
-    rex_u32 stream_id,
-    rex_message_kind kind,
-    rex_buf *body,
-    rex_error *err
-);
-rex_result finish_stream_error(
-    daemon_state *daemon,
-    link_state *link,
-    exec_stream *stream,
-    const char *kind,
-    const char *code,
-    const char *message,
-    rex_error *err
-);
-
-/* Exec session lifecycle stays owned by the daemon's single event loop. */
-rex_result reverse_exec_handle_port_event(daemon_state *daemon, rex_event *event, rex_error *err);
-rex_result reverse_exec_process_port_events(daemon_state *daemon, rex_error *err);
-rex_result reverse_exec_expire_sessions(daemon_state *daemon, rex_time now, rex_error *err);
-rex_result
-reverse_exec_flush_sessions(daemon_state *daemon, rex_bool *made_progress, rex_error *err);
-
-/* Pure exec lifecycle transitions; storage remains embedded in each session. */
-int reverse_exec_state_has_terminal(const reverse_exec_state *state);
-int reverse_exec_state_is_retiring(const reverse_exec_state *state);
-void reverse_exec_state_init(reverse_exec_state *state, rex_u32 stream_id);
-void reverse_exec_state_reset_attachment(reverse_exec_state *state, rex_u32 stream_id);
-void reverse_exec_state_takeover(reverse_exec_state *state, rex_u32 stream_id, rex_u64 from_offset);
-void reverse_exec_state_mark_takeover(reverse_exec_state *state);
-void reverse_exec_state_mark_detached(reverse_exec_state *state, rex_time now);
-void reverse_exec_state_mark_reattached(reverse_exec_state *state);
-void reverse_exec_state_mark_stopping(reverse_exec_state *state);
-void reverse_exec_state_begin_retire(
-    reverse_exec_state *state,
-    rex_time now,
-    rex_u32 timeout_ms,
-    int process_running
-);
-void reverse_exec_state_mark_exited(reverse_exec_state *state, rex_time now, int capture_open);
-void reverse_exec_state_capture_closed(reverse_exec_state *state);
-void reverse_exec_state_mark_terminal(reverse_exec_state *state);
-
-/* Link-owned transfer slots are a separate state machine. */
-void reverse_transfer_abort_slots(link_state *link);
-rex_result reverse_transfer_abort_stream(link_state *link, rex_u32 stream_id, rex_error *err);
-rex_result reverse_transfer_stream_failed(
-    daemon_state *daemon,
-    link_state *link,
-    rex_u32 stream_id,
-    rex_error *err
-);
-rex_result reverse_transfer_send_link(
-    void *ctx,
-    rex_u32 stream_id,
-    rex_message_kind kind,
-    const void *data,
-    rex_size len,
-    rex_error *err
-);
-rex_u32 reverse_transfer_window_link(void *ctx, rex_u32 stream_id);
-rex_result reverse_transfer_open(
-    daemon_state *daemon,
-    link_state *link,
-    exec_stream *stream,
-    rex_view body,
-    int importing,
-    rex_error *err
-);
-rex_result reverse_transfer_flush(
-    daemon_state *daemon,
-    link_state *link,
-    rex_bool *made_progress,
-    rex_error *err
-);
-
-/* Link-owned handshake, liveness, stream and socket state stays in reverse.c. */
-rex_result send_terminal(link_state *link, exec_session *session, rex_error *err);
 
 #endif

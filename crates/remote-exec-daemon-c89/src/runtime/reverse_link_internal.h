@@ -1,0 +1,86 @@
+#ifndef REX_REVERSE_LINK_INTERNAL_H
+#define REX_REVERSE_LINK_INTERNAL_H
+
+#include "reverse_internal.h"
+
+rex_view view_of(const void *data, rex_size len);
+rex_str str_of(const char *value);
+exec_stream *find_stream(link_state *link, rex_u32 id);
+void clear_stream(exec_stream *stream);
+void reverse_link_clear_session_streams(link_state *link, exec_session *session);
+void reverse_link_clear_transfer_stream(link_state *link, rex_u32 stream_id);
+int reverse_link_has_pending_replies(const link_state *link);
+void reverse_link_detach_release_waiters(
+    link_state *link,
+    exec_session *session,
+    exec_stream **waiters,
+    unsigned capacity,
+    unsigned *count
+);
+
+rex_result finish_reply_body(
+    daemon_state *daemon,
+    link_state *link,
+    exec_stream *stream,
+    rex_message_kind kind,
+    const rex_buf *body,
+    rex_error *err
+);
+rex_result send_message(
+    link_state *link,
+    rex_u32 stream_id,
+    rex_message_kind kind,
+    rex_buf *body,
+    rex_error *err
+);
+rex_result finish_stream_error(
+    daemon_state *daemon,
+    link_state *link,
+    exec_stream *stream,
+    const char *kind,
+    const char *code,
+    const char *message,
+    rex_error *err
+);
+
+void reverse_link_make_connection(daemon_state *daemon, link_state *link);
+void reverse_link_init(link_state *link);
+void reverse_link_teardown(link_state *link);
+void reverse_link_disconnect(daemon_state *daemon, link_state *link);
+void reverse_link_expire_candidate(daemon_state *daemon, rex_time now);
+rex_bool reverse_link_setup_candidate(
+    daemon_state *daemon,
+    link_state *slot,
+    rex_net *net,
+    rex_time now,
+    rex_error *err
+);
+rex_result reverse_link_connect(daemon_state *daemon, link_state *link, rex_error *err);
+rex_result reverse_link_send_registration(
+    daemon_state *daemon,
+    link_state *link,
+    rex_time deadline,
+    rex_error *err
+);
+rex_result reverse_link_recv_registration_ack(
+    daemon_state *daemon,
+    link_state *link,
+    rex_time deadline,
+    rex_error *err
+);
+rex_result reverse_link_flush_replies(link_state *link, rex_error *err);
+rex_result reverse_link_flush_control_reply(daemon_state *daemon, link_state *link, rex_error *err);
+rex_result reverse_link_process_control(daemon_state *daemon, link_state *link, rex_error *err);
+rex_result
+reverse_link_expire_timers(daemon_state *daemon, link_state *link, rex_time now, rex_error *err);
+rex_result reverse_link_process_yamux_events(
+    daemon_state *daemon,
+    link_state *link,
+    unsigned *processed,
+    rex_error *err
+);
+
+/* Exec output sends its terminal message through the active yamux stream. */
+rex_result send_terminal(link_state *link, exec_session *session, rex_error *err);
+
+#endif
