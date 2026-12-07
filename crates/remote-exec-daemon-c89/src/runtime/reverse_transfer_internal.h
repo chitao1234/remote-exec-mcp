@@ -8,7 +8,7 @@ rex_result reverse_transfer_abort_stream(link_state *link, rex_u32 stream_id, re
 rex_result reverse_transfer_process_input(
     daemon_state *daemon,
     link_state *link,
-    exec_stream *stream,
+    rex_u32 stream_id,
     rex_error *err
 );
 rex_result reverse_transfer_expire(link_state *link, rex_time now, rex_error *err);
@@ -32,7 +32,7 @@ rex_u32 reverse_transfer_window_link(void *ctx, rex_u32 stream_id);
 rex_result reverse_transfer_open(
     daemon_state *daemon,
     link_state *link,
-    exec_stream *stream,
+    rex_u32 stream_id,
     rex_view body,
     int importing,
     rex_error *err

@@ -2134,7 +2134,7 @@ static void test_export_continues_without_input(void)
         reverse_transfer_open(
             &fixture.daemon,
             &fixture.link,
-            stream,
+            stream->id,
             view_of(body.data, body.len),
             0,
             NULL
@@ -2234,7 +2234,7 @@ static void test_cached_import_continues_without_input(void)
         reverse_transfer_open(
             &fixture.daemon,
             &fixture.link,
-            stream,
+            stream->id,
             view_of(body.data, body.len),
             1,
             NULL

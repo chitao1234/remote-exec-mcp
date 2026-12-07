@@ -49,10 +49,20 @@ const char *reverse_link_connection(const link_state *link);
 rex_u32 reverse_link_wait_timeout_ms(daemon_state *daemon, link_state *link);
 int reverse_link_needs_socket_input(daemon_state *daemon, link_state *link);
 rex_result reverse_link_reset_stream_id(link_state *link, rex_u32 stream_id, rex_error *err);
+rex_buf *reverse_link_stream_input(link_state *link, rex_u32 stream_id);
 rex_result finish_stream_error(
     daemon_state *daemon,
     link_state *link,
     exec_stream *stream,
+    const char *kind,
+    const char *code,
+    const char *message,
+    rex_error *err
+);
+rex_result reverse_link_finish_stream_error(
+    daemon_state *daemon,
+    link_state *link,
+    rex_u32 stream_id,
     const char *kind,
     const char *code,
     const char *message,
@@ -78,7 +88,12 @@ void reverse_link_begin_input(
     rex_u64 content_bytes
 );
 void reverse_link_reject_input(exec_stream *stream);
-void reverse_link_attach_transfer(exec_stream *stream, rex_time deadline);
+rex_result reverse_link_attach_transfer(
+    link_state *link,
+    rex_u32 stream_id,
+    rex_time deadline,
+    rex_error *err
+);
 rex_bool reverse_link_setup_candidate(
     daemon_state *daemon,
     link_state *slot,

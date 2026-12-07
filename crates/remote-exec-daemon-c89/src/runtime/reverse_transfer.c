@@ -125,27 +125,28 @@ rex_result reverse_transfer_stream_failed(
 rex_result reverse_transfer_process_input(
     daemon_state *daemon,
     link_state *link,
-    exec_stream *stream,
+    rex_u32 stream_id,
     rex_error *err
 )
 {
-    rex_transfer *transfer = reverse_transfer_find(link, stream->id);
+    rex_transfer *transfer = reverse_transfer_find(link, stream_id);
+    rex_buf *input = reverse_link_stream_input(link, stream_id);
     rex_result result;
 
-    if (transfer == NULL) {
+    if (transfer == NULL || input == NULL) {
         rex_error_set(err, REX_ERR_INTERNAL, "transfer stream has no owning slot");
         return REX_ERR_INTERNAL;
     }
     result = rex_transfer_process(
         transfer,
-        &stream->input,
+        input,
         REVERSE_TRANSFER_FRAMES_PER_TURN,
         rex_time_now(),
         err
     );
 
     if (result != REX_OK)
-        return reverse_transfer_stream_failed(daemon, link, stream->id, err);
+        return reverse_transfer_stream_failed(daemon, link, stream_id, err);
     return REX_OK;
 }
 
@@ -200,14 +201,14 @@ rex_result reverse_transfer_flush(
             continue;
         }
         {
-            exec_stream *stream = find_stream(link, link->transfer.slots[index].stream_id);
+            rex_buf *input = reverse_link_stream_input(link, transfer_stream);
 
-            if (stream != NULL && stream->input.len != 0U) {
-                rex_size before = stream->input.len;
+            if (input != NULL && input->len != 0U) {
+                rex_size before = input->len;
 
                 result = rex_transfer_process(
                     transfer,
-                    &stream->input,
+                    input,
                     REVERSE_TRANSFER_FRAMES_PER_TURN,
                     now,
                     err
@@ -224,7 +225,7 @@ rex_result reverse_transfer_flush(
                     *made_progress = REX_TRUE;
                     continue;
                 }
-                if (stream->input.len < before)
+                if (input->len < before)
                     *made_progress = REX_TRUE;
             }
         }
@@ -254,7 +255,7 @@ rex_result reverse_transfer_flush(
 rex_result reverse_transfer_open(
     daemon_state *daemon,
     link_state *link,
-    exec_stream *stream,
+    rex_u32 stream_id,
     rex_view body,
     int importing,
     rex_error *err
@@ -267,10 +268,10 @@ rex_result reverse_transfer_open(
     rex_result result;
     unsigned slot;
     if (link->transfer.count >= REVERSE_MAX_TRANSFERS)
-        return finish_stream_error(
+        return reverse_link_finish_stream_error(
             daemon,
             link,
-            stream,
+            stream_id,
             "unavailable",
             "busy",
             "transfer capacity reached",
@@ -296,7 +297,7 @@ rex_result reverse_transfer_open(
             result = rex_transfer_import_open(
                 &transfer,
                 &io,
-                stream->id,
+                stream_id,
                 link->protocol_minor,
                 core->config.daemon_id,
                 daemon->instance,
@@ -313,7 +314,7 @@ rex_result reverse_transfer_open(
             result = rex_transfer_export_open(
                 &transfer,
                 &io,
-                stream->id,
+                stream_id,
                 link->protocol_minor,
                 core->config.daemon_id,
                 daemon->instance,
@@ -327,17 +328,17 @@ rex_result reverse_transfer_open(
         rex_log_line log;
 
         rex_log_begin(&log, REX_LOG_ERROR, "transfer", "open failed");
-        rex_log_uint(&log, "stream", stream->id);
+        rex_log_uint(&log, "stream", stream_id);
         rex_log_result(&log, result);
         rex_log_str(&log, "message", err != NULL ? err->message : "");
         rex_log_flush(&log);
         if (transfer != NULL)
             rex_transfer_free(transfer);
         if (result == REX_ERR_INVALID) {
-            return finish_stream_error(
+            return reverse_link_finish_stream_error(
                 daemon,
                 link,
-                stream,
+                stream_id,
                 "invalid_input",
                 "bad_request",
                 "invalid transfer open",
@@ -350,10 +351,10 @@ rex_result reverse_transfer_open(
         } else if (err == NULL || err->message[0] == '\0') {
             rex_error_set(err, result, "transfer initialization failed");
         }
-        return finish_stream_error(
+        return reverse_link_finish_stream_error(
             daemon,
             link,
-            stream,
+            stream_id,
             "internal",
             "internal_error",
             (err != NULL && err->message[0] != '\0') ? err->message
@@ -367,10 +368,10 @@ rex_result reverse_transfer_open(
     }
     if (slot == REVERSE_MAX_TRANSFERS) {
         rex_transfer_free(transfer);
-        return finish_stream_error(
+        return reverse_link_finish_stream_error(
             daemon,
             link,
-            stream,
+            stream_id,
             "unavailable",
             "busy",
             "transfer capacity reached",
@@ -378,12 +379,18 @@ rex_result reverse_transfer_open(
         );
     }
     link->transfer.slots[slot].transfer = transfer;
-    link->transfer.slots[slot].stream_id = stream->id;
+    link->transfer.slots[slot].stream_id = stream_id;
     ++link->transfer.count;
-    reverse_link_attach_transfer(
-        stream,
-        rex_time_add(rex_time_now(), rex_duration_ms((rex_u64)(core->config.request_timeout_ms)))
+    result = reverse_link_attach_transfer(
+        link,
+        stream_id,
+        rex_time_add(rex_time_now(), rex_duration_ms((rex_u64)(core->config.request_timeout_ms))),
+        err
     );
+    if (result != REX_OK) {
+        transfer_finish_slot(link, slot, 0, NULL);
+        return result;
+    }
     rex_transfer_touch(transfer, rex_time_now());
     return REX_OK;
 }

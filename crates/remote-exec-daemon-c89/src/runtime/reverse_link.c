@@ -145,10 +145,30 @@ void reverse_link_reject_input(exec_stream *stream)
     stream->input_rejected = 1;
 }
 
-void reverse_link_attach_transfer(exec_stream *stream, rex_time deadline)
+static void link_mark_transfer(exec_stream *stream, rex_time deadline)
 {
     stream->role = REVERSE_STREAM_TRANSFER;
     stream->deadline = deadline;
+}
+
+rex_result
+reverse_link_attach_transfer(link_state *link, rex_u32 stream_id, rex_time deadline, rex_error *err)
+{
+    exec_stream *stream = find_stream(link, stream_id);
+
+    if (stream == NULL) {
+        rex_error_set(err, REX_ERR_INTERNAL, "transfer stream disappeared during open");
+        return REX_ERR_INTERNAL;
+    }
+    link_mark_transfer(stream, deadline);
+    return REX_OK;
+}
+
+rex_buf *reverse_link_stream_input(link_state *link, rex_u32 stream_id)
+{
+    exec_stream *stream = find_stream(link, stream_id);
+
+    return stream != NULL ? &stream->input : NULL;
 }
 
 void reverse_link_clear_session_streams(link_state *link, exec_session *session)
@@ -454,6 +474,25 @@ rex_result finish_stream_error(
         result = finish_reply_body(daemon, link, stream, REX_MSG_ERROR, &body, err);
     rex_buf_free(&body);
     return result;
+}
+
+rex_result reverse_link_finish_stream_error(
+    daemon_state *daemon,
+    link_state *link,
+    rex_u32 stream_id,
+    const char *kind,
+    const char *code,
+    const char *message,
+    rex_error *err
+)
+{
+    exec_stream *stream = find_stream(link, stream_id);
+
+    if (stream == NULL) {
+        rex_error_set(err, REX_ERR_INTERNAL, "error reply stream no longer exists");
+        return REX_ERR_INTERNAL;
+    }
+    return finish_stream_error(daemon, link, stream, kind, code, message, err);
 }
 
 static rex_result
@@ -929,7 +968,7 @@ process_stream_input(daemon_state *daemon, link_state *link, exec_stream *stream
         if (stream->id == 0U || stream->role == REVERSE_STREAM_REPLY)
             return REX_OK;
         if (stream->role == REVERSE_STREAM_TRANSFER) {
-            return reverse_transfer_process_input(daemon, link, stream, err);
+            return reverse_transfer_process_input(daemon, link, stream->id, err);
         }
         if (stream->role == REVERSE_STREAM_INPUT) {
             rex_message_kind kind;
@@ -1018,11 +1057,11 @@ process_stream_input(daemon_state *daemon, link_state *link, exec_stream *stream
                     if (result != REX_OK)
                         return result;
                 } else if (kind == REX_MSG_EXPORT_OPEN) {
-                    result = reverse_transfer_open(daemon, link, stream, body, 0, err);
+                    result = reverse_transfer_open(daemon, link, stream->id, body, 0, err);
                     if (result != REX_OK)
                         return result;
                 } else if (kind == REX_MSG_IMPORT_OPEN) {
-                    result = reverse_transfer_open(daemon, link, stream, body, 1, err);
+                    result = reverse_transfer_open(daemon, link, stream->id, body, 1, err);
                     if (result != REX_OK)
                         return result;
                 } else {
