@@ -1,6 +1,7 @@
 #include "rex/rex_encoding.h"
 #include "rex/rex_encoding_test.h"
 #include "rex/rex_log.h"
+#include "rex/rex_utf8.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -577,7 +578,7 @@ sanitize_utf8(const rex_u8 *data, rex_size len, rex_buf *carry, rex_buf *out, re
 
     while (offset < len) {
         rex_u8 first = data[offset];
-        rex_size length = 0U;
+        rex_size length = rex_utf8_sequence_length(first);
         rex_size index;
         rex_bool valid = REX_TRUE;
 
@@ -587,13 +588,7 @@ sanitize_utf8(const rex_u8 *data, rex_size len, rex_buf *carry, rex_buf *out, re
             ++offset;
             continue;
         }
-        if (first >= 0xC2U && first <= 0xDFU)
-            length = 2U;
-        else if (first >= 0xE0U && first <= 0xEFU)
-            length = 3U;
-        else if (first >= 0xF0U && first <= 0xF4U)
-            length = 4U;
-        else {
+        if (length == 0U) {
             if (append_utf8_codepoint(out, 0xFFFDU) != REX_OK)
                 return REX_ERR_NOMEM;
             ++offset;
@@ -610,18 +605,7 @@ sanitize_utf8(const rex_u8 *data, rex_size len, rex_buf *carry, rex_buf *out, re
             return REX_OK;
         }
         for (index = 1U; index < length; ++index) {
-            if ((data[offset + index] & 0xC0U) != 0x80U)
-                valid = REX_FALSE;
-        }
-        if (length == 3U) {
-            if (first == 0xE0U && data[offset + 1U] < 0xA0U)
-                valid = REX_FALSE;
-            if (first == 0xEDU && data[offset + 1U] >= 0xA0U)
-                valid = REX_FALSE;
-        } else if (length == 4U) {
-            if (first == 0xF0U && data[offset + 1U] < 0x90U)
-                valid = REX_FALSE;
-            if (first == 0xF4U && data[offset + 1U] > 0x8FU)
+            if (!rex_utf8_sequence_byte(first, index, data[offset + index]))
                 valid = REX_FALSE;
         }
         if (!valid) {

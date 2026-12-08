@@ -437,7 +437,7 @@ $(DOSERROR_PROBE_BIN): $(DOSERROR_PROBE_OBJS) $(SYS_LIBS)
 	$(LINK)
 
 OS2_ENCODING_TEST_SRCS = tests/test_os2_encoding.c src/core/error.c src/core/buf.c \
-	src/core/log.c src/core/time.c src/core/mutex_os2.c \
+	src/core/log.c src/core/time.c src/core/mutex_os2.c src/core/utf8.c \
 	src/port/os2/encoding_os2.c
 OS2_ENCODING_OBJS = \
 	$(patsubst %.c,$(OBJ_DIR)/plain/%.o,\

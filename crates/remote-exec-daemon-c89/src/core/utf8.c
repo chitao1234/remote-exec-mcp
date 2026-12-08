@@ -1,50 +1,88 @@
 #include "rex/rex_utf8.h"
 
-rex_bool rex_utf8_valid(const rex_u8 *data, rex_size len)
+rex_size rex_utf8_sequence_length(rex_u8 first)
 {
-    rex_size index = 0U;
+    if (first < 0x80U)
+        return 1U;
+    if (first >= 0xC2U && first <= 0xDFU)
+        return 2U;
+    if (first >= 0xE0U && first <= 0xEFU)
+        return 3U;
+    if (first >= 0xF0U && first <= 0xF4U)
+        return 4U;
+    return 0U;
+}
 
-    if (data == NULL && len != 0U)
+rex_bool rex_utf8_sequence_byte(rex_u8 first, rex_size offset, rex_u8 next)
+{
+    if (offset > 1U)
+        return (next & 0xC0U) == 0x80U;
+    if (first == 0xE0U)
+        return next >= 0xA0U && next <= 0xBFU;
+    if (first == 0xEDU)
+        return next >= 0x80U && next <= 0x9FU;
+    if (first == 0xF0U)
+        return next >= 0x90U && next <= 0xBFU;
+    if (first == 0xF4U)
+        return next >= 0x80U && next <= 0x8FU;
+    return (next & 0xC0U) == 0x80U;
+}
+
+void rex_utf8_validator_init(rex_utf8_validator *validator)
+{
+    validator->first = 0U;
+    validator->length = 0U;
+    validator->offset = 0U;
+    validator->failed = 0U;
+}
+
+rex_bool rex_utf8_validator_feed(rex_utf8_validator *validator, const rex_u8 *data, rex_size len)
+{
+    rex_size index;
+
+    if (validator->failed)
         return REX_FALSE;
-    while (index < len) {
-        rex_u8 first = data[index];
-        rex_u32 code;
-        rex_u32 minimum;
-        rex_size need;
-        rex_size offset;
+    if (data == NULL && len != 0U) {
+        validator->failed = 1U;
+        return REX_FALSE;
+    }
+    for (index = 0U; index < len; ++index) {
+        rex_u8 next = data[index];
 
-        ++index;
-        if (first < 0x80U)
-            continue;
-        if ((first & 0xE0U) == 0xC0U) {
-            code = (rex_u32)(first & 0x1FU);
-            minimum = 0x80U;
-            need = 1U;
-        } else if ((first & 0xF0U) == 0xE0U) {
-            code = (rex_u32)(first & 0x0FU);
-            minimum = 0x800U;
-            need = 2U;
-        } else if ((first & 0xF8U) == 0xF0U) {
-            code = (rex_u32)(first & 0x07U);
-            minimum = 0x10000U;
-            need = 3U;
-        } else {
-            return REX_FALSE;
-        }
-        if (len - index < need)
-            return REX_FALSE;
-        for (offset = 0U; offset < need; ++offset) {
-            rex_u8 next = data[index + offset];
+        if (validator->offset == 0U) {
+            rex_size length = rex_utf8_sequence_length(next);
 
-            if ((next & 0xC0U) != 0x80U)
+            if (length == 0U) {
+                validator->failed = 1U;
                 return REX_FALSE;
-            code = (code << 6U) | (rex_u32)(next & 0x3FU);
+            }
+            if (length != 1U) {
+                validator->first = next;
+                validator->length = (rex_u8)length;
+                validator->offset = 1U;
+            }
+        } else {
+            if (!rex_utf8_sequence_byte(validator->first, validator->offset, next)) {
+                validator->failed = 1U;
+                return REX_FALSE;
+            }
+            ++validator->offset;
+            if (validator->offset == validator->length)
+                validator->offset = 0U;
         }
-        index += need;
-        if (code < minimum || code > 0x10FFFFU)
-            return REX_FALSE;
-        if (code >= 0xD800U && code <= 0xDFFFU)
-            return REX_FALSE;
     }
     return REX_TRUE;
+}
+
+rex_bool rex_utf8_validator_finish(const rex_utf8_validator *validator)
+{
+    return !validator->failed && validator->offset == 0U;
+}
+
+rex_bool rex_utf8_valid(const rex_u8 *data, rex_size len)
+{
+    rex_utf8_validator validator;
+
+    rex_utf8_validator_init(&validator);
+    return rex_utf8_validator_feed(&validator, data, len) && rex_utf8_validator_finish(&validator);
 }

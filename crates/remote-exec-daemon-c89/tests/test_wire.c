@@ -773,6 +773,78 @@ static void test_uvarint_edges(void)
     rex_buf_free(&out);
 }
 
+static void test_utf8_incremental(void)
+{
+    /* Explicit boundaries cover overlong forms, surrogate encodings, the
+       Unicode ceiling, and a zero byte inside a valid byte span. */
+    static const rex_u8 valid[] = {0x00U, 0x7FU, 0xC2U, 0x80U, 0xDFU, 0xBFU, 0xE0U,
+                                   0xA0U, 0x80U, 0xEDU, 0x9FU, 0xBFU, 0xF0U, 0x90U,
+                                   0x80U, 0x80U, 0xF4U, 0x8FU, 0xBFU, 0xBFU};
+    static const struct {
+        rex_u8 bytes[4];
+        rex_size length;
+    } invalid[] = {
+        {{0xC0U, 0x80U, 0U, 0U}, 2U},
+        {{0xE0U, 0x9FU, 0xBFU, 0U}, 3U},
+        {{0xEDU, 0xA0U, 0x80U, 0U}, 3U},
+        {{0xF0U, 0x8FU, 0xBFU, 0xBFU}, 4U},
+        {{0xF4U, 0x90U, 0x80U, 0x80U}, 4U},
+        {{0xE2U, 0x28U, 0xA1U, 0U}, 3U},
+        {{0x80U, 0U, 0U, 0U}, 1U},
+        {{0xF5U, 0x80U, 0x80U, 0x80U}, 4U}
+    };
+    rex_utf8_validator validator;
+    rex_size split;
+    rex_size index;
+
+    for (split = 0U; split <= sizeof(valid); ++split) {
+        rex_utf8_validator_init(&validator);
+        CHECK(rex_utf8_validator_feed(&validator, valid, split));
+        CHECK(rex_utf8_validator_feed(&validator, NULL, 0U));
+        CHECK(rex_utf8_validator_feed(&validator, valid + split, sizeof(valid) - split));
+        CHECK(rex_utf8_validator_finish(&validator));
+    }
+    rex_utf8_validator_init(&validator);
+    for (index = 0U; index < sizeof(valid); ++index)
+        CHECK(rex_utf8_validator_feed(&validator, valid + index, 1U));
+    CHECK(rex_utf8_validator_finish(&validator));
+
+    for (index = 0U; index < REX_ARRAY_SIZE(invalid); ++index) {
+        CHECK(!rex_utf8_valid(invalid[index].bytes, invalid[index].length));
+        for (split = 0U; split <= invalid[index].length; ++split) {
+            rex_bool prefix;
+            rex_bool suffix;
+
+            rex_utf8_validator_init(&validator);
+            prefix = rex_utf8_validator_feed(&validator, invalid[index].bytes, split);
+            suffix = rex_utf8_validator_feed(
+                &validator,
+                invalid[index].bytes + split,
+                invalid[index].length - split
+            );
+            CHECK(!prefix || !suffix);
+            CHECK(!rex_utf8_validator_finish(&validator));
+            CHECK(!rex_utf8_validator_feed(&validator, valid, 1U));
+        }
+    }
+    /* finish rejects each truncated prefix, but does not consume the state. */
+    for (split = 1U; split < 4U; ++split) {
+        rex_utf8_validator_init(&validator);
+        CHECK(rex_utf8_validator_feed(&validator, valid + sizeof(valid) - 4U, split));
+        CHECK(!rex_utf8_validator_finish(&validator));
+        CHECK(rex_utf8_validator_feed(&validator, valid + sizeof(valid) - 4U + split, 4U - split));
+        CHECK(rex_utf8_validator_finish(&validator));
+    }
+    rex_utf8_validator_init(&validator);
+    CHECK(rex_utf8_validator_finish(&validator));
+    CHECK(!rex_utf8_validator_feed(&validator, NULL, 1U));
+    CHECK(!rex_utf8_validator_finish(&validator));
+    CHECK(!rex_utf8_validator_feed(&validator, NULL, 0U));
+    rex_utf8_validator_init(&validator);
+    CHECK(rex_utf8_validator_feed(&validator, valid, sizeof(valid)));
+    CHECK(rex_utf8_validator_finish(&validator));
+}
+
 static void test_wire_scalar_edges(void)
 {
     rex_arena arena;
@@ -893,6 +965,7 @@ int main(void)
     test_file_request_legacy_limits();
     test_tlv_malformed();
     test_uvarint_edges();
+    test_utf8_incremental();
     test_wire_scalar_edges();
     test_envelope_encode_limits();
     failures += rex_test_generated_wire_codecs();

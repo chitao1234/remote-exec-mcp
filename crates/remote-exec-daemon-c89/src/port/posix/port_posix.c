@@ -391,34 +391,6 @@ static rex_bool proc_is_stopping(rex_proc *proc)
     return stopping;
 }
 
-static rex_size output_utf8_sequence_length(rex_u8 lead)
-{
-    if (lead < 0x80U)
-        return 1U;
-    if (lead >= 0xC2U && lead <= 0xDFU)
-        return 2U;
-    if (lead >= 0xE0U && lead <= 0xEFU)
-        return 3U;
-    if (lead >= 0xF0U && lead <= 0xF4U)
-        return 4U;
-    return 0U;
-}
-
-static rex_bool output_utf8_sequence_byte(rex_u8 lead, rex_size offset, rex_u8 byte)
-{
-    if (offset > 1U)
-        return (byte & 0xC0U) == 0x80U;
-    if (lead == 0xE0U)
-        return byte >= 0xA0U && byte <= 0xBFU;
-    if (lead == 0xEDU)
-        return byte >= 0x80U && byte <= 0x9FU;
-    if (lead == 0xF0U)
-        return byte >= 0x90U && byte <= 0xBFU;
-    if (lead == 0xF4U)
-        return byte >= 0x80U && byte <= 0x8FU;
-    return (byte & 0xC0U) == 0x80U;
-}
-
 static rex_u8
 output_utf8_raw_byte(const rex_proc *proc, const rex_u8 *data, rex_size carry_len, rex_size offset)
 {
@@ -468,7 +440,7 @@ static rex_result sanitize_output_utf8(
     }
     while (input < raw_len) {
         rex_u8 lead = output_utf8_raw_byte(proc, data, carry_len, input);
-        rex_size sequence = output_utf8_sequence_length(lead);
+        rex_size sequence = rex_utf8_sequence_length(lead);
         rex_size offset;
         rex_bool valid = REX_TRUE;
         rex_bool incomplete = REX_FALSE;
@@ -491,7 +463,7 @@ static rex_result sanitize_output_utf8(
                 break;
             }
             byte = output_utf8_raw_byte(proc, data, carry_len, input + offset);
-            if (!output_utf8_sequence_byte(lead, offset, byte)) {
+            if (!rex_utf8_sequence_byte(lead, offset, byte)) {
                 valid = REX_FALSE;
                 break;
             }
