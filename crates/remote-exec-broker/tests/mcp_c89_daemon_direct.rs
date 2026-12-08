@@ -31,7 +31,7 @@ fn daemon_binary() -> PathBuf {
         return path;
     }
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../remote-exec-daemon-c89/build/remote-exec-daemon-c89");
+        .join("../remote-exec-daemon-c89/build/posix/bin/remote-exec-daemon-c89");
     assert!(
         path.is_file(),
         "build the C89 POSIX daemon with `make -C crates/remote-exec-daemon-c89 posix`: {}",
@@ -49,6 +49,8 @@ struct DirectDeployment {
 impl DirectDeployment {
     async fn spawn() -> Self {
         let tempdir = tempfile::tempdir().expect("tempdir");
+        let workdir = tempdir.path().display();
+        let file_tools = support::shared::c89_file_tools::CONFIG;
         let reservation = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("reserve daemon port");
@@ -59,7 +61,7 @@ impl DirectDeployment {
         std::fs::write(
             &daemon_config,
             format!(
-                "target = {TARGET}\nconnection_mode = direct\nlisten_host = 127.0.0.1\nlisten_port = {port}\ndaemon_id = {DAEMON_ID}\nlog_level = info\n"
+                "target = {TARGET}\nconnection_mode = direct\nlisten_host = 127.0.0.1\nlisten_port = {port}\ndaemon_id = {DAEMON_ID}\nlog_level = info\nworkdir = {workdir}\n"
             ),
         )
         .expect("write daemon config");
@@ -78,7 +80,7 @@ impl DirectDeployment {
         std::fs::write(
             &broker_config,
             format!(
-                "state_dir = \"{}\"\n\n[targets.\"{TARGET}\"]\nbase_url = \"http://127.0.0.1:{port}\"\nallow_insecure_http = true\nexpected_daemon_name = \"{TARGET}\"\n",
+                "state_dir = \"{}\"\n\n[targets.\"{TARGET}\"]\nbase_url = \"http://127.0.0.1:{port}\"\nallow_insecure_http = true\nexpected_daemon_name = \"{TARGET}\"\n{file_tools}",
                 broker_state.display()
             ),
         )
@@ -222,4 +224,12 @@ async fn c89_direct_transfer_streams_large_file() {
         payload
     );
     assert_eq!(result["bytes_copied"], payload.len() as u64);
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_direct_file_tools_workflow() {
+    let deployment = DirectDeployment::spawn().await;
+    support::shared::c89_file_tools::check_workflow(&deployment.broker, TARGET, deployment.root())
+        .await;
 }

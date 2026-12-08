@@ -6,6 +6,7 @@ all         core           test-core
 all         self-test-unit test-self-test
 all         runtime        test-runtime
 all         transfer       test-transfer
+all         file-tools     test-file-tools
 posix       port           test-posix-port
 all         wire           test-wire
 all         yamux          test-yamux

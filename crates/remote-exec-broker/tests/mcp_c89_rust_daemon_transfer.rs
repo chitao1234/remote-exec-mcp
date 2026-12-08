@@ -33,7 +33,7 @@ fn daemon_binary() -> PathBuf {
         return path;
     }
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../remote-exec-daemon-c89/build/remote-exec-daemon-c89");
+        .join("../remote-exec-daemon-c89/build/posix/bin/remote-exec-daemon-c89");
     assert!(
         path.is_file(),
         "build the C89 POSIX daemon with `make -C crates/remote-exec-daemon-c89 posix`: {}",

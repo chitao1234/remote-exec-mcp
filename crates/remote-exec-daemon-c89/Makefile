@@ -17,6 +17,7 @@ META := $(GEN_DIR)/rex/rex_build_metadata.h
 META_SCRIPT := scripts/write_build_version_header.sh
 FLAGS_SCRIPT := scripts/write_if_changed.sh
 MANIFEST_SCRIPT := scripts/write_test_manifest.sh
+DEP_SCRIPT := scripts/fix_depfile.sh
 
 WATCOM ?= /opt/openwatcom-v2
 WCC = $(WATCOM)/binl64/wcc386
@@ -38,6 +39,8 @@ OS2TK_INCLUDE := $(SYS_DIR)/os2tk-h
 ifneq ($(filter posix fake,$(TARGET)),)
 PLATFORM_CFLAGS = -std=gnu89 $(WARN_FLAGS) -O2 -g -I$(GEN_DIR) -Iinclude \
 	-D_GNU_SOURCE -D_POSIX_C_SOURCE=200112L -pthread
+COMPILE_DEPS = $(DEP_SCRIPT)
+FIX_DEPFILE = @sh $(DEP_SCRIPT) "$(@:.o=.d)" "$@"
 BUILD_CC = $(CC)
 BUILD_LD = $(CC)
 COMPILE_LINE = $(CC) $(PLATFORM_CFLAGS) $(DEP_FLAGS) -c -o $@
@@ -61,6 +64,8 @@ PLATFORM_CFLAGS = -bt=OS2 -q -w4 -ox -of+ -i=$(GEN_DIR) -i=include \
 	-i=$(OS2TK_INCLUDE) -i=$(WATCOM)/h -i=$(WATCOM)/h/os2 \
 	-DTCPV40HDRS -DBSD_SELECT -DINCL_NOPMAPI
 OS2_DEP_FLAGS = -ad=$(@:.o=.d) -adt=$@ -add=$< -adfs
+COMPILE_DEPS =
+FIX_DEPFILE =
 BUILD_CC = $(WCC)
 BUILD_LD = $(WLINK)
 COMPILE_LINE = $(WCC) $(PLATFORM_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@
@@ -109,8 +114,10 @@ WIRE_SRCS = \
 	src/generated/wire_tlv.c
 
 MUX_SRCS = src/mux/yamux.c
+FILE_OP_SRCS = src/runtime/file_ops.c src/runtime/file_read.c src/runtime/file_edit.c
 RUNTIME_SRCS = src/runtime/reverse.c src/runtime/reverse_link.c src/runtime/reverse_transport.c \
-	src/runtime/reverse_exec.c src/runtime/reverse_transfer.c src/runtime/transfer.c
+	src/runtime/reverse_exec.c src/runtime/reverse_transfer.c src/runtime/transfer.c \
+	src/runtime/reverse_file.c $(FILE_OP_SRCS)
 COMMON_SRCS = src/main.c $(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) $(RUNTIME_SRCS)
 
 BACKEND_SRCS = $(PORT_SRCS) $(ENC_SRCS) $(FS_SRCS) $(NET_SRCS)
@@ -147,7 +154,7 @@ RUNTIME_TEST_SRCS = tests/test_runtime.c tests/support/test_case.c \
 	tests/support/runtime_fixture.c tests/support/runtime_backend.c \
 	tests/support/runtime_net.c tests/runtime/exec.c tests/runtime/output.c \
 	tests/runtime/link.c \
-	tests/runtime/transport.c tests/runtime/transfer.c \
+	tests/runtime/transport.c tests/runtime/transfer.c tests/runtime/file.c \
 	$(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) $(RUNTIME_SRCS) \
 	src/core/mutex_fake.c $(FS_SRCS) $(ENC_SRCS)
 
@@ -156,6 +163,11 @@ TRANSFER_TEST_SRCS = tests/test_transfer.c tests/support/test_case.c \
 	tests/transfer/delivery.c tests/transfer/rules.c src/runtime/transfer.c \
 	src/core/error.c src/core/buf.c src/core/log.c src/core/time.c \
 	$(WIRE_SRCS) $(FS_SRCS) $(ENC_SRCS)
+
+FILE_TEST_SRCS = tests/test_file_tools.c tests/file/read.c tests/file/write.c \
+	tests/file/edit.c tests/support/file_fixture.c tests/support/test_case.c \
+	$(FILE_OP_SRCS) src/core/error.c src/core/buf.c src/core/utf8.c \
+	src/core/log.c src/core/time.c $(FS_SRCS) $(ENC_SRCS)
 
 WIRE_TEST_SRCS = tests/test_wire.c tests/test_wire_generated.c src/core/error.c \
 	src/core/buf.c $(WIRE_SRCS)
@@ -238,6 +250,7 @@ RUNTIME_HOOK_SRCS = $(filter-out tests/support/test_case.c,\
 	src/runtime/reverse.c src/runtime/reverse_link.c
 TRANSFER_HOOK_SRCS = $(filter-out tests/support/test_case.c,\
 	$(filter tests/%,$(TRANSFER_TEST_SRCS))) $(FS_SRCS)
+FILE_HOOK_SRCS = $(filter tests/%,$(FILE_TEST_SRCS)) $(FS_SRCS)
 OS2_PORT_HOOK_SRCS = tests/test_os2_port.c $(PORT_SRCS)
 
 DAEMON_OBJS = $(patsubst %.c,$(OBJ_DIR)/plain/%.o,$(DAEMON_SRCS))
@@ -252,6 +265,10 @@ RUNTIME_OBJS = $(patsubst %.c,$(OBJ_DIR)/port-test/%.o,\
 TRANSFER_OBJS = $(patsubst %.c,$(OBJ_DIR)/port-test/%.o,\
 	$(filter-out $(TRANSFER_HOOK_SRCS),$(TRANSFER_TEST_SRCS))) \
 	$(patsubst %.c,$(OBJ_DIR)/transfer-test/%.o,$(TRANSFER_HOOK_SRCS))
+FILE_OBJS = $(patsubst %.c,$(OBJ_DIR)/plain/%.o,\
+	$(filter-out $(FILE_HOOK_SRCS),$(FILE_TEST_SRCS))) \
+	$(patsubst %.c,$(OBJ_DIR)/transfer-test/%.o,$(FILE_HOOK_SRCS))
+
 WIRE_OBJS = $(patsubst %.c,$(OBJ_DIR)/port-test/%.o,$(WIRE_TEST_SRCS))
 YAMUX_OBJS = $(patsubst %.c,$(OBJ_DIR)/plain/%.o,\
 	$(filter-out tests/test_yamux.c $(MUX_SRCS),$(YAMUX_TEST_SRCS))) \
@@ -276,6 +293,7 @@ CORE_BIN = $(BIN_DIR)/test-core$(EXE)
 SELF_TEST_BIN = $(BIN_DIR)/test-self-test$(EXE)
 RUNTIME_BIN = $(BIN_DIR)/test-runtime$(EXE)
 TRANSFER_BIN = $(BIN_DIR)/test-transfer$(EXE)
+FILE_BIN = $(BIN_DIR)/test-file-tools$(EXE)
 WIRE_BIN = $(BIN_DIR)/test-wire$(EXE)
 YAMUX_BIN = $(BIN_DIR)/test-yamux$(EXE)
 NET_BIN = $(BIN_DIR)/test-net$(EXE)
@@ -289,7 +307,7 @@ SUPERVISOR_PROBE_BIN = $(BIN_DIR)/supervisor-probe$(EXE)
 SUPERVISOR_TEST_BIN = $(BIN_DIR)/supervisor-test$(EXE)
 SUPERVISOR_HOST_BIN = $(BUILD_DIR)/host/bin/test-supervisor
 
-TEST_BINS = $(CORE_BIN) $(SELF_TEST_BIN) $(RUNTIME_BIN) $(TRANSFER_BIN) $(WIRE_BIN) \
+TEST_BINS = $(CORE_BIN) $(SELF_TEST_BIN) $(RUNTIME_BIN) $(TRANSFER_BIN) $(FILE_BIN) $(WIRE_BIN) \
 	$(YAMUX_BIN) $(NET_BIN) $(PEER_BIN)
 TEST_BINS += $(MAIN_CLI_BIN)
 ifneq ($(TARGET),os2)
@@ -308,12 +326,12 @@ DIST_OS2_DIR = $(BUILD_DIR)/os2-tests
 SUPERVISOR_DIST_DIR = $(BUILD_DIR)/os2-supervisor
 
 .PHONY: all posix os2 fake test all-tests build-tests test-core test-runtime \
-	test-transfer test-posix-port test-wire test-yamux test-net test-peer \
+	test-transfer test-file-tools test-posix-port test-wire test-yamux test-net test-peer \
 	test-yamux-peer test-fake test-supervisor supervisor supervisor-test \
 	build-supervisor build-supervisor-test dist-os2-tests dist-os2-supervisor \
 	stage-os2-tests \
 	os2-tests format format-check clean force-build-version force-build-flags \
-	run-core run-runtime run-transfer run-posix-port run-wire run-yamux \
+	run-core run-runtime run-transfer run-file-tools run-posix-port run-wire run-yamux \
 	run-net run-peer build-yamux-peer
 
 all: $(DAEMON_BIN)
@@ -362,24 +380,33 @@ $(OBJ_DIR)/os2-test/.flags: $(FLAGS_SCRIPT) force-build-flags
 $(OBJ_DIR)/encoding-test/.flags: $(FLAGS_SCRIPT) force-build-flags
 	$(WRITE_FLAGS) $(ENCODING_TEST_CFLAGS)
 
-$(OBJ_DIR)/plain/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/plain/.flags
+$(OBJ_DIR)/plain/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/plain/.flags $(COMPILE_DEPS)
 	$(COMPILE) $<
-$(OBJ_DIR)/port-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/port-test/.flags
+	$(FIX_DEPFILE)
+$(OBJ_DIR)/port-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/port-test/.flags $(COMPILE_DEPS)
 	$(COMPILE) $(PORT_TEST_CFLAGS) $<
-$(OBJ_DIR)/config-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/config-test/.flags
+	$(FIX_DEPFILE)
+$(OBJ_DIR)/config-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/config-test/.flags $(COMPILE_DEPS)
 	$(COMPILE) $(CONFIG_TEST_CFLAGS) $<
-$(OBJ_DIR)/runtime-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/runtime-test/.flags
+	$(FIX_DEPFILE)
+$(OBJ_DIR)/runtime-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/runtime-test/.flags $(COMPILE_DEPS)
 	$(COMPILE) $(RUNTIME_TEST_CFLAGS) $<
-$(OBJ_DIR)/transfer-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/transfer-test/.flags
+	$(FIX_DEPFILE)
+$(OBJ_DIR)/transfer-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/transfer-test/.flags $(COMPILE_DEPS)
 	$(COMPILE) $(TRANSFER_TEST_CFLAGS) $<
-$(OBJ_DIR)/yamux-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/yamux-test/.flags
+	$(FIX_DEPFILE)
+$(OBJ_DIR)/yamux-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/yamux-test/.flags $(COMPILE_DEPS)
 	$(COMPILE) $(YAMUX_TEST_CFLAGS) $<
-$(OBJ_DIR)/net-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/net-test/.flags
+	$(FIX_DEPFILE)
+$(OBJ_DIR)/net-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/net-test/.flags $(COMPILE_DEPS)
 	$(COMPILE) $(NET_TEST_CFLAGS) $<
-$(OBJ_DIR)/os2-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/os2-test/.flags
+	$(FIX_DEPFILE)
+$(OBJ_DIR)/os2-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/os2-test/.flags $(COMPILE_DEPS)
 	$(COMPILE) $(OS2_TEST_CFLAGS) $<
-$(OBJ_DIR)/encoding-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/encoding-test/.flags
+	$(FIX_DEPFILE)
+$(OBJ_DIR)/encoding-test/%.o: %.c $(SYS_STAMP) $(OBJ_DIR)/encoding-test/.flags $(COMPILE_DEPS)
 	$(COMPILE) $(ENCODING_TEST_CFLAGS) $<
+	$(FIX_DEPFILE)
 
 $(DAEMON_BIN): $(DAEMON_OBJS) $(SYS_LIBS)
 	$(LINK)
@@ -394,6 +421,9 @@ $(RUNTIME_BIN): $(RUNTIME_OBJS) $(SYS_LIBS)
 	$(LINK)
 
 $(TRANSFER_BIN): $(TRANSFER_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(FILE_BIN): $(FILE_OBJS) $(SYS_LIBS)
 	$(LINK)
 
 $(WIRE_BIN): $(WIRE_OBJS) $(SYS_LIBS)
@@ -477,7 +507,7 @@ endif
 # Only these translation units include the generated version header. Explicit
 # prerequisites also make the first build work before compiler .d files exist.
 ALL_OBJS = $(DAEMON_OBJS) $(CORE_OBJS) $(SELF_TEST_OBJS) $(RUNTIME_OBJS) \
-	$(TRANSFER_OBJS) $(WIRE_OBJS) $(YAMUX_OBJS) $(NET_OBJS) $(PEER_OBJS) \
+	$(TRANSFER_OBJS) $(FILE_OBJS) $(WIRE_OBJS) $(YAMUX_OBJS) $(NET_OBJS) $(PEER_OBJS) \
 	$(RUNNER_OBJS) $(POSIX_PORT_OBJS) $(MAIN_CLI_OBJS) $(YAMUX_PEER_OBJS) \
 	$(DOSERROR_OBJS) $(DOSERROR_PROBE_OBJS) $(OS2_ENCODING_OBJS) $(OS2_PORT_OBJS) \
 	$(SUPERVISOR_OBJS) $(SUPERVISOR_PROBE_OBJS) $(SUPERVISOR_TEST_OBJS)
@@ -490,9 +520,10 @@ $(HOST_FLAGS): $(FLAGS_SCRIPT) force-build-flags
 	@sh $(FLAGS_SCRIPT) "$@" compiler $(CC) flags -std=gnu89 $(WARN_FLAGS) \
 		-O2 -g -Itools/supervisor
 
-$(SUPERVISOR_HOST_OBJS): $(BUILD_DIR)/host/obj/%.o: %.c $(HOST_FLAGS)
+$(SUPERVISOR_HOST_OBJS): $(BUILD_DIR)/host/obj/%.o: %.c $(HOST_FLAGS) $(DEP_SCRIPT)
 	@mkdir -p $(dir $@)
 	$(CC) -std=gnu89 $(WARN_FLAGS) -O2 -g -Itools/supervisor $(DEP_FLAGS) -c -o $@ $<
+	@sh $(DEP_SCRIPT) "$(@:.o=.d)" "$@"
 
 $(SUPERVISOR_HOST_BIN): $(SUPERVISOR_HOST_OBJS)
 	@mkdir -p $(dir $@)
@@ -530,6 +561,12 @@ test-transfer:
 
 run-transfer: $(TRANSFER_BIN) $(RUNNER_BIN) $(MANIFEST)
 	$(RUNNER_BIN) transfer
+
+test-file-tools:
+	$(MAKE) TARGET=posix run-file-tools
+
+run-file-tools: $(FILE_BIN) $(RUNNER_BIN) $(MANIFEST)
+	$(RUNNER_BIN) file-tools
 
 test-posix-port:
 	$(MAKE) TARGET=posix run-posix-port

@@ -35,7 +35,7 @@ fn daemon_binary() -> PathBuf {
         return path;
     }
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../remote-exec-daemon-c89/build/remote-exec-daemon-c89");
+        .join("../remote-exec-daemon-c89/build/posix/bin/remote-exec-daemon-c89");
     assert!(
         path.is_file(),
         "build the C89 POSIX daemon with `make -C crates/remote-exec-daemon-c89 posix`: {}",
@@ -176,12 +176,14 @@ impl Deployment {
 
     async fn spawn_inner(use_proxy: bool) -> (Self, Option<PauseProxy>) {
         let tempdir = tempfile::tempdir().expect("tempdir");
+        let workdir = tempdir.path().display();
+        let file_tools = support::c89_file_tools::CONFIG;
         let broker_config = tempdir.path().join("broker.toml");
         let broker_state = tempdir.path().join("broker-state");
         std::fs::write(
             &broker_config,
             format!(
-                "state_dir = \"{}\"\n\n[targets.\"{TARGET}\"]\nbase_url = \"reverse://\"\nexpected_daemon_name = \"{TARGET}\"\n\n[reverse]\nlisten = \"127.0.0.1:0\"\ntransport = \"http\"\nallow_insecure_http = true\n",
+                "state_dir = \"{}\"\n\n[targets.\"{TARGET}\"]\nbase_url = \"reverse://\"\nexpected_daemon_name = \"{TARGET}\"\n\n[reverse]\nlisten = \"127.0.0.1:0\"\ntransport = \"http\"\nallow_insecure_http = true\n{file_tools}",
                 broker_state.display()
             ),
         )
@@ -203,7 +205,7 @@ impl Deployment {
         std::fs::write(
             &daemon_config,
             format!(
-                "target = {TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {}\nreverse_transport = http\nreverse_allow_insecure_http = true\ndaemon_id = {DAEMON_ID}\nlog_level = info\n",
+                "target = {TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {}\nreverse_transport = http\nreverse_allow_insecure_http = true\ndaemon_id = {DAEMON_ID}\nlog_level = info\nworkdir = {workdir}\n",
                 reverse_port
             ),
         )
@@ -670,4 +672,12 @@ async fn c89_exec_rejects_non_pty_data_input() {
         "{}",
         result.text_output()
     );
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_reverse_file_tools_workflow() {
+    let deployment = Deployment::spawn().await;
+    support::c89_file_tools::check_workflow(&deployment.broker, TARGET, deployment._tempdir.path())
+        .await;
 }

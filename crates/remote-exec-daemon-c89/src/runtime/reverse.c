@@ -22,6 +22,7 @@
 #include "reverse_exec_internal.h"
 #include "reverse_link_internal.h"
 #include "reverse_transfer_internal.h"
+#include "reverse_file_internal.h"
 #include "reverse_transport_internal.h"
 #include "reverse_step_internal.h"
 
@@ -210,6 +211,10 @@ reverse_link_step(daemon_state *daemon, link_state *link, reverse_step *step, re
     if (result != REX_OK)
         return result;
     result = reverse_exec_flush_sessions(daemon, &progress, err);
+    if (result != REX_OK)
+        return result;
+    made_progress |= progress;
+    result = reverse_file_flush(daemon, link, &progress, err);
     if (result != REX_OK)
         return result;
     made_progress |= progress;
@@ -632,6 +637,10 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         if (result != REX_OK)
             break;
         result = reverse_exec_flush_sessions(&daemon, &step_progress, err);
+        if (result != REX_OK)
+            break;
+        made_progress |= step_progress;
+        result = reverse_file_flush(&daemon, daemon.links.active, &step_progress, err);
         if (result != REX_OK)
             break;
         made_progress |= step_progress;

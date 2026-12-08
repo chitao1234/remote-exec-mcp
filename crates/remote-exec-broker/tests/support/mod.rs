@@ -6,6 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub mod blocking_child_process;
 pub mod broker_process;
+pub mod c89_file_tools;
 pub mod certs;
 pub mod cpp_daemon;
 pub mod exec_observation;

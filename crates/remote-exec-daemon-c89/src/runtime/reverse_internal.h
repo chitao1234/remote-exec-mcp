@@ -25,6 +25,7 @@ typedef enum {
     REVERSE_STREAM_RELEASE_WAIT,
     REVERSE_STREAM_INPUT,
     REVERSE_STREAM_TRANSFER,
+    REVERSE_STREAM_FILE,
     REVERSE_STREAM_REPLY
 } reverse_stream_role;
 
@@ -51,6 +52,7 @@ typedef enum {
 
 typedef struct exec_session exec_session;
 typedef struct link_state link_state;
+typedef struct reverse_file_request reverse_file_request;
 
 typedef enum {
     EXEC_SOURCE_RUNNING = 0,
@@ -105,6 +107,7 @@ typedef struct {
     int input_rejected;
     rex_time deadline;
     exec_session *session;
+    reverse_file_request *file;
 } exec_stream;
 
 struct exec_session {

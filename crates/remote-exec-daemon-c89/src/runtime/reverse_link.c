@@ -17,6 +17,7 @@
 #include "reverse_exec_internal.h"
 #include "reverse_link_internal.h"
 #include "reverse_transfer_internal.h"
+#include "reverse_file_internal.h"
 #include "reverse_transport_internal.h"
 
 rex_result
@@ -104,6 +105,7 @@ void clear_stream(exec_stream *stream)
 {
     if (stream == NULL)
         return;
+    reverse_file_release(stream);
     rex_buf_free(&stream->input);
     rex_buf_init(&stream->input);
     stream->id = 0U;
@@ -554,7 +556,7 @@ build_welcome(daemon_state *daemon, link_state *link, rex_buf *body, rex_error *
     welcome.metadata.capabilities.supports_apply_patch = REX_FALSE;
     welcome.metadata.capabilities.supports_pty = REX_FALSE;
     welcome.metadata.capabilities.supports_port_forward = REX_FALSE;
-    welcome.metadata.capabilities.supports_file_tools = REX_FALSE;
+    welcome.metadata.capabilities.supports_file_tools = REX_TRUE;
     welcome.metadata.capabilities.has_supports_transfer = REX_TRUE;
     welcome.metadata.capabilities.supports_transfer = REX_TRUE;
     welcome.metadata.supports_image_read = REX_FALSE;
@@ -981,6 +983,8 @@ process_stream_input(daemon_state *daemon, link_state *link, exec_stream *stream
     for (;;) {
         if (stream->id == 0U || stream->role == REVERSE_STREAM_REPLY)
             return REX_OK;
+        if (stream->role == REVERSE_STREAM_FILE)
+            return reverse_file_input(daemon, link, stream, err);
         if (stream->role == REVERSE_STREAM_TRANSFER) {
             return reverse_transfer_process_input(daemon, link, stream->id, err);
         }
@@ -1070,6 +1074,11 @@ process_stream_input(daemon_state *daemon, link_state *link, exec_stream *stream
                     result = reverse_exec_handle_write_start(daemon, link, stream, body, err);
                     if (result != REX_OK)
                         return result;
+                } else if (kind == REX_MSG_FILE_READ_REQUEST || kind == REX_MSG_FILE_WRITE_START
+                           || kind == REX_MSG_FILE_EDIT_REQUEST) {
+                    result = reverse_file_open(daemon, link, stream, kind, body, err);
+                    if (result != REX_OK)
+                        return result;
                 } else if (kind == REX_MSG_EXPORT_OPEN) {
                     result = reverse_transfer_open(daemon, link, stream->id, body, 0, err);
                     if (result != REX_OK)
@@ -1108,6 +1117,10 @@ process_stream_input(daemon_state *daemon, link_state *link, exec_stream *stream
             if (stream->id == 0U || stream->role == REVERSE_STREAM_REPLY)
                 return REX_OK;
             rex_buf_consume(&stream->input, consumed);
+            if (stream->role == REVERSE_STREAM_FILE) {
+                reverse_file_precredited(stream);
+                return reverse_file_input(daemon, link, stream, err);
+            }
             if (stream->role == REVERSE_STREAM_REQUEST
                 || stream->role == REVERSE_STREAM_RELEASE_WAIT)
                 return REX_OK;
@@ -1197,6 +1210,8 @@ reverse_link_expire_timers(daemon_state *daemon, link_state *link, rex_time now,
         if (stream->id == 0U || rex_time_is_unset(stream->deadline)
             || rex_time_before(now, stream->deadline))
             continue;
+        if (stream->role == REVERSE_STREAM_FILE)
+            continue;
         if (stream->role == REVERSE_STREAM_REPLY) {
             result = rex_yamux_reset_stream(link->mux, stream->id, err);
             clear_stream(stream);
@@ -1224,6 +1239,11 @@ reverse_link_expire_timers(daemon_state *daemon, link_state *link, rex_time now,
             stream->deadline = rex_time_from_ms(0U);
             result = REX_OK;
         }
+        if (result != REX_OK)
+            return result;
+    }
+    {
+        rex_result result = reverse_file_expire(daemon, link, now, err);
         if (result != REX_OK)
             return result;
     }
@@ -1303,6 +1323,8 @@ rex_result reverse_link_handle_event(
                 result = REX_OK;
             return result;
         }
+        if (stream->role == REVERSE_STREAM_FILE)
+            return reverse_file_data(daemon, link, stream, event->data, event->len, err);
         if (stream->role == REVERSE_STREAM_REPLY || stream->role == REVERSE_STREAM_RELEASE_WAIT)
             return rex_yamux_consume_stream(link->mux, stream->id, event->len, err);
         result = append_input(core, &stream->input, event->data, event->len, err);
@@ -1323,6 +1345,13 @@ rex_result reverse_link_handle_event(
         }
         stream = find_stream(link, event->stream_id);
         if (stream != NULL) {
+            if (stream->role == REVERSE_STREAM_FILE) {
+                if (event->type == REX_YAMUX_EV_STREAM_RESET) {
+                    clear_stream(stream);
+                    return REX_OK;
+                }
+                return reverse_file_fin(daemon, link, stream, err);
+            }
             if (event->type == REX_YAMUX_EV_STREAM_RESET) {
                 if (stream->role == REVERSE_STREAM_TRANSFER) {
                     return reverse_transfer_abort_stream(link, stream->id, err);
@@ -1519,7 +1548,7 @@ rex_u32 reverse_link_wait_timeout_ms(daemon_state *daemon, link_state *link)
         return REVERSE_WAIT_ACTIVE;
     if (reverse_exec_has_sessions(daemon))
         return REVERSE_WAIT_ACTIVE;
-    if (reverse_transfer_active(link))
+    if (reverse_transfer_active(link) || reverse_file_active(link))
         return REVERSE_WAIT_ACTIVE;
     return REVERSE_WAIT_IDLE;
 }
@@ -1528,7 +1557,7 @@ int reverse_link_needs_socket_input(daemon_state *daemon, link_state *link)
 {
     if (link == NULL || link->mux == NULL || rex_yamux_input_blocked(link->mux))
         return 0;
-    if (link->state != REVERSE_DONE || reverse_transfer_active(link)
+    if (link->state != REVERSE_DONE || reverse_transfer_active(link) || reverse_file_active(link)
         || reverse_transport_pending(link) != 0U)
         return 1;
     if (reverse_link_has_pending_replies(link))

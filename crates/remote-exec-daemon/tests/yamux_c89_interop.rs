@@ -33,7 +33,7 @@ fn peer_binary() -> PathBuf {
         return path;
     }
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../remote-exec-daemon-c89/build/test-yamux-peer");
+        .join("../remote-exec-daemon-c89/build/posix/bin/test-yamux-peer");
     assert!(
         path.is_file(),
         "build the C yamux peer with `make -C crates/remote-exec-daemon-c89 test-yamux-peer`: {}",

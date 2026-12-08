@@ -3773,6 +3773,12 @@ static int handshake_control_as(
         goto done;
     }
     self->protocol_minor = welcome.protocol_minor;
+    CHECK_INT(
+        self,
+        "welcome file tools capability",
+        1,
+        welcome.metadata.capabilities.supports_file_tools
+    );
     {
         rex_buf version;
 
@@ -4315,6 +4321,365 @@ static void test_direct_output_disconnect(peer *self)
         CHECK_EXIT(self, "direct sigpipe exit", &terminal, 0);
     }
     rex_buf_free(&output);
+}
+
+/* File RPCs use the same stream/envelope helpers as exec and transfer. */
+static int peer_file_reply(peer *self, rex_u32 stream, rex_message_kind expected, rex_buf *body)
+{
+    rex_message_kind kind = REX_MSG_ERROR;
+
+    if (!peer_read(self, stream, &kind, body, PEER_EXEC_TIMEOUT_MS))
+        return 0;
+    if (kind == expected)
+        return 1;
+    if (kind == REX_MSG_ERROR)
+        dump_wire_error(self, __FILE__, __LINE__, "file tools", view_of(body->data, body->len));
+    else
+        CHECK_INT(self, "file reply kind", expected, kind);
+    return 0;
+}
+
+static int
+peer_file_write(peer *self, const char *path, rex_view content, rex_bool created, rex_u64 lines)
+{
+    rex_wire_FileWriteStart request;
+    rex_wire_FileWriteResponse response;
+    rex_u32 stream = 0U;
+    rex_buf body;
+    rex_arena arena;
+    rex_size offset = 0U;
+    int ok = 0;
+
+    memset(&request, 0, sizeof(request));
+    request.path = str_of(path);
+    request.content_bytes = content.len;
+    rex_buf_init(&body);
+    rex_arena_init(&arena);
+    if (!peer_open_stream(self, &stream))
+        goto done;
+    if (!CHECK_INT(
+            self,
+            "encode file write",
+            REX_OK,
+            rex_wire_FileWriteStart_write(&body, &request, self->protocol_minor, NULL)
+        )
+        || !peer_send(self, stream, REX_MSG_FILE_WRITE_START, &body))
+        goto done;
+    while (offset < content.len) {
+        rex_buf chunk;
+
+        /* The first block ends inside the euro sign in the large fixture.
+           Later blocks force receive-credit replenishment past one window. */
+        rex_buf_init(&chunk);
+        chunk.data = (rex_u8 *)content.data + offset;
+        chunk.len = REX_MIN(content.len - offset, offset == 0U ? 6U : 8192U);
+        if (!peer_send(self, stream, REX_MSG_RAW_DATA, &chunk))
+            goto done;
+        offset += chunk.len;
+    }
+    if (!peer_finish(self, stream)
+        || !peer_file_reply(self, stream, REX_MSG_FILE_WRITE_RESPONSE, &body))
+        goto done;
+    memset(&response, 0, sizeof(response));
+    if (!CHECK_INT(
+            self,
+            "decode file write",
+            REX_OK,
+            rex_wire_FileWriteResponse_decode(
+                view_of(body.data, body.len),
+                &response,
+                &arena,
+                self->protocol_minor,
+                NULL
+            )
+        ))
+        goto done;
+    ok = CHECK_INT(self, "file write created", created, response.created)
+         && CHECK_INT(self, "file write line count", lines, response.line_count)
+         && read_stream_close(self, stream, PEER_EXEC_TIMEOUT_MS);
+
+done:
+    rex_arena_reset(&arena);
+    rex_buf_free(&body);
+    return ok;
+}
+
+static int peer_file_read(
+    peer *self,
+    const char *path,
+    rex_u64 offset,
+    rex_u64 limit,
+    const char *expected,
+    rex_u64 lines,
+    rex_bool eof,
+    rex_u64 total
+)
+{
+    rex_wire_FileReadRequest request;
+    rex_wire_FileReadComplete complete;
+    rex_u32 stream = 0U;
+    rex_buf body;
+    rex_buf output;
+    rex_arena arena;
+    int ok = 0;
+
+    memset(&request, 0, sizeof(request));
+    request.path = str_of(path);
+    request.has_offset = REX_TRUE;
+    request.offset = offset;
+    request.limit = limit;
+    rex_buf_init(&body);
+    rex_buf_init(&output);
+    rex_arena_init(&arena);
+    if (!peer_open_stream(self, &stream))
+        goto done;
+    if (!CHECK_INT(
+            self,
+            "encode file read",
+            REX_OK,
+            rex_wire_FileReadRequest_write(&body, &request, self->protocol_minor, NULL)
+        )
+        || !peer_send(self, stream, REX_MSG_FILE_READ_REQUEST, &body) || !peer_finish(self, stream))
+        goto done;
+    for (;;) {
+        rex_message_kind kind = REX_MSG_ERROR;
+
+        if (!peer_read(self, stream, &kind, &body, PEER_EXEC_TIMEOUT_MS))
+            goto done;
+        if (kind == REX_MSG_RAW_DATA) {
+            if (!CHECK_INT(
+                    self,
+                    "file read stays within expected text",
+                    1,
+                    body.len <= strlen(expected) - output.len
+                ))
+                goto done;
+            if (!CHECK_INT(
+                    self,
+                    "collect file text",
+                    REX_OK,
+                    rex_buf_append(&output, body.data, body.len, NULL)
+                ))
+                goto done;
+        } else if (kind == REX_MSG_FILE_READ_COMPLETE) {
+            break;
+        } else {
+            if (kind == REX_MSG_ERROR)
+                dump_wire_error(
+                    self,
+                    __FILE__,
+                    __LINE__,
+                    "file read",
+                    view_of(body.data, body.len)
+                );
+            else
+                CHECK_INT(self, "file read reply kind", REX_MSG_FILE_READ_COMPLETE, kind);
+            goto done;
+        }
+    }
+    memset(&complete, 0, sizeof(complete));
+    if (!CHECK_INT(
+            self,
+            "decode file read complete",
+            REX_OK,
+            rex_wire_FileReadComplete_decode(
+                view_of(body.data, body.len),
+                &complete,
+                &arena,
+                self->protocol_minor,
+                NULL
+            )
+        ))
+        goto done;
+    ok = CHECK_INT(self, "file read text length", strlen(expected), output.len)
+         && CHECK_INT(self, "file read text", 0, memcmp(output.data, expected, output.len))
+         && CHECK_INT(self, "file read lines", lines, complete.lines_returned)
+         && CHECK_INT(self, "file read eof", eof, complete.eof)
+         && CHECK_INT(self, "file read total presence", eof, complete.has_total_lines);
+    if (ok && eof)
+        ok = CHECK_INT(self, "file read total", total, complete.total_lines);
+    if (ok)
+        ok = read_stream_close(self, stream, PEER_EXEC_TIMEOUT_MS);
+
+done:
+    rex_arena_reset(&arena);
+    rex_buf_free(&output);
+    rex_buf_free(&body);
+    return ok;
+}
+
+static int peer_file_edit(
+    peer *self,
+    const char *path,
+    const char *old_text,
+    const char *new_text,
+    const char *expected_error
+)
+{
+    rex_wire_FileEditRequest request;
+    rex_wire_FileEditResponse response;
+    rex_u32 stream = 0U;
+    rex_buf body;
+    rex_arena arena;
+    int ok = 0;
+
+    memset(&request, 0, sizeof(request));
+    request.path = str_of(path);
+    request.old_string = str_of(old_text);
+    request.new_string = str_of(new_text);
+    rex_buf_init(&body);
+    rex_arena_init(&arena);
+    if (!peer_open_stream(self, &stream))
+        goto done;
+    if (!CHECK_INT(
+            self,
+            "encode file edit",
+            REX_OK,
+            rex_wire_FileEditRequest_write(&body, &request, self->protocol_minor, NULL)
+        )
+        || !peer_send(self, stream, REX_MSG_FILE_EDIT_REQUEST, &body) || !peer_finish(self, stream))
+        goto done;
+    if (expected_error != NULL) {
+        char code[PEER_MAX_ID];
+
+        ok = read_error_code(self, stream, code, sizeof(code))
+             && CHECK_TEXT(self, "file edit rejection", expected_error, code);
+    } else if (peer_file_reply(self, stream, REX_MSG_FILE_EDIT_RESPONSE, &body)) {
+        memset(&response, 0, sizeof(response));
+        ok = CHECK_INT(
+                 self,
+                 "decode file edit",
+                 REX_OK,
+                 rex_wire_FileEditResponse_decode(
+                     view_of(body.data, body.len),
+                     &response,
+                     &arena,
+                     self->protocol_minor,
+                     NULL
+                 )
+             )
+             && CHECK_INT(self, "file edit replacements", 1, response.replacements)
+             && CHECK_INT(self, "file edit line count", 2, response.line_count);
+    }
+    if (ok)
+        ok = read_stream_close(self, stream, PEER_EXEC_TIMEOUT_MS);
+
+done:
+    rex_arena_reset(&arena);
+    rex_buf_free(&body);
+    return ok;
+}
+
+static void test_file_tools(peer *self)
+{
+    static const char original[] = "alpha\nrepeat repeat\n";
+    static const char before[] = "1: alpha\n2: repeat repeat\n\n(EOF reached, file has 2 lines)";
+    static const char after[] = "1: omega\n2: repeat repeat\n\n(EOF reached, file has 2 lines)";
+    char path[PEER_PATH_BYTES];
+
+    if (!case_path(
+            self,
+            self->request_workdir,
+            "FILE.TXT",
+            self->environment.os2 ? '\\' : '/',
+            path,
+            sizeof(path)
+        ))
+        return;
+    remove(path);
+    if (!peer_file_write(self, path, view_of(original, sizeof(original) - 1U), REX_TRUE, 2U)
+        || !peer_file_read(self, path, 0U, 10U, before, 2U, REX_TRUE, 2U)
+        || !peer_file_edit(self, path, "missing", "unused", "file_old_string_not_found")
+        || !peer_file_read(self, path, 0U, 10U, before, 2U, REX_TRUE, 2U)
+        || !peer_file_edit(self, path, "repeat", "unused", "file_old_string_ambiguous")
+        || !peer_file_read(self, path, 0U, 10U, before, 2U, REX_TRUE, 2U)
+        || !peer_file_edit(self, path, "alpha", "omega", NULL))
+        goto done;
+    (void)peer_file_read(self, path, 0U, 10U, after, 2U, REX_TRUE, 2U);
+
+done:
+    remove(path);
+}
+
+static void test_file_upload_credit(peer *self)
+{
+    static const char line[] = "line-\xe2\x82\xac\n";
+    enum {
+        UPLOAD_LINES = 40000U
+    };
+    char path[PEER_PATH_BYTES];
+    rex_buf content;
+    rex_size index;
+    FILE *file = NULL;
+
+    if (!case_path(
+            self,
+            self->request_workdir,
+            "UPLOAD.TXT",
+            self->environment.os2 ? '\\' : '/',
+            path,
+            sizeof(path)
+        ))
+        return;
+    rex_buf_init(&content);
+    if (rex_buf_reserve(&content, (sizeof(line) - 1U) * UPLOAD_LINES, NULL) != REX_OK) {
+        case_setup_fail(self, "cannot allocate upload fixture");
+        goto done;
+    }
+    for (index = 0U; index < UPLOAD_LINES; ++index)
+        memcpy(content.data + index * (sizeof(line) - 1U), line, sizeof(line) - 1U);
+    content.len = (sizeof(line) - 1U) * UPLOAD_LINES;
+    CHECK_INT(
+        self,
+        "file upload exceeds initial window",
+        1,
+        content.len > REX_YAMUX_INITIAL_WINDOW
+    );
+    remove(path);
+    if (!peer_file_write(self, path, view_of(content.data, content.len), REX_TRUE, UPLOAD_LINES))
+        goto done;
+    file = fopen(path, "rb");
+    if (!CHECK_INT(self, "open uploaded bytes", 1, file != NULL))
+        goto done;
+    for (index = 0U; index < content.len;) {
+        rex_u8 bytes[4096];
+        rex_size length = REX_MIN(sizeof(bytes), content.len - index);
+
+        if (!CHECK_INT(self, "read uploaded bytes", length, fread(bytes, 1U, length, file))
+            || !CHECK_INT(self, "uploaded bytes", 0, memcmp(bytes, content.data + index, length)))
+            goto done;
+        index += length;
+    }
+    CHECK_INT(self, "upload has no trailing bytes", EOF, fgetc(file));
+    CHECK_INT(self, "upload byte read error", 0, ferror(file));
+    if (!peer_file_read(
+            self,
+            path,
+            0U,
+            2U,
+            "1: line-\xe2\x82\xac\n2: line-\xe2\x82\xac\n\n(showing lines 1-2; total lines "
+            "unknown)",
+            2U,
+            REX_FALSE,
+            0U
+        ))
+        goto done;
+    (void)peer_file_read(
+        self,
+        path,
+        UPLOAD_LINES,
+        2U,
+        "40000: line-\xe2\x82\xac\n\n(EOF reached, file has 40000 lines)",
+        1U,
+        REX_TRUE,
+        UPLOAD_LINES
+    );
+
+done:
+    if (file != NULL)
+        CHECK_INT(self, "close uploaded bytes", 0, fclose(file));
+    rex_buf_free(&content);
+    remove(path);
 }
 
 static void transfer_capture_error(peer *self, rex_buf *body, char *code, rex_size capacity)
@@ -7682,6 +8047,8 @@ static const peer_case peer_cases[] = {
     {"release after worker exit", test_release_after_worker_exit},
     {"release running child", test_release_running_child},
     {"fs case equal", test_fs_case_equal},
+    {"file tools", test_file_tools},
+    {"file upload credit", test_file_upload_credit},
     {"transfer malformed open", test_transfer_malformed_open},
     {"transfer destination error partial", test_transfer_destination_error_partial},
     {"transfer file", test_transfer_file},
