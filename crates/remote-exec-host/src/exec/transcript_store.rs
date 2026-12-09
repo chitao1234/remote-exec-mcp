@@ -79,6 +79,16 @@ struct Entry {
     checkpoint_pending: bool,
     // Present only while accepted file work may outlive its waiting future.
     pending_append_end: Option<u64>,
+    // A damaged persisted archive remains owned by this entry until retention
+    // removes its files. Its offsets cannot be used for reads or quota math.
+    load_failure: Option<ArchiveLoadFailure>,
+}
+
+#[derive(Debug)]
+struct ArchiveLoadFailure {
+    kind: std::io::ErrorKind,
+    message: String,
+    physical_bytes: u64,
 }
 
 /// One operation owner holds the file and its error together with all offsets.
@@ -403,6 +413,7 @@ impl TranscriptStore {
                         removed: false,
                         checkpoint_pending: false,
                         pending_append_end: None,
+                        load_failure: None,
                     },
                     self.root.retained.clone(),
                     self.owner_total.clone(),
@@ -421,6 +432,9 @@ impl TranscriptStore {
                 std::io::ErrorKind::NotFound,
                 "transcript was removed",
             ));
+        }
+        if let Some(failure) = &entry.load_failure {
+            return Err(std::io::Error::new(failure.kind, failure.message.clone()));
         }
         entry = self.recover_pending_append(archive.clone(), entry).await?;
         if std::fs::metadata(&entry.path)
@@ -608,6 +622,9 @@ impl TranscriptStore {
             Err(error) => return Err(error),
         };
         let entry = archive.operation.clone().lock_owned().await;
+        if let Some(failure) = &entry.load_failure {
+            return Err(std::io::Error::new(failure.kind, failure.message.clone()));
+        }
         let entry = self.recover_pending_append(archive.clone(), entry).await?;
         if entry.total_bytes != entry.earliest_offset || entry.seal.is_some() {
             return Ok(());
@@ -706,6 +723,9 @@ impl TranscriptStore {
             Err(error) => return Err(error),
         };
         let mut entry = archive.operation.clone().lock_owned().await;
+        if let Some(failure) = &entry.load_failure {
+            return Err(std::io::Error::new(failure.kind, failure.message.clone()));
+        }
         entry = self.recover_pending_append(archive.clone(), entry).await?;
         if entry.removed {
             return Ok(0);
@@ -743,6 +763,9 @@ impl TranscriptStore {
                 std::io::ErrorKind::NotFound,
                 "transcript was removed",
             ));
+        }
+        if let Some(failure) = &entry.load_failure {
+            return Err(std::io::Error::new(failure.kind, failure.message.clone()));
         }
         if let Some(output) = &mut entry.output {
             let result = output.flush().await;
@@ -850,6 +873,9 @@ impl TranscriptStore {
                 "transcript was removed",
             ));
         }
+        if let Some(failure) = &entry.load_failure {
+            return Err(std::io::Error::new(failure.kind, failure.message.clone()));
+        }
         Ok((entry.earliest_offset, entry.total_bytes))
     }
 
@@ -900,7 +926,7 @@ impl TranscriptStore {
         let mut entries = Vec::with_capacity(archives.len());
         for archive in archives {
             let entry = archive.operation.clone().lock_owned().await;
-            if !entry.removed {
+            if !entry.removed && entry.load_failure.is_none() {
                 entries.push(open_result(&entry));
             }
         }
@@ -1178,7 +1204,7 @@ impl TranscriptStore {
                 if total.load(Relaxed) <= target_bytes {
                     return Ok(None);
                 }
-                if entry.removed || entry.seal.is_some() {
+                if entry.removed || entry.seal.is_some() || entry.load_failure.is_some() {
                     let freed_bytes = retained_bytes(&entry);
                     let entry = if entry.removed {
                         entry
@@ -1296,83 +1322,25 @@ impl TranscriptStore {
             {
                 continue;
             }
-            let read_path = path.clone();
-            let bytes = tokio::task::spawn_blocking(move || store::read_file(&read_path))
-                .await
-                .map_err(std::io::Error::other)??;
-            {
-                let mut entry = decode_entry(&bytes, broker_dir)?;
-                if record_metadata_path(&entry.path) != path {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "transcript metadata ID does not match its filename",
-                    ));
-                }
-                entry
-                    .gaps
-                    .retain(|gap| gap.to_offset > entry.earliest_offset);
-                for gap in &mut entry.gaps {
-                    gap.from_offset = gap.from_offset.max(entry.earliest_offset);
-                }
-                let metadata = tokio::fs::metadata(&entry.path)
-                    .await
-                    .map_err(missing_payload)?;
-                let modified = file.metadata().await?.modified()?.max(metadata.modified()?);
-                let saved = physical_bytes(&entry);
-                let mut actual = metadata.len();
-                if entry.seal.is_none() && actual > saved {
-                    let path = entry.path.clone();
-                    actual = tokio::task::spawn_blocking(move || complete_utf8_tail(&path, actual))
-                        .await
-                        .map_err(std::io::Error::other)??;
-                }
-                let missing_final_marker = actual < saved
-                    && entry.gaps.last().is_some_and(|gap| {
-                        gap.to_offset == entry.total_bytes && saved - actual <= gap.marker_bytes
-                    });
-                if (actual < saved && !missing_final_marker)
-                    || (entry.seal.is_some() && actual != saved && !missing_final_marker)
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "transcript `{}` data does not match its checkpoint",
-                            entry.id
-                        ),
-                    ));
-                }
-                // Gap/rotation/seal always checkpoint. Only contiguous bytes
-                // may follow that checkpoint, so their logical position follows
-                // directly from the extra physical tail (even after a gap).
-                entry.total_bytes = entry
-                    .total_bytes
-                    .checked_add(actual.saturating_sub(saved))
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "transcript offset overflow",
-                        )
-                    })?;
-                entry.last_touched_ms = modified
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .min(u64::MAX as u128) as u64;
-                self.root.entries.lock().await.insert(
-                    TranscriptKey {
-                        broker_id: broker_id.to_string(),
-                        session_id: entry.id.clone(),
-                    },
-                    Arc::new(Archive::new(
-                        entry,
-                        self.root.retained.clone(),
-                        self.owner_counter(broker_id),
-                    )),
-                );
-                self.root
-                    .count
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(id) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".tlv"))
+            else {
+                continue;
+            };
+            if validate_session_id(id).is_err() {
+                tracing::warn!(path = %path.display(), "ignoring transcript metadata with an invalid filename");
+                continue;
             }
+            let entry = match self.load_archive(&path, broker_dir).await {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!(session_id = id, %error, "transcript archive could not be loaded");
+                    self.failed_archive(broker_dir, id, &path, error).await
+                }
+            };
+            self.insert_loaded_archive(broker_id, entry).await?;
         }
         let mut dir = tokio::fs::read_dir(broker_dir).await?;
         while let Some(file) = dir.next_entry().await? {
@@ -1380,23 +1348,174 @@ impl TranscriptStore {
             let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".log")) else {
                 continue;
             };
+            if validate_session_id(id).is_err() {
+                tracing::warn!(path = %file.path().display(), "ignoring transcript payload with an invalid filename");
+                continue;
+            }
             let key = TranscriptKey {
                 broker_id: broker_id.to_string(),
                 session_id: id.to_string(),
             };
             if !self.root.entries.lock().await.contains_key(&key) {
-                return Err(std::io::Error::new(
+                let error = std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
                         "transcript payload has no readable metadata: {}",
                         file.path().display()
                     ),
-                ));
+                );
+                let path = file.path().with_extension("tlv");
+                tracing::warn!(session_id = id, %error, "transcript archive could not be loaded");
+                let entry = self.failed_archive(broker_dir, id, &path, error).await;
+                self.insert_loaded_archive(broker_id, entry).await?;
             }
         }
         if self.root.single_broker.is_none() {
             let _ = tokio::fs::remove_dir(broker_dir).await;
         }
+        Ok(())
+    }
+
+    async fn load_archive(
+        &self,
+        metadata_path: &Path,
+        broker_dir: &Path,
+    ) -> std::io::Result<Entry> {
+        let read_path = metadata_path.to_path_buf();
+        let bytes = tokio::task::spawn_blocking(move || store::read_file(&read_path))
+            .await
+            .map_err(std::io::Error::other)??;
+        let mut entry = decode_entry(&bytes, broker_dir)?;
+        if record_metadata_path(&entry.path) != metadata_path {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "transcript metadata ID does not match its filename",
+            ));
+        }
+        entry
+            .gaps
+            .retain(|gap| gap.to_offset > entry.earliest_offset);
+        for gap in &mut entry.gaps {
+            gap.from_offset = gap.from_offset.max(entry.earliest_offset);
+        }
+        let metadata = tokio::fs::metadata(&entry.path)
+            .await
+            .map_err(missing_payload)?;
+        let metadata_modified = tokio::fs::metadata(metadata_path).await?.modified()?;
+        let modified = metadata_modified.max(metadata.modified()?);
+        let saved = physical_bytes(&entry);
+        let mut actual = metadata.len();
+        if entry.seal.is_none() && actual > saved {
+            let path = entry.path.clone();
+            actual = tokio::task::spawn_blocking(move || complete_utf8_tail(&path, actual))
+                .await
+                .map_err(std::io::Error::other)??;
+        }
+        let missing_final_marker = actual < saved
+            && entry.gaps.last().is_some_and(|gap| {
+                gap.to_offset == entry.total_bytes && saved - actual <= gap.marker_bytes
+            });
+        if (actual < saved && !missing_final_marker)
+            || (entry.seal.is_some() && actual != saved && !missing_final_marker)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "transcript `{}` data does not match its checkpoint",
+                    entry.id
+                ),
+            ));
+        }
+        // Gap/rotation/seal always checkpoint. Only contiguous bytes may
+        // follow that checkpoint, so their logical position follows directly
+        // from the extra physical tail (even after a gap).
+        entry.total_bytes = entry
+            .total_bytes
+            .checked_add(actual.saturating_sub(saved))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "transcript offset overflow",
+                )
+            })?;
+        entry.last_touched_ms = modified
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        Ok(entry)
+    }
+
+    async fn failed_archive(
+        &self,
+        broker_dir: &Path,
+        id: &str,
+        metadata_path: &Path,
+        error: std::io::Error,
+    ) -> Entry {
+        let path = broker_dir.join(format!("{id}.log"));
+        let payload_metadata = tokio::fs::metadata(&path).await.ok();
+        let sidecar_metadata = tokio::fs::metadata(metadata_path).await.ok();
+        let modified = payload_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.modified().ok())
+            .into_iter()
+            .chain(
+                sidecar_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.modified().ok()),
+            )
+            .max()
+            .unwrap_or(UNIX_EPOCH);
+        Entry {
+            id: id.to_string(),
+            path,
+            total_bytes: 0,
+            earliest_offset: 0,
+            seal: None,
+            last_touched_ms: modified
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(u64::MAX as u128) as u64,
+            gaps: Vec::new(),
+            schema_minor: layout::CURRENT_MINOR,
+            persistent_fields: Record::default(),
+            output: None,
+            removed: false,
+            checkpoint_pending: false,
+            pending_append_end: None,
+            load_failure: Some(ArchiveLoadFailure {
+                kind: error.kind(),
+                message: error.to_string(),
+                physical_bytes: payload_metadata.map_or(0, |metadata| metadata.len()),
+            }),
+        }
+    }
+
+    async fn insert_loaded_archive(&self, broker_id: &str, entry: Entry) -> std::io::Result<()> {
+        let key = TranscriptKey {
+            broker_id: broker_id.to_string(),
+            session_id: entry.id.clone(),
+        };
+        let mut entries = self.root.entries.lock().await;
+        if entries.contains_key(&key) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "duplicate transcript metadata session ID",
+            ));
+        }
+        entries.insert(
+            key,
+            Arc::new(Archive::new(
+                entry,
+                self.root.retained.clone(),
+                self.owner_counter(broker_id),
+            )),
+        );
+        self.root
+            .count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -1535,7 +1654,9 @@ fn cleanup_unpublished_files(directory: &Path) -> std::io::Result<()> {
 }
 
 fn retention_ready(entry: &Entry) -> bool {
-    entry.seal.is_some() || matches!(entry.output, Some(TranscriptOutput::Failed(..)))
+    entry.load_failure.is_some()
+        || entry.seal.is_some()
+        || matches!(entry.output, Some(TranscriptOutput::Failed(..)))
 }
 
 fn missing_payload(error: std::io::Error) -> std::io::Error {
@@ -1714,6 +1835,7 @@ fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
         removed: false,
         checkpoint_pending: false,
         pending_append_end: None,
+        load_failure: None,
     })
 }
 
@@ -1865,6 +1987,9 @@ fn logical_payload_offset(entry: &Entry, payload: u64) -> u64 {
 }
 
 fn retained_bytes(entry: &Entry) -> u64 {
+    if let Some(failure) = &entry.load_failure {
+        return failure.physical_bytes;
+    }
     let span = entry.total_bytes.saturating_sub(entry.earliest_offset);
     let gaps: u64 = entry
         .gaps
@@ -2266,7 +2391,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn partial_or_corrupt_archives_are_errors_and_are_never_replaced() {
+    async fn partial_or_corrupt_archive_isolated_from_healthy_sessions() {
         for damage in [
             "missing-data",
             "missing-metadata",
@@ -2280,6 +2405,11 @@ mod tests {
                 path = store.create_session("saved").await.unwrap().path;
                 store.append("saved", 0, b"retained").await.unwrap();
                 store.seal("saved", &completed_seal(8)).await.unwrap();
+                store.create_session("healthy").await.unwrap();
+                store
+                    .append("healthy", 0, b"still available")
+                    .await
+                    .unwrap();
             }
             let metadata = path.with_extension("tlv");
             match damage {
@@ -2291,16 +2421,74 @@ mod tests {
             }
             let before_data = std::fs::read(&path).ok();
             let before_metadata = std::fs::read(&metadata).ok();
-            for _ in 0..2 {
-                assert!(open(config(root.path())).await.is_err(), "damage={damage}");
-                assert_eq!(std::fs::read(&path).ok(), before_data, "damage={damage}");
-                assert_eq!(
-                    std::fs::read(&metadata).ok(),
-                    before_metadata,
-                    "damage={damage}"
-                );
-            }
+            let store = open(config(root.path()))
+                .await
+                .unwrap_or_else(|error| panic!("damage={damage}: {error}"));
+            assert_eq!(
+                store.read("healthy", 0, 100).await.unwrap(),
+                b"still available",
+                "damage={damage}"
+            );
+            assert_eq!(store.entries().await.len(), 1, "damage={damage}");
+            assert_eq!(
+                store.open_session("saved").await.unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData,
+                "damage={damage}"
+            );
+            assert_eq!(
+                store.create_session("saved").await.unwrap_err().kind(),
+                std::io::ErrorKind::AlreadyExists,
+                "damage={damage}"
+            );
+            assert_eq!(std::fs::read(&path).ok(), before_data, "damage={damage}");
+            assert_eq!(
+                std::fs::read(&metadata).ok(),
+                before_metadata,
+                "damage={damage}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn retention_removes_a_damaged_archive_without_affecting_its_sibling() {
+        let root = tempfile::tempdir().unwrap();
+        let mut limits = config(root.path());
+        limits.ttl = Duration::from_secs(1);
+        let damaged_path;
+        {
+            let store = open(limits.clone()).await.unwrap();
+            damaged_path = store.create_session("damaged").await.unwrap().path;
+            store
+                .append("damaged", 0, b"unavailable output")
+                .await
+                .unwrap();
+            store.seal("damaged", &completed_seal(18)).await.unwrap();
+            store.create_session("healthy").await.unwrap();
+            store
+                .append("healthy", 0, b"still available")
+                .await
+                .unwrap();
+        }
+        std::fs::write(damaged_path.with_extension("tlv"), b"invalid metadata").unwrap();
+        let expired = std::time::SystemTime::now() - Duration::from_secs(10);
+        let times = std::fs::FileTimes::new().set_modified(expired);
+        for path in [&damaged_path, &damaged_path.with_extension("tlv")] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+        }
+
+        let store = open(limits).await.unwrap();
+        assert!(!damaged_path.exists());
+        assert!(!damaged_path.with_extension("tlv").exists());
+        assert_eq!(
+            store.read("healthy", 0, 100).await.unwrap(),
+            b"still available"
+        );
+        assert_eq!(store.entries().await.len(), 1);
     }
 
     #[tokio::test]
@@ -2542,7 +2730,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metadata_rejects_unsupported_versions_and_ignores_legacy_json() {
+    async fn metadata_version_errors_are_scoped_to_one_archive() {
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path());
         let archive = open(config.clone()).await.unwrap();
@@ -2552,16 +2740,20 @@ mod tests {
         bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
         drop(archive);
-        let error = open(config.clone()).await.err().unwrap();
-        assert!(error.to_string().contains("major 2"));
+        let store = open(config.clone()).await.unwrap();
+        let error = store.open_session("major").await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        drop(store);
         bytes[8..10].copy_from_slice(&layout::MAJOR.to_le_bytes());
         for minor in [0u16, 1] {
             bytes[10..12].copy_from_slice(&minor.to_le_bytes());
             std::fs::write(&path, &bytes).unwrap();
-            let error = open(config.clone()).await.err().unwrap();
-            assert!(error.to_string().contains("legacy transcript metadata"));
+            let store = open(config.clone()).await.unwrap();
+            let error = store.open_session("major").await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            drop(store);
         }
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(path.with_extension("log")).unwrap();

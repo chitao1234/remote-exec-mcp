@@ -848,7 +848,7 @@ void test_transcript_rotation_preserves_retained_gap_marker_mapping() {
     test_fs::remove_all(root);
 }
 
-void test_transcript_old_gap_payload_is_rejected_without_rewriting_it() {
+void test_transcript_old_gap_payload_is_isolated_without_rewriting_it() {
     const auto root = make_root("cpp-transcript-old-gap-reject");
     TranscriptStore::Config config;
     config.dir = root.string();
@@ -895,13 +895,21 @@ void test_transcript_old_gap_payload_is_rejected_without_rewriting_it() {
         )
     );
 
-    bool rejected = false;
-    try {
+    {
         TranscriptStore store(config);
-    } catch (const std::runtime_error&) {
-        rejected = true;
+        TranscriptOpenResult opened;
+        TEST_ASSERT(
+            !store.open_session(transcript_test_broker_id(), "legacy-gap", &opened, &error)
+        );
+        TEST_ASSERT(!error.empty());
+        TEST_ASSERT(store.create_session(transcript_test_broker_id(), "healthy", &opened, &error));
+        TEST_ASSERT(store.append(transcript_test_broker_id(), "healthy", 0U, "available", &error));
     }
-    TEST_ASSERT(rejected);
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        TEST_ASSERT(store.open_session(transcript_test_broker_id(), "healthy", &opened, &error));
+    }
     TEST_ASSERT_EQ((test_fs::read_file_bytes(test_fs::path::physical(path))), (old_payload));
 }
 
@@ -981,7 +989,7 @@ void test_transcript_future_minor_fields_survive_reopen_checkpoint() {
     TEST_ASSERT(gap.get(903U, &saved, &error) && saved == future);
 }
 
-void test_transcript_unknown_major_and_old_sidecar_name_are_rejected() {
+void test_transcript_unknown_major_and_metadata_filename_errors_are_isolated() {
     const auto root = make_root("cpp-transcript-unsupported-metadata");
     TranscriptStore::Config config;
     config.dir = root.string();
@@ -996,23 +1004,32 @@ void test_transcript_unknown_major_and_old_sidecar_name_are_rejected() {
     auto bytes = test_fs::read_file_bytes(path);
     bytes[8] = 2;
     test_fs::write_file_bytes(path, bytes);
-    bool rejected = false;
-    try {
+    TranscriptOpenResult opened;
+    std::string error;
+    {
         TranscriptStore store(config);
-    } catch (const std::runtime_error& error) {
-        rejected = std::string(error.what()).find("major") != std::string::npos;
+        TEST_ASSERT(!store.open_session(transcript_test_broker_id(), "major", &opened, &error));
+        TEST_ASSERT(!error.empty());
+        TEST_ASSERT(store.create_session(transcript_test_broker_id(), "healthy", &opened, &error));
+        TEST_ASSERT(store.append(transcript_test_broker_id(), "healthy", 0U, "available", &error));
+        TEST_ASSERT(test_fs::read_file_bytes(path) == bytes);
     }
-    TEST_ASSERT(rejected && test_fs::read_file_bytes(path) == bytes);
+    {
+        TranscriptStore store(config);
+        TEST_ASSERT(store.open_session(transcript_test_broker_id(), "healthy", &opened, &error));
+        TEST_ASSERT(!store.open_session(transcript_test_broker_id(), "major", &opened, &error));
+    }
     test_fs::remove_all(path);
     bytes[8] = 1U;
     test_fs::write_file_bytes(owner / "session-old.tlv", bytes);
-    rejected = false;
-    try {
+    {
         TranscriptStore store(config);
-    } catch (const std::runtime_error& error) {
-        rejected = std::string(error.what()).find("filename") != std::string::npos;
+        TEST_ASSERT(store.open_session(transcript_test_broker_id(), "healthy", &opened, &error));
+        TEST_ASSERT(
+            !store.open_session(transcript_test_broker_id(), "session-old", &opened, &error)
+        );
+        TEST_ASSERT_NE((error.find("metadata ID does not match")), (std::string::npos));
     }
-    TEST_ASSERT(rejected && test_fs::read_file_bytes(owner / "session-old.tlv") == bytes);
     test_fs::remove_all(owner / "session-old.tlv");
     test_fs::remove_all(owner / "major.log");
     const auto legacy_json = owner / "session-old.json";
@@ -1625,9 +1642,9 @@ int main() {
         test_transcript_root_lock_has_a_short_name_and_one_owner();
         test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status();
         test_transcript_rotation_preserves_retained_gap_marker_mapping();
-        test_transcript_old_gap_payload_is_rejected_without_rewriting_it();
+        test_transcript_old_gap_payload_is_isolated_without_rewriting_it();
         test_transcript_future_minor_fields_survive_reopen_checkpoint();
-        test_transcript_unknown_major_and_old_sidecar_name_are_rejected();
+        test_transcript_unknown_major_and_metadata_filename_errors_are_isolated();
         test_transcript_control_characters_survive_metadata_reopen();
         test_transcript_invalid_utf8_does_not_publish_a_seal();
     }

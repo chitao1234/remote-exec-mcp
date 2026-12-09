@@ -668,6 +668,8 @@ bool TranscriptStore::open_session_locked(
     };
     if (entry.initialized && mode == OpenMode::New)
         return fail("transcript already exists", true);
+    if (entry.initialized && !entry.io_error.empty())
+        return fail(entry.io_error);
     if (config_.dir.empty())
         return fail("exec_output_dir is not configured");
     if (!entry.initialized) {
@@ -1003,6 +1005,11 @@ bool TranscriptStore::offsets_locked(
             *error = "unknown transcript";
         return false;
     }
+    if (!entry.io_error.empty()) {
+        if (error)
+            *error = entry.io_error;
+        return false;
+    }
     if (earliest_offset)
         *earliest_offset = entry.earliest_offset;
     if (total_bytes)
@@ -1017,6 +1024,18 @@ void TranscriptStore::load_existing() {
         const auto& broker_id = owner.name;
         const auto dir = owner_path(config_, broker_id);
         const auto files = path_utils::read_directory_entries(dir);
+        const auto commit_entry = [this, &broker_id](const std::shared_ptr<Entry>& holder) {
+            Entry& entry = *holder;
+            entry.owner_stats = find_owner_stats(broker_id, true);
+            entry.retained.store(retained_bytes(entry));
+            entry.touched.store(entry.last_touched_ms);
+            entry.inactive.store(bool(entry.seal) || !entry.io_error.empty());
+            retained_bytes_.fetch_add(entry.retained.load());
+            entry.owner_stats->retained.fetch_add(entry.retained.load());
+            if (!entries_.emplace(std::make_pair(broker_id, entry.id), holder).second)
+                throw std::runtime_error("duplicate transcript metadata session ID");
+            entry_count_.fetch_add(1U);
+        };
         for (const auto& info : files) {
             if (!info.is_regular_file || info.is_symlink)
                 continue;
@@ -1036,110 +1055,148 @@ void TranscriptStore::load_existing() {
                    ) != 0)
                 continue;
             const std::string path = path_utils::join_path(dir, info.name);
-            std::string bytes;
-            std::string metadata_error;
-            if (!read_metadata_bytes(path, &bytes, &metadata_error))
-                throw std::runtime_error(metadata_error);
+            const std::string id = info.name.substr(0U, info.name.size() - METADATA_SUFFIX.size());
+            if (id.empty() || id.size() > 120U || sanitize_component(id) != id) {
+                REMOTE_EXEC_CPP_LOG(
+                    LOG_WARN,
+                    "transcript",
+                    "ignoring metadata with an invalid filename `" + path + "`"
+                );
+                continue;
+            }
             const auto holder = std::make_shared<Entry>();
             Entry& entry = *holder;
-            layout::Root saved;
-            std::string error;
-            if (!layout::Root::decode_file(bytes, &entry.schema_minor, &saved, &error))
-                throw std::runtime_error(error + " in `" + path + "`");
-            if (saved.id.empty() || saved.id.size() > 120U
-                || sanitize_component(saved.id) != saved.id)
-                throw std::runtime_error("invalid transcript metadata session ID");
-            if (entry.schema_minor < layout::CURRENT_MINOR || saved.gap_markers != 1U)
-                throw std::runtime_error("unsupported transcript payload format in `" + path + "`");
             entry.broker_id = broker_id;
-            entry.id = std::move(saved.id);
-            entry.total_bytes = saved.total_bytes;
-            entry.earliest_offset = saved.earliest_offset;
-            entry.persistent_fields = std::move(saved.persistent_fields);
-            entry.path = session_path(config_, broker_id, entry.id);
-            const auto current_metadata = metadata_path(config_, entry.broker_id, entry.id);
-            if (current_metadata != path)
-                throw std::runtime_error("transcript metadata ID does not match its filename");
-            if (saved.seal.has)
-                entry.seal = std::make_shared<const remote_exec::wire::TranscriptSeal>(
-                    std::move(saved.seal.value)
-                );
-            std::uint64_t previous = entry.earliest_offset;
-            entry.gaps.reserve(saved.gaps.size());
-            for (auto& saved_gap : saved.gaps) {
-                if (saved_gap.from_offset < previous || saved_gap.to_offset <= saved_gap.from_offset
-                    || saved_gap.to_offset > entry.total_bytes)
-                    throw std::runtime_error("invalid transcript gap mapping");
-                previous = saved_gap.to_offset;
-                TranscriptGap gap;
-                gap.from_offset = saved_gap.from_offset;
-                gap.to_offset = saved_gap.to_offset;
-                gap.reason = TranscriptGapReason::from_storage(saved_gap.reason);
-                gap.marker_bytes = saved_gap.marker_bytes;
-                if (gap.marker_bytes == 0U)
-                    throw std::runtime_error("transcript gap has no marker length");
-                gap.persistent_fields = std::move(saved_gap.persistent_fields);
-                entry.gaps.push_back(std::move(gap));
-            }
-            std::uint64_t file_size = 0U;
-            path_utils::PathMetadata file_metadata;
-            if (!path_utils::path_metadata(entry.path, &file_metadata)) {
-                const int code = errno;
-                throw std::runtime_error(
-                    "transcript metadata has no readable payload `" + path
-                    + "`: " + file_failure("stat transcript payload", entry.path, code)
-                );
-            }
-            if (!file_metadata.is_regular_file) {
-                throw std::runtime_error(
-                    "transcript metadata has no readable payload `" + path
-                    + "`: payload is not a regular file `" + entry.path + "`"
-                );
-            }
-            file_size = file_metadata.size;
-            std::uint64_t modified = 0U, sidecar_modified = 0U;
-            if (!path_utils::modified_time_ms(entry.path, &modified)) {
-                const int code = errno;
-                throw std::runtime_error(
-                    file_failure("stat transcript modification time", entry.path, code)
-                );
-            }
-            if (!path_utils::modified_time_ms(current_metadata, &sidecar_modified)) {
-                const int code = errno;
-                throw std::runtime_error(
-                    file_failure("stat transcript modification time", current_metadata, code)
-                );
-            }
-            modified = std::max(modified, sidecar_modified);
-            entry.last_touched_ms = modified;
-            const auto expected_size = physical_bytes(entry);
-            const bool missing_final_marker =
-                file_size < expected_size && !entry.gaps.empty()
-                && expected_size - file_size <= entry.gaps.back().marker_bytes
-                && entry.gaps.back().to_offset == entry.total_bytes;
-            if (entry.earliest_offset > entry.total_bytes
-                || (file_size < expected_size && !missing_final_marker)
-                || (entry.seal && file_size != expected_size && !missing_final_marker)
-                || (!entry.seal && file_size > expected_size
-                    && !recover_utf8_tail(entry.path, expected_size, &file_size))) {
-                entry.io_error = "transcript data does not match its saved mapping";
-            } else {
-                // A checkpoint fixes logical gaps and the retained base. Only a
-                // continuous data suffix may follow it without another checkpoint.
-                if (file_size > expected_size)
+            entry.id = id;
+            entry.path = session_path(config_, broker_id, id);
+            try {
+                std::string bytes;
+                std::string metadata_error;
+                if (!read_metadata_bytes(path, &bytes, &metadata_error))
+                    throw std::runtime_error(metadata_error);
+                layout::Root saved;
+                std::string error;
+                if (!layout::Root::decode_file(bytes, &entry.schema_minor, &saved, &error))
+                    throw std::runtime_error(error + " in `" + path + "`");
+                if (saved.id.empty() || saved.id.size() > 120U
+                    || sanitize_component(saved.id) != saved.id)
+                    throw std::runtime_error("invalid transcript metadata session ID");
+                if (entry.schema_minor < layout::CURRENT_MINOR || saved.gap_markers != 1U)
+                    throw std::runtime_error(
+                        "unsupported transcript payload format in `" + path + "`"
+                    );
+                entry.total_bytes = saved.total_bytes;
+                entry.earliest_offset = saved.earliest_offset;
+                entry.persistent_fields = std::move(saved.persistent_fields);
+                const auto current_metadata = metadata_path(config_, broker_id, id);
+                if (saved.id != id || current_metadata != path)
+                    throw std::runtime_error("transcript metadata ID does not match its filename");
+                if (saved.seal.has)
+                    entry.seal = std::make_shared<const remote_exec::wire::TranscriptSeal>(
+                        std::move(saved.seal.value)
+                    );
+                std::uint64_t previous = entry.earliest_offset;
+                entry.gaps.reserve(saved.gaps.size());
+                for (auto& saved_gap : saved.gaps) {
+                    if (saved_gap.from_offset < previous
+                        || saved_gap.to_offset <= saved_gap.from_offset
+                        || saved_gap.to_offset > entry.total_bytes)
+                        throw std::runtime_error("invalid transcript gap mapping");
+                    previous = saved_gap.to_offset;
+                    TranscriptGap gap;
+                    gap.from_offset = saved_gap.from_offset;
+                    gap.to_offset = saved_gap.to_offset;
+                    gap.reason = TranscriptGapReason::from_storage(saved_gap.reason);
+                    gap.marker_bytes = saved_gap.marker_bytes;
+                    if (gap.marker_bytes == 0U)
+                        throw std::runtime_error("transcript gap has no marker length");
+                    gap.persistent_fields = std::move(saved_gap.persistent_fields);
+                    entry.gaps.push_back(std::move(gap));
+                }
+                std::uint64_t file_size = 0U;
+                path_utils::PathMetadata file_metadata;
+                if (!path_utils::path_metadata(entry.path, &file_metadata)) {
+                    const int code = errno;
+                    throw std::runtime_error(
+                        "transcript metadata has no readable payload `" + path
+                        + "`: " + file_failure("stat transcript payload", entry.path, code)
+                    );
+                }
+                if (!file_metadata.is_regular_file)
+                    throw std::runtime_error(
+                        "transcript metadata has no readable payload `" + path
+                        + "`: payload is not a regular file `" + entry.path + "`"
+                    );
+                file_size = file_metadata.size;
+                std::uint64_t modified = 0U, sidecar_modified = 0U;
+                if (!path_utils::modified_time_ms(entry.path, &modified)) {
+                    const int code = errno;
+                    throw std::runtime_error(
+                        file_failure("stat transcript modification time", entry.path, code)
+                    );
+                }
+                if (!path_utils::modified_time_ms(current_metadata, &sidecar_modified)) {
+                    const int code = errno;
+                    throw std::runtime_error(
+                        file_failure("stat transcript modification time", current_metadata, code)
+                    );
+                }
+                modified = std::max(modified, sidecar_modified);
+                entry.last_touched_ms = modified;
+                const auto expected_size = physical_bytes(entry);
+                const bool missing_final_marker =
+                    file_size < expected_size && !entry.gaps.empty()
+                    && expected_size - file_size <= entry.gaps.back().marker_bytes
+                    && entry.gaps.back().to_offset == entry.total_bytes;
+                if (entry.earliest_offset > entry.total_bytes
+                    || (file_size < expected_size && !missing_final_marker)
+                    || (entry.seal && file_size != expected_size && !missing_final_marker)
+                    || (!entry.seal && file_size > expected_size
+                        && !recover_utf8_tail(entry.path, expected_size, &file_size))) {
+                    entry.io_error = "transcript data does not match its saved mapping";
+                } else if (file_size > expected_size) {
+                    // A checkpoint fixes gaps and retained base. Only a
+                    // continuous suffix may follow it without another checkpoint.
                     entry.total_bytes += file_size - expected_size;
+                }
+                entry.file_bytes = file_size;
+            } catch (const std::exception& failure) {
+                entry.total_bytes = entry.earliest_offset = 0U;
+                entry.seal.reset();
+                entry.gaps.clear();
+                entry.persistent_fields = remote_exec::id_tlv::store::Record();
+                entry.schema_minor = layout::CURRENT_MINOR;
+                entry.io_error = failure.what();
+                path_utils::PathMetadata payload;
+                if (path_utils::path_metadata_no_follow(entry.path, &payload)
+                    && payload.is_regular_file)
+                    entry.file_bytes = payload.size;
+                else
+                    entry.file_bytes = 0U;
+                std::uint64_t modified = 0U, sidecar_modified = 0U;
+                const bool has_payload_time = path_utils::modified_time_ms(entry.path, &modified);
+                const bool has_sidecar_time = path_utils::modified_time_ms(path, &sidecar_modified);
+                if (has_payload_time && has_sidecar_time)
+                    entry.last_touched_ms = std::max(modified, sidecar_modified);
+                else if (has_payload_time)
+                    entry.last_touched_ms = modified;
+                else if (has_sidecar_time)
+                    entry.last_touched_ms = sidecar_modified;
+                entry.initialized = true;
             }
             entry.initialized = true;
-            entry.file_bytes = file_size;
-            entry.owner_stats = find_owner_stats(broker_id, true);
-            entry.retained.store(retained_bytes(entry));
-            entry.touched.store(entry.last_touched_ms);
-            entry.inactive.store(bool(entry.seal) || !entry.io_error.empty());
-            retained_bytes_.fetch_add(entry.retained.load());
-            entry.owner_stats->retained.fetch_add(entry.retained.load());
-            if (!entries_.emplace(std::make_pair(broker_id, entry.id), holder).second)
-                throw std::runtime_error("duplicate transcript metadata session ID");
-            entry_count_.fetch_add(1U);
+            if (!entry.io_error.empty() && entry.last_touched_ms == 0U) {
+                std::uint64_t modified = 0U;
+                if (path_utils::modified_time_ms(entry.path, &modified))
+                    entry.last_touched_ms = modified;
+            }
+            if (!entry.io_error.empty())
+                REMOTE_EXEC_CPP_LOG(
+                    LOG_WARN,
+                    "transcript",
+                    "session `" + id + "` is unavailable: " + entry.io_error
+                );
+            commit_entry(holder);
         }
         // Every payload needs its offset/gap metadata to be resumable. Never
         // ignore an unaccounted payload merely because its sidecar is missing.
@@ -1167,10 +1224,39 @@ void TranscriptStore::load_existing() {
                     (void)path_utils::remove_path(path);
                     continue;
                 }
+                if (id.empty() || id.size() > 120U || sanitize_component(id) != id) {
+                    REMOTE_EXEC_CPP_LOG(
+                        LOG_WARN,
+                        "transcript",
+                        "ignoring payload with an invalid filename `" + path + "`"
+                    );
+                    continue;
+                }
+                const auto holder = std::make_shared<Entry>();
+                Entry& entry = *holder;
+                entry.broker_id = broker_id;
+                entry.id = id;
+                entry.path = path;
+                entry.initialized = true;
+                entry.io_error = "transcript payload has no readable metadata `" + path + "`";
+                if (path_utils::path_metadata_no_follow(path, &payload) && payload.is_regular_file)
+                    entry.file_bytes = payload.size;
+                std::uint64_t modified = 0U;
+                if (path_utils::modified_time_ms(path, &modified))
+                    entry.last_touched_ms = modified;
+                REMOTE_EXEC_CPP_LOG(
+                    LOG_WARN,
+                    "transcript",
+                    "session `" + id + "` is unavailable: " + entry.io_error
+                );
+                commit_entry(holder);
+                continue;
             }
-            if (found == entries_.end() || found->second->path != path)
-                throw std::runtime_error(
-                    "transcript payload has no readable metadata `" + path + "`"
+            if (found->second->path != path)
+                REMOTE_EXEC_CPP_LOG(
+                    LOG_WARN,
+                    "transcript",
+                    "session payload path does not match its metadata `" + path + "`"
                 );
         }
         (void)path_utils::remove_directory(dir);
@@ -1228,6 +1314,8 @@ std::uint64_t TranscriptStore::logical_payload_offset(
 }
 
 std::uint64_t TranscriptStore::retained_bytes(const Entry& entry) const {
+    if (!entry.io_error.empty())
+        return entry.file_bytes;
     const std::uint64_t span =
         entry.total_bytes > entry.earliest_offset ? entry.total_bytes - entry.earliest_offset : 0U;
     std::uint64_t gaps = 0U;

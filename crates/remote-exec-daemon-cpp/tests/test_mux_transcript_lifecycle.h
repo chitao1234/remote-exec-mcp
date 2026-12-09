@@ -1155,13 +1155,79 @@ void test_transcript_startup_removes_only_empty_unpublished_archives_and_temps()
         );
     }
     test_fs::remove_all(owner / "published.log");
-    bool rejected = false;
-    try {
-        TranscriptStore damaged(config);
-    } catch (const std::runtime_error& error) {
-        rejected = std::string(error.what()).find("no readable payload") != std::string::npos;
+    TranscriptStore damaged(config);
+    TEST_ASSERT(test_fs::exists(owner / "published.tlv"));
+    TranscriptOpenResult opened;
+    std::string error;
+    TEST_ASSERT(!damaged.open_session(transcript_test_broker_id(), "published", &opened, &error));
+    TEST_ASSERT(error.find("no readable payload") != std::string::npos);
+    bool occupied = false;
+    TEST_ASSERT(
+        !damaged
+             .create_session(transcript_test_broker_id(), "published", &opened, &error, &occupied)
+    );
+    TEST_ASSERT(occupied);
+    TEST_ASSERT(damaged.create_session(transcript_test_broker_id(), "healthy", &opened, &error));
+    TEST_ASSERT(damaged.append(transcript_test_broker_id(), "healthy", 0U, "available", &error));
+    std::string bytes;
+    TEST_ASSERT(damaged.read(
+        transcript_test_broker_id(),
+        "healthy",
+        0U,
+        32U,
+        &bytes,
+        nullptr,
+        nullptr,
+        nullptr,
+        &error
+    ));
+    TEST_ASSERT_EQ((bytes), ("available"));
+    test_fs::remove_all(root);
+}
+
+void test_transcript_retention_removes_damaged_archive_and_keeps_healthy_sibling() {
+    const auto root = test_fs::unique_test_root("cpp-transcript-damaged-retention");
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    config.ttl_seconds = 1U;
+    const auto owner = transcript_owner_directory(root, transcript_test_broker_id());
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        std::string error;
+        TEST_ASSERT(store.create_session(transcript_test_broker_id(), "damaged", &opened, &error));
+        TEST_ASSERT(
+            store.append(transcript_test_broker_id(), "damaged", 0U, "lost output", &error)
+        );
+        TEST_ASSERT(
+            store.seal(transcript_test_broker_id(), "damaged", test_exec::seal(11U), &error)
+        );
+        TEST_ASSERT(store.create_session(transcript_test_broker_id(), "healthy", &opened, &error));
+        TEST_ASSERT(store.append(transcript_test_broker_id(), "healthy", 0U, "available", &error));
     }
-    TEST_ASSERT(rejected && test_fs::exists(owner / "published.tlv"));
+    test_fs::write_file_bytes(owner / "damaged.tlv", "invalid metadata");
+    test_fs::set_modified_time_seconds_ago(test_fs::path(owner / "damaged.log"), 10U);
+    test_fs::set_modified_time_seconds_ago(test_fs::path(owner / "damaged.tlv"), 10U);
+    {
+        TranscriptStore store(config);
+        TEST_ASSERT(!test_fs::exists(owner / "damaged.log"));
+        TEST_ASSERT(!test_fs::exists(owner / "damaged.tlv"));
+        TranscriptOpenResult opened;
+        std::string error, bytes;
+        TEST_ASSERT(store.open_session(transcript_test_broker_id(), "healthy", &opened, &error));
+        TEST_ASSERT(store.read(
+            transcript_test_broker_id(),
+            "healthy",
+            0U,
+            32U,
+            &bytes,
+            nullptr,
+            nullptr,
+            nullptr,
+            &error
+        ));
+        TEST_ASSERT_EQ((bytes), ("available"));
+    }
     test_fs::remove_all(root);
 }
 
@@ -1170,6 +1236,7 @@ void test_mux_transcript_lifecycle() {
     test_transcript_open_sink_continues_after_retention_and_reports_retained_base();
     test_transcript_ttl_and_no_ttl_retention_survive_restart();
     test_transcript_startup_removes_only_empty_unpublished_archives_and_temps();
+    test_transcript_retention_removes_damaged_archive_and_keeps_healthy_sibling();
     test_transcript_create_new_rejects_occupied_names_without_touching_output();
     test_transcript_ignores_legacy_broker_directories();
     test_transcript_create_conflict_is_a_stream_error_and_resume_remains_usable();
