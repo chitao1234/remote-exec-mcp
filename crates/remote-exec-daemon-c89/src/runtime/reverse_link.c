@@ -8,6 +8,7 @@
 #include "rex/rex_build_version.h"
 #include "rex/rex_envelope.h"
 #include "rex/rex_runtime.h"
+#include "rex/rex_text.h"
 #include "rex/rex_time_raw.h"
 #include "rex/rex_yamux.h"
 #include "rex/rex_transfer.h"
@@ -61,16 +62,15 @@ void reverse_link_make_connection(daemon_state *daemon, link_state *link)
 {
     static unsigned long counter;
     unsigned long seed;
+    rex_text text;
 
     REX_UNUSED(daemon);
     ++counter;
     seed = (unsigned long)rex_time_ms(rex_time_now()) + counter;
-    snprintf(
-        link->connection,
-        sizeof(link->connection),
-        "c89-conn-%07lu",
-        (seed ^ 0x5A5AUL) % 10000000UL
-    );
+    rex_text_init(&text, link->connection, sizeof(link->connection));
+    if (!rex_text_append(&text, "c89-conn-")
+        || !rex_text_append_ulong_padded(&text, (seed ^ 0x5A5AUL) % 10000000UL, 7U))
+        link->connection[0] = '\0';
 }
 
 exec_stream *find_stream(link_state *link, rex_u32 id)

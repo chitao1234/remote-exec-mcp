@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#include <limits.h>
 
 #include "rex/rex_block.h"
 #include "rex/rex_build_version.h"
@@ -198,6 +199,10 @@ static void test_text_builder(void)
     rex_text text;
     char exact[7];
     char too_small[5];
+    char numbers[128];
+    char expected[128];
+    const char *long_min_text;
+    rex_text expected_text;
     const char embedded_nul[] = {'x', '\0', 'y'};
 
     rex_text_init(&text, exact, sizeof(exact));
@@ -223,6 +228,23 @@ static void test_text_builder(void)
     CHECK(rex_text_append(&text, "a"));
     CHECK(!rex_text_append_n(&text, embedded_nul, sizeof(embedded_nul)));
     CHECK(text.failed && strcmp(exact, "a") == 0);
+
+    rex_text_init(&text, numbers, sizeof(numbers));
+    CHECK(rex_text_append_ulong(&text, 0UL));
+    CHECK(rex_text_append_char(&text, ','));
+    CHECK(rex_text_append_ulong_padded(&text, 42UL, 5U));
+    CHECK(rex_text_append_char(&text, ','));
+    CHECK(rex_text_append_long(&text, LONG_MIN));
+    CHECK(rex_text_append_char(&text, ','));
+    CHECK(rex_text_append_hex_ulong(&text, 0xA5UL, 4U, REX_TRUE));
+    CHECK(rex_text_append_char(&text, ','));
+    CHECK(rex_text_append_hex_ulong(&text, 0xA5UL, 4U, REX_FALSE));
+    long_min_text = sizeof(long) == 4U ? "-2147483648" : "-9223372036854775808";
+    rex_text_init(&expected_text, expected, sizeof(expected));
+    CHECK(rex_text_append(&expected_text, "0,00042,"));
+    CHECK(rex_text_append(&expected_text, long_min_text));
+    CHECK(rex_text_append(&expected_text, ",00A5,00a5"));
+    CHECK(strcmp(numbers, expected) == 0);
 }
 
 static void test_endian_helpers(void)

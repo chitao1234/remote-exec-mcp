@@ -149,7 +149,7 @@ CORE_TEST_SRCS = \
 	src/port/fake/port_fake.c
 
 SELF_TEST_SRCS = tests/test_self_test.c tests/support/self_test_backend.c \
-	src/core/core.c src/core/block.c src/core/buf.c src/core/time.c \
+	src/core/core.c src/core/block.c src/core/buf.c src/core/text.c src/core/time.c \
 	src/core/error.c src/core/log.c src/core/mutex_fake.c
 
 RUNTIME_TEST_SRCS = tests/test_runtime.c tests/support/test_case.c \
@@ -175,7 +175,7 @@ WIRE_TEST_SRCS = tests/test_wire.c tests/test_wire_generated.c src/core/error.c 
 	src/core/buf.c $(WIRE_SRCS)
 YAMUX_TEST_SRCS = tests/test_yamux.c src/core/error.c src/core/buf.c $(MUX_SRCS)
 NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c \
-	src/core/log.c $(NET_SRCS)
+	src/core/text.c src/core/log.c $(NET_SRCS)
 
 PEER_COMMON_SRCS = \
 	src/core/source.c \
@@ -471,7 +471,7 @@ $(DOSERROR_PROBE_BIN): $(DOSERROR_PROBE_OBJS) $(SYS_LIBS)
 	$(LINK)
 
 OS2_ENCODING_TEST_SRCS = tests/test_os2_encoding.c src/core/error.c src/core/buf.c \
-	src/core/log.c src/core/time.c src/core/mutex_os2.c src/core/utf8.c \
+	src/core/text.c src/core/log.c src/core/time.c src/core/mutex_os2.c src/core/utf8.c \
 	src/port/os2/encoding_os2.c
 OS2_ENCODING_OBJS = \
 	$(patsubst %.c,$(OBJ_DIR)/plain/%.o,\
@@ -484,7 +484,7 @@ $(OS2_ENCODING_BIN): $(OS2_ENCODING_OBJS) $(SYS_LIBS)
 
 OS2_PORT_TEST_SRCS = tests/test_os2_port.c src/core/source.c src/core/time.c \
 	tests/test_port_shared.c \
-	src/core/error.c src/core/buf.c src/core/block.c src/core/log.c \
+	src/core/error.c src/core/buf.c src/core/text.c src/core/block.c src/core/log.c \
 	src/core/crash.c src/core/utf8.c src/core/mutex_os2.c src/core/core.c src/core/config.c \
 	src/port/os2/fs_os2.c src/port/os2/port_os2.c src/port/os2/helper_os2.c \
 	src/port/os2/native_os2.c src/port/os2/encoding_os2.c

@@ -13,6 +13,7 @@
 #include "rex/rex_envelope.h"
 #include "rex/rex_net.h"
 #include "rex/rex_runtime.h"
+#include "rex/rex_text.h"
 #include "rex/rex_time_raw.h"
 #include "rex/rex_yamux.h"
 #include "rex/rex_transfer.h"
@@ -89,10 +90,14 @@ static void make_instance(daemon_state *daemon)
     static unsigned long counter;
     unsigned long seed;
     unsigned index;
+    rex_text text;
 
     ++counter;
     seed = (unsigned long)rex_time_ms(rex_time_now()) + counter;
-    snprintf(daemon->instance, sizeof(daemon->instance), "c89-inst-%07lu", seed % 10000000UL);
+    rex_text_init(&text, daemon->instance, sizeof(daemon->instance));
+    if (!rex_text_append(&text, "c89-inst-")
+        || !rex_text_append_ulong_padded(&text, seed % 10000000UL, 7U))
+        daemon->instance[0] = '\0';
     for (index = 0U; index < 16U; ++index)
         daemon->instance_id.value[index] = (rex_u8)daemon->instance[index];
 }

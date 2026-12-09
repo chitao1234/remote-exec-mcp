@@ -1,6 +1,7 @@
 #include "rex/rex_log.h"
 
 #include "rex/rex_buf.h"
+#include "rex/rex_text.h"
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -124,30 +125,30 @@ void rex_log_str(rex_log_line *line, const char *name, const char *value)
 
 void rex_log_uint(rex_log_line *line, const char *name, unsigned long value)
 {
-    char text[32];
-    int length;
+    char number[32];
+    rex_text text;
 
     if (line == NULL || name == NULL)
         return;
-    length = snprintf(text, sizeof(text), "%lu", value);
-    if (length < 0)
+    rex_text_init(&text, number, sizeof(number));
+    if (!rex_text_append_ulong(&text, value))
         return;
     log_field_prefix(line, name);
-    log_append(line, text, (rex_size)length);
+    log_append(line, number, text.length);
 }
 
 void rex_log_int(rex_log_line *line, const char *name, long value)
 {
-    char text[32];
-    int length;
+    char number[32];
+    rex_text text;
 
     if (line == NULL || name == NULL)
         return;
-    length = snprintf(text, sizeof(text), "%ld", value);
-    if (length < 0)
+    rex_text_init(&text, number, sizeof(number));
+    if (!rex_text_append_long(&text, value))
         return;
     log_field_prefix(line, name);
-    log_append(line, text, (rex_size)length);
+    log_append(line, number, text.length);
 }
 
 void rex_log_result(rex_log_line *line, rex_result result)

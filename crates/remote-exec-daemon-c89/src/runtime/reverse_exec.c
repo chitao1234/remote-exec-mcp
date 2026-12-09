@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "rex/rex_buf.h"
+#include "rex/rex_text.h"
 #include "rex/rex_time_raw.h"
 #include "reverse_internal.h"
 #include "reverse_exec_internal.h"
@@ -179,6 +180,7 @@ exec_session *create_session(daemon_state *daemon, rex_u32 stream_id, rex_error 
     exec_session *session;
     rex_time now;
     unsigned long counter;
+    rex_text text;
 
     if (session_count(&daemon->exec) >= daemon->exec.max_open_sessions) {
         rex_error_set(err, REX_ERR_CLOSED, "exec session limit reached");
@@ -209,13 +211,15 @@ exec_session *create_session(daemon_state *daemon, rex_u32 stream_id, rex_error 
         return NULL;
     }
     session->started = now;
-    snprintf(
-        session->id,
-        sizeof(session->id),
-        "c89s%07lu%08lu",
-        (unsigned long)(rex_time_ms(now) % 10000000U),
-        counter
-    );
+    rex_text_init(&text, session->id, sizeof(session->id));
+    if (!rex_text_append(&text, "c89s")
+        || !rex_text_append_ulong_padded(&text, (unsigned long)(rex_time_ms(now) % 10000000U), 7U)
+        || !rex_text_append_ulong_padded(&text, counter, 8U)) {
+        rex_error_set(err, REX_ERR_INTERNAL, "exec session ID formatting failed");
+        rex_source_release(session->source);
+        free(session);
+        return NULL;
+    }
     session->next = daemon->exec.sessions;
     daemon->exec.sessions = session;
     log_session_event(daemon, REX_LOG_DEBUG, "session created", session);
