@@ -2293,9 +2293,12 @@ void test_transcript_rotation_releases_quota_over_mux() {
         TranscriptStore reloaded(store_config);
         TranscriptOpenResult reopened;
         std::string reopen_error;
-        TEST_ASSERT(
-            reloaded.open_session("broker-a", "sess_cpp_rotation", &reopened, &reopen_error)
-        );
+        TEST_ASSERT(reloaded.open_session(
+            test_mux_peer::test_identity_id("broker-a"),
+            "sess_cpp_rotation",
+            &reopened,
+            &reopen_error
+        ));
         TEST_ASSERT_EQ((reopened.earliest_offset), (5UL));
         TEST_ASSERT_EQ((reopened.total_bytes), (8UL));
     }
@@ -5729,7 +5732,10 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
         TEST_ASSERT_EQ((kind), (MessageKind::TranscriptAck));
         const auto ack = decode_tlv<remote_exec::wire::TranscriptAck>(body);
         TEST_ASSERT_EQ((ack.through_offset), (5U));
-        TEST_ASSERT_EQ((store->retained_bytes_for_broker("broker-a")), (3U));
+        TEST_ASSERT_EQ(
+            (store->retained_bytes_for_broker(test_mux_peer::test_identity_id("broker-a"))),
+            (3U)
+        );
 
         loop.post([&service, &loop]() {
             service.close_all();

@@ -563,10 +563,13 @@ pub(super) async fn transcript(
     let store = state
         .transcripts
         .get_or_try_init(|| {
-            TranscriptStore::open(TranscriptConfig {
-                dir: state.transcript_dir.path().to_path_buf(),
-                ..TranscriptConfig::default()
-            })
+            TranscriptStore::open_for_broker(
+                TranscriptConfig {
+                    dir: state.transcript_dir.path().to_path_buf(),
+                    ..TranscriptConfig::default()
+                },
+                "00000000-0000-4000-8000-000000000001",
+            )
         })
         .await?;
     let opened = match open.mode {

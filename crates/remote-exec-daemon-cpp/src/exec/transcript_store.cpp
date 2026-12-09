@@ -125,49 +125,13 @@ std::string sanitize_component(const std::string& value) {
     return output;
 }
 
-std::string owner_component(const std::string& owner) {
-    if (owner.empty() || owner.size() > 120U)
-        throw std::invalid_argument("transcript broker ID must contain 1 to 120 bytes");
-    if (is_canonical_uuid(owner))
-        return owner;
-    const char hex[] = "0123456789abcdef";
-    std::string value = "@";
-    value.reserve(1U + owner.size() * 2U);
-    for (const unsigned char byte : owner) {
-        value.push_back(hex[byte >> 4U]);
-        value.push_back(hex[byte & 15U]);
-    }
-    return value;
-}
-
-bool decode_owner_component(const std::string& component, std::string* owner) {
-    if (is_canonical_uuid(component)) {
-        *owner = component;
-        return true;
-    }
-    const std::size_t prefix = component.compare(0U, 7U, "broker-") == 0U ? 7U : 1U;
-    if ((prefix == 1U && (component.empty() || component[0] != '@')) || component.size() <= prefix
-        || component.size() > prefix + 240U || (component.size() - prefix) % 2U)
-        return false;
-    owner->clear();
-    const auto digit = [](char byte) -> int {
-        if (byte >= '0' && byte <= '9')
-            return byte - '0';
-        if (byte >= 'a' && byte <= 'f')
-            return byte - 'a' + 10;
-        return -1;
-    };
-    for (std::size_t i = prefix; i < component.size(); i += 2U) {
-        const int hi = digit(component[i]), lo = digit(component[i + 1U]);
-        if (hi < 0 || lo < 0)
-            return false;
-        owner->push_back(static_cast<char>((hi << 4) | lo));
-    }
-    return true;
+void validate_broker_id(const std::string& broker_id) {
+    if (!is_canonical_uuid(broker_id))
+        throw std::invalid_argument("transcript broker ID must be a canonical UUID");
 }
 
 std::string owner_path(const TranscriptStore::Config& config, const std::string& owner) {
-    return path_utils::join_path(config.dir, owner_component(owner));
+    return path_utils::join_path(config.dir, owner);
 }
 
 std::string session_path(
@@ -187,32 +151,6 @@ std::string metadata_path(
         owner_path(config, owner),
         sanitize_component(id) + METADATA_SUFFIX
     );
-}
-
-// Root locking excludes another store while startup shortens the old layout.
-// Each rename keeps its source until it succeeds. If interrupted between a
-// payload and sidecar rename, the next load accepts that intermediate spelling.
-void move_legacy_path(const std::string& source, const std::string& destination) {
-    if (source == destination)
-        return;
-    path_utils::PathMetadata metadata;
-    if (!path_utils::path_metadata_no_follow(source, &metadata)) {
-        if (errno == ENOENT)
-            return;
-        const int code = errno;
-        throw std::runtime_error(file_failure("inspect legacy transcript", source, code));
-    }
-    if (path_utils::path_metadata_no_follow(destination, &metadata))
-        throw std::runtime_error(
-            "both legacy and current transcript paths exist: `" + source + "` and `" + destination
-            + "`"
-        );
-    if (errno != ENOENT || !path_utils::rename_path(source, destination)) {
-        const int code = errno;
-        throw std::runtime_error(
-            file_failure("migrate transcript", source, code) + " to `" + destination + "`"
-        );
-    }
 }
 
 bool read_metadata_bytes(const std::string& path, std::string* text, std::string* error) {
@@ -374,9 +312,8 @@ bool recover_utf8_tail(
 
 TranscriptStore::Entry::Entry()
     : broker_id(), id(), path(), total_bytes(0U), file_bytes(0U), earliest_offset(0U), seal(),
-      last_touched_ms(0U), gaps(), gap_markers(0U), schema_minor(layout::CURRENT_MINOR),
-      retired(false), retained(0U), touched(0U), inactive(false), initialized(false),
-      checkpoint_pending(false) {
+      last_touched_ms(0U), gaps(), schema_minor(layout::CURRENT_MINOR), retired(false),
+      retained(0U), touched(0U), inactive(false), initialized(false), checkpoint_pending(false) {
 }
 
 TranscriptStore::TranscriptStore(const Config& config) : mutex_(), config_(config), entries_() {
@@ -394,7 +331,7 @@ std::shared_ptr<TranscriptStore::Entry> TranscriptStore::find_entry(
     const std::string& id,
     bool create
 ) const {
-    (void)owner_component(broker_id);
+    validate_broker_id(broker_id);
     if (id.empty() || id.size() > 120U || sanitize_component(id) != id)
         throw std::invalid_argument("invalid transcript session ID");
     std::lock_guard<std::mutex> lock(mutex_);
@@ -469,11 +406,9 @@ void TranscriptStore::publish_accounting(Entry& entry) {
 }
 std::uint64_t TranscriptStore::physical_bytes(const Entry& entry) const {
     std::uint64_t bytes = retained_bytes(entry);
-    if (entry.gap_markers) {
-        for (const auto& gap : entry.gaps) {
-            if (gap.to_offset > entry.earliest_offset)
-                bytes += gap.marker_bytes;
-        }
+    for (const auto& gap : entry.gaps) {
+        if (gap.to_offset > entry.earliest_offset)
+            bytes += gap.marker_bytes;
     }
     return bytes;
 }
@@ -771,7 +706,6 @@ bool TranscriptStore::open_session_locked(
         }
         entry.total_bytes = entry.earliest_offset = mode == OpenMode::Continue ? from_offset : 0U;
         entry.file_bytes = 0U;
-        entry.gap_markers = 1U;
         entry.initialized = true;
         entry.last_touched_ms = wall_time_ms();
         if (!persist(entry, error))
@@ -779,7 +713,7 @@ bool TranscriptStore::open_session_locked(
     } else if (entry.checkpoint_pending && !persist(entry, error)) {
         return false;
     }
-    if (!ensure_gap_markers(entry, error))
+    if (!repair_final_gap_marker(entry, error))
         return false;
     if (!flush(entry, error))
         return false;
@@ -792,127 +726,10 @@ bool TranscriptStore::open_session_locked(
     }
     return true;
 }
-bool TranscriptStore::ensure_gap_markers(Entry& entry, std::string* error) {
+bool TranscriptStore::repair_final_gap_marker(Entry& entry, std::string* error) {
     path_utils::PathMetadata metadata;
     if (!path_utils::path_metadata(entry.path, &metadata))
         return failed(error, file_failure("inspect transcript gap markers", entry.path, errno));
-    const bool old_payload =
-        !entry.gap_markers || (!entry.gaps.empty() && metadata.size == retained_bytes(entry));
-    const bool markers_were_missing = entry.gap_markers == 0U;
-    bool marker_lengths_missing = false;
-    for (auto& gap : entry.gaps) {
-        if (gap.marker_bytes == 0U) {
-            gap.marker_bytes = gap_marker(gap).size();
-            marker_lengths_missing = true;
-        }
-    }
-    if (markers_were_missing) {
-        entry.gap_markers = 1U;
-    }
-    if (markers_were_missing || marker_lengths_missing) {
-        entry.schema_minor = std::max(entry.schema_minor, layout::CURRENT_MINOR);
-        if (!persist(entry, error))
-            return false;
-    }
-    if (old_payload && !entry.gaps.empty()) {
-        if (!entry.gaps.empty()) {
-            if (!close_output(entry, error))
-                return false;
-            std::ifstream source(entry.path.c_str(), std::ios::binary);
-            if (!source)
-                return failed(
-                    error,
-                    file_failure("open transcript marker migration source", entry.path, errno)
-                );
-            const auto temporary = entry.path + ".tmp";
-            TemporaryFile cleanup(temporary);
-            std::ofstream output(temporary.c_str(), std::ios::binary | std::ios::trunc);
-            if (!output)
-                return failed(
-                    error,
-                    file_failure("open transcript marker migration", temporary, errno)
-                );
-            cleanup.owned = true;
-            const auto old_physical_offset = [&entry](std::uint64_t logical) {
-                const auto end =
-                    std::min(std::max(logical, entry.earliest_offset), entry.total_bytes);
-                auto physical = end - entry.earliest_offset;
-                for (const auto& gap : entry.gaps) {
-                    const auto start = std::max(gap.from_offset, entry.earliest_offset);
-                    const auto stop = std::min(gap.to_offset, end);
-                    if (stop > start)
-                        physical -= stop - start;
-                }
-                return physical;
-            };
-            auto copy_range = [&](std::uint64_t logical, std::uint64_t length) {
-                source.clear();
-                source.seekg(static_cast<std::streamoff>(old_physical_offset(logical)));
-                if (!source)
-                    return false;
-                char buffer[64U * 1024U];
-                while (length) {
-                    const auto count =
-                        static_cast<std::size_t>(std::min<std::uint64_t>(length, sizeof(buffer)));
-                    source.read(buffer, static_cast<std::streamsize>(count));
-                    if (source.gcount() != static_cast<std::streamsize>(count))
-                        return false;
-                    output.write(buffer, static_cast<std::streamsize>(count));
-                    if (!output)
-                        return false;
-                    length -= count;
-                }
-                return true;
-            };
-            auto logical = entry.earliest_offset;
-            for (const auto& gap : entry.gaps) {
-                if (gap.to_offset <= entry.earliest_offset)
-                    continue;
-                const auto start = std::max(gap.from_offset, entry.earliest_offset);
-                if (start > logical && !copy_range(logical, start - logical))
-                    return failed(error, "failed copying transcript during gap marker migration");
-                const auto marker = gap_marker(gap);
-                output.write(marker.data(), static_cast<std::streamsize>(marker.size()));
-                if (!output)
-                    return failed(
-                        error,
-                        file_failure("write transcript gap marker", temporary, errno)
-                    );
-                logical = gap.to_offset;
-            }
-            if (logical < entry.total_bytes
-                && !copy_range(
-                    logical,
-                    old_physical_offset(entry.total_bytes) - old_physical_offset(logical)
-                ))
-                return failed(error, "failed copying transcript tail during gap marker migration");
-            output.flush();
-            if (!output)
-                return failed(
-                    error,
-                    file_failure("flush transcript marker migration", temporary, errno)
-                );
-            output.close();
-            source.close();
-            if (!path_utils::rename_path(temporary, entry.path))
-                return failed(
-                    error,
-                    file_failure("replace transcript after marker migration", entry.path, errno)
-                );
-            cleanup.owned = false;
-        }
-        entry.file_bytes = physical_bytes(entry);
-        if (!entry.seal) {
-            entry.output.reset(path_utils::open_file(entry.path, "ab"));
-            if (!entry.output.valid())
-                return failed(
-                    error,
-                    file_failure("reopen transcript after marker migration", entry.path, errno)
-                );
-        }
-        return true;
-    }
-
     const auto expected = physical_bytes(entry);
     if (metadata.size == expected) {
         entry.file_bytes = expected;
@@ -1050,7 +867,6 @@ bool TranscriptStore::record_gap_locked(
     entry.gaps.back().marker_bytes = gap_marker(entry.gaps.back()).size();
     entry.total_bytes = to_offset;
     entry.last_touched_ms = wall_time_ms();
-    entry.gap_markers = 1U;
     if (!persist(entry, error)) {
         return false;
     }
@@ -1196,25 +1012,10 @@ bool TranscriptStore::offsets_locked(
 
 void TranscriptStore::load_existing() {
     for (const auto& owner : path_utils::read_directory_entries(config_.dir)) {
-        if (owner.is_regular_file
-            && (owner.name.compare(0U, 8U, "session-") == 0U
-                || (owner.name.size() > 4U
-                    && (owner.name.compare(owner.name.size() - 4U, 4U, ".log") == 0U
-                        || owner.name.compare(owner.name.size() - 4U, 4U, ".tlv") == 0U))))
-            throw std::runtime_error(
-                "flat transcript layout is no longer supported; move or remove old transcript "
-                "files before starting"
-            );
-        if (!owner.is_directory || owner.is_symlink)
+        if (!owner.is_directory || owner.is_symlink || !is_canonical_uuid(owner.name))
             continue;
-        if (!is_canonical_uuid(owner.name) && owner.name.compare(0U, 7U, "broker-") != 0U
-            && (owner.name.empty() || owner.name[0] != '@'))
-            continue;
-        std::string broker_id;
-        if (!decode_owner_component(owner.name, &broker_id))
-            throw std::runtime_error("invalid transcript broker directory `" + owner.name + "`");
+        const auto& broker_id = owner.name;
         const auto dir = owner_path(config_, broker_id);
-        move_legacy_path(path_utils::join_path(config_.dir, owner.name), dir);
         const auto files = path_utils::read_directory_entries(dir);
         for (const auto& info : files) {
             if (!info.is_regular_file || info.is_symlink)
@@ -1227,11 +1028,6 @@ void TranscriptStore::load_existing() {
                 (void)path_utils::remove_path(path_utils::join_path(dir, info.name));
                 continue;
             }
-            if (info.name.compare(0U, 8U, "session-") == 0 && info.name.size() >= 5U
-                && info.name.compare(info.name.size() - 5U, 5U, ".json") == 0)
-                throw std::runtime_error(
-                    "unsupported transcript metadata format; explicit migration required"
-                );
             if (info.name.size() <= METADATA_SUFFIX.size()
                 || info.name.compare(
                        info.name.size() - METADATA_SUFFIX.size(),
@@ -1253,29 +1049,17 @@ void TranscriptStore::load_existing() {
             if (saved.id.empty() || saved.id.size() > 120U
                 || sanitize_component(saved.id) != saved.id)
                 throw std::runtime_error("invalid transcript metadata session ID");
+            if (entry.schema_minor < layout::CURRENT_MINOR || saved.gap_markers != 1U)
+                throw std::runtime_error("unsupported transcript payload format in `" + path + "`");
             entry.broker_id = broker_id;
             entry.id = std::move(saved.id);
             entry.total_bytes = saved.total_bytes;
             entry.earliest_offset = saved.earliest_offset;
-            entry.gap_markers = saved.gap_markers;
             entry.persistent_fields = std::move(saved.persistent_fields);
-            // Fields 5 and 6 stored creation and touch timestamps in minor 0.
-            // They are retired, so discard them instead of preserving them into later checkpoints.
-            entry.persistent_fields.remove(5U);
-            entry.persistent_fields.remove(6U);
             entry.path = session_path(config_, broker_id, entry.id);
             const auto current_metadata = metadata_path(config_, entry.broker_id, entry.id);
-            const auto legacy_metadata =
-                path_utils::join_path(dir, "session-" + entry.id + METADATA_SUFFIX);
-            if (current_metadata != path && legacy_metadata != path)
+            if (current_metadata != path)
                 throw std::runtime_error("transcript metadata ID does not match its filename");
-            if (path == legacy_metadata) {
-                move_legacy_path(
-                    path_utils::join_path(dir, "session-" + entry.id + LOG_SUFFIX),
-                    entry.path
-                );
-                move_legacy_path(legacy_metadata, current_metadata);
-            }
             if (saved.seal.has)
                 entry.seal = std::make_shared<const remote_exec::wire::TranscriptSeal>(
                     std::move(saved.seal.value)
@@ -1292,10 +1076,8 @@ void TranscriptStore::load_existing() {
                 gap.to_offset = saved_gap.to_offset;
                 gap.reason = TranscriptGapReason::from_storage(saved_gap.reason);
                 gap.marker_bytes = saved_gap.marker_bytes;
-                // Minor 1 can contain rendered markers without persisted
-                // lengths. The root flag selects that payload mapping.
-                if (gap.marker_bytes == 0U && entry.gap_markers)
-                    gap.marker_bytes = gap_marker(gap).size();
+                if (gap.marker_bytes == 0U)
+                    throw std::runtime_error("transcript gap has no marker length");
                 gap.persistent_fields = std::move(saved_gap.persistent_fields);
                 entry.gaps.push_back(std::move(gap));
             }
@@ -1330,10 +1112,9 @@ void TranscriptStore::load_existing() {
             }
             modified = std::max(modified, sidecar_modified);
             entry.last_touched_ms = modified;
-            const auto expected_size =
-                entry.gap_markers ? physical_bytes(entry) : retained_bytes(entry);
+            const auto expected_size = physical_bytes(entry);
             const bool missing_final_marker =
-                entry.gap_markers && file_size < expected_size && !entry.gaps.empty()
+                file_size < expected_size && !entry.gaps.empty()
                 && expected_size - file_size <= entry.gaps.back().marker_bytes
                 && entry.gaps.back().to_offset == entry.total_bytes;
             if (entry.earliest_offset > entry.total_bytes
@@ -1406,11 +1187,9 @@ std::uint64_t TranscriptStore::physical_offset(const Entry& entry, std::uint64_t
             result -= stop - start;
         }
     }
-    if (entry.gap_markers) {
-        for (const auto& gap : entry.gaps) {
-            if (gap.to_offset > entry.earliest_offset && gap.to_offset <= end)
-                result += gap.marker_bytes;
-        }
+    for (const auto& gap : entry.gaps) {
+        if (gap.to_offset > entry.earliest_offset && gap.to_offset <= end)
+            result += gap.marker_bytes;
     }
     return result;
 }
@@ -1426,12 +1205,10 @@ std::uint64_t TranscriptStore::logical_offset(const Entry& entry, std::uint64_t 
         if (physical < marker_start)
             return std::min(logical + physical - cursor, entry.total_bytes);
         cursor = marker_start;
-        if (entry.gap_markers) {
-            const auto marker_end = cursor + gap.marker_bytes;
-            if (physical < marker_end)
-                return gap.to_offset;
-            cursor = marker_end;
-        }
+        const auto marker_end = cursor + gap.marker_bytes;
+        if (physical < marker_end)
+            return gap.to_offset;
+        cursor = marker_end;
         logical = gap.to_offset;
     }
     return std::min(logical + (physical > cursor ? physical - cursor : 0U), entry.total_bytes);
@@ -1543,7 +1320,7 @@ bool TranscriptStore::persist(Entry& entry, std::string* error) const {
                 entry.earliest_offset,
                 entry.seal.get(),
                 gaps,
-                entry.gap_markers,
+                1U,
                 entry.persistent_fields
             }
                 .encode_file(entry.schema_minor);

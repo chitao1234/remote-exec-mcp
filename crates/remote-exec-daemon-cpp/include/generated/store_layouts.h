@@ -61,10 +61,8 @@ inline bool Gap::decode(id_tlv::View bytes, Gap* out, std::string* error) {
         return false;
     if (!fields.get(3U, &value.reason, error))
         return false;
-    if (fields.has(4U)) {
-        if (!fields.get(4U, &value.marker_bytes, error))
-            return false;
-    }
+    if (!fields.get(4U, &value.marker_bytes, error))
+        return false;
     fields.remove(1U);
     fields.remove(2U);
     fields.remove(3U);
@@ -171,10 +169,8 @@ inline bool Root::decode(id_tlv::View bytes, Root* out, std::string* error) {
             return false;
         value.gaps.push_back(std::move(decoded));
     }
-    if (fields.has(8U)) {
-        if (!fields.get(8U, &value.gap_markers, error))
-            return false;
-    }
+    if (!fields.get(8U, &value.gap_markers, error))
+        return false;
     fields.remove(1U);
     fields.remove(2U);
     fields.remove(3U);
@@ -233,34 +229,14 @@ inline bool Root::decode_file(
         return false;
     if (!decode(body, out, error))
         return false;
-    if (*minor < 1U) {
-        out->gap_markers = std::uint8_t{};
-        out->persistent_fields.remove(8U);
-    }
     return true;
 }
 inline std::string Root::encode_file(std::uint16_t minor) const {
     auto body = encode();
-    if (minor < 1U) {
-        Record fields;
-        std::string error;
-        if (!fields.read(id_tlv::View{body.data(), body.size()}, &error))
-            throw std::runtime_error(error);
-        fields.remove(8U);
-        body = fields.bytes();
-    }
     return id_tlv::store::encode_file(MAGIC, MAJOR, minor, body);
 }
 inline std::string RootRef::encode_file(std::uint16_t minor) const {
     auto body = encode();
-    if (minor < 1U) {
-        Record fields;
-        std::string error;
-        if (!fields.read(id_tlv::View{body.data(), body.size()}, &error))
-            throw std::runtime_error(error);
-        fields.remove(8U);
-        body = fields.bytes();
-    }
     return id_tlv::store::encode_file(MAGIC, MAJOR, minor, body);
 }
 } // namespace cpp_transcript

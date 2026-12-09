@@ -2154,7 +2154,7 @@ mod tests {
                 dir: path.clone(),
                 ..Default::default()
             },
-            "broker-test",
+            "00000000-0000-4000-8000-000000000001",
         )
         .await
         .unwrap();
@@ -2198,7 +2198,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let sessions = SessionStore::load_unlocked_for_test(
             root.path().join("sessions.tlv"),
-            "broker-test",
+            "00000000-0000-4000-8000-000000000001",
             64,
         )
         .await
@@ -2219,7 +2219,7 @@ mod tests {
                 ttl,
                 ..TranscriptConfig::default()
             },
-            "broker-test",
+            "00000000-0000-4000-8000-000000000001",
         )
         .await
         .unwrap();
@@ -2454,7 +2454,7 @@ mod tests {
         let output_dir = root.path().join("must-not-exist");
         let sessions = SessionStore::load_unlocked_for_test(
             root.path().join("sessions.tlv"),
-            "broker-test",
+            "00000000-0000-4000-8000-000000000001",
             64,
         )
         .await
@@ -2475,7 +2475,7 @@ mod tests {
                 dir: output_dir.clone(),
                 ..Default::default()
             },
-            "broker-test",
+            "00000000-0000-4000-8000-000000000001",
         )
         .await
         .unwrap();
@@ -3239,7 +3239,7 @@ mod tests {
 
             let restored_sessions = SessionStore::load_unlocked_for_test(
                 root.path().join("sessions.tlv"),
-                "broker-test",
+                "00000000-0000-4000-8000-000000000001",
                 64,
             )
             .await
@@ -3777,7 +3777,7 @@ mod tests {
             }
             let sessions = SessionStore::load_unlocked_for_test(
                 root.path().join("sessions.tlv"),
-                "broker-test",
+                "00000000-0000-4000-8000-000000000001",
                 64,
             )
             .await

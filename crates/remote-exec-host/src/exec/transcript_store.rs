@@ -71,7 +71,6 @@ struct Entry {
     seal: Option<TranscriptSeal>,
     last_touched_ms: u64,
     gaps: Vec<TranscriptGap>,
-    gap_markers: u8,
     schema_minor: u16,
     persistent_fields: Record,
     output: Option<TranscriptOutput>,
@@ -252,12 +251,6 @@ struct TranscriptRoot {
 }
 
 impl TranscriptStore {
-    pub async fn open(config: TranscriptConfig) -> std::io::Result<Self> {
-        // A standalone broker already owns its store's total budget. Daemons
-        // explicitly select the per-broker budget when opening their shared root.
-        Self::open_with_owner_limit(config, u64::MAX).await
-    }
-
     pub async fn open_with_owner_limit(
         config: TranscriptConfig,
         max_bytes_per_broker: u64,
@@ -404,7 +397,6 @@ impl TranscriptStore {
                         seal: None,
                         last_touched_ms: now,
                         gaps: Vec::new(),
-                        gap_markers: 1,
                         schema_minor: layout::CURRENT_MINOR,
                         persistent_fields: Record::default(),
                         output: None,
@@ -431,15 +423,13 @@ impl TranscriptStore {
             ));
         }
         entry = self.recover_pending_append(archive.clone(), entry).await?;
-        if entry.gap_markers == 0
-            || entry.gaps.iter().any(|gap| gap.marker_bytes == 0)
-            || std::fs::metadata(&entry.path)
-                .is_ok_and(|metadata| metadata.len() != physical_bytes(&entry))
+        if std::fs::metadata(&entry.path)
+            .is_ok_and(|metadata| metadata.len() != physical_bytes(&entry))
         {
             entry.output.take();
             let (next_entry, result) = tokio::task::spawn_blocking(move || {
                 let mut entry = entry;
-                let result = ensure_gap_markers(&mut entry);
+                let result = repair_final_gap_marker(&mut entry);
                 (entry, result)
             })
             .await
@@ -827,7 +817,6 @@ impl TranscriptStore {
                 persistent_fields: Record::default(),
             });
             entry.total_bytes = to_offset;
-            entry.gap_markers = 1;
             entry.last_touched_ms = now_ms();
             let marker = gap_marker(entry.gaps.last().unwrap());
             entry = self.checkpoint_owned(archive.clone(), entry, None).await?;
@@ -1303,20 +1292,6 @@ impl TranscriptStore {
         while let Some(file) = dir.next_entry().await? {
             let path = file.path();
             let extension = path.extension().and_then(|ext| ext.to_str());
-            if extension == Some("json")
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("session-"))
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "unsupported transcript metadata format in `{}`; existing records require explicit migration",
-                        path.display()
-                    ),
-                ));
-            }
             if extension != Some("tlv") || path.file_name().is_some_and(|name| name == "owner.tlv")
             {
                 continue;
@@ -1343,11 +1318,7 @@ impl TranscriptStore {
                     .await
                     .map_err(missing_payload)?;
                 let modified = file.metadata().await?.modified()?.max(metadata.modified()?);
-                let saved = if entry.gap_markers == 0 {
-                    retained_bytes(&entry)
-                } else {
-                    physical_bytes(&entry)
-                };
+                let saved = physical_bytes(&entry);
                 let mut actual = metadata.len();
                 if entry.seal.is_none() && actual > saved {
                     let path = entry.path.clone();
@@ -1355,8 +1326,7 @@ impl TranscriptStore {
                         .await
                         .map_err(std::io::Error::other)??;
                 }
-                let missing_final_marker = entry.gap_markers != 0
-                    && actual < saved
+                let missing_final_marker = actual < saved
                     && entry.gaps.last().is_some_and(|gap| {
                         gap.to_offset == entry.total_bytes && saved - actual <= gap.marker_bytes
                     });
@@ -1662,17 +1632,25 @@ fn encode_entry(entry: &Entry) -> std::io::Result<Vec<u8>> {
         earliest_offset: entry.earliest_offset,
         seal: entry.seal.as_ref(),
         gaps: &gaps,
-        gap_markers: entry.gap_markers,
+        gap_markers: 1,
         persistent_fields: &entry.persistent_fields,
     }
     .encode_file(entry.schema_minor)
 }
 fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
-    let (schema_minor, mut record) = layout::Root::decode_file(bytes)?;
-    // Fields 5 and 6 stored creation and touch timestamps in minor 0. They are
-    // retired, so discard them instead of preserving them into later checkpoints.
-    record.persistent_fields.remove(5);
-    record.persistent_fields.remove(6);
+    let (schema_minor, record) = layout::Root::decode_file(bytes)?;
+    if schema_minor < layout::CURRENT_MINOR {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unsupported legacy transcript metadata version",
+        ));
+    }
+    if record.gap_markers != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unsupported transcript payload mapping",
+        ));
+    }
     if validate_session_id(&record.id).is_err() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1698,34 +1676,30 @@ fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
             "invalid transcript retained base",
         ));
     }
-    // Minor 1 can contain rendered markers without persisted marker lengths.
-    // A zero length is reconstructed only when the root selects the
-    // marker-aware payload mapping.
-    let has_gap_markers = record.gap_markers != 0;
     let gaps = record
         .gaps
         .into_iter()
-        .map(|gap| TranscriptGap {
-            from_offset: gap.from_offset,
-            to_offset: gap.to_offset,
-            reason: match gap.reason {
+        .map(|gap| {
+            let reason = match gap.reason {
                 layout::GapReason::TranscriptTrim => TranscriptGapReason::TranscriptTrim,
                 layout::GapReason::ReplayOverflow => TranscriptGapReason::ReplayOverflow,
                 layout::GapReason::SinkOutage => TranscriptGapReason::SinkOutage,
-            },
-            marker_bytes: if gap.marker_bytes == 0 && has_gap_markers {
-                let reason = match gap.reason {
-                    layout::GapReason::TranscriptTrim => TranscriptGapReason::TranscriptTrim,
-                    layout::GapReason::ReplayOverflow => TranscriptGapReason::ReplayOverflow,
-                    layout::GapReason::SinkOutage => TranscriptGapReason::SinkOutage,
-                };
-                gap_marker_len(gap.from_offset, gap.to_offset, reason)
-            } else {
-                gap.marker_bytes
-            },
-            persistent_fields: gap.persistent_fields,
+            };
+            if gap.marker_bytes == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "transcript gap is missing its rendered marker length",
+                ));
+            }
+            Ok(TranscriptGap {
+                from_offset: gap.from_offset,
+                to_offset: gap.to_offset,
+                reason,
+                marker_bytes: gap.marker_bytes,
+                persistent_fields: gap.persistent_fields,
+            })
         })
-        .collect();
+        .collect::<std::io::Result<_>>()?;
     Ok(Entry {
         path: dir.join(format!("{}.log", record.id)),
         id: record.id,
@@ -1734,7 +1708,6 @@ fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
         seal: record.seal,
         last_touched_ms: 0,
         gaps,
-        gap_markers: record.gap_markers,
         schema_minor,
         persistent_fields: record.persistent_fields,
         output: None,
@@ -1815,7 +1788,7 @@ pub fn gap_marker_text(from_offset: u64, to_offset: u64, reason: TranscriptGapRe
     )
 }
 
-fn old_physical_offset(entry: &Entry, logical: u64) -> u64 {
+fn payload_offset(entry: &Entry, logical: u64) -> u64 {
     let end = logical.clamp(entry.earliest_offset, entry.total_bytes);
     let missing: u64 = entry
         .gaps
@@ -1831,30 +1804,22 @@ fn old_physical_offset(entry: &Entry, logical: u64) -> u64 {
 
 fn physical_offset(entry: &Entry, logical: u64) -> u64 {
     let end = logical.clamp(entry.earliest_offset, entry.total_bytes);
-    let marker_bytes = if entry.gap_markers == 0 {
-        0
-    } else {
-        entry
-            .gaps
-            .iter()
-            .filter(|gap| gap.to_offset > entry.earliest_offset && gap.to_offset <= end)
-            .map(|gap| gap.marker_bytes)
-            .sum()
-    };
-    old_physical_offset(entry, end) + marker_bytes
+    let marker_bytes = entry
+        .gaps
+        .iter()
+        .filter(|gap| gap.to_offset > entry.earliest_offset && gap.to_offset <= end)
+        .map(|gap| gap.marker_bytes)
+        .sum::<u64>();
+    payload_offset(entry, end) + marker_bytes
 }
 
 fn physical_bytes(entry: &Entry) -> u64 {
-    let marker_bytes = if entry.gap_markers == 0 {
-        0
-    } else {
-        entry
-            .gaps
-            .iter()
-            .filter(|gap| gap.to_offset > entry.earliest_offset)
-            .map(|gap| gap.marker_bytes)
-            .sum()
-    };
+    let marker_bytes = entry
+        .gaps
+        .iter()
+        .filter(|gap| gap.to_offset > entry.earliest_offset)
+        .map(|gap| gap.marker_bytes)
+        .sum::<u64>();
     retained_bytes(entry) + marker_bytes
 }
 
@@ -1872,13 +1837,11 @@ fn logical_offset(entry: &Entry, physical: u64) -> u64 {
             return logical + physical.saturating_sub(physical_cursor);
         }
         physical_cursor = marker_start;
-        if entry.gap_markers != 0 {
-            let marker_end = physical_cursor + gap.marker_bytes;
-            if physical < marker_end {
-                return gap.to_offset;
-            }
-            physical_cursor = marker_end;
+        let marker_end = physical_cursor + gap.marker_bytes;
+        if physical < marker_end {
+            return gap.to_offset;
         }
+        physical_cursor = marker_end;
         logical = gap.to_offset;
     }
     (logical + physical.saturating_sub(physical_cursor)).min(entry.total_bytes)
@@ -1926,82 +1889,12 @@ fn open_result(entry: &Entry) -> TranscriptOpenResult {
     }
 }
 
-fn ensure_gap_markers(entry: &mut Entry) -> std::io::Result<()> {
-    use std::io::{Read, Seek, Write};
-
-    let markers_were_missing = entry.gap_markers == 0;
-    if markers_were_missing {
-        entry.gap_markers = 1;
-    }
-    if markers_were_missing || entry.gaps.iter().any(|gap| gap.marker_bytes == 0) {
-        for gap in &mut entry.gaps {
-            if gap.marker_bytes == 0 {
-                gap.marker_bytes = gap_marker_len(gap.from_offset, gap.to_offset, gap.reason);
-            }
-        }
-        entry.schema_minor = entry.schema_minor.max(layout::CURRENT_MINOR);
-        checkpoint_entry(entry)?;
-    }
-
+fn repair_final_gap_marker(entry: &mut Entry) -> std::io::Result<()> {
+    use std::io::{Seek, Write};
     let expected = physical_bytes(entry);
     let actual = std::fs::metadata(&entry.path)?.len();
     if actual == expected {
         return Ok(());
-    }
-    if !entry.gaps.is_empty() && actual == retained_bytes(entry) {
-        let temporary = entry.path.with_extension("log.tmp");
-        let result = (|| {
-            let mut source = std::fs::File::open(&entry.path)?;
-            let mut target = std::fs::File::create(&temporary)?;
-            let mut logical = entry.earliest_offset;
-            let mut buffer = vec![0u8; 64 * 1024];
-            for gap in &entry.gaps {
-                if gap.to_offset <= entry.earliest_offset {
-                    continue;
-                }
-                let gap_start = gap.from_offset.max(entry.earliest_offset);
-                let length = gap_start.saturating_sub(logical);
-                source.seek(std::io::SeekFrom::Start(old_physical_offset(
-                    entry, logical,
-                )))?;
-                let mut remaining = length;
-                while remaining > 0 {
-                    let count = remaining.min(buffer.len() as u64) as usize;
-                    source.read_exact(&mut buffer[..count])?;
-                    target.write_all(&buffer[..count])?;
-                    remaining -= count as u64;
-                }
-                target.write_all(&gap_marker(gap))?;
-                logical = gap.to_offset;
-            }
-            let remaining =
-                retained_bytes(entry).saturating_sub(old_physical_offset(entry, logical));
-            source.seek(std::io::SeekFrom::Start(old_physical_offset(
-                entry, logical,
-            )))?;
-            let mut remaining = remaining;
-            while remaining > 0 {
-                let count = remaining.min(buffer.len() as u64) as usize;
-                source.read_exact(&mut buffer[..count])?;
-                target.write_all(&buffer[..count])?;
-                remaining -= count as u64;
-            }
-            target.flush()?;
-            drop(target);
-            drop(source);
-            std::fs::rename(&temporary, &entry.path)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-            return result;
-        }
-        return Ok(());
-    }
-    if entry.gaps.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "transcript file does not match its cursor",
-        ));
     }
     let last_gap = entry
         .gaps
@@ -2039,51 +1932,7 @@ fn record_metadata_path(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 fn metadata_path(dir: &Path, id: &str) -> PathBuf {
-    broker_directory(dir, "").join(format!("{id}.tlv"))
-}
-
-fn invalid_layout(message: impl Into<String>) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
-}
-
-// Transitional rename-only migration. Keeping the old metadata filename until
-// its payload has moved makes an interrupted rename discoverable on next open.
-fn migrate_session_names(directory: &Path) -> std::io::Result<()> {
-    for file in std::fs::read_dir(directory)? {
-        let file = file?;
-        let path = file.path();
-        let name = file.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !name.starts_with("session-") || path.extension().is_none_or(|ext| ext != "tlv") {
-            continue;
-        }
-        let (_, record) = layout::Root::decode_file(&store::read_file(&path)?)?;
-        validate_session_id(&record.id)?;
-        if name != format!("session-{}.tlv", record.id) {
-            // A new session ID is allowed to begin with the old prefix.
-            if name == format!("{}.tlv", record.id) {
-                continue;
-            }
-            return Err(invalid_layout(
-                "legacy transcript metadata filename does not match its ID",
-            ));
-        }
-        for extension in ["log", "log.tmp", "tlv.tmp", "tlv"] {
-            let source = directory.join(format!("session-{}.{}", record.id, extension));
-            let destination = directory.join(format!("{}.{}", record.id, extension));
-            if source.try_exists()? {
-                if destination.try_exists()? {
-                    return Err(invalid_layout(
-                        "duplicate transcript files during layout migration",
-                    ));
-                }
-                std::fs::rename(source, destination)?;
-            }
-        }
-    }
-    Ok(())
+    dir.join(format!("{id}.tlv"))
 }
 
 fn prepare_layout(
@@ -2101,41 +1950,6 @@ fn prepare_layout(
             ));
         }
     }
-    let mut scopes = Vec::new();
-    for item in std::fs::read_dir(root)? {
-        let item = item?;
-        let name = item.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !item.file_type()?.is_dir()
-            && single_broker.is_none()
-            && item
-                .path()
-                .extension()
-                .is_some_and(|ext| matches!(ext.to_str(), Some("log" | "tlv" | "json")))
-        {
-            return Err(invalid_layout(
-                "legacy flat transcript layout is unsupported in a shared store",
-            ));
-        }
-        let is_scope = name.starts_with("broker-")
-            || name.starts_with('@')
-            || uuid::Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name);
-        if !is_scope {
-            continue;
-        }
-        if !item.file_type()?.is_dir() {
-            return Err(invalid_layout("transcript broker entry is not a directory"));
-        }
-        let broker_id = decode_broker_directory(name)?;
-        if single_broker.is_some_and(|owner| owner != broker_id) {
-            return Err(invalid_layout(
-                "broker transcript root contains another broker's archives",
-            ));
-        }
-        scopes.push((item.path(), broker_id));
-    }
     if let Some(broker_id) = single_broker {
         if !owner_path.try_exists()? {
             let bytes = owner_layout::RootRef {
@@ -2145,89 +1959,34 @@ fn prepare_layout(
             .encode_file(owner_layout::CURRENT_MINOR)?;
             crate::state_lock::write_atomic(&owner_path, &bytes)?;
         }
-        for (directory, _) in scopes {
-            migrate_session_names(&directory)?;
-            for file in std::fs::read_dir(&directory)? {
-                let file = file?;
-                let destination = root.join(file.file_name());
-                if destination.try_exists()? {
-                    return Err(invalid_layout(
-                        "duplicate transcript during broker layout migration",
-                    ));
-                }
-                std::fs::rename(file.path(), destination)?;
-            }
-            std::fs::remove_dir(directory)?;
-        }
-        migrate_session_names(root)?;
         return Ok(vec![(root.to_path_buf(), broker_id.to_string())]);
     }
-    let mut migrated = Vec::new();
-    for (directory, broker_id) in scopes {
-        let destination = broker_directory(root, &broker_id);
-        if directory != destination {
-            if destination.try_exists()? {
-                return Err(invalid_layout("duplicate transcript broker directories"));
-            }
-            std::fs::rename(directory, &destination)?;
+    let mut scopes = Vec::new();
+    for item in std::fs::read_dir(root)? {
+        let item = item?;
+        if !item.file_type()?.is_dir() {
+            continue;
         }
-        migrate_session_names(&destination)?;
-        migrated.push((destination, broker_id));
+        let name = item.file_name();
+        let Some(broker_id) = name.to_str() else {
+            continue;
+        };
+        if remote_exec_proto::identity::is_canonical_uuid(broker_id) {
+            scopes.push((item.path(), broker_id.to_string()));
+        }
     }
-    Ok(migrated)
+    Ok(scopes)
 }
 
 fn broker_directory(root: &Path, broker_id: &str) -> PathBuf {
-    if uuid::Uuid::parse_str(broker_id).is_ok_and(|id| id.to_string() == broker_id) {
-        return root.join(broker_id);
-    }
-    let mut name = String::from("@");
-    use std::fmt::Write;
-    for byte in broker_id.as_bytes() {
-        write!(&mut name, "{byte:02x}").expect("String write");
-    }
-    root.join(name)
-}
-
-fn decode_broker_directory(name: &str) -> std::io::Result<String> {
-    if uuid::Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name) {
-        return Ok(name.to_string());
-    }
-    let hex = name
-        .strip_prefix("broker-")
-        .or_else(|| name.strip_prefix('@'))
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid transcript broker directory",
-            )
-        })?;
-    let invalid = || {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid transcript broker directory",
-        )
-    };
-    if hex.len() > 240
-        || hex.len() % 2 != 0
-        || !hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(invalid());
-    }
-    let bytes: Result<Vec<_>, _> = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-        .collect();
-    String::from_utf8(bytes.map_err(|_| invalid())?).map_err(|_| invalid())
+    root.join(broker_id)
 }
 
 fn validate_broker_id(broker_id: &str) -> std::io::Result<()> {
-    if broker_id.is_empty() || broker_id.len() > 120 {
+    if !remote_exec_proto::identity::is_canonical_uuid(broker_id) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "transcript broker ID must contain 1 to 120 UTF-8 bytes",
+            "transcript broker ID must be a canonical UUID",
         ));
     }
     Ok(())
@@ -2261,8 +2020,16 @@ mod tests {
     use remote_exec_proto::generated::store_layouts::rust_transcript as layout;
     use std::time::Duration;
 
+    const BROKER_A: &str = "00000000-0000-4000-8000-000000000001";
+    const BROKER_B: &str = "00000000-0000-4000-8000-000000000002";
+    const BROKER_C: &str = "00000000-0000-4000-8000-000000000003";
+
+    async fn open(config: TranscriptConfig) -> std::io::Result<TranscriptStore> {
+        TranscriptStore::open_for_broker(config, BROKER_A).await
+    }
+
     #[tokio::test]
-    async fn dedicated_broker_root_is_flat_bound_and_migrates_legacy_paths() {
+    async fn dedicated_broker_root_is_flat_bound_and_does_not_load_legacy_paths() {
         let root = tempfile::tempdir().unwrap();
         let config = TranscriptConfig {
             dir: root.path().to_path_buf(),
@@ -2271,46 +2038,38 @@ mod tests {
         let id = "sess_0123456789abcdef0123456789abcdef";
         let legacy_directory = root.path().join("broker-62726f6b65722d61");
         {
-            let shared = TranscriptStore::open(config.clone()).await.unwrap();
-            let scoped = shared.for_broker("broker-a").unwrap();
-            scoped.create_session(id).await.unwrap();
-            scoped.append(id, 0, b"saved").await.unwrap();
-        }
-        let directory = super::broker_directory(root.path(), "broker-a");
-        std::fs::rename(&directory, &legacy_directory).unwrap();
-        for extension in ["log", "tlv"] {
-            std::fs::rename(
-                legacy_directory.join(format!("{id}.{extension}")),
-                legacy_directory.join(format!("session-{id}.{extension}")),
-            )
-            .unwrap();
-        }
-        // Reproduce an interruption between the old payload and metadata renames.
-        std::fs::rename(
-            legacy_directory.join(format!("session-{id}.log")),
-            legacy_directory.join(format!("{id}.log")),
-        )
-        .unwrap();
-        {
-            let dedicated = TranscriptStore::open_for_broker(config.clone(), "broker-a")
+            let dedicated = TranscriptStore::open_for_broker(config.clone(), BROKER_A)
                 .await
                 .unwrap();
+            dedicated.create_session(id).await.unwrap();
+            dedicated.append(id, 0, b"saved").await.unwrap();
+        }
+        std::fs::create_dir(&legacy_directory).unwrap();
+        std::fs::write(legacy_directory.join("old.log"), b"legacy output").unwrap();
+        {
+            let dedicated = TranscriptStore::open_for_broker(config.clone(), BROKER_A)
+                .await
+                .unwrap();
+            assert_eq!(dedicated.read(id, 0, 100).await.unwrap(), b"saved");
             assert_eq!(
                 dedicated.open_session(id).await.unwrap().path,
                 root.path().join(format!("{id}.log"))
             );
-            assert_eq!(dedicated.read(id, 0, 100).await.unwrap(), b"saved");
             assert!(root.path().join("owner.tlv").exists());
-            assert!(!legacy_directory.exists());
-            assert!(dedicated.for_broker("broker-b").is_err());
+            assert!(legacy_directory.exists());
+            assert!(dedicated.for_broker(BROKER_B).is_err());
         }
         assert!(
-            TranscriptStore::open_for_broker(config.clone(), "broker-b")
+            TranscriptStore::open_for_broker(config.clone(), BROKER_B)
                 .await
                 .is_err()
         );
-        assert!(TranscriptStore::open(config.clone()).await.is_err());
-        let dedicated = TranscriptStore::open_for_broker(config, "broker-a")
+        assert!(
+            TranscriptStore::open_with_owner_limit(config.clone(), u64::MAX)
+                .await
+                .is_err()
+        );
+        let dedicated = TranscriptStore::open_for_broker(config, BROKER_A)
             .await
             .unwrap();
         assert_eq!(dedicated.read(id, 0, 100).await.unwrap(), b"saved");
@@ -2324,7 +2083,7 @@ mod tests {
             ..Default::default()
         };
         {
-            let store = TranscriptStore::open_for_broker(config.clone(), "broker-a")
+            let store = TranscriptStore::open_for_broker(config.clone(), BROKER_A)
                 .await
                 .unwrap();
             let (one, two) =
@@ -2351,7 +2110,7 @@ mod tests {
             );
             std::fs::remove_file(root.path().join("orphan.log")).unwrap();
         }
-        let store = TranscriptStore::open_for_broker(config, "broker-a")
+        let store = TranscriptStore::open_for_broker(config, BROKER_A)
             .await
             .unwrap();
         assert_eq!(
@@ -2364,7 +2123,7 @@ mod tests {
     #[tokio::test]
     async fn resuming_missing_history_never_creates_an_archive() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         for _ in 0..3 {
             assert_eq!(
                 store.open_session("missing").await.unwrap_err().kind(),
@@ -2373,9 +2132,8 @@ mod tests {
             assert!(store.read("missing", 0, 99).await.is_err());
         }
         assert!(store.entries().await.is_empty());
-        assert!(!super::broker_directory(root.path(), "").exists());
         assert!(!super::metadata_path(root.path(), "missing").exists());
-        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
     }
 
     #[tokio::test]
@@ -2383,7 +2141,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut limits = config(root.path());
         limits.max_entries = 8;
-        let store = TranscriptStore::open(limits).await.unwrap();
+        let store = open(limits).await.unwrap();
         let empty = store.create_session("empty").await.unwrap();
         store.discard_empty("empty").await.unwrap();
         store.discard_empty("empty").await.unwrap();
@@ -2416,7 +2174,7 @@ mod tests {
         let limits = config(root.path());
         let (old, recent);
         {
-            let store = TranscriptStore::open(limits.clone()).await.unwrap();
+            let store = open(limits.clone()).await.unwrap();
             old = store.create_session("old").await.unwrap().path;
             recent = store.create_session("recent").await.unwrap().path;
             store.append("old", 0, b"old output").await.unwrap();
@@ -2436,7 +2194,7 @@ mod tests {
                 .set_times(times)
                 .unwrap();
         }
-        let store = TranscriptStore::open(limits).await.unwrap();
+        let store = open(limits).await.unwrap();
         assert!(store.open_session("old").await.is_err());
         assert!(!old.exists() && !old.with_extension("tlv").exists());
         assert_eq!(store.read("recent", 0, 99).await.unwrap(), b"recent output");
@@ -2446,7 +2204,7 @@ mod tests {
     #[tokio::test]
     async fn expired_history_can_continue_at_known_offsets_for_gap_and_seal() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         for id in ["gap", "seal"] {
             store.create_session(id).await.unwrap();
             store.append(id, 0, b"old").await.unwrap();
@@ -2484,7 +2242,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let directory;
         {
-            let store = TranscriptStore::open(config(root.path())).await.unwrap();
+            let store = open(config(root.path())).await.unwrap();
             directory = store
                 .create_session("saved")
                 .await
@@ -2501,7 +2259,7 @@ mod tests {
         std::fs::write(&orphan, b"").unwrap();
         std::fs::write(&data_temp, b"abandoned rewrite").unwrap();
         std::fs::write(&metadata_temp, b"abandoned checkpoint").unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         assert!(!orphan.exists() && !data_temp.exists() && !metadata_temp.exists());
         assert_eq!(store.read("saved", 0, 99).await.unwrap(), b"retained");
         assert_eq!(store.entries().await.len(), 1);
@@ -2518,7 +2276,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let path;
             {
-                let store = TranscriptStore::open(config(root.path())).await.unwrap();
+                let store = open(config(root.path())).await.unwrap();
                 path = store.create_session("saved").await.unwrap().path;
                 store.append("saved", 0, b"retained").await.unwrap();
                 store.seal("saved", &completed_seal(8)).await.unwrap();
@@ -2534,10 +2292,7 @@ mod tests {
             let before_data = std::fs::read(&path).ok();
             let before_metadata = std::fs::read(&metadata).ok();
             for _ in 0..2 {
-                assert!(
-                    TranscriptStore::open(config(root.path())).await.is_err(),
-                    "damage={damage}"
-                );
+                assert!(open(config(root.path())).await.is_err(), "damage={damage}");
                 assert_eq!(std::fs::read(&path).ok(), before_data, "damage={damage}");
                 assert_eq!(
                     std::fs::read(&metadata).ok(),
@@ -2552,13 +2307,25 @@ mod tests {
     async fn a_store_root_has_one_lifetime_owner_but_scopes_share_it() {
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path());
-        let store = TranscriptStore::open(config.clone()).await.unwrap();
-        let scope = store.for_broker("broker-a").unwrap();
-        assert!(TranscriptStore::open(config.clone()).await.is_err());
+        let store = TranscriptStore::open_with_owner_limit(config.clone(), u64::MAX)
+            .await
+            .unwrap();
+        let scope = store.for_broker(BROKER_A).unwrap();
+        assert!(
+            TranscriptStore::open_with_owner_limit(config.clone(), u64::MAX)
+                .await
+                .is_err()
+        );
         drop(store);
-        assert!(TranscriptStore::open(config.clone()).await.is_err());
+        assert!(
+            TranscriptStore::open_with_owner_limit(config.clone(), u64::MAX)
+                .await
+                .is_err()
+        );
         drop(scope);
-        TranscriptStore::open(config).await.unwrap();
+        TranscriptStore::open_with_owner_limit(config, u64::MAX)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -2577,8 +2344,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let a = store.for_broker("a").unwrap();
-        let b = store.for_broker("b").unwrap();
+        let a = store.for_broker(BROKER_A).unwrap();
+        let b = store.for_broker(BROKER_B).unwrap();
         let done = a.create_session("same").await.unwrap();
         a.append("same", 0, b"12345678").await.unwrap();
         a.seal("same", &completed_seal(8)).await.unwrap();
@@ -2606,13 +2373,13 @@ mod tests {
             let store = TranscriptStore::open_with_owner_limit(limits.clone(), 16)
                 .await
                 .unwrap();
-            let a = store.for_broker("broker-a").unwrap();
-            let b = store.for_broker("../broker-b").unwrap();
+            let a = store.for_broker(BROKER_A).unwrap();
+            let b = store.for_broker(BROKER_B).unwrap();
             let a_path = a.create_session("same-session").await.unwrap().path;
             let b_path = b.create_session("same-session").await.unwrap().path;
             assert_ne!(a_path, b_path);
-            assert!(a_path.starts_with(root.path().join("@62726f6b65722d61")));
-            assert!(b_path.starts_with(root.path()));
+            assert!(a_path.starts_with(root.path().join(BROKER_A)));
+            assert!(b_path.starts_with(root.path().join(BROKER_B)));
             a.append("same-session", 0, b"12345678").await.unwrap();
             a.record_gap("same-session", 8, 108, TranscriptGapReason::SinkOutage)
                 .await
@@ -2632,8 +2399,8 @@ mod tests {
         let store = TranscriptStore::open_with_owner_limit(limits, 16)
             .await
             .unwrap();
-        let a = store.for_broker("broker-a").unwrap();
-        let b = store.for_broker("../broker-b").unwrap();
+        let a = store.for_broker(BROKER_A).unwrap();
+        let b = store.for_broker(BROKER_B).unwrap();
         assert_eq!(a.owner_total.load(Relaxed), 12);
         assert_eq!(a.offsets("same-session").await.unwrap(), (0, 112));
         a.create_session("second").await.unwrap();
@@ -2669,7 +2436,7 @@ mod tests {
         )
         .await
         .unwrap()
-        .for_broker("broker")
+        .for_broker(BROKER_C)
         .unwrap();
         store.create_session("done").await.unwrap();
         store.append("done", 0, b"12345678").await.unwrap();
@@ -2695,7 +2462,7 @@ mod tests {
         )
         .await
         .unwrap()
-        .for_broker("broker")
+        .for_broker(BROKER_C)
         .unwrap();
         let opened = store.create_session("large").await.unwrap();
         let result = store
@@ -2717,7 +2484,7 @@ mod tests {
         };
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path());
-        let archive = TranscriptStore::open(config.clone()).await.unwrap();
+        let archive = open(config.clone()).await.unwrap();
         archive.create_session("future").await.unwrap();
         archive.append("future", 0, b"pre").await.unwrap();
         archive
@@ -2748,7 +2515,7 @@ mod tests {
         )
         .unwrap();
         drop(archive);
-        let restored = TranscriptStore::open(config).await.unwrap();
+        let restored = open(config).await.unwrap();
         let opened = restored.open_session("future").await.unwrap();
         assert_eq!(opened.seal, Some(completed_seal(11)));
         let log = std::fs::read_to_string(&opened.path).unwrap();
@@ -2775,25 +2542,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metadata_rejects_unknown_major_and_legacy_json_without_replacing_them() {
+    async fn metadata_rejects_unsupported_versions_and_ignores_legacy_json() {
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path());
-        let archive = TranscriptStore::open(config.clone()).await.unwrap();
+        let archive = open(config.clone()).await.unwrap();
         archive.create_session("major").await.unwrap();
         let path = super::metadata_path(root.path(), "major");
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
         drop(archive);
-        let error = TranscriptStore::open(config.clone()).await.err().unwrap();
+        let error = open(config.clone()).await.err().unwrap();
         assert!(error.to_string().contains("major 2"));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        bytes[8..10].copy_from_slice(&layout::MAJOR.to_le_bytes());
+        for minor in [0u16, 1] {
+            bytes[10..12].copy_from_slice(&minor.to_le_bytes());
+            std::fs::write(&path, &bytes).unwrap();
+            let error = open(config.clone()).await.err().unwrap();
+            assert!(error.to_string().contains("legacy transcript metadata"));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(path.with_extension("log")).unwrap();
         let legacy = root.path().join("session-old.json");
         std::fs::write(&legacy, b"{}").unwrap();
-        let error = TranscriptStore::open(config).await.err().unwrap();
-        assert!(error.to_string().contains("legacy flat transcript layout"));
+        let store = open(config).await.unwrap();
+        assert!(store.entries().await.is_empty());
         assert_eq!(std::fs::read(legacy).unwrap(), b"{}");
     }
 
@@ -2823,7 +2598,7 @@ mod tests {
     #[tokio::test]
     async fn reopening_a_shortened_payload_rejects_an_append_without_mutation() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         let opened = store.create_session("short-payload").await.unwrap();
         store.append("short-payload", 0, b"hello").await.unwrap();
         let archive = store.find("short-payload").await.unwrap();
@@ -2836,7 +2611,7 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(
             error.to_string(),
-            "transcript file does not match its cursor"
+            "transcript file does not match its gap mapping"
         );
         assert_eq!(std::fs::read(&opened.path).unwrap(), b"he");
         assert_eq!(std::fs::read(&metadata).unwrap(), saved_metadata);
@@ -2846,7 +2621,7 @@ mod tests {
     #[tokio::test]
     async fn continuation_refuses_files_that_appeared_outside_the_catalog() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         let payload = store.directory().join("orphan.log");
         let metadata = super::record_metadata_path(&payload);
         std::fs::create_dir_all(store.directory()).unwrap();
@@ -2868,7 +2643,7 @@ mod tests {
     async fn seal_rejects_a_terminal_boundary_different_from_the_capture_cursor() {
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path());
-        let store = TranscriptStore::open(config.clone()).await.unwrap();
+        let store = open(config.clone()).await.unwrap();
         let opened = store.create_session("boundary").await.unwrap();
         store.append("boundary", 0, b"out").await.unwrap();
         let metadata = super::record_metadata_path(&opened.path);
@@ -2889,7 +2664,7 @@ mod tests {
         assert_eq!(std::fs::read(&opened.path).unwrap(), b"out");
         store.seal("boundary", &completed_seal(3)).await.unwrap();
         drop(store);
-        let store = TranscriptStore::open(config).await.unwrap();
+        let store = open(config).await.unwrap();
         assert_eq!(
             store.open_session("boundary").await.unwrap().seal,
             Some(completed_seal(3))
@@ -2934,7 +2709,7 @@ mod tests {
         let mut limits = config(root.path());
         limits.max_entries = 1;
         limits.total_bytes = limits.per_session_bytes;
-        let store = TranscriptStore::open(limits).await.unwrap();
+        let store = open(limits).await.unwrap();
         let old = store.create_session("old").await.unwrap();
         store.append("old", 0, b"old").await.unwrap();
         store.seal("old", &completed_seal(3)).await.unwrap();
@@ -2959,7 +2734,7 @@ mod tests {
         limits.per_session_bytes = 8;
         limits.max_entries = 1;
         limits.total_bytes = 8;
-        let store = TranscriptStore::open(limits).await.unwrap();
+        let store = open(limits).await.unwrap();
         let failed = failed_archive(&store, "failed", b"unsaved!").await;
         assert!(store.open_session("failed").await.unwrap().seal.is_none());
         assert!(store.append("failed", 8, b"still-failed").await.is_err());
@@ -2972,7 +2747,7 @@ mod tests {
         assert_eq!(
             rotations,
             vec![super::TranscriptRotation {
-                broker_id: String::new(),
+                broker_id: BROKER_A.to_string(),
                 session_id: "failed".into(),
                 freed_bytes: 0,
                 removed: true,
@@ -2992,7 +2767,7 @@ mod tests {
         limits.per_session_bytes = 8;
         limits.max_entries = 1;
         limits.total_bytes = 8;
-        let store = TranscriptStore::open(limits).await.unwrap();
+        let store = open(limits).await.unwrap();
         let failed = failed_archive(&store, "failed", b"unsaved!").await;
         std::fs::remove_file(&failed.path).unwrap();
         std::fs::create_dir(&failed.path).unwrap();
@@ -3027,7 +2802,7 @@ mod tests {
         assert_eq!(
             rotations,
             vec![super::TranscriptRotation {
-                broker_id: String::new(),
+                broker_id: BROKER_A.to_string(),
                 session_id: "failed".into(),
                 freed_bytes: 0,
                 removed: true
@@ -3041,7 +2816,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut limits = config(root.path());
         limits.per_session_bytes = 8;
-        let store = TranscriptStore::open(limits).await.unwrap();
+        let store = open(limits).await.unwrap();
         let opened = store.create_session("rewrite-retry").await.unwrap();
         store.append("rewrite-retry", 0, b"abcdefgh").await.unwrap();
         let temporary = opened.path.with_extension("log.tmp");
@@ -3079,7 +2854,7 @@ mod tests {
         let store = TranscriptStore::open_with_owner_limit(limits, 16)
             .await
             .unwrap()
-            .for_broker("owner")
+            .for_broker(BROKER_C)
             .unwrap();
         let old = store.create_session("blocked-old").await.unwrap();
         store.append("blocked-old", 0, b"12345678").await.unwrap();
@@ -3106,7 +2881,7 @@ mod tests {
     #[tokio::test]
     async fn ttl_reclaims_both_failed_and_unsealed_output_then_allows_continuation() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         let failed = failed_archive(&store, "failed", b"broken").await;
         let live = store.create_session("live").await.unwrap();
         store.append("live", 0, b"old").await.unwrap();
@@ -3147,7 +2922,7 @@ mod tests {
         use remote_exec_proto::wire_contract::*;
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path());
-        let store = TranscriptStore::open(config.clone()).await.unwrap();
+        let store = open(config.clone()).await.unwrap();
         store.create_session("typed").await.unwrap();
         store.append("typed", 0, b"pre").await.unwrap();
         let seal = TranscriptSeal {
@@ -3181,7 +2956,7 @@ mod tests {
                 .is_err()
         );
         drop(store);
-        let reopened = TranscriptStore::open(config).await.unwrap();
+        let reopened = open(config).await.unwrap();
         assert_eq!(
             reopened.open_session("typed").await.unwrap().seal,
             Some(seal)
@@ -3193,7 +2968,7 @@ mod tests {
     async fn zero_output_seal_validates_capture_cursor_and_survives_reopen() {
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path());
-        let store = TranscriptStore::open(config.clone()).await.unwrap();
+        let store = open(config.clone()).await.unwrap();
         store.create_session("zero").await.unwrap();
         assert!(store.seal("zero", &completed_seal(1)).await.is_err());
         assert!(store.open_session("zero").await.unwrap().seal.is_none());
@@ -3201,7 +2976,7 @@ mod tests {
         store.seal("zero", &seal).await.unwrap();
         drop(store);
         assert_eq!(
-            TranscriptStore::open(config)
+            open(config)
                 .await
                 .unwrap()
                 .open_session("zero")
@@ -3215,7 +2990,7 @@ mod tests {
     #[tokio::test]
     async fn failed_seal_persistence_cannot_publish_an_in_memory_completion() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         store.create_session("fault").await.unwrap();
         let temporary = super::metadata_path(root.path(), "fault").with_extension("tlv.tmp");
         std::fs::create_dir(&temporary).unwrap();
@@ -3230,7 +3005,7 @@ mod tests {
     #[tokio::test]
     async fn seal_waits_for_pending_output_and_retains_a_real_deferred_write_error() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         let opened = store.create_session("output-fault").await.unwrap();
         let readonly = tokio::fs::File::from_std(std::fs::File::open(&opened.path).unwrap());
         store
@@ -3268,7 +3043,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut config = config(root.path());
         config.per_session_bytes = 4;
-        let store = TranscriptStore::open(config).await.unwrap();
+        let store = open(config).await.unwrap();
         store.create_session("rotate").await.unwrap();
         for (offset, bytes) in [(0, b"abc"), (3, b"def"), (6, b"ghi")] {
             store.append("rotate", offset, bytes).await.unwrap();
@@ -3280,7 +3055,7 @@ mod tests {
     #[tokio::test]
     async fn logical_gaps_preserve_prefix_and_map_physical_reads_after_reopen() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         let opened = store.create_session("gap").await.unwrap();
         store.append("gap", 0, b"pre").await.unwrap();
         store
@@ -3327,7 +3102,7 @@ mod tests {
         };
         store.seal("gap", &seal).await.unwrap();
         drop(store);
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         let opened = store.open_session("gap").await.unwrap();
         assert_eq!(
             opened
@@ -3349,7 +3124,7 @@ mod tests {
     #[tokio::test]
     async fn gap_without_tail_advances_cursor_without_consuming_quota() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         let opened = store.create_session("empty-gap").await.unwrap();
         store
             .record_gap(
@@ -3388,7 +3163,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut limits = config(root.path());
         limits.per_session_bytes = 4;
-        let store = TranscriptStore::open(limits).await.unwrap();
+        let store = open(limits).await.unwrap();
         let opened = store.create_session("rotate-gap").await.unwrap();
         store.append("rotate-gap", 0, b"A").await.unwrap();
         store
@@ -3414,7 +3189,7 @@ mod tests {
         let mut limits = config(root.path());
         limits.per_session_bytes = 128;
         limits.total_bytes = 256;
-        let store = TranscriptStore::open(limits.clone()).await.unwrap();
+        let store = open(limits.clone()).await.unwrap();
         let opened = store.create_session("rotate-keeps-gap").await.unwrap();
         store
             .append("rotate-keeps-gap", 0, &[b'p'; 80])
@@ -3434,7 +3209,7 @@ mod tests {
         assert!(transcript.contains(&marker));
         drop(store);
 
-        let reopened = TranscriptStore::open(limits).await.unwrap();
+        let reopened = open(limits).await.unwrap();
         let metadata = reopened.open_session("rotate-keeps-gap").await.unwrap();
         assert_eq!(metadata.earliest_offset, 44);
         assert_eq!(metadata.gaps[0].marker_bytes, marker.len() as u64);
@@ -3449,7 +3224,7 @@ mod tests {
     #[tokio::test]
     async fn append_and_read_absolute_offsets() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         let opened = store.create_session("s1").await.unwrap();
         store.append("s1", 0, b"hello").await.unwrap();
         store.append("s1", 5, b" world").await.unwrap();
@@ -3462,7 +3237,7 @@ mod tests {
     #[tokio::test]
     async fn duplicate_append_is_idempotent() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         store.create_session("s1").await.unwrap();
         store.append("s1", 0, b"hello").await.unwrap();
         store.append("s1", 3, b"lo world").await.unwrap();
@@ -3472,7 +3247,7 @@ mod tests {
     #[tokio::test]
     async fn per_session_rotation_keeps_quota_and_records_no_gap() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         store.create_session("s1").await.unwrap();
         let rotations = store
             .append("s1", 0, "aé".repeat(20).as_bytes())
@@ -3502,7 +3277,7 @@ mod tests {
     #[tokio::test]
     async fn total_cap_evicts_finished_entries_first() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         store.create_session("done-old").await.unwrap();
         store.append("done-old", 0, &[b'x'; 32]).await.unwrap();
         store.seal("done-old", &completed_seal(32)).await.unwrap();
@@ -3535,7 +3310,7 @@ mod tests {
     #[tokio::test]
     async fn total_pressure_trims_in_bulk_without_removing_active_archives() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         store.create_session("old").await.unwrap();
         store.append("old", 0, &[b'a'; 32]).await.unwrap();
         store.create_session("next").await.unwrap();
@@ -3553,7 +3328,7 @@ mod tests {
         assert_eq!(
             rotations,
             vec![super::TranscriptRotation {
-                broker_id: String::new(),
+                broker_id: BROKER_A.to_string(),
                 session_id: "old".to_string(),
                 freed_bytes: 8,
                 removed: false,
@@ -3578,18 +3353,18 @@ mod tests {
     #[tokio::test]
     async fn metadata_reloads_offsets() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         store.create_session("s1").await.unwrap();
         store.append("s1", 0, b"hello").await.unwrap();
         drop(store);
-        let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+        let reopened = open(config(root.path())).await.unwrap();
         assert_eq!(reopened.entries().await[0].total_bytes, 5);
     }
 
     #[tokio::test]
     async fn ordinary_appends_keep_the_text_path_and_do_not_rewrite_metadata() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         let opened = store.create_session("append-only").await.unwrap();
         let metadata = super::metadata_path(root.path(), "append-only");
         let initial = std::fs::read(&metadata).unwrap();
@@ -3607,7 +3382,7 @@ mod tests {
         assert_eq!(std::fs::read(metadata).unwrap(), initial);
         assert!(!opened.path.with_extension("log.tmp").exists());
         drop(store);
-        let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+        let reopened = open(config(root.path())).await.unwrap();
         assert_eq!(reopened.offsets("append-only").await.unwrap(), (0, 9));
         assert_eq!(
             reopened.read("append-only", 0, 99).await.unwrap(),
@@ -3618,7 +3393,7 @@ mod tests {
     #[tokio::test]
     async fn overflow_reclaims_a_quarter_then_returns_to_append_only() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         let opened = store.create_session("bulk").await.unwrap();
         store.append("bulk", 0, &[b'a'; 32]).await.unwrap();
         let rotated = store.append("bulk", 32, b"B").await.unwrap().rotations;
@@ -3643,7 +3418,7 @@ mod tests {
     #[tokio::test]
     async fn reopen_recovers_a_contiguous_tail_after_a_checkpointed_gap() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         store.create_session("tail-gap").await.unwrap();
         store.append("tail-gap", 0, b"pre").await.unwrap();
         store
@@ -3652,7 +3427,7 @@ mod tests {
             .unwrap();
         store.append("tail-gap", 100, b"tail").await.unwrap();
         drop(store);
-        let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+        let reopened = open(config(root.path())).await.unwrap();
         assert_eq!(reopened.offsets("tail-gap").await.unwrap(), (0, 104));
         let tail = reopened.read_chunk("tail-gap", 3, 99).await.unwrap();
         assert_eq!(
@@ -3671,7 +3446,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_gap_checkpoint_is_retried_before_appending_its_tail() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         store.create_session("gap-retry").await.unwrap();
         store.append("gap-retry", 0, b"pre").await.unwrap();
         let temporary = super::metadata_path(root.path(), "gap-retry").with_extension("tlv.tmp");
@@ -3686,7 +3461,7 @@ mod tests {
         std::fs::remove_dir(temporary).unwrap();
         store.append("gap-retry", 100, b"tail").await.unwrap();
         drop(store);
-        let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+        let reopened = open(config(root.path())).await.unwrap();
         assert_eq!(reopened.offsets("gap-retry").await.unwrap(), (0, 104));
         assert_eq!(reopened.read("gap-retry", 100, 99).await.unwrap(), b"tail");
     }
@@ -3694,7 +3469,7 @@ mod tests {
     #[tokio::test]
     async fn one_archive_waiter_does_not_hold_the_catalog_or_another_archive() {
         let root = tempfile::tempdir().unwrap();
-        let store = std::sync::Arc::new(TranscriptStore::open(config(root.path())).await.unwrap());
+        let store = std::sync::Arc::new(open(config(root.path())).await.unwrap());
         store.create_session("blocked").await.unwrap();
         store.create_session("other").await.unwrap();
         let archive = store.find("blocked").await.unwrap();
@@ -3715,7 +3490,7 @@ mod tests {
     #[tokio::test]
     async fn count_pressure_preserves_unsealed_output_but_ttl_reclaims_it() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         store.create_session("old").await.unwrap();
         store.seal("old", &completed_seal(0)).await.unwrap();
         store.create_session("new").await.unwrap();
@@ -3749,7 +3524,7 @@ mod tests {
     #[tokio::test]
     async fn maintenance_keeps_successful_rotations_when_another_history_cannot_be_deleted() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         let old = store.create_session("old-cleanup").await.unwrap();
         store.seal("old-cleanup", &completed_seal(0)).await.unwrap();
         let blocked = store.create_session("blocked-cleanup").await.unwrap();
@@ -3784,7 +3559,7 @@ mod tests {
     #[tokio::test]
     async fn reopen_drops_only_an_incomplete_final_utf8_character() {
         let root = tempfile::tempdir().unwrap();
-        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         let opened = store.create_session("partial").await.unwrap();
         store.append("partial", 0, b"good").await.unwrap();
         drop(store);
@@ -3795,7 +3570,7 @@ mod tests {
             .unwrap()
             .write_all(&[0xe2, 0x82])
             .unwrap();
-        let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+        let reopened = open(config(root.path())).await.unwrap();
         assert_eq!(reopened.offsets("partial").await.unwrap(), (0, 4));
         assert_eq!(std::fs::read(opened.path).unwrap(), b"good");
     }
@@ -3812,7 +3587,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let root = tempfile::tempdir().unwrap();
-            let store = TranscriptStore::open(config(root.path())).await.unwrap();
+            let store = open(config(root.path())).await.unwrap();
             let opened = store.create_session("cancelled").await.unwrap();
             // Hold the sole blocking worker so the owned file write is really
             // pending when its waiting future is cancelled, independent of disk
@@ -3846,7 +3621,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let root = tempfile::tempdir().unwrap();
-            let store = TranscriptStore::open(config(root.path())).await.unwrap();
+            let store = open(config(root.path())).await.unwrap();
             let opened = store.create_session("compact-cancel").await.unwrap();
             store
                 .append("compact-cancel", 0, b"abcdefghijklmnop")
@@ -3868,7 +3643,7 @@ mod tests {
             assert_eq!(store.offsets("compact-cancel").await.unwrap(), (8, 16));
             assert_eq!(std::fs::read(&opened.path).unwrap(), b"ijklmnop");
             drop(store);
-            let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+            let reopened = open(config(root.path())).await.unwrap();
             assert_eq!(reopened.offsets("compact-cancel").await.unwrap(), (8, 16));
             assert_eq!(
                 reopened.read("compact-cancel", 0, 99).await.unwrap(),
@@ -3889,7 +3664,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let root = tempfile::tempdir().unwrap();
-            let store = TranscriptStore::open(config(root.path())).await.unwrap();
+            let store = open(config(root.path())).await.unwrap();
             store.create_session("checkpoint-cancel").await.unwrap();
             store.append("checkpoint-cancel", 0, b"pre").await.unwrap();
             let archive = store.find("checkpoint-cancel").await.unwrap();
@@ -3922,7 +3697,7 @@ mod tests {
                 .await
                 .unwrap();
             drop(store);
-            let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+            let reopened = open(config(root.path())).await.unwrap();
             assert_eq!(
                 reopened.offsets("checkpoint-cancel").await.unwrap(),
                 (0, 204)
@@ -3951,7 +3726,7 @@ mod tests {
             // A completed retirement receipt must be finalized independently
             // of both configured TTL and the remaining quota pressure.
             limits.ttl = Duration::from_secs(u64::MAX);
-            let store = TranscriptStore::open(limits).await.unwrap();
+            let store = open(limits).await.unwrap();
             let opened = store.create_session("remove-cancel").await.unwrap();
             store.append("remove-cancel", 0, b"old text").await.unwrap();
             store
@@ -3981,7 +3756,7 @@ mod tests {
             assert_eq!(
                 rotations,
                 vec![super::TranscriptRotation {
-                    broker_id: String::new(),
+                    broker_id: BROKER_A.to_string(),
                     session_id: "remove-cancel".to_string(),
                     freed_bytes: 8,
                     removed: true,
@@ -4017,7 +3792,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let root = tempfile::tempdir().unwrap();
-            let store = TranscriptStore::open(config(root.path())).await.unwrap();
+            let store = open(config(root.path())).await.unwrap();
             let opened = store.create_session("repair-cancel").await.unwrap();
             store.append("repair-cancel", 0, b"good").await.unwrap();
             // Model an accepted append stopped inside its final UTF-8 character.
@@ -4055,7 +3830,7 @@ mod tests {
                 "goodtail€!".as_bytes()
             );
             drop(store);
-            let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
+            let reopened = open(config(root.path())).await.unwrap();
             assert_eq!(reopened.offsets("repair-cancel").await.unwrap(), (0, 12));
             assert_eq!(
                 reopened.read("repair-cancel", 0, 99).await.unwrap(),

@@ -126,6 +126,7 @@ ca_pem = "/etc/remote-exec/ca.pem"
 # it. Later output can recreate the file. Limits are soft: large output may lose
 # an older prefix, and store pressure reclaims older archives. The per-broker
 # limit above applies alongside total_bytes, including archives from prior runs.
+# Historical transcript layouts require a fresh output directory on upgrade.
 #[exec_output]
 #enabled = true
 #dir = "/var/lib/remote-exec/transcripts"

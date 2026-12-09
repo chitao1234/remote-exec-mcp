@@ -122,12 +122,20 @@ mod tests {
             dir: dir.path().to_path_buf(),
             ..Default::default()
         };
-        let first = TranscriptStore::open(config.clone()).await.unwrap();
+        let first = TranscriptStore::open_with_owner_limit(config.clone(), u64::MAX)
+            .await
+            .unwrap();
         assert!(dir.path().join("transcr.lck").is_file());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-        assert!(TranscriptStore::open(config.clone()).await.is_err());
+        assert!(
+            TranscriptStore::open_with_owner_limit(config.clone(), u64::MAX)
+                .await
+                .is_err()
+        );
         drop(first);
-        TranscriptStore::open(config).await.unwrap();
+        TranscriptStore::open_with_owner_limit(config, u64::MAX)
+            .await
+            .unwrap();
     }
 
     #[test]
