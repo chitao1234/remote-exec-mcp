@@ -4,7 +4,6 @@
 
 #include "core/id_tlv_store.h"
 #include "core/owned_bytes.h"
-#include "core/reconnect_diagnostics.h"
 #include "core/state_lock.h"
 #include "generated/wire_types.h"
 #include <atomic>
@@ -388,7 +387,7 @@ private:
     // Declared first so the lifetime lock outlives all open payload files.
     std::unique_ptr<StateLock> root_lock_;
     mutable std::mutex mutex_;
-    ReconnectDiagnostics maintenance_diagnostics_;
+    bool maintenance_failed_ = false;
     Config config_;
     // Catalog lock never nests with Entry::mutex; cached statistics are only
     // maintenance hints, rechecked under the selected archive's operation lock.

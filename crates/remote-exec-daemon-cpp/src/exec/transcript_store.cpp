@@ -629,23 +629,22 @@ bool TranscriptStore::maintenance(std::string* error, const std::string& owner_f
     }
     // Reporting state belongs to this store and uses its existing catalog
     // lock; no archive operation lock is held here.
-    LogLevel level = LOG_DEBUG;
-    ReconnectDiagnostics::Recovery recovery{false, 0U, 0U};
+    bool report_failure = false;
+    bool report_recovery = false;
     {
         std::lock_guard<std::mutex> catalog(mutex_);
-        if (!healthy)
-            level = maintenance_diagnostics_.failed(clock, failure, false);
-        else
-            recovery = maintenance_diagnostics_.activated(clock);
+        if (!healthy && !maintenance_failed_) {
+            maintenance_failed_ = true;
+            report_failure = true;
+        } else if (healthy && maintenance_failed_) {
+            maintenance_failed_ = false;
+            report_recovery = true;
+        }
     }
-    if (!healthy)
-        REMOTE_EXEC_CPP_LOG(level, "transcript", "maintenance: " + failure);
-    else if (recovery.recovered)
-        REMOTE_EXEC_CPP_LOG(
-            LOG_INFO,
-            "transcript",
-            "maintenance recovered; suppressed=" + std::to_string(recovery.suppressed)
-        );
+    if (report_failure)
+        REMOTE_EXEC_CPP_LOG(LOG_WARN, "transcript", "maintenance: " + failure);
+    else if (report_recovery)
+        REMOTE_EXEC_CPP_LOG(LOG_INFO, "transcript", "maintenance recovered");
     return healthy;
 }
 

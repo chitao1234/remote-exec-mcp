@@ -136,8 +136,8 @@ struct Archive {
     inactive: std::sync::atomic::AtomicBool,
     total: Arc<std::sync::atomic::AtomicU64>,
     owner_total: Arc<std::sync::atomic::AtomicU64>,
-    // Diagnostics belong to this archive's maintenance, not its write result.
-    maintenance_failure: std::sync::Mutex<Option<String>>,
+    // Suppress repeated warnings for one maintenance failure episode.
+    maintenance_failure: std::sync::Mutex<bool>,
 }
 
 impl Archive {
@@ -155,32 +155,30 @@ impl Archive {
             operation: Arc::new(Mutex::new(entry)),
             total,
             owner_total,
-            maintenance_failure: std::sync::Mutex::new(None),
+            maintenance_failure: std::sync::Mutex::new(false),
         }
     }
 
     fn maintenance_failed(&self, id: &TranscriptKey, operation: &str, error: &std::io::Error) {
-        // Owner quota and global retention may reach the same failed cleanup.
-        // Their scheduling labels must not turn it into alternating warnings.
-        let reason = error.to_string();
-        let mut previous = self
+        let mut failed = self
             .maintenance_failure
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if previous.as_ref() != Some(&reason) {
-            tracing::warn!(session_id = %id, %operation, %reason, "transcript maintenance failed; retaining cleanup ownership");
-            *previous = Some(reason);
+        if !*failed {
+            tracing::warn!(session_id = %id, %operation, error = %error, "transcript maintenance failed; retaining cleanup ownership");
+            *failed = true;
         }
     }
 
     fn maintenance_recovered(&self, id: &TranscriptKey) {
-        if self
-            .maintenance_failure
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-            .is_some()
-        {
+        let recovered = {
+            let mut failed = self
+                .maintenance_failure
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::replace(&mut *failed, false)
+        };
+        if recovered {
             tracing::info!(session_id = %id, "transcript maintenance recovered");
         }
     }
