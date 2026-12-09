@@ -515,6 +515,7 @@ impl ExecView {
     pub(crate) async fn prepare_fetch(
         self: &Arc<Self>,
         max: Option<u32>,
+        mut handoff: ExecFetchHandoff,
     ) -> anyhow::Result<ExecFetchHandoff> {
         let gate = self.fetch_gate.clone().lock_owned().await;
         let _capture = self.capture_lock.lock().await;
@@ -551,84 +552,126 @@ impl ExecView {
             running: record.completion.is_none(),
             error,
         };
-        let receipt = ExecDeliveryReceipt {
-            through: fetch.to_offset,
-            terminal: !fetch.running,
-            view: self.clone(),
-            _gate: gate,
-            creation: None,
-        };
-        Ok(ExecFetchHandoff { fetch, receipt })
-    }
-}
-pub(crate) struct ExecFetchHandoff {
-    fetch: ExecFetch,
-    receipt: ExecDeliveryReceipt,
-}
-impl ExecFetchHandoff {
-    #[cfg(test)]
-    pub(crate) fn fetch(&self) -> &ExecFetch {
-        &self.fetch
-    }
-    pub(crate) fn into_parts(self) -> (ExecFetch, ExecDeliveryReceipt) {
-        (self.fetch, self.receipt)
-    }
-    pub(crate) fn with_creation(mut self, creation: ExecCreationInterest) -> Self {
-        self.receipt.creation = Some(creation);
-        self
-    }
-    #[cfg(test)]
-    pub(crate) fn accept(self) {
-        self.receipt.accept();
+        handoff.prepare(fetch, self.clone(), gate);
+        Ok(handoff)
     }
 }
 
-/// The publication boundary retains only delivery metadata and its gate. The
-/// rendered output allocation has already moved into the caller's result.
-pub(crate) struct ExecDeliveryReceipt {
-    through: u64,
-    terminal: bool,
-    view: Arc<ExecView>,
-    _gate: OwnedMutexGuard<()>,
-    creation: Option<ExecCreationInterest>,
+enum ExecFetchHandoffState {
+    AwaitingFetch {
+        creation: Option<CancellationToken>,
+    },
+    Prepared {
+        fetch: Option<ExecFetch>,
+        through: u64,
+        terminal: bool,
+        view: Arc<ExecView>,
+        gate: OwnedMutexGuard<()>,
+        creation: Option<CancellationToken>,
+    },
+    Published,
 }
-impl ExecDeliveryReceipt {
-    pub(crate) fn accept(mut self) {
-        self.view.sessions.publish_delivered(
-            &self.view.public_session_id,
-            self.through,
-            self.terminal,
-        );
-        let mut cache = self.view.cache.lock().unwrap_or_else(|p| p.into_inner());
-        cache.delta.discard_through(self.through);
-        cache.delta.discard_gaps_through(self.through);
-        if let Some(creation) = self.creation.take() {
-            creation.accept();
-        }
-    }
+
+pub(crate) struct ExecFetchHandoff {
+    state: ExecFetchHandoffState,
 }
-pub(crate) struct ExecCreationInterest {
-    cancel: CancellationToken,
-    accepted: bool,
-}
-impl ExecCreationInterest {
-    pub(crate) fn new() -> Self {
+impl ExecFetchHandoff {
+    pub(crate) fn for_creation() -> Self {
         Self {
-            cancel: CancellationToken::new(),
-            accepted: false,
+            state: ExecFetchHandoffState::AwaitingFetch {
+                creation: Some(CancellationToken::new()),
+            },
         }
     }
-    pub(crate) fn cancellation(&self) -> CancellationToken {
-        self.cancel.clone()
+
+    pub(crate) fn for_poll() -> Self {
+        Self {
+            state: ExecFetchHandoffState::AwaitingFetch { creation: None },
+        }
     }
-    fn accept(mut self) {
-        self.accepted = true;
+
+    pub(crate) fn cancellation(&self) -> CancellationToken {
+        match &self.state {
+            ExecFetchHandoffState::AwaitingFetch {
+                creation: Some(cancel),
+            } => cancel.clone(),
+            _ => panic!("exec creation cancellation is no longer available"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fetch(&self) -> &ExecFetch {
+        match &self.state {
+            ExecFetchHandoffState::Prepared {
+                fetch: Some(fetch), ..
+            } => fetch,
+            _ => panic!("exec fetch is no longer available"),
+        }
+    }
+
+    pub(crate) fn take_fetch(&mut self) -> ExecFetch {
+        match &mut self.state {
+            ExecFetchHandoffState::Prepared { fetch, .. } => {
+                fetch.take().expect("exec fetch is only consumed once")
+            }
+            _ => panic!("exec fetch has not been prepared"),
+        }
+    }
+
+    fn prepare(&mut self, fetch: ExecFetch, view: Arc<ExecView>, gate: OwnedMutexGuard<()>) {
+        let creation = match &mut self.state {
+            ExecFetchHandoffState::AwaitingFetch { creation } => creation.take(),
+            _ => panic!("exec fetch handoff can only be prepared once"),
+        };
+        self.state = ExecFetchHandoffState::Prepared {
+            through: fetch.to_offset,
+            terminal: !fetch.running,
+            fetch: Some(fetch),
+            view,
+            gate,
+            creation,
+        };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accept(self) {
+        self.publish();
+    }
+
+    pub(crate) fn publish(mut self) {
+        assert!(
+            matches!(&self.state, ExecFetchHandoffState::Prepared { .. }),
+            "only a prepared exec fetch can be published"
+        );
+        let state = std::mem::replace(&mut self.state, ExecFetchHandoffState::Published);
+        let ExecFetchHandoffState::Prepared {
+            through,
+            terminal,
+            view,
+            gate: _gate,
+            creation: _,
+            fetch: _,
+        } = state
+        else {
+            unreachable!("prepared exec fetch state was checked above")
+        };
+        view.sessions
+            .publish_delivered(&view.public_session_id, through, terminal);
+        let mut cache = view.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.delta.discard_through(through);
+        cache.delta.discard_gaps_through(through);
     }
 }
-impl Drop for ExecCreationInterest {
+
+impl Drop for ExecFetchHandoff {
     fn drop(&mut self) {
-        if !self.accepted {
-            self.cancel.cancel();
+        let creation = match &self.state {
+            ExecFetchHandoffState::AwaitingFetch { creation }
+            | ExecFetchHandoffState::Prepared { creation, .. } => creation,
+            ExecFetchHandoffState::Published => return,
+        };
+        if let Some(creation) = creation {
+            creation.cancel();
         }
     }
 }
@@ -2277,7 +2320,7 @@ mod tests {
         })
         .await
         .expect("mapping removal must end the 30s wait");
-        let Err(error) = view.prepare_fetch(None).await else {
+        let Err(error) = view.prepare_fetch(None, ExecFetchHandoff::for_poll()).await else {
             panic!("removed mapping must fail the output fetch");
         };
         let error = error.downcast_ref::<DomainError>().unwrap();
@@ -2558,7 +2601,9 @@ mod tests {
         }
     }
     async fn offer(view: &Arc<ExecView>) -> ExecFetchHandoff {
-        view.prepare_fetch(Some(100)).await.unwrap()
+        view.prepare_fetch(Some(100), ExecFetchHandoff::for_poll())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -3430,6 +3475,29 @@ mod tests {
         assert!(next.fetch().text.is_empty());
         assert!(!next.fetch().text.contains("output gap"));
     }
+
+    #[tokio::test]
+    async fn exec_handoff_cancels_unpublished_creation_and_disarms_on_publish() {
+        let (_root, _transcripts, view, sessions) = context().await;
+        view.append(0, "output").await.unwrap();
+
+        let abandoned = ExecFetchHandoff::for_creation();
+        let abandoned_cancel = abandoned.cancellation();
+        let prepared = view.prepare_fetch(Some(100), abandoned).await.unwrap();
+        drop(prepared);
+        assert!(abandoned_cancel.is_cancelled());
+        assert_eq!(sessions.delivered_through(&view.public_session_id), 0);
+
+        let published = ExecFetchHandoff::for_creation();
+        let published_cancel = published.cancellation();
+        let mut prepared = view.prepare_fetch(Some(100), published).await.unwrap();
+        assert_eq!(prepared.fetch().text, "output");
+        let _fetch = prepared.take_fetch();
+        prepared.publish();
+        assert!(!published_cancel.is_cancelled());
+        assert_eq!(sessions.delivered_through(&view.public_session_id), 6);
+    }
+
     #[tokio::test]
     async fn zero_output_terminal_delivery_is_explicit() {
         let (_root, _transcripts, view, sessions) = context().await;

@@ -1298,7 +1298,14 @@ mod recovery_tests {
             .view
             .wait_until_finished(std::time::Duration::from_secs(5))
             .await;
-        let fetch = started.view.prepare_fetch(Some(100)).await.unwrap();
+        let fetch = started
+            .view
+            .prepare_fetch(
+                Some(100),
+                crate::exec_transcripts::ExecFetchHandoff::for_poll(),
+            )
+            .await
+            .unwrap();
         assert!(fetch.fetch().text.contains("fresh"));
         fetch.accept();
         state.shutdown_connections().await;
@@ -1711,7 +1718,13 @@ mod recovery_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let offered = view.prepare_fetch(Some(100)).await.unwrap();
+            let offered = view
+                .prepare_fetch(
+                    Some(100),
+                    crate::exec_transcripts::ExecFetchHandoff::for_poll(),
+                )
+                .await
+                .unwrap();
             let fetch = offered.fetch().clone();
             offered.accept();
             assert_eq!(fetch.text, "tail");

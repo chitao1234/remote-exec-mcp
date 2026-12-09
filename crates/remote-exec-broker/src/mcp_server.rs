@@ -25,7 +25,7 @@ use remote_exec_proto::rpc::RpcErrorCode;
 pub struct ToolCallOutput {
     pub content: Vec<ContentBlock>,
     pub structured: Option<serde_json::Value>,
-    exec_handoff: Option<crate::exec_transcripts::ExecDeliveryReceipt>,
+    exec_handoff: Option<crate::exec_transcripts::ExecFetchHandoff>,
     forward_handoff: Option<crate::port_forward::ForwardResultHandoff>,
 }
 
@@ -77,7 +77,7 @@ impl ToolCallOutput {
 
     pub(crate) fn with_exec_handoff(
         mut self,
-        handoff: crate::exec_transcripts::ExecDeliveryReceipt,
+        handoff: crate::exec_transcripts::ExecFetchHandoff,
     ) -> Self {
         self.exec_handoff = Some(handoff);
         self
@@ -97,7 +97,7 @@ impl ToolCallOutput {
             result.structured_content = self.structured;
         }
         if let Some(handoff) = self.exec_handoff {
-            handoff.accept();
+            handoff.publish();
         }
         if let Some(handoff) = self.forward_handoff {
             handoff.accept();
