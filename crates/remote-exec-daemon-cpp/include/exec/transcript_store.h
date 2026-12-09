@@ -205,46 +205,27 @@ public:
         // Error-path classification under this archive's operation lock.
         // A missing half-pair is damage, never normal retention expiry.
         bool missing() const;
-        bool open_session(const std::string& id, TranscriptOpenResult* result, std::string* error);
+        bool open_session(TranscriptOpenResult* result, std::string* error);
         bool create_session(
-            const std::string& id,
             TranscriptOpenResult* result,
             std::string* error,
             bool* already_exists = nullptr
         );
         bool continue_session(
-            const std::string& id,
             std::uint64_t from_offset,
             TranscriptOpenResult* result,
             std::string* error
         );
-        bool append(
-            const std::string& id,
-            std::uint64_t from_offset,
-            const std::string& bytes,
-            std::string* error
-        );
-        bool append(
-            const std::string& id,
-            std::uint64_t from_offset,
-            ByteView bytes,
-            std::string* error
-        );
-        bool append(
-            const std::string& id,
-            std::uint64_t from_offset,
-            const OwnedBytes& bytes,
-            std::string* error
-        );
+        bool append(std::uint64_t from_offset, const std::string& bytes, std::string* error);
+        bool append(std::uint64_t from_offset, ByteView bytes, std::string* error);
+        bool append(std::uint64_t from_offset, const OwnedBytes& bytes, std::string* error);
         bool record_gap(
-            const std::string& id,
             std::uint64_t from_offset,
             std::uint64_t to_offset,
             TranscriptGapReason reason,
             std::string* error
         );
         bool read(
-            const std::string& id,
             std::uint64_t from_offset,
             std::size_t max_bytes,
             std::string* bytes,
@@ -255,18 +236,12 @@ public:
             std::uint64_t* file_offset = nullptr
         );
         bool rotate_for_quota(
-            const std::string& id,
             std::uint64_t max_free,
             std::uint64_t* freed_bytes,
             std::string* error
         );
-        bool seal(
-            const std::string& id,
-            const remote_exec::wire::TranscriptSeal& value,
-            std::string* error
-        );
+        bool seal(const remote_exec::wire::TranscriptSeal& value, std::string* error);
         bool offsets(
-            const std::string& id,
             std::uint64_t* earliest_offset,
             std::uint64_t* total_bytes,
             std::string* error

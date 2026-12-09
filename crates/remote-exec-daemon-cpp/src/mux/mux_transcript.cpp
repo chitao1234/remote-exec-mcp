@@ -177,14 +177,13 @@ void MuxSession::submit_transcript(
                         bool success = false;
                         switch (open.mode) {
                         case remote_exec::wire::TranscriptOpenMode::CreateNew:
-                            success = locked.create_session(id, &opened, &error, &occupied);
+                            success = locked.create_session(&opened, &error, &occupied);
                             break;
                         case remote_exec::wire::TranscriptOpenMode::Resume:
-                            success = locked.open_session(id, &opened, &error);
+                            success = locked.open_session(&opened, &error);
                             break;
                         case remote_exec::wire::TranscriptOpenMode::Continue:
-                            success =
-                                locked.continue_session(id, open.from_offset, &opened, &error);
+                            success = locked.continue_session(open.from_offset, &opened, &error);
                             break;
                         }
                         if (!success) {
@@ -224,7 +223,7 @@ void MuxSession::submit_transcript(
                         return;
                     }
                     if (job->kind == MessageKind::RawData) {
-                        if (!locked.append(id, job->append_from, job->body, &error)) {
+                        if (!locked.append(job->append_from, job->body, &error)) {
                             job->error(remote_exec::contract::RpcErrorCode::Internal, error);
                             return;
                         }
@@ -246,7 +245,6 @@ void MuxSession::submit_transcript(
                             }
                             auto reason = TranscriptGapReason::from_wire(gap.reason);
                             if (!locked.record_gap(
-                                    id,
                                     gap.from_offset,
                                     gap.to_offset,
                                     std::move(reason),
@@ -273,7 +271,6 @@ void MuxSession::submit_transcript(
                             std::string bytes;
                             remote_exec::wire::TranscriptReadResult value;
                             if (!locked.read(
-                                    id,
                                     read.from_offset,
                                     static_cast<std::size_t>(
                                         std::min<std::uint64_t>(read.max_bytes, 64U * 1024U)
@@ -313,13 +310,13 @@ void MuxSession::submit_transcript(
                                 );
                                 return;
                             }
-                            if (!locked.seal(id, seal, &error)) {
+                            if (!locked.seal(seal, &error)) {
                                 job->error(remote_exec::contract::RpcErrorCode::Internal, error);
                                 return;
                             }
                             remote_exec::wire::TranscriptSealed value;
                             std::uint64_t through = 0U;
-                            if (!locked.offsets(id, &value.earliest_offset, &through, &error)) {
+                            if (!locked.offsets(&value.earliest_offset, &through, &error)) {
                                 job->error(remote_exec::contract::RpcErrorCode::Internal, error);
                                 return;
                             }
@@ -334,7 +331,7 @@ void MuxSession::submit_transcript(
                         }
                     }
                     remote_exec::wire::TranscriptAck ack;
-                    if (!locked.offsets(id, &ack.earliest_offset, &ack.through_offset, &error)) {
+                    if (!locked.offsets(&ack.earliest_offset, &ack.through_offset, &error)) {
                         job->error(remote_exec::contract::RpcErrorCode::Internal, error);
                         return;
                     }

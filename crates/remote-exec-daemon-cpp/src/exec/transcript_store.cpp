@@ -1623,81 +1623,53 @@ bool TranscriptStore::Locked::missing() const {
            && errno == ENOENT;
 }
 
-bool TranscriptStore::Locked::open_session(
-    const std::string& id,
-    TranscriptOpenResult* result,
-    std::string* error
-) {
-    if (id != entry_.id)
-        throw std::logic_error("transcript operation crossed archive ownership");
+bool TranscriptStore::Locked::open_session(TranscriptOpenResult* result, std::string* error) {
     return store_.open_session_locked(entry_, result, error, OpenMode::Existing, 0U);
 }
 bool TranscriptStore::Locked::create_session(
-    const std::string& id,
     TranscriptOpenResult* result,
     std::string* error,
     bool* already_exists
 ) {
-    if (id != entry_.id)
-        throw std::logic_error("transcript operation crossed archive ownership");
     return store_.open_session_locked(entry_, result, error, OpenMode::New, 0U, already_exists);
 }
 bool TranscriptStore::Locked::continue_session(
-    const std::string& id,
     std::uint64_t from_offset,
     TranscriptOpenResult* result,
     std::string* error
 ) {
-    if (id != entry_.id)
-        throw std::logic_error("transcript operation crossed archive ownership");
     return store_.open_session_locked(entry_, result, error, OpenMode::Continue, from_offset);
 }
 bool TranscriptStore::Locked::append(
-    const std::string& id,
     std::uint64_t from,
     const std::string& bytes,
     std::string* error
 ) {
     return append(
-        id,
         from,
         ByteView(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()),
         error
     );
 }
-bool TranscriptStore::Locked::append(
-    const std::string& id,
-    std::uint64_t from,
-    ByteView bytes,
-    std::string* error
-) {
-    if (id != entry_.id)
-        throw std::logic_error("transcript operation crossed archive ownership");
+bool TranscriptStore::Locked::append(std::uint64_t from, ByteView bytes, std::string* error) {
     return store_.append_locked(entry_, from, bytes, error);
 }
 bool TranscriptStore::Locked::append(
-    const std::string& id,
     std::uint64_t from,
     const OwnedBytes& bytes,
     std::string* error
 ) {
-    if (id != entry_.id)
-        throw std::logic_error("transcript operation crossed archive ownership");
     return store_.append_locked(entry_, from, ByteView(), error, &bytes);
 }
 bool TranscriptStore::Locked::record_gap(
-    const std::string& id,
     std::uint64_t from,
     std::uint64_t to,
     TranscriptGapReason reason,
     std::string* error
 ) {
-    if (id != entry_.id)
-        throw std::logic_error("transcript operation crossed archive ownership");
     return store_.record_gap_locked(entry_, from, to, std::move(reason), error);
 }
 bool TranscriptStore::Locked::read(
-    const std::string& id,
     std::uint64_t from,
     std::size_t max,
     std::string* bytes,
@@ -1707,19 +1679,14 @@ bool TranscriptStore::Locked::read(
     std::string* error,
     std::uint64_t* physical
 ) {
-    if (id != entry_.id)
-        throw std::logic_error("transcript operation crossed archive ownership");
     return store_
         .read_locked(entry_, from, max, bytes, actual_from, total, earliest, error, physical);
 }
 bool TranscriptStore::Locked::rotate_for_quota(
-    const std::string& id,
     std::uint64_t max,
     std::uint64_t* freed,
     std::string* error
 ) {
-    if (id != entry_.id)
-        throw std::logic_error("transcript operation crossed archive ownership");
     std::uint64_t reclaimed = 0U;
     const bool ok = store_.rotate_for_quota_locked(entry_, max, &reclaimed, error);
     if (freed)
@@ -1727,22 +1694,16 @@ bool TranscriptStore::Locked::rotate_for_quota(
     return ok;
 }
 bool TranscriptStore::Locked::seal(
-    const std::string& id,
     const remote_exec::wire::TranscriptSeal& value,
     std::string* error
 ) {
-    if (id != entry_.id)
-        throw std::logic_error("transcript operation crossed archive ownership");
     return store_.seal_locked(entry_, value, error);
 }
 bool TranscriptStore::Locked::offsets(
-    const std::string& id,
     std::uint64_t* earliest,
     std::uint64_t* total,
     std::string* error
 ) const {
-    if (id != entry_.id)
-        throw std::logic_error("transcript operation crossed archive ownership");
     return store_.offsets_locked(entry_, earliest, total, error);
 }
 bool TranscriptStore::open_session(
@@ -1756,7 +1717,7 @@ bool TranscriptStore::open_session(
         broker_id,
         id,
         {},
-        [&](Locked& view) { ok = view.open_session(id, result, error); },
+        [&](Locked& view) { ok = view.open_session(result, error); },
         error
     );
     return performed && ok;
@@ -1773,7 +1734,7 @@ bool TranscriptStore::create_session(
         broker_id,
         id,
         {},
-        [&](Locked& view) { ok = view.create_session(id, result, error, already_exists); },
+        [&](Locked& view) { ok = view.create_session(result, error, already_exists); },
         error
     );
     return performed && ok;
@@ -1790,7 +1751,7 @@ bool TranscriptStore::continue_session(
         broker_id,
         id,
         {},
-        [&](Locked& view) { ok = view.continue_session(id, from_offset, result, error); },
+        [&](Locked& view) { ok = view.continue_session(from_offset, result, error); },
         error
     );
     return performed && ok;
@@ -1807,7 +1768,7 @@ bool TranscriptStore::append(
         broker_id,
         id,
         {},
-        [&](Locked& view) { ok = view.append(id, from, bytes, error); },
+        [&](Locked& view) { ok = view.append(from, bytes, error); },
         error
     );
     return performed && ok;
@@ -1825,7 +1786,7 @@ bool TranscriptStore::record_gap(
         broker_id,
         id,
         {},
-        [&](Locked& view) { ok = view.record_gap(id, from, to, std::move(reason), error); },
+        [&](Locked& view) { ok = view.record_gap(from, to, std::move(reason), error); },
         error
     );
     return performed && ok;
@@ -1848,7 +1809,7 @@ bool TranscriptStore::read(
         id,
         {},
         [&](Locked& view) {
-            ok = view.read(id, from, max, bytes, actual_from, total, earliest, error, physical);
+            ok = view.read(from, max, bytes, actual_from, total, earliest, error, physical);
         },
         error
     );
@@ -1866,7 +1827,7 @@ bool TranscriptStore::rotate_for_quota(
         broker_id,
         id,
         {},
-        [&](Locked& view) { ok = view.rotate_for_quota(id, max, freed, error); },
+        [&](Locked& view) { ok = view.rotate_for_quota(max, freed, error); },
         error
     );
     return performed && ok;
@@ -1879,7 +1840,7 @@ bool TranscriptStore::seal(
 ) {
     bool ok = false;
     const bool performed =
-        perform(broker_id, id, {}, [&](Locked& view) { ok = view.seal(id, value, error); }, error);
+        perform(broker_id, id, {}, [&](Locked& view) { ok = view.seal(value, error); }, error);
     return performed && ok;
 }
 bool TranscriptStore::offsets(

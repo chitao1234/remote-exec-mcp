@@ -379,8 +379,8 @@ void test_transcript_history_cleanup_updates_store_owned_byte_accounting() {
                     "old",
                     {},
                     [&](TranscriptStore::Locked& view) {
-                        TEST_ASSERT(view.append("old", 4U, "next", &error));
-                        TEST_ASSERT(view.open_session("old", &opened, &error));
+                        TEST_ASSERT(view.append(4U, "next", &error));
+                        TEST_ASSERT(view.open_session(&opened, &error));
                         TEST_ASSERT(opened.earliest_offset == 4U && opened.total_bytes == 8U);
                         TEST_ASSERT(read_text_file(test_fs::path(path)) == "next");
                     }
@@ -415,7 +415,7 @@ void test_transcript_expired_owner_does_not_cancel_an_accepted_store_operation()
                     old_entered.set_value();
                     release.wait();
                     std::uint64_t freed = 0U;
-                    TEST_ASSERT(locked.rotate_for_quota("shared", 4U, &freed, nullptr));
+                    TEST_ASSERT(locked.rotate_for_quota(4U, &freed, nullptr));
                     TEST_ASSERT(freed == 4U);
                 }
             ));
@@ -430,7 +430,7 @@ void test_transcript_expired_owner_does_not_cancel_an_accepted_store_operation()
                 {},
                 [&](TranscriptStore::Locked& locked) {
                     std::string error;
-                    TEST_ASSERT(locked.append("shared", 4U, "next", &error));
+                    TEST_ASSERT(locked.append(4U, "next", &error));
                     replacement_ran.store(true);
                 }
             ));
