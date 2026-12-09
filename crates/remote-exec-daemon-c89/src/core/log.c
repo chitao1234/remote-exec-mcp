@@ -166,49 +166,57 @@ void rex_log_apiret(rex_log_line *line, unsigned long rc)
     rex_log_uint(line, "apiret", rc);
 }
 
-static void log_timestamp(char *out, rex_size capacity)
+static rex_bool append_timestamp(rex_text *text)
 {
 #if defined(REX_PLATFORM_OS2)
     DATETIME now;
     memset(&now, 0, sizeof(now));
-    if (DosGetDateTime(&now) != NO_ERROR) {
-        snprintf(out, capacity, "0000-00-00 00:00:00.000");
-        return;
-    }
-    snprintf(
-        out,
-        capacity,
-        "%04u-%02u-%02u %02u:%02u:%02u.%03u",
-        (unsigned)now.year,
-        (unsigned)now.month,
-        (unsigned)now.day,
-        (unsigned)now.hours,
-        (unsigned)now.minutes,
-        (unsigned)now.seconds,
-        (unsigned)now.hundredths * 10U
-    );
+    if (DosGetDateTime(&now) != NO_ERROR)
+        return rex_text_append(text, "0000-00-00 00:00:00.000");
+    return rex_text_append_ulong_padded(text, (unsigned long)now.year, 4U)
+           && rex_text_append_char(text, '-')
+           && rex_text_append_ulong_padded(text, (unsigned long)now.month, 2U)
+           && rex_text_append_char(text, '-')
+           && rex_text_append_ulong_padded(text, (unsigned long)now.day, 2U)
+           && rex_text_append_char(text, ' ')
+           && rex_text_append_ulong_padded(text, (unsigned long)now.hours, 2U)
+           && rex_text_append_char(text, ':')
+           && rex_text_append_ulong_padded(text, (unsigned long)now.minutes, 2U)
+           && rex_text_append_char(text, ':')
+           && rex_text_append_ulong_padded(text, (unsigned long)now.seconds, 2U)
+           && rex_text_append_char(text, '.')
+           && rex_text_append_ulong_padded(text, (unsigned long)now.hundredths * 10U, 3U);
 #else
     struct timeval tv;
     struct tm value;
     memset(&tv, 0, sizeof(tv));
     memset(&value, 0, sizeof(value));
-    if (gettimeofday(&tv, NULL) != 0 || localtime_r(&tv.tv_sec, &value) == NULL) {
-        snprintf(out, capacity, "0000-00-00 00:00:00.000");
-        return;
-    }
-    snprintf(
-        out,
-        capacity,
-        "%04d-%02d-%02d %02d:%02d:%02d.%03d",
-        value.tm_year + 1900,
-        value.tm_mon + 1,
-        value.tm_mday,
-        value.tm_hour,
-        value.tm_min,
-        value.tm_sec,
-        (int)(tv.tv_usec / 1000)
-    );
+    if (gettimeofday(&tv, NULL) != 0 || localtime_r(&tv.tv_sec, &value) == NULL)
+        return rex_text_append(text, "0000-00-00 00:00:00.000");
+    return rex_text_append_long(text, (long)value.tm_year + 1900L)
+           && rex_text_append_char(text, '-')
+           && rex_text_append_ulong_padded(text, (unsigned long)value.tm_mon + 1UL, 2U)
+           && rex_text_append_char(text, '-')
+           && rex_text_append_ulong_padded(text, (unsigned long)value.tm_mday, 2U)
+           && rex_text_append_char(text, ' ')
+           && rex_text_append_ulong_padded(text, (unsigned long)value.tm_hour, 2U)
+           && rex_text_append_char(text, ':')
+           && rex_text_append_ulong_padded(text, (unsigned long)value.tm_min, 2U)
+           && rex_text_append_char(text, ':')
+           && rex_text_append_ulong_padded(text, (unsigned long)value.tm_sec, 2U)
+           && rex_text_append_char(text, '.')
+           && rex_text_append_ulong_padded(text, (unsigned long)(tv.tv_usec / 1000), 3U);
 #endif
+}
+
+static void log_append_truncated(rex_text *text, const char *value)
+{
+    rex_size available = text->capacity - text->length - 1U;
+    rex_size length = strlen(value);
+
+    if (length > available)
+        length = available;
+    (void)rex_text_append_n(text, value, length);
 }
 
 void rex_log_flush(rex_log_line *line)
@@ -216,6 +224,8 @@ void rex_log_flush(rex_log_line *line)
     char timestamp[40];
     char level[8];
     char output[1200];
+    rex_text timestamp_text;
+    rex_text output_text;
     const char *component;
     const char *message;
     const char *fields;
@@ -226,7 +236,11 @@ void rex_log_flush(rex_log_line *line)
     component = (line->component != NULL) ? line->component : "daemon";
     message = (line->message != NULL) ? line->message : "";
     fields = (line->len != 0U) ? line->data : "";
-    log_timestamp(timestamp, sizeof(timestamp));
+    rex_text_init(&timestamp_text, timestamp, sizeof(timestamp));
+    if (!append_timestamp(&timestamp_text)) {
+        rex_text_init(&timestamp_text, timestamp, sizeof(timestamp));
+        (void)rex_text_append(&timestamp_text, "0000-00-00 00:00:00.000");
+    }
     level_length = rex_strlcpy(level, rex_log_level_name(line->level), sizeof(level));
     {
         int index;
@@ -235,16 +249,17 @@ void rex_log_flush(rex_log_line *line)
                 level[index] = (char)(level[index] - 'a' + 'A');
         }
     }
-    snprintf(
-        output,
-        sizeof(output),
-        "%s %-5s %s %s%s",
-        timestamp,
-        level,
-        component,
-        message,
-        fields
-    );
+    rex_text_init(&output_text, output, sizeof(output));
+    log_append_truncated(&output_text, timestamp);
+    log_append_truncated(&output_text, " ");
+    log_append_truncated(&output_text, level);
+    while (output_text.length < timestamp_text.length + 6U)
+        log_append_truncated(&output_text, " ");
+    log_append_truncated(&output_text, " ");
+    log_append_truncated(&output_text, component);
+    log_append_truncated(&output_text, " ");
+    log_append_truncated(&output_text, message);
+    log_append_truncated(&output_text, fields);
     fprintf(stderr, "%s\n", output);
     fflush(stderr);
 }

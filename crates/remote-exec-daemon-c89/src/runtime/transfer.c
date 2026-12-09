@@ -620,12 +620,11 @@ rt_build_snapshot(rex_transfer *transfer, rex_wire_TransferComplete *complete, r
         view->warnings[index].message = rt_str(transfer->warnings[index].message);
     }
     if (transfer->warning_omitted != 0U) {
-        snprintf(
-            view->omitted,
-            sizeof(view->omitted),
-            "Omitted %u additional transfer warnings.",
-            transfer->warning_omitted
-        );
+        rex_text text;
+        rex_text_init(&text, view->omitted, sizeof(view->omitted));
+        (void)rex_text_append(&text, "Omitted ");
+        (void)rex_text_append_ulong(&text, (unsigned long)transfer->warning_omitted);
+        (void)rex_text_append(&text, " additional transfer warnings.");
         view->warnings[index].code = rt_str("transfer_warnings_omitted");
         view->warnings[index].message = rt_str(view->omitted);
         ++complete->warnings.count;
@@ -3420,15 +3419,16 @@ rex_result rex_transfer_export_open(
     if (open->sources.count == 0U || open->sources.count > RT_MAX_ROOTS
         || open->sources.count > limits->max_entries) {
         char message[128];
+        rex_text text;
 
-        snprintf(
-            message,
-            sizeof(message),
-            "transfer source count %lu exceeds the limit (roots=%u entries=%lu)",
-            (unsigned long)open->sources.count,
-            (unsigned)RT_MAX_ROOTS,
-            (unsigned long)limits->max_entries
-        );
+        rex_text_init(&text, message, sizeof(message));
+        (void)rex_text_append(&text, "transfer source count ");
+        (void)rex_text_append_ulong(&text, (unsigned long)open->sources.count);
+        (void)rex_text_append(&text, " exceeds the limit (roots=");
+        (void)rex_text_append_ulong(&text, (unsigned long)RT_MAX_ROOTS);
+        (void)rex_text_append(&text, " entries=");
+        (void)rex_text_append_ulong(&text, (unsigned long)limits->max_entries);
+        (void)rex_text_append(&text, ")");
         rt_fail(transfer, "resource_exhausted", "transfer_limit_exceeded", message, 0);
         return rt_open_result(transfer, out, err);
     }

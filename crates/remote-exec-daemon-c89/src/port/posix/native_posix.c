@@ -5,6 +5,7 @@
 #include <stdio.h>
 
 #include "native_posix_internal.h"
+#include "rex/rex_text.h"
 
 void rex_posix_log_failure(
     const char *file,
@@ -29,8 +30,13 @@ void rex_posix_fail(rex_error *err, const char *stage)
 {
     int saved = errno;
     char message[160];
+    rex_text text;
 
-    snprintf(message, sizeof(message), "%s (errno=%d)", stage, saved);
+    rex_text_init(&text, message, sizeof(message));
+    (void)rex_text_append(&text, stage);
+    (void)rex_text_append(&text, " (errno=");
+    (void)rex_text_append_long(&text, (long)saved);
+    (void)rex_text_append(&text, ")");
     rex_error_set(err, REX_ERR_IO, message);
 }
 

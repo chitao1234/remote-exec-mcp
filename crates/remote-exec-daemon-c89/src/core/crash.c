@@ -17,6 +17,7 @@
 #include <os2.h>
 
 #include "rex/rex_crash.h"
+#include "rex/rex_text.h"
 
 #define CRASH_WORKER_STACK 65536U
 
@@ -99,6 +100,7 @@ static void crash_open(void)
     const char *temp;
     PTIB tib;
     PPIB pib;
+    rex_text text;
 
     if (crash_file_tried)
         return;
@@ -111,7 +113,11 @@ static void crash_open(void)
     if (DosGetInfoBlocks(&tib, &pib) != NO_ERROR)
         return;
     crash_pid = pib->pib_ulpid;
-    snprintf(path, sizeof(path), "%s\\C89CR%04lX.LOG", temp, (unsigned long)(crash_pid & 0xFFFFU));
+    rex_text_init(&text, path, sizeof(path));
+    if (!rex_text_append(&text, temp) || !rex_text_append(&text, "\\C89CR")
+        || !rex_text_append_hex_ulong(&text, (unsigned long)(crash_pid & 0xFFFFU), 4U, REX_TRUE)
+        || !rex_text_append(&text, ".LOG"))
+        return;
     crash_file = open(path, O_CREAT | O_WRONLY | O_TRUNC | O_BINARY, 0666);
 }
 

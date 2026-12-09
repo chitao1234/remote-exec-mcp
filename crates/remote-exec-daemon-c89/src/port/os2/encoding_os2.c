@@ -1,4 +1,5 @@
 #include "rex/rex_encoding.h"
+#include "rex/rex_text.h"
 #include "rex/rex_encoding_test.h"
 #include "rex/rex_log.h"
 #include "rex/rex_utf8.h"
@@ -201,15 +202,15 @@ static rex_result append_ucs(rex_buf *out, const UniChar *text, size_t count)
 static void codepage_name(ULONG codepage, UniChar *name)
 {
     char text[24];
-    int length;
+    rex_text builder;
+    rex_size length;
     int index;
 
-    length = snprintf(text, sizeof(text), "IBM-%lu", (unsigned long)codepage);
-    if (length < 0)
-        length = 0;
-    if (length >= (int)sizeof(text))
-        length = (int)sizeof(text) - 1;
-    for (index = 0; index < length; ++index)
+    rex_text_init(&builder, text, sizeof(text));
+    (void)rex_text_append(&builder, "IBM-");
+    (void)rex_text_append_ulong(&builder, (unsigned long)codepage);
+    length = builder.length;
+    for (index = 0; (rex_size)index < length; ++index)
         name[index] = (UniChar)(unsigned char)text[index];
     name[length] = 0U;
 }

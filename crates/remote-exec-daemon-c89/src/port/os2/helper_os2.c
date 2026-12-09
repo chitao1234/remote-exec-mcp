@@ -9,6 +9,7 @@
 
 #include "rex/rex_spawn.h"
 #include "rex/rex_stop.h"
+#include "rex/rex_text.h"
 #include "helper_os2_internal.h"
 #include "native_os2_internal.h"
 
@@ -186,16 +187,20 @@ static void helper_failure(HFILE status, const char *message)
 {
     char buffer[256];
     ULONG written = 0U;
-    int length;
+    rex_text text;
 
-    length = snprintf(buffer, sizeof(buffer), "E%s", message);
-    if (length < 0)
-        length = 0;
-    if (length >= (int)sizeof(buffer))
-        length = (int)sizeof(buffer) - 1;
+    rex_text_init(&text, buffer, sizeof(buffer));
+    (void)rex_text_append_char(&text, 'E');
     {
-        APIRET rc = DosWrite(status, buffer, (ULONG)length, &written);
-        if (rc != NO_ERROR || written != (ULONG)length)
+        rex_size available = sizeof(buffer) - text.length - 1U;
+        rex_size length = strlen(message);
+        if (length > available)
+            length = available;
+        (void)rex_text_append_n(&text, message, length);
+    }
+    {
+        APIRET rc = DosWrite(status, buffer, (ULONG)text.length, &written);
+        if (rc != NO_ERROR || written != (ULONG)text.length)
             rex_os2_log_failure(__FILE__, __LINE__, "DosWrite", rc, written);
     }
 }
@@ -395,13 +400,19 @@ int rex_spawn_helper(int argc, char **argv)
         normalize_workdir(workdir);
         rc = DosSetCurrentDir(workdir);
         if (rc != NO_ERROR) {
-            snprintf(
-                message,
-                sizeof(message),
-                "cannot change working directory to %s (error %lu)",
-                workdir,
-                (unsigned long)rc
-            );
+            rex_text text;
+            rex_size path_length;
+            rex_size available;
+            rex_text_init(&text, message, sizeof(message));
+            (void)rex_text_append(&text, "cannot change working directory to ");
+            available = sizeof(message) - text.length - 1U;
+            path_length = strlen(workdir);
+            if (path_length > available)
+                path_length = available;
+            (void)rex_text_append_n(&text, workdir, path_length);
+            (void)rex_text_append(&text, " (error ");
+            (void)rex_text_append_ulong(&text, (unsigned long)rc);
+            (void)rex_text_append(&text, ")");
             helper_failure(status_write, message);
             return 126;
         }
@@ -450,7 +461,11 @@ int rex_spawn_helper(int argc, char **argv)
     payload = NULL;
     if (rc != NO_ERROR) {
         char message[128];
-        snprintf(message, sizeof(message), "cannot start shell (error %lu)", (unsigned long)rc);
+        rex_text text;
+        rex_text_init(&text, message, sizeof(message));
+        (void)rex_text_append(&text, "cannot start shell (error ");
+        (void)rex_text_append_ulong(&text, (unsigned long)rc);
+        (void)rex_text_append(&text, ")");
         helper_failure(status_write, message);
         return 127;
     }

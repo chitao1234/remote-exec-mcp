@@ -1,4 +1,5 @@
 #include "native_os2_internal.h"
+#include "rex/rex_text.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -56,6 +57,7 @@ rex_result rex_os2_set_inheritable(HFILE handle, rex_bool inheritable, rex_error
     ULONG state = 0U;
     APIRET rc;
     char message[128];
+    rex_text text;
 
     rc = DosQueryFHState(handle, &state);
     if (rc == NO_ERROR) {
@@ -74,12 +76,10 @@ rex_result rex_os2_set_inheritable(HFILE handle, rex_bool inheritable, rex_error
     }
     if (rc == NO_ERROR)
         return REX_OK;
-    snprintf(
-        message,
-        sizeof(message),
-        "cannot set OS/2 handle inheritance (error %lu)",
-        (unsigned long)rc
-    );
+    rex_text_init(&text, message, sizeof(message));
+    (void)rex_text_append(&text, "cannot set OS/2 handle inheritance (error ");
+    (void)rex_text_append_ulong(&text, (unsigned long)rc);
+    (void)rex_text_append(&text, ")");
     rex_error_set(err, REX_ERR_IO, message);
     return REX_ERR_IO;
 }

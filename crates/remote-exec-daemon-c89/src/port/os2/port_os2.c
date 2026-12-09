@@ -17,6 +17,7 @@
 #include "rex/rex_encoding.h"
 #include "rex/rex_log.h"
 #include "rex/rex_runtime.h"
+#include "rex/rex_text.h"
 #include "rex/rex_time_raw.h"
 #include "rex/rex_utf8.h"
 #include "helper_os2_internal.h"
@@ -127,6 +128,31 @@ static void spawn_watchdog(void *argument)
 static volatile sig_atomic_t rex_stop_flag;
 static char spawn_error_text[160];
 static char port_error_text[160];
+
+static void format_os2_error(char *out, rex_size capacity, const char *prefix, unsigned long code)
+{
+    rex_text text;
+    rex_text_init(&text, out, capacity);
+    if (!rex_text_append(&text, prefix) || !rex_text_append_ulong(&text, code)
+        || !rex_text_append(&text, ")"))
+        out[0] = '\0';
+}
+
+static void format_os2_error_pair(
+    char *out,
+    rex_size capacity,
+    const char *prefix,
+    unsigned long first,
+    unsigned long second
+)
+{
+    rex_text text;
+    rex_text_init(&text, out, capacity);
+    if (!rex_text_append(&text, prefix) || !rex_text_append_ulong(&text, first)
+        || !rex_text_append(&text, "/") || !rex_text_append_ulong(&text, second)
+        || !rex_text_append(&text, ")"))
+        out[0] = '\0';
+}
 
 static void stop_handler(int signal_number)
 {
@@ -569,6 +595,7 @@ make_pipe_names(char *stdin_name, char *output_name, rex_size capacity, rex_erro
     ULONG epoch;
     APIRET rc;
     APIRET leave_rc;
+    rex_text text;
 
     rc = DosGetInfoBlocks(&tib, &pib);
     if (rc == NO_ERROR)
@@ -600,25 +627,31 @@ make_pipe_names(char *stdin_name, char *output_name, rex_size capacity, rex_erro
         rex_error_set(err, REX_ERR_IO, "cannot reserve named pipe identity");
         return REX_ERR_IO;
     }
-    snprintf(
-        stdin_name,
-        capacity,
-        "\\pipe\\c89-%08lx-%08lx-%08lx%08lx-in",
-        (unsigned long)pib->pib_ulpid,
-        (unsigned long)epoch,
-        (unsigned long)(sequence >> 32U),
-        (unsigned long)sequence
-    );
-    snprintf(
-        output_name,
-        capacity,
-        "\\pipe\\c89-%08lx-%08lx-%08lx%08lx-out",
-        (unsigned long)pib->pib_ulpid,
-        (unsigned long)epoch,
-        (unsigned long)(sequence >> 32U),
-        (unsigned long)sequence
-    );
+    rex_text_init(&text, stdin_name, capacity);
+    if (!rex_text_append(&text, "\\pipe\\c89-")
+        || !rex_text_append_hex_ulong(&text, (unsigned long)pib->pib_ulpid, 8U, REX_FALSE)
+        || !rex_text_append_char(&text, '-')
+        || !rex_text_append_hex_ulong(&text, (unsigned long)epoch, 8U, REX_FALSE)
+        || !rex_text_append_char(&text, '-')
+        || !rex_text_append_hex_ulong(&text, (unsigned long)(sequence >> 32U), 8U, REX_FALSE)
+        || !rex_text_append_hex_ulong(&text, (unsigned long)sequence, 8U, REX_FALSE)
+        || !rex_text_append(&text, "-in"))
+        goto name_too_long;
+    rex_text_init(&text, output_name, capacity);
+    if (!rex_text_append(&text, "\\pipe\\c89-")
+        || !rex_text_append_hex_ulong(&text, (unsigned long)pib->pib_ulpid, 8U, REX_FALSE)
+        || !rex_text_append_char(&text, '-')
+        || !rex_text_append_hex_ulong(&text, (unsigned long)epoch, 8U, REX_FALSE)
+        || !rex_text_append_char(&text, '-')
+        || !rex_text_append_hex_ulong(&text, (unsigned long)(sequence >> 32U), 8U, REX_FALSE)
+        || !rex_text_append_hex_ulong(&text, (unsigned long)sequence, 8U, REX_FALSE)
+        || !rex_text_append(&text, "-out"))
+        goto name_too_long;
     return REX_OK;
+
+name_too_long:
+    rex_error_set(err, REX_ERR_INVALID, "named pipe identity is too long");
+    return REX_ERR_INVALID;
 }
 
 static rex_result create_named_pipe(
@@ -658,23 +691,23 @@ static rex_result create_named_pipe(
             0UL
         );
     if (rc != NO_ERROR) {
-        snprintf(
-            port_error_text,
-            sizeof(port_error_text),
-            "cannot create named pipe %s (error %lu)",
-            name,
-            (unsigned long)rc
-        );
+        rex_text text;
+        rex_text_init(&text, port_error_text, sizeof(port_error_text));
+        (void)rex_text_append(&text, "cannot create named pipe ");
+        (void)rex_text_append(&text, name);
+        (void)rex_text_append(&text, " (error ");
+        (void)rex_text_append_ulong(&text, (unsigned long)rc);
+        (void)rex_text_append(&text, ")");
         rex_error_set(err, REX_ERR_IO, port_error_text);
         return REX_ERR_IO;
     }
     rc = DosCreateEventSem(NULL, &done, 0UL, FALSE);
     if (rc != NO_ERROR) {
         rex_os2_close_handle((HFILE *)&server);
-        snprintf(
+        format_os2_error(
             port_error_text,
             sizeof(port_error_text),
-            "cannot create named pipe event (error %lu)",
+            "cannot create named pipe event (error ",
             (unsigned long)rc
         );
         rex_error_set(err, REX_ERR_IO, port_error_text);
@@ -747,10 +780,10 @@ static rex_result create_named_pipe(
         wait_thread(&thread);
         close_event(client_done);
         close_event(done);
-        snprintf(
+        format_os2_error_pair(
             port_error_text,
             sizeof(port_error_text),
-            "cannot open named pipe client (error %lu/%lu)",
+            "cannot open named pipe client (error ",
             (unsigned long)rc,
             (unsigned long)client_state.rc
         );
@@ -767,10 +800,10 @@ static rex_result create_named_pipe(
         wait_thread(&thread);
         close_event(client_done);
         close_event(done);
-        snprintf(
+        format_os2_error_pair(
             port_error_text,
             sizeof(port_error_text),
-            "cannot connect named pipe (error %lu/%lu)",
+            "cannot connect named pipe (error ",
             (unsigned long)rc,
             (unsigned long)state.rc
         );
@@ -783,10 +816,10 @@ static rex_result create_named_pipe(
     if (rc != NO_ERROR) {
         rex_os2_close_handle(&client);
         rex_os2_close_handle((HFILE *)&server);
-        snprintf(
+        format_os2_error(
             port_error_text,
             sizeof(port_error_text),
-            "cannot set named pipe nonblocking (error %lu)",
+            "cannot set named pipe nonblocking (error ",
             (unsigned long)rc
         );
         rex_error_set(err, REX_ERR_IO, port_error_text);
@@ -878,10 +911,10 @@ static rex_result spawn_helper(
 
     rc = DosRequestMutexSem(spawner->spawn_mutex, SEM_INDEFINITE_WAIT);
     if (rc != NO_ERROR) {
-        snprintf(
+        format_os2_error(
             port_error_text,
             sizeof(port_error_text),
-            "cannot lock the spawn gate (error %lu)",
+            "cannot lock the spawn gate (error ",
             (unsigned long)rc
         );
         rex_error_set(err, REX_ERR_IO, port_error_text);
@@ -899,10 +932,10 @@ static rex_result spawn_helper(
     if (rc == NO_ERROR)
         rc = DosCreatePipe(&status_read, &status_write, REX_OS2_PIPE_BYTES);
     if (rc != NO_ERROR) {
-        snprintf(
+        format_os2_error(
             port_error_text,
             sizeof(port_error_text),
-            "cannot create OS/2 process pipes (error %lu)",
+            "cannot create OS/2 process pipes (error ",
             (unsigned long)rc
         );
         rex_error_set(err, REX_ERR_IO, port_error_text);
@@ -949,15 +982,22 @@ static rex_result spawn_helper(
         goto done;
     }
     memcpy(arguments, module, strlen(module) + 1U);
-    snprintf(
-        arguments + strlen(module) + 1U,
-        sizeof(arguments) - strlen(module) - 1U,
-        "--spawn-helper %d %d %d %d",
-        (int)request_read,
-        (int)stdin_client,
-        (int)output_client,
-        (int)status_write
-    );
+    {
+        rex_size offset = strlen(module) + 1U;
+        rex_size remaining = sizeof(arguments) - offset;
+        rex_text text;
+        rex_text_init(&text, arguments + offset, remaining);
+        if (!rex_text_append(&text, "--spawn-helper ")
+            || !rex_text_append_long(&text, (long)request_read) || !rex_text_append_char(&text, ' ')
+            || !rex_text_append_long(&text, (long)stdin_client) || !rex_text_append_char(&text, ' ')
+            || !rex_text_append_long(&text, (long)output_client)
+            || !rex_text_append_char(&text, ' ')
+            || !rex_text_append_long(&text, (long)status_write)) {
+            rex_error_set(err, REX_ERR_INVALID, "spawn helper arguments are too long");
+            result = REX_ERR_INVALID;
+            goto done;
+        }
+    }
     if (rex_stop_requested()) {
         rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested during OS/2 spawn");
         result = REX_ERR_INTERRUPTED;
@@ -990,10 +1030,10 @@ static rex_result spawn_helper(
             result = REX_ERR_INTERRUPTED;
             goto done;
         }
-        snprintf(
+        format_os2_error(
             spawn_error_text,
             sizeof(spawn_error_text),
-            "cannot start the OS/2 spawn helper (error %lu)",
+            "cannot start the OS/2 spawn helper (error ",
             (unsigned long)rc
         );
         rex_error_set(err, REX_ERR_IO, spawn_error_text);
@@ -1165,10 +1205,10 @@ rex_result rex_loop_open(rex_loop **out, rex_error *err)
     if (rc != NO_ERROR) {
         rex_source_queue_free(&loop->sources);
         free(loop);
-        snprintf(
+        format_os2_error(
             port_error_text,
             sizeof(port_error_text),
-            "cannot create OS/2 loop event (error %lu)",
+            "cannot create OS/2 loop event (error ",
             (unsigned long)rc
         );
         rex_error_set(err, REX_ERR_IO, port_error_text);
@@ -1219,10 +1259,10 @@ rex_result rex_spawner_open(rex_spawner **out, rex_error *err)
 #endif
     if (rc != NO_ERROR) {
         free(spawner);
-        snprintf(
+        format_os2_error(
             port_error_text,
             sizeof(port_error_text),
-            "cannot create OS/2 spawn mutex (error %lu)",
+            "cannot create OS/2 spawn mutex (error ",
             (unsigned long)rc
         );
         rex_error_set(err, REX_ERR_IO, port_error_text);

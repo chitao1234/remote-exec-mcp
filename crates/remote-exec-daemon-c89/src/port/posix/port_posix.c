@@ -126,6 +126,15 @@ static void stop_handler(int signal_number)
 
 static char posix_error_text[160];
 
+static void format_posix_error(const char *prefix, int code)
+{
+    rex_text text;
+    rex_text_init(&text, posix_error_text, sizeof(posix_error_text));
+    (void)rex_text_append(&text, prefix);
+    (void)rex_text_append_long(&text, (long)code);
+    (void)rex_text_append(&text, ")");
+}
+
 rex_result rex_stop_install(rex_error *err)
 {
     struct sigaction action;
@@ -1184,12 +1193,7 @@ rex_result rex_spawn(
 #endif
             rc = pthread_mutex_init(&proc->mutex, NULL);
         if (rc != 0) {
-            snprintf(
-                posix_error_text,
-                sizeof(posix_error_text),
-                "process mutex init failed (error %d)",
-                rc
-            );
+            format_posix_error("process mutex init failed (error ", rc);
             rex_error_set(err, REX_ERR_IO, posix_error_text);
             goto failed;
         }
@@ -1201,12 +1205,7 @@ rex_result rex_spawn(
 #endif
             rc = pthread_cond_init(&proc->cond, NULL);
         if (rc != 0) {
-            snprintf(
-                posix_error_text,
-                sizeof(posix_error_text),
-                "process condition init failed (error %d)",
-                rc
-            );
+            format_posix_error("process condition init failed (error ", rc);
             rex_error_set(err, REX_ERR_IO, posix_error_text);
             goto failed;
         }
@@ -1222,12 +1221,7 @@ rex_result rex_spawn(
         int rc = spawn_pthread_create(&proc->writer, NULL, writer_main, proc);
         if (rc != 0) {
             proc_cancel(proc);
-            snprintf(
-                posix_error_text,
-                sizeof(posix_error_text),
-                "stdin thread creation failed (error %d)",
-                rc
-            );
+            format_posix_error("stdin thread creation failed (error ", rc);
             rex_error_set(err, REX_ERR_IO, posix_error_text);
             rex_proc_release(proc);
             return REX_ERR_IO;
@@ -1237,12 +1231,7 @@ rex_result rex_spawn(
     {
         int rc = spawn_pthread_create(&proc->reader, NULL, reader_main, proc);
         if (rc != 0) {
-            snprintf(
-                posix_error_text,
-                sizeof(posix_error_text),
-                "output thread creation failed (error %d)",
-                rc
-            );
+            format_posix_error("output thread creation failed (error ", rc);
             rex_error_set(err, REX_ERR_IO, posix_error_text);
             rex_proc_release(proc);
             return REX_ERR_IO;

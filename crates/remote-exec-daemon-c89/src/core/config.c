@@ -1,4 +1,5 @@
 #include "rex/rex_config.h"
+#include "rex/rex_text.h"
 #include "rex/rex_config_test.h"
 #include "rex/rex_buf.h"
 #include "rex/rex_fs.h"
@@ -67,8 +68,10 @@ static rex_result validate_workdir(const rex_config *config, rex_error *err)
     rex_fs_meta metadata;
     rex_fs_error fs_error;
     int path_bytes;
+    rex_size path_length;
     const char *path_suffix;
     rex_result result;
+    rex_text message;
 
     if (config->workdir[0] == '\0')
         return REX_OK;
@@ -81,37 +84,30 @@ static rex_result validate_workdir(const rex_config *config, rex_error *err)
     /* Leave room for the reason, native error code, ellipsis and terminator.
        Only the diagnostic path is shortened; filesystem checks use it whole. */
     path_bytes = (int)sizeof(err->message) - 64;
-    path_suffix = strlen(config->workdir) > (rex_size)path_bytes ? "..." : "";
+    path_length = strlen(config->workdir);
+    path_suffix = path_length > (rex_size)path_bytes ? "..." : "";
+    if (path_length > (rex_size)path_bytes)
+        path_length = (rex_size)path_bytes;
+    rex_text_init(&message, err->message, sizeof(err->message));
     if (result != REX_OK) {
         if (fs_error.reason == REX_FS_REASON_NOT_FOUND) {
-            snprintf(
-                err->message,
-                sizeof(err->message),
-                "workdir '%.*s%s' does not exist",
-                path_bytes,
-                config->workdir,
-                path_suffix
-            );
+            (void)rex_text_append(&message, "workdir '");
+            (void)rex_text_append_n(&message, config->workdir, path_length);
+            (void)rex_text_append(&message, path_suffix);
+            (void)rex_text_append(&message, "' does not exist");
         } else {
-            snprintf(
-                err->message,
-                sizeof(err->message),
-                "cannot access workdir '%.*s%s' (filesystem error %d)",
-                path_bytes,
-                config->workdir,
-                path_suffix,
-                fs_error.native
-            );
+            (void)rex_text_append(&message, "cannot access workdir '");
+            (void)rex_text_append_n(&message, config->workdir, path_length);
+            (void)rex_text_append(&message, path_suffix);
+            (void)rex_text_append(&message, "' (filesystem error ");
+            (void)rex_text_append_long(&message, (long)fs_error.native);
+            (void)rex_text_append(&message, ")");
         }
     } else {
-        snprintf(
-            err->message,
-            sizeof(err->message),
-            "workdir '%.*s%s' is not a directory",
-            path_bytes,
-            config->workdir,
-            path_suffix
-        );
+        (void)rex_text_append(&message, "workdir '");
+        (void)rex_text_append_n(&message, config->workdir, path_length);
+        (void)rex_text_append(&message, path_suffix);
+        (void)rex_text_append(&message, "' is not a directory");
     }
     return REX_ERR_INVALID;
 }

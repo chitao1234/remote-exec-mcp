@@ -4,6 +4,7 @@
 #include "rex/rex_net.h"
 #include "rex/rex_net_test.h"
 #include "rex/rex_stop.h"
+#include "rex/rex_text.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -48,7 +49,12 @@ static void net_close_fd(int fd)
 static void net_fail(rex_error *err, const char *stage)
 {
     int saved = errno;
-    snprintf(net_error_text, sizeof(net_error_text), "%s (errno=%d)", stage, saved);
+    rex_text text;
+    rex_text_init(&text, net_error_text, sizeof(net_error_text));
+    (void)rex_text_append(&text, stage);
+    (void)rex_text_append(&text, " (errno=");
+    (void)rex_text_append_long(&text, (long)saved);
+    (void)rex_text_append(&text, ")");
     rex_error_set(err, REX_ERR_IO, net_error_text);
 }
 
@@ -372,12 +378,13 @@ rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **ou
                 int saved = (error != 0) ? error : query_error;
                 net_close_fd(fd);
                 free(net);
-                snprintf(
-                    net_error_text,
-                    sizeof(net_error_text),
-                    "socket connect failed (error=%d)",
-                    saved
-                );
+                {
+                    rex_text text;
+                    rex_text_init(&text, net_error_text, sizeof(net_error_text));
+                    (void)rex_text_append(&text, "socket connect failed (error=");
+                    (void)rex_text_append_long(&text, (long)saved);
+                    (void)rex_text_append(&text, ")");
+                }
                 rex_error_set(err, REX_ERR_IO, net_error_text);
                 return REX_ERR_IO;
             }
