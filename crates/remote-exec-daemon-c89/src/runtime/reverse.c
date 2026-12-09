@@ -9,6 +9,7 @@
 #endif
 
 #include "rex/rex_block.h"
+#include "rex/rex_buf.h"
 #include "rex/rex_envelope.h"
 #include "rex/rex_net.h"
 #include "rex/rex_runtime.h"
@@ -71,15 +72,15 @@ static void fill_hostname(daemon_state *daemon)
 #if defined(REX_PLATFORM_OS2)
     const char *name = getenv("HOSTNAME");
     if (name != NULL && name[0] != '\0')
-        snprintf(daemon->hostname, sizeof(daemon->hostname), "%s", name);
+        rex_strlcpy(daemon->hostname, name, sizeof(daemon->hostname));
     else
-        snprintf(daemon->hostname, sizeof(daemon->hostname), "os2");
+        rex_strlcpy(daemon->hostname, "os2", sizeof(daemon->hostname));
 #else
     if (gethostname(daemon->hostname, sizeof(daemon->hostname) - 1U) != 0)
         daemon->hostname[0] = '\0';
     daemon->hostname[sizeof(daemon->hostname) - 1U] = '\0';
     if (daemon->hostname[0] == '\0')
-        snprintf(daemon->hostname, sizeof(daemon->hostname), "%s", reverse_host_platform());
+        rex_strlcpy(daemon->hostname, reverse_host_platform(), sizeof(daemon->hostname));
 #endif
 }
 

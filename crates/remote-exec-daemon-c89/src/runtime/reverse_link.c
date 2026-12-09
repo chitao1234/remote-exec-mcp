@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "rex/rex_block.h"
+#include "rex/rex_buf.h"
 #include "rex/rex_build_version.h"
 #include "rex/rex_envelope.h"
 #include "rex/rex_runtime.h"
@@ -879,11 +880,10 @@ handle_hello(daemon_state *daemon, link_state *link, rex_view body, rex_error *e
     memcpy(link->broker_id, hello.broker_id.data, hello.broker_id.len);
     link->broker_id[hello.broker_id.len] = '\0';
     if (core->config.connection_mode == REX_CONNECTION_DIRECT) {
-        snprintf(
+        rex_strlcpy(
             link->observed_connection,
-            sizeof(link->observed_connection),
-            "%s",
-            active_connection_id(daemon)
+            active_connection_id(daemon),
+            sizeof(link->observed_connection)
         );
     }
     result = build_welcome(daemon, link, &welcome, err);

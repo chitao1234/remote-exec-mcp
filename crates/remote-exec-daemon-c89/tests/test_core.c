@@ -15,6 +15,7 @@
 #include "rex/rex_time_raw.h"
 #include "rex/rex_time_test.h"
 #include "rex/rex_spawn.h"
+#include "rex/rex_text.h"
 #include "rex/rex_wire.h"
 #include "support/test_case.h"
 
@@ -190,6 +191,38 @@ static void test_buf_edges(void)
     CHECK(rex_strlcpy(truncated, NULL, sizeof(truncated)) == 0U);
     CHECK(truncated[0] == '\0');
     rex_buf_free(&buf);
+}
+
+static void test_text_builder(void)
+{
+    rex_text text;
+    char exact[7];
+    char too_small[5];
+    const char embedded_nul[] = {'x', '\0', 'y'};
+
+    rex_text_init(&text, exact, sizeof(exact));
+    CHECK(!text.failed && text.length == 0U && strcmp(exact, "") == 0);
+    CHECK(rex_text_append(&text, "abc"));
+    CHECK(rex_text_append_char(&text, '/'));
+    CHECK(rex_text_append_n(&text, "de!", 2U));
+    CHECK(text.length == sizeof(exact) - 1U && strcmp(exact, "abc/de") == 0);
+    CHECK(!rex_text_append_char(&text, 'x'));
+    CHECK(text.failed && strcmp(exact, "abc/de") == 0);
+    CHECK(!rex_text_append(&text, "ignored"));
+
+    rex_text_init(&text, too_small, sizeof(too_small));
+    CHECK(rex_text_append(&text, "abc"));
+    CHECK(!rex_text_append(&text, "de"));
+    CHECK(text.failed && strcmp(too_small, "abc") == 0);
+
+    rex_text_init(&text, exact, sizeof(exact));
+    CHECK(!rex_text_append_n(&text, NULL, 1U));
+    CHECK(text.failed && exact[0] == '\0');
+    CHECK(!rex_text_append(&text, NULL));
+    rex_text_init(&text, exact, sizeof(exact));
+    CHECK(rex_text_append(&text, "a"));
+    CHECK(!rex_text_append_n(&text, embedded_nul, sizeof(embedded_nul)));
+    CHECK(text.failed && strcmp(exact, "a") == 0);
 }
 
 static void test_endian_helpers(void)
@@ -1378,6 +1411,7 @@ static const test_case core_cases[] = {
     {"buf-reuse", test_buf_reuse},
     {"buf-consume", test_buf_consume},
     {"buf-edges", test_buf_edges},
+    {"text-builder", test_text_builder},
     {"endian-helpers", test_endian_helpers},
     {"result-names-and-error-edges", test_result_names_and_error_edges},
     {"log-level-and-fields", test_log_level_and_fields},

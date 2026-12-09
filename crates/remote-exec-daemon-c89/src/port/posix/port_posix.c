@@ -3,6 +3,7 @@
 #include "rex/rex_buf.h"
 #include "rex/rex_log.h"
 #include "rex/rex_runtime.h"
+#include "rex/rex_text.h"
 #include "rex/rex_time_raw.h"
 #include "rex/rex_utf8.h"
 #include "rex/rex_posix_test.h"
@@ -900,8 +901,12 @@ static int resolve_shell(const char *shell, char *out, rex_size capacity, rex_er
 
     if (strchr(shell, '/') != NULL) {
         if (access(shell, X_OK) == 0) {
-            snprintf(out, capacity, "%s", shell);
-            return 1;
+            rex_text text;
+            rex_text_init(&text, out, capacity);
+            if (rex_text_append(&text, shell))
+                return 1;
+            rex_error_set(err, REX_ERR_INVALID, "shell path is too long");
+            return 0;
         }
         rex_error_set(err, REX_ERR_INVALID, "shell is not executable");
         return 0;
@@ -914,15 +919,23 @@ static int resolve_shell(const char *shell, char *out, rex_size capacity, rex_er
         const char *end = strchr(cursor, ':');
         rex_size length = (end != NULL) ? (rex_size)(end - cursor) : strlen(cursor);
         char candidate[4096];
+        rex_text text;
+        rex_bool built;
 
+        rex_text_init(&text, candidate, sizeof(candidate));
         if (length == 0U) {
-            snprintf(candidate, sizeof(candidate), "./%s", shell);
+            built = rex_text_append(&text, "./");
         } else {
-            snprintf(candidate, sizeof(candidate), "%.*s/%s", (int)length, cursor, shell);
+            built = rex_text_append_n(&text, cursor, length) && rex_text_append_char(&text, '/');
         }
-        if (access(candidate, X_OK) == 0) {
-            snprintf(out, capacity, "%s", candidate);
-            return 1;
+        if (built)
+            built = rex_text_append(&text, shell);
+        if (built && access(candidate, X_OK) == 0) {
+            rex_text_init(&text, out, capacity);
+            if (rex_text_append(&text, candidate))
+                return 1;
+            rex_error_set(err, REX_ERR_INVALID, "shell path is too long");
+            return 0;
         }
         if (end == NULL)
             break;

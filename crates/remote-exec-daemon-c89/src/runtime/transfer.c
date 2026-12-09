@@ -1,5 +1,6 @@
 #include "rex/rex_transfer.h"
 #include "rex/rex_transfer_test.h"
+#include "rex/rex_text.h"
 #include "rex/rex_utf8.h"
 
 #include <stdio.h>
@@ -968,25 +969,27 @@ static rex_result rt_operation_failure(
     const rex_error_spec *spec;
     char message[256];
     rex_log_level level;
+    rex_text message_text;
     if (transfer->outcome == RT_OUTCOME_FAILED)
         return result;
     if (cause == NULL && result != REX_ERR_INVALID)
         code = result == REX_ERR_TIMEOUT ? "request_timeout" : "internal_error";
     code = rt_failure_code(transfer, code, cause);
     if (cause != NULL) {
-        snprintf(
-            message,
-            sizeof(message),
-            "%s: %s",
-            rt_failure_phase_text(phase),
-            rt_fs_reason_text(cause->reason)
-        );
+        rex_text_init(&message_text, message, sizeof(message));
+        if (!rex_text_append(&message_text, rt_failure_phase_text(phase))
+            || !rex_text_append(&message_text, ": ")
+            || !rex_text_append(&message_text, rt_fs_reason_text(cause->reason)))
+            strcpy(message, "transfer operation failed");
     } else if (result == REX_ERR_NOMEM) {
-        snprintf(message, sizeof(message), "transfer allocation failed");
+        strcpy(message, "transfer allocation failed");
     } else if (result == REX_ERR_TIMEOUT) {
-        snprintf(message, sizeof(message), "transfer timed out");
+        strcpy(message, "transfer timed out");
     } else {
-        snprintf(message, sizeof(message), "%s failed", rt_failure_phase_text(phase));
+        rex_text_init(&message_text, message, sizeof(message));
+        if (!rex_text_append(&message_text, rt_failure_phase_text(phase))
+            || !rex_text_append(&message_text, " failed"))
+            strcpy(message, "transfer operation failed");
     }
     level = strcmp(code, "internal_error") == 0 ? REX_LOG_ERROR : REX_LOG_WARN;
     rt_log_failure(transfer, level, code, message, phase, path, cause);
@@ -2171,6 +2174,7 @@ static rex_result rt_remove_tree(rex_transfer *transfer, const char *path)
             rex_size path_len;
             rex_size name_len;
             rex_size child_capacity;
+            rex_text child_text;
 
             rex_fs_error_clear(&fs_error);
             if (rex_fs_readdir(dir, name, sizeof(name), &child_meta, &has_entry, &fs_error)
@@ -2207,7 +2211,21 @@ static rex_result rt_remove_tree(rex_transfer *transfer, const char *path)
                 rt_cleanup_dir(transfer, dir);
                 return REX_ERR_NOMEM;
             }
-            snprintf(child, child_capacity, "%s%c%s", path, rt_separator(), name);
+            rex_text_init(&child_text, child, child_capacity);
+            if (!rex_text_append(&child_text, path)
+                || !rex_text_append_char(&child_text, rt_separator())
+                || !rex_text_append(&child_text, name)) {
+                free(child);
+                rt_cleanup_dir(transfer, dir);
+                return rt_operation_failure(
+                    transfer,
+                    REX_ERR_INVALID,
+                    "transfer_limit_exceeded",
+                    "destination_remove",
+                    path,
+                    NULL
+                );
+            }
             result = rt_remove_tree(transfer, child);
             free(child);
             if (result != REX_OK) {
@@ -3370,7 +3388,16 @@ rex_result rex_transfer_export_open(
         rex_transfer_free(transfer);
         return REX_ERR_NOMEM;
     }
-    snprintf(transfer->work.export.source_endpoint_id, endpoint_len, "%s/%s", daemon_id, instance);
+    {
+        rex_text endpoint_text;
+        rex_text_init(&endpoint_text, transfer->work.export.source_endpoint_id, endpoint_len);
+        if (!rex_text_append(&endpoint_text, daemon_id)
+            || !rex_text_append_char(&endpoint_text, '/')
+            || !rex_text_append(&endpoint_text, instance)) {
+            rex_transfer_free(transfer);
+            return REX_ERR_INTERNAL;
+        }
+    }
 #if defined(REX_PLATFORM_OS2)
     {
         rex_result result = rex_encoding_create(&transfer->encoding, err);
@@ -3591,14 +3618,26 @@ rex_result rex_transfer_export_open(
                     free(source_local);
                     break;
                 }
-                snprintf(
-                    transfer->tmp_path,
-                    transfer->path_cap,
-                    "%s%c%s",
-                    resolved,
-                    rt_separator(),
-                    slash + 1
-                );
+                {
+                    rex_text path_text;
+                    rex_text_init(&path_text, transfer->tmp_path, transfer->path_cap);
+                    if (!rex_text_append(&path_text, resolved)
+                        || !rex_text_append_char(&path_text, rt_separator())
+                        || !rex_text_append(&path_text, slash + 1)) {
+                        rt_operation_failure(
+                            transfer,
+                            REX_ERR_INVALID,
+                            "transfer_limit_exceeded",
+                            "source_realpath",
+                            source_utf8,
+                            NULL
+                        );
+                        free(parent);
+                        free(source_utf8);
+                        free(source_local);
+                        break;
+                    }
+                }
             } else {
                 rex_fs_error_clear(&fs_error);
                 if (rex_fs_realpath(source_local, resolved, cap, &fs_error) != REX_OK) {
@@ -4141,9 +4180,29 @@ rex_result rex_transfer_import_open(
             return REX_ERR_NOMEM;
         }
         if (transfer->work.import.dest_mode == REX_WIRE_TRANSFER_MODE_EXACT) {
-            snprintf(root_path, length, "%s", destination_local);
+            rex_text path_text;
+            rex_text_init(&path_text, root_path, length);
+            if (!rex_text_append(&path_text, destination_local)) {
+                free(root_path);
+                free(name_utf8);
+                free(name_local);
+                free(destination_utf8);
+                rex_transfer_free(transfer);
+                return REX_ERR_INTERNAL;
+            }
         } else {
-            snprintf(root_path, length, "%s%c%s", destination_local, rt_separator(), name_local);
+            rex_text path_text;
+            rex_text_init(&path_text, root_path, length);
+            if (!rex_text_append(&path_text, destination_local)
+                || !rex_text_append_char(&path_text, rt_separator())
+                || !rex_text_append(&path_text, name_local)) {
+                free(root_path);
+                free(name_utf8);
+                free(name_local);
+                free(destination_utf8);
+                rex_transfer_free(transfer);
+                return REX_ERR_INTERNAL;
+            }
         }
         if ((rex_u64)strlen(root_path) > limits->max_path_bytes) {
             free(root_path);
@@ -4203,7 +4262,18 @@ rex_result rex_transfer_import_open(
             rex_transfer_free(transfer);
             return REX_ERR_NOMEM;
         }
-        snprintf(endpoint, endpoint_len, "%s/%s", daemon_id, instance);
+        {
+            rex_text endpoint_text;
+            rex_text_init(&endpoint_text, endpoint, endpoint_len);
+            if (!rex_text_append(&endpoint_text, daemon_id)
+                || !rex_text_append_char(&endpoint_text, '/')
+                || !rex_text_append(&endpoint_text, instance)) {
+                free(endpoint);
+                free(destination_utf8);
+                rex_transfer_free(transfer);
+                return REX_ERR_INTERNAL;
+            }
+        }
         if (open->source_endpoint_id.len == strlen(endpoint)
             && memcmp(open->source_endpoint_id.data, endpoint, strlen(endpoint)) == 0) {
             for (index = 0U; index < transfer->root_count; ++index) {

@@ -99,6 +99,7 @@ CORE_SRCS = \
 	src/core/time.c \
 	src/core/error.c \
 	src/core/buf.c \
+	src/core/text.c \
 	src/core/block.c \
 	src/core/log.c \
 	src/core/config.c \
@@ -137,6 +138,7 @@ CORE_TEST_SRCS = \
 	src/core/time.c \
 	src/core/error.c \
 	src/core/buf.c \
+	src/core/text.c \
 	src/core/block.c \
 	src/core/mutex_fake.c \
 	src/core/log.c \
@@ -161,12 +163,12 @@ RUNTIME_TEST_SRCS = tests/test_runtime.c tests/support/test_case.c \
 TRANSFER_TEST_SRCS = tests/test_transfer.c tests/support/test_case.c \
 	tests/support/transfer_fixture.c tests/transfer/export.c tests/transfer/import.c \
 	tests/transfer/delivery.c tests/transfer/rules.c src/runtime/transfer.c \
-	src/core/error.c src/core/buf.c src/core/log.c src/core/time.c \
+	src/core/error.c src/core/buf.c src/core/text.c src/core/log.c src/core/time.c \
 	$(WIRE_SRCS) $(FS_SRCS) $(ENC_SRCS)
 
 FILE_TEST_SRCS = tests/test_file_tools.c tests/file/read.c tests/file/write.c \
 	tests/file/edit.c tests/support/file_fixture.c tests/support/test_case.c \
-	$(FILE_OP_SRCS) src/core/error.c src/core/buf.c src/core/utf8.c \
+	$(FILE_OP_SRCS) src/core/error.c src/core/buf.c src/core/text.c src/core/utf8.c \
 	src/core/log.c src/core/time.c $(FS_SRCS) $(ENC_SRCS)
 
 WIRE_TEST_SRCS = tests/test_wire.c tests/test_wire_generated.c src/core/error.c \
@@ -181,6 +183,7 @@ PEER_COMMON_SRCS = \
 	tests/peer.c \
 	src/core/error.c \
 	src/core/buf.c \
+	src/core/text.c \
 	src/core/block.c \
 	src/core/log.c \
 	src/core/crash.c \
@@ -197,7 +200,7 @@ RUNNER_COMMON_SRCS = \
 	src/core/block.c \
 	src/core/log.c \
 	src/core/crash.c
-RUNNER_SRCS = $(RUNNER_COMMON_SRCS) src/core/utf8.c $(PORT_SRCS) $(ENC_SRCS) $(NET_SRCS)
+RUNNER_SRCS = $(RUNNER_COMMON_SRCS) src/core/text.c src/core/utf8.c $(PORT_SRCS) $(ENC_SRCS) $(NET_SRCS)
 
 POSIX_PORT_TEST_SRCS = \
 	src/core/source.c \
@@ -209,11 +212,12 @@ POSIX_PORT_TEST_SRCS = \
 	src/core/block.c \
 	src/core/mutex_posix.c \
 	src/core/log.c \
+	src/core/text.c \
 	src/core/utf8.c \
 	src/port/posix/port_posix.c src/port/posix/loop_posix.c src/port/posix/native_posix.c
 
 MAIN_CLI_TEST_SRCS = tests/test_main_cli.c src/core/source.c src/core/time.c \
-	src/core/error.c src/core/buf.c src/core/block.c src/core/log.c src/core/crash.c \
+	src/core/error.c src/core/buf.c src/core/text.c src/core/block.c src/core/log.c src/core/crash.c \
 	src/core/utf8.c \
 	$(BACKEND_SRCS)
 

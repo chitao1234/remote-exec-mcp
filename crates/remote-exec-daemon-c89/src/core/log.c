@@ -1,5 +1,6 @@
 #include "rex/rex_log.h"
 
+#include "rex/rex_buf.h"
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -217,7 +218,7 @@ void rex_log_flush(rex_log_line *line)
     const char *component;
     const char *message;
     const char *fields;
-    int length;
+    rex_size level_length;
 
     if (line == NULL || line->level == REX_LOG_OFF || line->level > rex_log_current_level)
         return;
@@ -225,12 +226,10 @@ void rex_log_flush(rex_log_line *line)
     message = (line->message != NULL) ? line->message : "";
     fields = (line->len != 0U) ? line->data : "";
     log_timestamp(timestamp, sizeof(timestamp));
-    length = snprintf(level, sizeof(level), "%s", rex_log_level_name(line->level));
-    if (length < 0)
-        level[0] = '\0';
-    else {
+    level_length = rex_strlcpy(level, rex_log_level_name(line->level), sizeof(level));
+    {
         int index;
-        for (index = 0; index < length; ++index) {
+        for (index = 0; (rex_size)index < level_length && index < (int)sizeof(level) - 1; ++index) {
             if (level[index] >= 'a' && level[index] <= 'z')
                 level[index] = (char)(level[index] - 'a' + 'A');
         }

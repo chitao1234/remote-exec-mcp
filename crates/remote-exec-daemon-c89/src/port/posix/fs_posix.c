@@ -1,6 +1,7 @@
 #include "rex/rex_fs.h"
 #include "rex/rex_fs_test.h"
 #include "rex/rex_log.h"
+#include "rex/rex_text.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -628,6 +629,7 @@ rex_result rex_fs_readdir(
         char *full;
         rex_size full_capacity;
         struct stat st;
+        rex_text path_text;
 
         errno = 0;
         entry = readdir(dir->dir);
@@ -648,7 +650,13 @@ rex_result rex_fs_readdir(
             fs_error_set(err, REX_FS_REASON_NOMEM, REX_FS_NATIVE_NONE, 0);
             return REX_ERR_NOMEM;
         }
-        snprintf(full, full_capacity, "%s/%s", dir->path, entry->d_name);
+        rex_text_init(&path_text, full, full_capacity);
+        if (!rex_text_append(&path_text, dir->path) || !rex_text_append_char(&path_text, '/')
+            || !rex_text_append(&path_text, entry->d_name)) {
+            free(full);
+            fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, REX_FS_NATIVE_NONE, 0);
+            return REX_ERR_IO;
+        }
         if (lstat(full, &st) != 0) {
             int saved = errno;
 

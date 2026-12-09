@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "rex/rex_buf.h"
 #include "rex/rex_time_raw.h"
 #include "reverse_internal.h"
 #include "reverse_exec_internal.h"
@@ -457,7 +458,7 @@ rex_result reverse_exec_handle_open(
         );
     }
     session->proc = proc;
-    snprintf(session->owner_broker_id, sizeof(session->owner_broker_id), "%s", link->broker_id);
+    rex_strlcpy(session->owner_broker_id, link->broker_id, sizeof(session->owner_broker_id));
     reverse_link_attach_exec(
         stream,
         session,
