@@ -993,10 +993,6 @@ SpawnedWinptyProcess spawn_winpty_process(
     return spawned;
 }
 
-std::string read_winpty_available_raw(HANDLE pipe, bool* eof) {
-    return read_pipe_available_raw(pipe, eof, true);
-}
-
 class WinptyProcessSession : public ProcessSession {
 public:
     WinptyProcessSession(
@@ -1162,11 +1158,6 @@ private:
     std::string filter_raw(const std::string& raw, std::string* carry) {
         const std::string decoded = utf8_stream_decode::decode_utf8_stream_chunk(carry, raw, false);
         return output_filter_.filter_chunk(decoded);
-    }
-
-    std::string read_and_filter_available(bool* eof, std::string* carry) {
-        return filter_raw(read_winpty_available_raw(stdout_read_.get(), eof), carry)
-               + flush_due_output();
     }
 
     std::string flush_due_output() { return output_filter_.flush_due(); }
