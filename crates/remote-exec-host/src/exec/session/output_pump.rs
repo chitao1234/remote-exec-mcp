@@ -423,7 +423,7 @@ impl SessionOutput {
     pub async fn join_capture(&self) {
         let mut pump = self.inner.pump.lock().await;
         let failure = match pump.as_mut() {
-            Some(task) => task.await.err().map(anyhow::Error::new),
+            Some(task) => task.await.err(),
             None => None,
         };
         pump.take();
@@ -432,33 +432,34 @@ impl SessionOutput {
         // Stop its source before joining workers that may still await native
         // process exit or output readiness.
         if let Some(error) = failure {
-            self.capture_join_failure(error).await;
+            self.capture_work_failed(
+                ExecFailurePhase::WorkerJoin,
+                format!("exec output pump ended without a result: {error}"),
+            )
+            .await;
             self.request_reader(ReadInterest::Abandon);
         }
-        let worker_failure = self.join_workers().await.err();
-        if let Some(error) = worker_failure {
-            self.capture_join_failure(error).await;
+        if let Err(error) = self.join_workers().await {
+            self.capture_work_failed(
+                ExecFailurePhase::WorkerJoin,
+                format!("required exec capture worker failed: {error:#}"),
+            )
+            .await;
         }
         self.inner.writer.close();
         self.close_process().await;
     }
 
-    async fn capture_join_failure(&self, error: anyhow::Error) {
+    async fn capture_work_failed(&self, phase: ExecFailurePhase, message: String) {
         if self.state().terminal.is_none() && !self.inner.cancel.is_cancelled() {
             self.fail_capture(
-                DomainError::internal(
-                    RpcErrorCode::Internal,
-                    format!("exec capture work ended without a result: {error:#}"),
-                )
-                .with_operation("exec_capture")
-                .with_extension(
-                    "phase",
-                    ExtensionValue::string(ExecFailurePhase::WorkerJoin.wire_value()),
-                ),
+                DomainError::internal(RpcErrorCode::Internal, message)
+                    .with_operation("exec_capture")
+                    .with_extension("phase", ExtensionValue::string(phase.wire_value())),
             )
             .await;
         } else {
-            tracing::error!(error = %format!("{error:#}"), "joining exec capture cleanup failed");
+            tracing::error!(%message, phase = phase.wire_value(), "exec capture work failed");
         }
     }
 
@@ -773,23 +774,15 @@ pub(super) fn start_output_pump(
         .catch_unwind()
         .await
         {
-            let error = DomainError::internal(
-                RpcErrorCode::Internal,
-                format!(
-                    "exec output pump panicked: {}",
-                    panic_message(panic.as_ref())
-                ),
-            )
-            .with_operation("exec_capture")
-            .with_extension(
-                "phase",
-                ExtensionValue::string(ExecFailurePhase::OutputPump.wire_value()),
-            );
-            if owner.state().terminal.is_none() && !owner.inner.cancel.is_cancelled() {
-                owner.fail_capture(error).await;
-            } else {
-                tracing::error!(error = %error.message, "exec output pump cleanup failed");
-            }
+            owner
+                .capture_work_failed(
+                    ExecFailurePhase::OutputPump,
+                    format!(
+                        "exec output pump panicked: {}",
+                        panic_message(panic.as_ref())
+                    ),
+                )
+                .await;
         }
     });
     *output.inner.pump.try_lock().expect("new output pump") = Some(task);
@@ -924,16 +917,9 @@ async fn run_pump(
     output.request_reader(ReadInterest::Abandon);
     if let Err(error) = output.join_workers().await {
         output
-            .fail_capture(
-                DomainError::internal(
-                    RpcErrorCode::Internal,
-                    format!("required exec capture worker failed: {error:#}"),
-                )
-                .with_operation("exec_capture")
-                .with_extension(
-                    "phase",
-                    ExtensionValue::string(ExecFailurePhase::WorkerJoin.wire_value()),
-                ),
+            .capture_work_failed(
+                ExecFailurePhase::WorkerJoin,
+                format!("required exec capture worker failed: {error:#}"),
             )
             .await;
         return;
