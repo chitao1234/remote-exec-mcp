@@ -100,7 +100,7 @@ public:
     void finish_input_async(const std::shared_ptr<ExecControlWork>& input);
     // Stop and retire a creation that was never handed to its broker. Completion
     // remains service-owned even when its request/connection has disappeared.
-    void abandon_async(const std::string& session_id, const std::function<void()>& done);
+    void abandon_async(const std::string& session_id, const std::function<void()>& done = {});
     void stop_async(
         const std::string& id,
         const std::shared_ptr<MuxConnectionLease>& lease,
@@ -195,8 +195,8 @@ private:
     void cleanup_process(const std::shared_ptr<ExecSession>& session);
     void abandon_output(const std::shared_ptr<ExecSession>& session);
     void maybe_complete(const std::shared_ptr<ExecSession>& session);
-    void retire_session(const std::string& id);
-    void finish_retirement(const std::shared_ptr<ExecSession>& session);
+    bool session_retired(const std::shared_ptr<ExecSession>& session) const;
+    void retire_session(const std::shared_ptr<ExecSession>& session);
     std::shared_ptr<ExecSession> find_session(const std::string& id) const;
     std::shared_ptr<ExecSession> authorized_session(
         const std::string& id,

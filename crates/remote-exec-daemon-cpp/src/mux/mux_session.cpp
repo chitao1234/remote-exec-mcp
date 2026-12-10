@@ -71,7 +71,7 @@ struct ExecStartup {
                 return;
             id.swap(session_id);
         }
-        service->abandon_async(id, []() {});
+        service->abandon_async(id);
     }
     std::mutex mutex;
     ExecService* service;

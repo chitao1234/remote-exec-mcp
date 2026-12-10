@@ -12,7 +12,6 @@
 #include "rpc/rpc_failure.h"
 
 struct ExecCloseRequest;
-struct ExecFinalizeWork;
 struct ExecReaderWork;
 struct ExecRetirementWork;
 
@@ -79,7 +78,7 @@ struct ExecSession {
     std::shared_ptr<ExecCaptureBatch> capture;
     std::shared_ptr<ExecCleanupWork> cleanup;
     std::shared_ptr<ExecCleanupWork> output_finish;
-    std::shared_ptr<ExecFinalizeWork> finalize;
+    bool finalizing = false;
     std::shared_ptr<ExecRetirementWork> retirement;
     std::shared_ptr<ExecReaderWork> reader;
     std::shared_ptr<const remote_exec::wire::ErrorReply> capture_failure;

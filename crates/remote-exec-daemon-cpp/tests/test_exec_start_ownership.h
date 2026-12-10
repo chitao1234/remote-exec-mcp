@@ -382,13 +382,31 @@ inline void test_exec_start_payload_ownership() {
         );
         const auto finished = std::make_shared<std::promise<ExecRpcOutcome>>();
         auto finished_ready = finished->get_future();
-        exec.release_async(
-            spawned_id,
-            test_mux_peer::connection_lease(broker),
-            remote_exec::wire::ExecReleaseMode::committed(output->terminal()->final_offset),
-            [finished](const ExecRpcOutcome& value) { finished->set_value(value); }
-        );
+        const auto repeated = std::make_shared<std::promise<ExecRpcOutcome>>();
+        auto repeated_ready = repeated->get_future();
+        const auto lease = test_mux_peer::connection_lease(broker);
+        const auto mode =
+            remote_exec::wire::ExecReleaseMode::committed(output->terminal()->final_offset);
+        PoolGate blocked(pool, 1U);
+        exec.release_async(spawned_id, lease, mode, [finished](const ExecRpcOutcome& value) {
+            finished->set_value(value);
+        });
+        on_loop(loop, [&]() {
+            TEST_ASSERT(output->discarded());
+            std::promise<void> after_delete;
+            auto posted = after_delete.get_future();
+            TEST_ASSERT(pool.post([&after_delete]() { after_delete.set_value(); }));
+            blocked.release();
+            TEST_ASSERT_FUTURE_READY(posted, std::chrono::seconds(3));
+            // File deletion has posted its completion. The second release
+            // still sees the session, but will run after the registry erase.
+            TEST_ASSERT(exec.find_output(spawned_id) == output);
+            exec.release_async(spawned_id, lease, mode, [repeated](const ExecRpcOutcome& value) {
+                repeated->set_value(value);
+            });
+        });
         TEST_ASSERT(!outcome(finished_ready).has_error);
+        TEST_ASSERT(!outcome(repeated_ready).has_error);
         TEST_ASSERT(!exec.find_output(spawned_id));
 
         on_loop(loop, [&]() { loop.stop(); });
