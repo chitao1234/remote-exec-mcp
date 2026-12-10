@@ -106,11 +106,13 @@ impl ToolCallOutput {
     }
 }
 
-pub fn tool_error(error: Error) -> CallToolResult {
+pub fn tool_error(error: Error, include_structured_content: bool) -> CallToolResult {
     let context = crate::request_context::current();
     let error = render_tool_error(error, context.as_ref());
     let mut result = error_content(error.render_text(), context.as_ref());
-    result.structured_content = Some(serde_json::json!({ "error": error }));
+    if include_structured_content {
+        result.structured_content = Some(serde_json::json!({ "error": error }));
+    }
     result
 }
 
@@ -149,11 +151,7 @@ fn format_tool_error_without_logging(
     if let Some(failure) = crate::error_context::transfer_failure(&err) {
         return format_transfer_failure(failure, include_structured_content);
     }
-    let mut result = tool_error(extract_error(&err));
-    if !include_structured_content {
-        result.structured_content = None;
-    }
-    result
+    tool_error(extract_error(&err), include_structured_content)
 }
 
 fn format_transfer_failure(
@@ -756,7 +754,7 @@ mod tests {
 
         let context = RequestContext::new("read");
         let result = crate::request_context::scope(context, async {
-            super::tool_error(Error::new(RpcErrorCode::SandboxDenied, "no"))
+            super::tool_error(Error::new(RpcErrorCode::SandboxDenied, "no"), true)
         })
         .await;
 
@@ -803,6 +801,16 @@ mod tests {
         );
         assert_eq!(projected, unknown_session);
         assert!(!projected.message.contains("write_stdin failed"));
+    }
+
+    #[test]
+    fn tool_errors_skip_structured_serialization_when_disabled() {
+        use remote_exec_proto::error::Error;
+        use remote_exec_proto::rpc::RpcErrorCode;
+
+        let result = super::tool_error(Error::new(RpcErrorCode::SandboxDenied, "no"), false);
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
     }
 
     #[tokio::test]
