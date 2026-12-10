@@ -882,7 +882,7 @@ async fn run_tcp_listener(
             let abort = stream.abort_handle();
             let result = tokio::select! {
                 _ = relay_cancel.cancelled() => return,
-                _ = abort.closed() => return,
+                _ = abort.aborted() => return,
                 result = tokio::io::copy_bidirectional(&mut stream, &mut socket) => result,
             };
             if result.is_ok() {
@@ -932,7 +932,7 @@ async fn relay_tcp_connect(
     let abort = stream.abort_handle();
     tokio::select! {
         _ = cancel.cancelled() => Ok(()),
-        _ = abort.closed() => Ok(()),
+        _ = abort.aborted() => Ok(()),
         result = tokio::io::copy_bidirectional(stream, &mut socket) => {
             match result {
                 Ok(_) => guard.disarm(),

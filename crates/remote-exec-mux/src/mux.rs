@@ -76,6 +76,11 @@ impl StreamAbortHandle {
     pub async fn closed(&self) {
         std::future::poll_fn(|cx| self.0.poll_closed(cx)).await
     }
+
+    /// Wait for a reset or connection loss while normal FINs can still drain.
+    pub async fn aborted(&self) {
+        std::future::poll_fn(|cx| self.0.poll_aborted(cx)).await
+    }
 }
 
 /// Aborts on cancellation/error; successful business completion consumes it.

@@ -52,26 +52,32 @@ pub enum State {
         /// This starts out with `false` and is set to `true` when we receive or send an `ACK` flag for this stream.
         /// We may also directly transition:
         /// - from `Open` to `RecvClosed` if the remote immediately sends `FIN`.
-        /// - from `Open` to `Closed` if the remote immediately sends `RST`.
+        /// - from `Open` to `Aborted` if the remote immediately sends `RST`.
         acknowledged: bool,
     },
     /// Open for incoming messages.
     SendClosed,
     /// Open for outgoing messages.
     RecvClosed,
-    /// Closed (terminal state).
+    /// Both sides sent FIN. The receive buffer may still hold data.
     Closed,
+    /// The stream was reset or its connection was lost.
+    Aborted,
 }
 
 impl State {
     /// Can we receive messages over this stream?
     pub fn can_read(self) -> bool {
-        !matches!(self, State::RecvClosed | State::Closed)
+        matches!(self, State::Open { .. } | State::SendClosed)
     }
 
     /// Can we send messages over this stream?
     pub fn can_write(self) -> bool {
-        !matches!(self, State::SendClosed | State::Closed)
+        matches!(self, State::Open { .. } | State::RecvClosed)
+    }
+
+    fn is_closed(self) -> bool {
+        matches!(self, State::Closed | State::Aborted)
     }
 }
 
@@ -125,26 +131,33 @@ impl AbortHandle {
     /// Observe reset/full closure independently of a borrowed stream half.
     pub fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<()> {
         let mut shared = self.0.shared.lock();
-        if matches!(shared.state(), State::Closed) {
+        if shared.state().is_closed() {
             return Poll::Ready(());
         }
         shared.closed = Some(cx.waker().clone());
         Poll::Pending
     }
 
+    /// Observe reset or connection loss while the stream may still be in use.
+    pub fn poll_aborted(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut shared = self.0.shared.lock();
+        if matches!(shared.state(), State::Aborted) {
+            return Poll::Ready(());
+        }
+        shared.aborted = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
     pub fn abort(&self) {
         let mut shared = self.0.shared.lock();
-        if !matches!(shared.state(), State::Closed) {
+        if !shared.state().is_closed() {
             shared.reset_requested = true;
-            shared.state = State::Closed;
+            shared.set_state(State::Aborted);
         }
         if let Some(waker) = shared.reader.take() {
             waker.wake();
         }
         if let Some(waker) = shared.writer.take() {
-            waker.wake();
-        }
-        if let Some(waker) = shared.closed.take() {
             waker.wake();
         }
         drop(shared);
@@ -252,13 +265,13 @@ impl Stream {
     }
 
     pub fn is_closed(&self) -> bool {
-        matches!(self.shared().state(), State::Closed)
+        self.shared().state().is_closed()
     }
 
     /// Observe reset/complete closure independently of stream reads.
     pub fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<()> {
         let mut shared = self.shared();
-        if matches!(shared.state(), State::Closed) {
+        if shared.state().is_closed() {
             return Poll::Ready(());
         }
         shared.closed = Some(cx.waker().clone());
@@ -605,6 +618,7 @@ pub(crate) struct Shared {
     pub(crate) reader: Option<Waker>,
     pub(crate) writer: Option<Waker>,
     closed: Option<Waker>,
+    aborted: Option<Waker>,
     pub(crate) reset_requested: bool,
 }
 
@@ -631,12 +645,27 @@ impl Shared {
             reader: None,
             writer: None,
             closed: None,
+            aborted: None,
             reset_requested: false,
         }
     }
 
     pub(crate) fn state(&self) -> State {
         self.state
+    }
+
+    fn set_state(&mut self, state: State) {
+        self.state = state;
+        if state.is_closed() {
+            if let Some(waker) = self.closed.take() {
+                waker.wake();
+            }
+        }
+        if matches!(state, State::Aborted) {
+            if let Some(waker) = self.aborted.take() {
+                waker.wake();
+            }
+        }
     }
 
     /// Update the stream state and return the state before it was updated.
@@ -650,24 +679,15 @@ impl Shared {
 
         let current = self.state;
 
-        match (current, next) {
-            (Closed, _) => {}
-            (Open { .. }, _) => self.state = next,
-            (RecvClosed, Closed) => self.state = Closed,
-            (RecvClosed, Open { .. }) => {}
-            (RecvClosed, RecvClosed) => {}
-            (RecvClosed, SendClosed) => self.state = Closed,
-            (SendClosed, Closed) => self.state = Closed,
-            (SendClosed, Open { .. }) => {}
-            (SendClosed, RecvClosed) => self.state = Closed,
-            (SendClosed, SendClosed) => {}
-        }
-
-        if !matches!(current, Closed) && matches!(self.state, Closed) {
-            if let Some(waker) = self.closed.take() {
-                waker.wake();
+        let state = match (current, next) {
+            (Aborted, _) | (_, Aborted) => Aborted,
+            (Closed, _) | (_, Closed) | (RecvClosed, SendClosed) | (SendClosed, RecvClosed) => {
+                Closed
             }
-        }
+            (Open { .. }, _) => next,
+            _ => current,
+        };
+        self.set_state(state);
 
         log::trace!(
             "{}/{}: update state: (from {:?} to {:?} -> {:?})",
