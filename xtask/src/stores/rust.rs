@@ -222,10 +222,19 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
     for field in &record.fields {
         writeln!(out, "let mut {} = None;", field.name).unwrap();
     }
-    out.push_str("let mut reader = crate::id_tlv::Reader::new(bytes);\nwhile let Some(field) = reader.next_field().map_err(|error| store::invalid(format!(\"invalid metadata TLV: {error:?}\")))? {\nmatch field.id {\n");
+    out.push_str("let mut reader = crate::id_tlv::Reader::new(bytes);\nwhile let Some(field) = reader.next_field().map_err(|error| store::invalid(format!(\"invalid metadata TLV: {error:?}\")))? {\n");
+    let multiple_fields = record.fields.len() > 1;
+    if multiple_fields {
+        out.push_str("match field.id {\n");
+    }
     for field in &record.fields {
         let Field { name, id, .. } = field;
-        writeln!(out, "{id} => {{\nif {name}.is_some() {{ return Err(store::invalid(\"duplicate metadata field {id}\")); }}").unwrap();
+        if multiple_fields {
+            writeln!(out, "{id} => {{").unwrap();
+        } else {
+            writeln!(out, "if field.id == {id} {{").unwrap();
+        }
+        writeln!(out, "if {name}.is_some() {{ return Err(store::invalid(\"duplicate metadata field {id}\")); }}").unwrap();
         let read = if let Some(item) = array_item(field) {
             format!(
                 "store::decode_value::<Vec<Binary>>(field.payload)?.iter().map(|bytes| {item}::decode(&bytes.0)).collect::<io::Result<Vec<_>>>()?"
@@ -235,7 +244,10 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
         };
         writeln!(out, "{name} = Some({read});\n}}").unwrap();
     }
-    out.push_str("_ => {}\n}\n}\nOk(Self {\n");
+    if multiple_fields {
+        out.push_str("_ => {}\n}\n");
+    }
+    out.push_str("}\nOk(Self {\n");
     for field in &record.fields {
         let Field {
             name, id, presence, ..
@@ -247,7 +259,11 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
             Presence::Optional => name.clone(),
             Presence::Defaulted => format!("{name}.unwrap_or_default()"),
         };
-        writeln!(out, "{name}: {read},").unwrap();
+        if *presence == Presence::Optional {
+            writeln!(out, "{name},").unwrap();
+        } else {
+            writeln!(out, "{name}: {read},").unwrap();
+        }
     }
     out.push_str("})\n}\n");
     if !borrowed {

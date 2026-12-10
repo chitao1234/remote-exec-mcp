@@ -217,17 +217,17 @@ pub mod broker_sessions {
                     .ok_or_else(|| store::invalid("missing metadata field 5"))?,
                 captured_through: captured_through
                     .ok_or_else(|| store::invalid("missing metadata field 7"))?,
-                completion: completion,
+                completion,
                 delivery_kind: delivery_kind
                     .ok_or_else(|| store::invalid("missing metadata field 9"))?,
                 delivered_through: delivered_through
                     .ok_or_else(|| store::invalid("missing metadata field 10"))?,
-                intent: intent,
+                intent,
                 last_used_order: last_used_order
                     .ok_or_else(|| store::invalid("missing metadata field 12"))?,
                 endpoint_kind: endpoint_kind
                     .ok_or_else(|| store::invalid("missing metadata field 13"))?,
-                endpoint_daemon_id: endpoint_daemon_id,
+                endpoint_daemon_id,
                 is_pty: is_pty.ok_or_else(|| store::invalid("missing metadata field 15"))?,
             })
         }
@@ -549,7 +549,7 @@ pub mod cpp_transcript {
                     .ok_or_else(|| store::invalid("missing metadata field 2"))?,
                 earliest_offset: earliest_offset
                     .ok_or_else(|| store::invalid("missing metadata field 3"))?,
-                seal: seal,
+                seal,
                 gaps: gaps.ok_or_else(|| store::invalid("missing metadata field 7"))?,
                 gap_markers: gap_markers
                     .ok_or_else(|| store::invalid("missing metadata field 8"))?,
@@ -792,7 +792,7 @@ pub mod rust_transcript {
                     .ok_or_else(|| store::invalid("missing metadata field 2"))?,
                 earliest_offset: earliest_offset
                     .ok_or_else(|| store::invalid("missing metadata field 3"))?,
-                seal: seal,
+                seal,
                 gaps: gaps.ok_or_else(|| store::invalid("missing metadata field 7"))?,
                 gap_markers: gap_markers
                     .ok_or_else(|| store::invalid("missing metadata field 8"))?,
@@ -867,14 +867,11 @@ pub mod transcript_owner {
                 .next_field()
                 .map_err(|error| store::invalid(format!("invalid metadata TLV: {error:?}")))?
             {
-                match field.id {
-                    1 => {
-                        if broker_id.is_some() {
-                            return Err(store::invalid("duplicate metadata field 1"));
-                        }
-                        broker_id = Some(store::decode_value(field.payload)?);
+                if field.id == 1 {
+                    if broker_id.is_some() {
+                        return Err(store::invalid("duplicate metadata field 1"));
                     }
-                    _ => {}
+                    broker_id = Some(store::decode_value(field.payload)?);
                 }
             }
             Ok(Self {
