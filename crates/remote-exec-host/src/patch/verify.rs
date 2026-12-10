@@ -12,6 +12,7 @@ pub(super) fn resolve_patch_path(
             cwd,
             &path.as_os_str().to_string_lossy(),
             crate::sandbox::SandboxAccess::Write,
+            None,
         )
         .map_err(Into::into)
 }

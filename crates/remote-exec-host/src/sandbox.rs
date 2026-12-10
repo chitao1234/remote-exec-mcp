@@ -61,31 +61,6 @@ impl SandboxError {
         }
     }
 
-    pub(crate) fn with_context(mut self, path: &Path, access: SandboxAccess) -> Self {
-        match &mut self {
-            Self::Denied {
-                path: denied_path,
-                access: denied_access,
-                ..
-            } => {
-                if denied_path.is_none() {
-                    *denied_path = Some(path.to_path_buf());
-                }
-                if denied_access.is_none() {
-                    *denied_access = Some(access);
-                }
-            }
-            Self::NotAbsolute {
-                path: not_absolute_path,
-                access: denied_access,
-            } => {
-                *not_absolute_path = path.to_path_buf();
-                *denied_access = Some(access);
-            }
-        }
-        self
-    }
-
     pub(crate) fn facts(&self) -> Vec<(&'static str, ExtensionValue)> {
         let mut facts = Vec::new();
         match self {
@@ -194,8 +169,8 @@ pub fn authorize_path(
         return Ok(());
     }
 
-    let resolved =
-        canonicalize_for_sandbox(path).map_err(|error| error.with_context(path, access))?;
+    let resolved = canonicalize_for_sandbox(path)
+        .map_err(|error| SandboxError::denied_path(error.to_string(), path, access, None))?;
     authorize_canonical_path(Some(sandbox), access, &resolved)
 }
 

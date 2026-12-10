@@ -72,24 +72,9 @@ impl<'a> PathAuthority<'a> {
         Ok(resolved)
     }
 
-    /// Resolve and authorize a path for a multi-file operation.
-    ///
-    /// Each parent directory is canonicalized and authorized once. Children
-    /// reuse the cached canonical parent and are only rule-checked, except for
-    /// symlink targets, which fall back to full resolution.
+    /// Resolve and authorize a path, reusing parent-directory decisions from
+    /// a multi-entry operation. Pass the leaf type when traversal already read it.
     pub fn resolve_cached_from(
-        &self,
-        cache: &mut PathAuthorizationCache,
-        base: &Path,
-        raw: &str,
-        access: SandboxAccess,
-    ) -> Result<ResolvedHostPath, SandboxError> {
-        self.resolve_cached_from_known_leaf(cache, base, raw, access, None)
-    }
-
-    /// Cached resolution when the caller already knows whether the leaf is a
-    /// symlink. Avoids a second `lstat` for multi-entry operations.
-    pub fn resolve_cached_from_known_leaf(
         &self,
         cache: &mut PathAuthorizationCache,
         base: &Path,
@@ -318,16 +303,6 @@ mod tests {
             .authorize_cached(&mut cache, &link, SandboxAccess::Read, Some(true))
             .unwrap_err();
         assert!(matches!(error, SandboxError::Denied { .. }));
-        let expected = format!("\"{}/\\xFF\"", allowed.display());
-        let diagnostic =
-            SandboxError::denied("native path rejected").with_context(&link, SandboxAccess::Read);
-        let path = diagnostic
-            .facts()
-            .into_iter()
-            .find(|(key, _)| *key == "path")
-            .unwrap()
-            .1;
-        assert_eq!(path.as_str(), Some(expected.as_str()));
         // An ordinary native filename stays usable inside the sandbox.
         std::fs::remove_file(&link).unwrap();
         std::fs::write(&link, b"allowed").unwrap();
@@ -426,7 +401,13 @@ mod tests {
         let mut cache = PathAuthorizationCache::default();
 
         authority
-            .resolve_cached_from(&mut cache, &workdir, "allowed/ok.txt", SandboxAccess::Write)
+            .resolve_cached_from(
+                &mut cache,
+                &workdir,
+                "allowed/ok.txt",
+                SandboxAccess::Write,
+                None,
+            )
             .unwrap();
         let denied = authority
             .resolve_cached_from(
@@ -434,6 +415,7 @@ mod tests {
                 &workdir,
                 "allowed/.git/config",
                 SandboxAccess::Write,
+                None,
             )
             .unwrap_err();
         assert!(matches!(denied, SandboxError::Denied { .. }));
@@ -450,6 +432,7 @@ mod tests {
                     &workdir,
                     "allowed/escape/file",
                     SandboxAccess::Write,
+                    None,
                 )
                 .unwrap_err();
             assert!(matches!(escaped, SandboxError::Denied { .. }));
