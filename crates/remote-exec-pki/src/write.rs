@@ -109,10 +109,6 @@ fn write_text_file(
 
         fs::rename(&tmp_path, path)
             .with_context(|| format!("renaming {} -> {}", tmp_path.display(), path.display()))?;
-
-        #[cfg(windows)]
-        windows_acl::harden_path_if_private_key(path, mode)
-            .with_context(|| format!("setting private-key ACL on {}", path.display()))?;
     }
 
     written_paths.push(path.to_path_buf());

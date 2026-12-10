@@ -138,7 +138,15 @@ fn reused_ca_rejects_explicit_ca_options_before_reading_or_writing_files() {
                     .arg(dir.path().join("absent.key"));
             }
             let output = command.args(option).output().unwrap();
-            assert_failure_contains(&output, "cannot be used when reusing an existing CA");
+            assert_failure_contains(&output, option[0]);
+            assert_failure_contains(
+                &output,
+                if reuse_from_dir {
+                    "--reuse-ca-from-dir"
+                } else {
+                    "--reuse-ca-cert-pem"
+                },
+            );
             assert!(!out.exists());
             assert!(output.stdout.is_empty());
         }

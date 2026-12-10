@@ -14,7 +14,7 @@ fn write_text_file_replaces_existing_file_without_pre_remove() {
 
 #[cfg(unix)]
 #[test]
-fn write_text_file_sets_key_permissions_after_rename() {
+fn write_text_file_sets_private_key_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().expect("tempdir");
