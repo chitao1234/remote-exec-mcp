@@ -1534,8 +1534,7 @@ bool TranscriptStore::perform(
     const std::string& broker_id,
     const std::string& id,
     const std::function<bool()>& active,
-    const std::function<void(Locked&)>& operation,
-    std::string*
+    const std::function<void(Locked&)>& operation
 ) {
     if (active && !active())
         return false;
@@ -1702,13 +1701,8 @@ bool TranscriptStore::open_session(
     std::string* error
 ) {
     bool ok = false;
-    const bool performed = perform(
-        broker_id,
-        id,
-        {},
-        [&](Locked& view) { ok = view.open_session(result, error); },
-        error
-    );
+    const bool performed =
+        perform(broker_id, id, {}, [&](Locked& view) { ok = view.open_session(result, error); });
     return performed && ok;
 }
 bool TranscriptStore::create_session(
@@ -1719,13 +1713,9 @@ bool TranscriptStore::create_session(
     bool* already_exists
 ) {
     bool ok = false;
-    const bool performed = perform(
-        broker_id,
-        id,
-        {},
-        [&](Locked& view) { ok = view.create_session(result, error, already_exists); },
-        error
-    );
+    const bool performed = perform(broker_id, id, {}, [&](Locked& view) {
+        ok = view.create_session(result, error, already_exists);
+    });
     return performed && ok;
 }
 bool TranscriptStore::continue_session(
@@ -1736,13 +1726,9 @@ bool TranscriptStore::continue_session(
     std::string* error
 ) {
     bool ok = false;
-    const bool performed = perform(
-        broker_id,
-        id,
-        {},
-        [&](Locked& view) { ok = view.continue_session(from_offset, result, error); },
-        error
-    );
+    const bool performed = perform(broker_id, id, {}, [&](Locked& view) {
+        ok = view.continue_session(from_offset, result, error);
+    });
     return performed && ok;
 }
 bool TranscriptStore::append(
@@ -1753,13 +1739,8 @@ bool TranscriptStore::append(
     std::string* error
 ) {
     bool ok = false;
-    const bool performed = perform(
-        broker_id,
-        id,
-        {},
-        [&](Locked& view) { ok = view.append(from, bytes, error); },
-        error
-    );
+    const bool performed =
+        perform(broker_id, id, {}, [&](Locked& view) { ok = view.append(from, bytes, error); });
     return performed && ok;
 }
 bool TranscriptStore::record_gap(
@@ -1771,13 +1752,9 @@ bool TranscriptStore::record_gap(
     std::string* error
 ) {
     bool ok = false;
-    const bool performed = perform(
-        broker_id,
-        id,
-        {},
-        [&](Locked& view) { ok = view.record_gap(from, to, std::move(reason), error); },
-        error
-    );
+    const bool performed = perform(broker_id, id, {}, [&](Locked& view) {
+        ok = view.record_gap(from, to, std::move(reason), error);
+    });
     return performed && ok;
 }
 bool TranscriptStore::read(
@@ -1793,15 +1770,9 @@ bool TranscriptStore::read(
     std::uint64_t* physical
 ) {
     bool ok = false;
-    const bool performed = perform(
-        broker_id,
-        id,
-        {},
-        [&](Locked& view) {
-            ok = view.read(from, max, bytes, actual_from, total, earliest, error, physical);
-        },
-        error
-    );
+    const bool performed = perform(broker_id, id, {}, [&](Locked& view) {
+        ok = view.read(from, max, bytes, actual_from, total, earliest, error, physical);
+    });
     return performed && ok;
 }
 bool TranscriptStore::rotate_for_quota(
@@ -1812,13 +1783,9 @@ bool TranscriptStore::rotate_for_quota(
     std::string* error
 ) {
     bool ok = false;
-    const bool performed = perform(
-        broker_id,
-        id,
-        {},
-        [&](Locked& view) { ok = view.rotate_for_quota(max, freed, error); },
-        error
-    );
+    const bool performed = perform(broker_id, id, {}, [&](Locked& view) {
+        ok = view.rotate_for_quota(max, freed, error);
+    });
     return performed && ok;
 }
 bool TranscriptStore::seal(
@@ -1829,7 +1796,7 @@ bool TranscriptStore::seal(
 ) {
     bool ok = false;
     const bool performed =
-        perform(broker_id, id, {}, [&](Locked& view) { ok = view.seal(value, error); }, error);
+        perform(broker_id, id, {}, [&](Locked& view) { ok = view.seal(value, error); });
     return performed && ok;
 }
 bool TranscriptStore::offsets(

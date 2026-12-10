@@ -75,8 +75,7 @@ inline void check_hello(
     options.metadata = &metadata;
     options.allowed_brokers = config.allowed_brokers;
     EventLoop loop;
-    const auto connection =
-        std::make_shared<MuxConnection>(1U, 0U, server, &loop, nullptr, options);
+    const auto connection = std::make_shared<MuxConnection>(1U, 0U, server, loop, nullptr, options);
     connection->start("");
     std::thread owner([&]() { loop.run(); });
 

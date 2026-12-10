@@ -178,12 +178,7 @@ private:
     void dispatch_transcript_open(std::uint32_t stream_id, OwnedBytes body);
     void handle_transcript_sink_data(std::uint32_t stream_id, OwnedBytes data);
     void process_transcript_sink(std::uint32_t stream_id);
-    void submit_transcript(
-        std::uint32_t stream_id,
-        remote_exec::contract::MessageKind kind,
-        OwnedBytes body,
-        std::size_t input_bytes = 0U
-    );
+    void submit_transcript(std::uint32_t stream_id);
     void fail_transcript(
         std::uint32_t stream_id,
         remote_exec::contract::RpcErrorCode code,

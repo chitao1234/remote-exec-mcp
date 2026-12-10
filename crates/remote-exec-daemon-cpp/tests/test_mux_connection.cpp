@@ -337,7 +337,7 @@ bool mux_hello_is_accepted(
         authenticated_id
     );
     const auto connection =
-        std::make_shared<MuxConnection>(1U, 0U, authenticated_stream, &loop, nullptr, options);
+        std::make_shared<MuxConnection>(1U, 0U, authenticated_stream, loop, nullptr, options);
     connection->start("");
     std::thread loop_thread([&loop]() { loop.run(); });
 
@@ -603,7 +603,7 @@ void test_known_fatal_stops_business_dispatch_in_the_same_batch() {
         9U,
         0U,
         make_socket_stream(UniqueSocket(sockets[0])),
-        &loop,
+        loop,
         nullptr,
         options
     );
@@ -662,7 +662,7 @@ void test_consumed_source_chunks_release_real_storage() {
         3U,
         0U,
         make_socket_stream(UniqueSocket(sockets[0])),
-        &loop,
+        loop,
         nullptr,
         options
     );
@@ -797,7 +797,7 @@ void test_driver_retry_budget_and_fair_pump() {
     const auto transport =
         std::make_shared<RetryDirectionStream>(make_socket_stream(UniqueSocket(sockets[0])));
     const auto connection =
-        std::make_shared<MuxConnection>(1U, 0U, transport, &loop, nullptr, options);
+        std::make_shared<MuxConnection>(1U, 0U, transport, loop, nullptr, options);
     connection->start("");
     std::uint32_t first, second;
     TEST_ASSERT(connection->open_stream(&first));
@@ -843,7 +843,7 @@ void test_driver_retry_budget_and_fair_pump() {
     const auto eager =
         std::make_shared<EagerWriteStream>(make_socket_stream(UniqueSocket(sockets[0])));
     const auto budget_connection =
-        std::make_shared<MuxConnection>(2U, 0U, eager, &budget_loop, nullptr, options);
+        std::make_shared<MuxConnection>(2U, 0U, eager, budget_loop, nullptr, options);
     budget_connection->start("");
     unsigned accepted = 0U;
     bool backpressured = false;

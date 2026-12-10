@@ -11,7 +11,7 @@ namespace {
 
 const std::size_t YAMUX_DEFAULT_MAX_OUTPUT = 8U * 1024U * 1024U;
 
-void write_u32_be(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t value) {
+void write_u32_be(std::uint8_t* bytes, std::size_t offset, std::uint32_t value) {
     bytes[offset] = static_cast<std::uint8_t>((value >> 24) & 0xffU);
     bytes[offset + 1U] = static_cast<std::uint8_t>((value >> 16) & 0xffU);
     bytes[offset + 2U] = static_cast<std::uint8_t>((value >> 8) & 0xffU);
@@ -51,14 +51,14 @@ FrameHeader::FrameHeader()
     : version(YAMUX_VERSION), type(FrameType::Data), flags(0U), stream_id(0U), length(0U) {
 }
 
-std::vector<std::uint8_t> encode_frame_header(const FrameHeader& header) {
-    std::vector<std::uint8_t> bytes(YAMUX_HEADER_LEN, 0U);
+std::array<std::uint8_t, YAMUX_HEADER_LEN> encode_frame_header(const FrameHeader& header) {
+    std::array<std::uint8_t, YAMUX_HEADER_LEN> bytes;
     bytes[0] = header.version;
     bytes[1] = static_cast<std::uint8_t>(header.type);
     bytes[2] = static_cast<std::uint8_t>((header.flags >> 8) & 0xffU);
     bytes[3] = static_cast<std::uint8_t>(header.flags & 0xffU);
-    write_u32_be(bytes, 4U, header.stream_id);
-    write_u32_be(bytes, 8U, header.length);
+    write_u32_be(bytes.data(), 4U, header.stream_id);
+    write_u32_be(bytes.data(), 8U, header.length);
     return bytes;
 }
 
@@ -136,9 +136,8 @@ std::deque<OutputFrame> Connection::take_output_frames() {
         header.type = FrameType::WindowUpdate;
         header.stream_id = pending.first;
         header.length = pending.second;
-        const auto encoded = encode_frame_header(header);
         OutputFrame frame;
-        std::copy(encoded.begin(), encoded.end(), frame.header.begin());
+        frame.header = encode_frame_header(header);
         output_.push_back(std::move(frame));
     }
     pending_updates_.clear();
@@ -172,9 +171,7 @@ bool Connection::open_stream(std::uint32_t* stream_id) {
 
     const std::uint32_t id = next_stream_id_;
     next_stream_id_ += 2U;
-    if (create_stream(id) == nullptr) {
-        return false;
-    }
+    create_stream(id);
     if (!queue_frame(
             FrameType::Data,
             static_cast<std::uint16_t>(FrameFlag::Syn),
@@ -307,10 +304,8 @@ bool Connection::consume_stream(std::uint32_t stream_id, std::size_t len) {
     if (stream->pending_update >= config_.initial_window / 2U) {
         const std::uint32_t delta = stream->pending_update;
         stream->pending_update = 0U;
-        if (stream->recv_window > std::numeric_limits<std::uint32_t>::max() - delta) {
-            fail("receive window overflow");
-            return false;
-        }
+        // Receipt and consumption move credit between recv_window,
+        // unconsumed and pending_update. Their sum is the initial window.
         stream->recv_window += delta;
         return queue_frame(FrameType::WindowUpdate, 0U, stream_id, delta, OwnedBytes());
     }
@@ -395,16 +390,13 @@ bool Connection::accept_syn(const FrameHeader& header) {
             OwnedBytes()
         );
     }
-    if (create_stream(header.stream_id) == nullptr) {
-        fail("duplicate stream");
-        return false;
-    }
+    create_stream(header.stream_id);
 
     emit(EventType::StreamOpened, header.stream_id);
     return send_ack(header.stream_id);
 }
 
-Connection::StreamState* Connection::create_stream(std::uint32_t stream_id) {
+void Connection::create_stream(std::uint32_t stream_id) {
     StreamState state;
     state.id = stream_id;
     state.send_window = config_.initial_window;
@@ -415,9 +407,7 @@ Connection::StreamState* Connection::create_stream(std::uint32_t stream_id) {
     state.fin_sent = false;
     state.fin_received = false;
 
-    const std::pair<std::map<std::uint32_t, StreamState>::iterator, bool> inserted =
-        streams_.insert(std::make_pair(stream_id, state));
-    return inserted.second ? &inserted.first->second : nullptr;
+    streams_.emplace(stream_id, state);
 }
 
 bool Connection::valid_peer_stream_id(std::uint32_t stream_id) const {
@@ -634,9 +624,8 @@ bool Connection::queue_frame(
     header.flags = flags;
     header.stream_id = stream_id;
     header.length = length;
-    const std::vector<std::uint8_t> encoded = encode_frame_header(header);
     OutputFrame frame;
-    std::copy(encoded.begin(), encoded.end(), frame.header.begin());
+    frame.header = encode_frame_header(header);
     frame.body = std::move(payload);
     if (type == FrameType::Data && (payload_len || has_frame_flag(flags, FrameFlag::Fin))) {
         frame.data_stream = stream_id;

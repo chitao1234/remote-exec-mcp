@@ -168,6 +168,24 @@ public:
     }
 };
 
+void test_transcript_invalid_open_can_drain_its_error_after_peer_fin() {
+    TranscriptHarness fixture;
+    on_loop(fixture.loop, [&]() { fixture.blocked = true; });
+    fixture.open(3U, "", false);
+    TEST_ASSERT(fixture.backpressured.load());
+    fixture.feed(3U, request_frame(MessageKind::RawData, "ignored"));
+    on_loop(fixture.loop, [&]() {
+        fixture.session->on_stream_closed(3U);
+        fixture.blocked = false;
+        fixture.session->on_stream_writable(3U);
+    });
+    const auto reply = fixture.reply(3U);
+    TEST_ASSERT_EQ((reply.kind), (MessageKind::Error));
+    TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::ErrorReply>(reply.body).code), ("bad_request"));
+    TEST_ASSERT(reply.finish);
+    fixture.open(5U, "valid-open");
+}
+
 void test_transcript_cancelled_queued_open_and_store_wait_have_no_side_effect() {
     {
         TranscriptHarness fixture(1U);
@@ -1248,6 +1266,7 @@ void test_mux_transcript_lifecycle() {
     test_transcript_failed_rotation_removes_its_temporary_file();
     test_transcript_independent_archive_operations_do_not_share_an_io_lock();
     test_transcript_append_checkpoint_recovery_and_bulk_trim_keep_a_plain_file();
+    test_transcript_invalid_open_can_drain_its_error_after_peer_fin();
     test_transcript_cancelled_queued_open_and_store_wait_have_no_side_effect();
     test_transcript_replay_uses_store_cursor_and_cancelled_append_is_fenced();
     test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata();

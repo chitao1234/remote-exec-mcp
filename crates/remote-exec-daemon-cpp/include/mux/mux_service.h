@@ -18,7 +18,7 @@ class MuxConnection;
 class Stream;
 
 // Owns listener-side yamux connections and the per-broker current connection.
-// A new Hello for the same broker_id closes the previous connection.
+// A committed Activate for the same broker closes the previous connection.
 class MuxService {
 public:
     MuxService(
@@ -79,12 +79,16 @@ public:
     MuxService& operator=(const MuxService&) = delete;
 
 private:
+    struct ReverseCallbacks {
+        std::function<void(bool, const std::string&)> closed;
+        std::function<void()> activated;
+    };
     bool adopt_internal(
         std::uint64_t id,
         std::size_t shard,
         const std::shared_ptr<Stream>& stream,
         const std::string& initial_input,
-        bool listener_connection
+        const ReverseCallbacks* reverse
     );
 
     const std::size_t max_connections_;
@@ -98,10 +102,6 @@ private:
     std::function<void(std::size_t)> on_listener_closed_;
     std::map<std::uint64_t, std::shared_ptr<MuxConnection>> active_;
     std::map<std::uint64_t, std::size_t> listener_connections_;
-    struct ReverseCallbacks {
-        std::function<void(bool, const std::string&)> closed;
-        std::function<void()> activated;
-    };
     std::map<std::uint64_t, ReverseCallbacks> reverse_callbacks_;
     struct OwnerConnection {
         OwnerConnection() : owner(), connection_id(0U), deadline_ms(0U) {}

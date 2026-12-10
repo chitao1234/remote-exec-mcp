@@ -1487,7 +1487,9 @@ int main() {
     fs::write_file_bytes(explicit_sjis_path, explicit_original_bytes);
     PatchApplyOptions explicit_options;
     explicit_options.allow_encoding_autodetect = true;
-    explicit_options.encoding = "Shift_JIS";
+    DetectedTextEncoding encoding;
+    TEST_ASSERT(text_encoding_from_label("Shift_JIS", &encoding));
+    explicit_options.encoding = &encoding;
     const auto explicit_result = apply_patch_with_options(
         root.string(),
         "*** Begin Patch\n*** Update File: " + fs::name_string("explicit-sjis.txt")

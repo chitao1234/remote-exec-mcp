@@ -41,7 +41,7 @@ struct ConnectionHarness {
             1U,
             0U,
             make_socket_stream(UniqueSocket(sockets[0])),
-            &loop,
+            loop,
             nullptr,
             options
         );

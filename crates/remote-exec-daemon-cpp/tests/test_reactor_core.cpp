@@ -326,7 +326,7 @@ void test_connection_cleanup_failure_does_not_interrupt_teardown() {
     EventLoop loop;
     const auto source = std::make_shared<CloseFailureStream>(UniqueSocket(pair[0]));
     const auto connection =
-        std::make_shared<MuxConnection>(1U, 0U, source, &loop, nullptr, MuxSession::Options());
+        std::make_shared<MuxConnection>(1U, 0U, source, loop, nullptr, MuxSession::Options());
     connection->start("");
     TEST_ASSERT_EQ((loop.watched_socket_count()), (1U));
     connection->close();

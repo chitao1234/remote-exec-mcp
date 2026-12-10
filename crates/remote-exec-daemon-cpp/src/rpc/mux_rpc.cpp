@@ -44,12 +44,10 @@ public:
     const char* operation() const override { return "image_read"; }
     MuxRpc::Result::Chunk next(std::size_t max_bytes) override {
         if (remaining_) {
-            const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(
-                remaining_,
-                max_bytes > terminal_.retained_size() + 16U
-                    ? max_bytes - terminal_.retained_size() - 16U
-                    : 0U
-            ));
+            // Reserve space for the RawData envelope prefix.
+            const auto count = static_cast<std::size_t>(
+                std::min<std::uint64_t>(remaining_, max_bytes > 16U ? max_bytes - 16U : 0U)
+            );
             if (!count)
                 throw std::invalid_argument("image response read size is zero");
             std::vector<std::uint8_t> bytes(count);
@@ -75,11 +73,11 @@ public:
                     .with_fact("phase", "read");
             }
             remaining_ -= count;
-            auto frames = mux_session_detail::EncodedMessage::raw_data(std::move(bytes))
-                              .take_envelope(minor_);
-            if (!remaining_)
-                frames.append(std::move(terminal_));
-            return {std::move(frames), remaining_ == 0U, {}};
+            return {
+                mux_session_detail::EncodedMessage::raw_data(std::move(bytes))
+                    .take_envelope(minor_),
+                false
+            };
         }
         return {std::move(terminal_), true, {}};
     }
@@ -404,12 +402,14 @@ MuxRpc::Result MuxRpc::patch_apply(
         const std::string resolved_workdir = resolve_typed_workdir(paths_, workdir);
         const PathAuthority authority(paths_);
         PatchApplyOptions options = patch_options_;
+        DetectedTextEncoding encoding;
         if (request.encoding.has) {
-            options.encoding.assign(
+            const std::string label(
                 reinterpret_cast<const char*>(request.encoding.value.data),
                 request.encoding.value.size
             );
-            (void)request_text_encoding(options.encoding);
+            encoding = request_text_encoding(label);
+            options.encoding = &encoding;
         }
         const PatchApplyResult applied = apply_patch_view_with_options(
             resolved_workdir,

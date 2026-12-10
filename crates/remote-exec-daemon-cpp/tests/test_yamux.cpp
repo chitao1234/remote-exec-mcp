@@ -29,7 +29,8 @@ std::vector<std::uint8_t> make_header(
     header.flags = flags;
     header.stream_id = stream_id;
     header.length = length;
-    return encode_frame_header(header);
+    const auto bytes = encode_frame_header(header);
+    return std::vector<std::uint8_t>(bytes.begin(), bytes.end());
 }
 
 void feed(Connection& connection, const std::vector<std::uint8_t>& bytes) {
@@ -100,7 +101,7 @@ void test_header_round_trip() {
     data.stream_id = 0x01020304U;
     data.length = 0x00001234U;
 
-    const std::vector<std::uint8_t> encoded = encode_frame_header(data);
+    const auto encoded = encode_frame_header(data);
     TEST_ASSERT_EQ((encoded.size()), (YAMUX_HEADER_LEN));
     const std::uint8_t expected[] =
         {0x00U, 0x00U, 0x00U, 0x0fU, 0x01U, 0x02U, 0x03U, 0x04U, 0x00U, 0x00U, 0x12U, 0x34U};
@@ -124,7 +125,7 @@ void test_header_round_trip() {
     update.flags = FLAG_ACK;
     update.stream_id = 0x89abcdefU;
     update.length = 0x05060708U;
-    const std::vector<std::uint8_t> update_bytes = encode_frame_header(update);
+    const auto update_bytes = encode_frame_header(update);
     const std::uint8_t expected_update[] =
         {0x00U, 0x01U, 0x00U, 0x02U, 0x89U, 0xabU, 0xcdU, 0xefU, 0x05U, 0x06U, 0x07U, 0x08U};
     for (std::size_t i = 0; i < YAMUX_HEADER_LEN; ++i) {

@@ -261,8 +261,7 @@ public:
         const std::string& broker_id,
         const std::string& id,
         const std::function<bool()>& active,
-        const std::function<void(Locked&)>& operation,
-        std::string* error = nullptr
+        const std::function<void(Locked&)>& operation
     );
 
 private:

@@ -325,13 +325,6 @@ void enforce_patch_file_size(const std::string& path, std::uint64_t length) {
     }
 }
 
-DetectedTextEncoding patch_encoding(const PatchApplyOptions& options) {
-    DetectedTextEncoding encoding;
-    if (!text_encoding_from_label(options.encoding, &encoding))
-        throw std::invalid_argument("unsupported text encoding");
-    return encoding;
-}
-
 TextFile read_patch_source(
     const PathAuthority& authority,
     const std::string& path,
@@ -947,8 +940,8 @@ void execute_action(
     if (action.kind == PatchKind::Add) {
         const bool exists = check_patch_target(authority, source);
         DetectedTextEncoding encoding;
-        if (!options.encoding.empty()) {
-            encoding = patch_encoding(options);
+        if (options.encoding) {
+            encoding = *options.encoding;
         } else if (options.allow_encoding_autodetect && exists) {
             ScopedFile existing = authority.open_read(source);
             if (!existing.valid())
@@ -968,18 +961,12 @@ void execute_action(
     }
     if (!metadata.is_regular_file)
         throw std::runtime_error("patch target is not a file: " + source);
-    DetectedTextEncoding explicit_encoding;
-    const DetectedTextEncoding* selected_encoding = nullptr;
-    if (!options.encoding.empty()) {
-        explicit_encoding = patch_encoding(options);
-        selected_encoding = &explicit_encoding;
-    }
     auto current = read_patch_source(
         authority,
         source,
         metadata,
         options.allow_encoding_autodetect,
-        selected_encoding
+        options.encoding
     );
     const auto destination =
         action.move_to.empty()
@@ -1055,9 +1042,6 @@ PatchApplyResult apply_patch_view_with_options(
 ) {
     if (patch_text.size() > PATCH_MAX_INPUT_BYTES) {
         throw PatchLimitError("patch input exceeds the 4 MiB limit");
-    }
-    if (!options.encoding.empty()) {
-        (void)patch_encoding(options);
     }
     // The CLI has no sandbox, so it uses the same authority with an allow-all
     // policy. The daemon passes its real authority.

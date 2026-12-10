@@ -9,6 +9,7 @@
 #include "rpc/file_request_utils.h"
 
 class PathAuthority;
+struct DetectedTextEncoding;
 
 const std::size_t PATCH_MAX_INPUT_BYTES = 4U * 1024U * 1024U;
 const std::size_t PATCH_MAX_FILE_BYTES = 16U * 1024U * 1024U;
@@ -72,7 +73,7 @@ struct PatchApplyOptions {
     // result back in that encoding. Requires a build with the text encoding
     // feature; without it this flag has no effect.
     bool allow_encoding_autodetect;
-    std::string encoding;
+    const DetectedTextEncoding* encoding = nullptr;
 };
 
 PatchApplyResult apply_patch(

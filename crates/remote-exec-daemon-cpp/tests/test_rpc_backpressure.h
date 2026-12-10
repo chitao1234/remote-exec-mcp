@@ -366,7 +366,7 @@ void test_transport_rejects_an_impossible_allocation_without_a_retry_loop() {
         1U,
         0U,
         make_socket_stream(UniqueSocket(sockets[0])),
-        &loop,
+        loop,
         nullptr,
         options
     );

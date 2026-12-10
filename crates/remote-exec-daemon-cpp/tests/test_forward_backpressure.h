@@ -45,7 +45,7 @@ struct ForwardBudgetHarness {
             77U,
             0U,
             std::make_shared<EagerWriteStream>(make_socket_stream(UniqueSocket(pair[0]))),
-            &loop,
+            loop,
             nullptr,
             session
         );
@@ -140,9 +140,8 @@ struct ForwardBudgetHarness {
                 );
             }
         });
-        // Exhaust filler windows and drain their headers first, so subsequent
-        // socket writes cannot free incidental header capacity and hide pressure
-        // on a tiny ForwardAccept or FIN.
+        // Exhaust the filler windows before charging the budget with pending
+        // blocks, so socket writes cannot release those allocations.
         bool drained = false;
         const auto deadline = platform::monotonic_ms() + 3000U;
         while (!drained && platform::monotonic_ms() < deadline)
@@ -151,26 +150,20 @@ struct ForwardBudgetHarness {
         on_loop(loop, [&]() {
             const auto budget = MuxConnection::data_budget_for_testing();
             std::size_t lane = 0U;
-            for (;;) {
-                auto free = budget - connection->buffered_for_testing();
-                if (free < 13U)
-                    break;
+            while (connection->charged_for_testing() < budget) {
+                const auto free = budget - connection->charged_for_testing();
                 auto id = fillers[lane];
                 if (connection->queued_stream_bytes(id) > budget / 3U) {
                     TEST_ASSERT(++lane < fillers.size());
                     continue;
                 }
-                auto count = std::min<std::size_t>(512U * 1024U, free - 12U);
-                while (count + ((count + 16383U) / 16384U) * 12U > free)
-                    --count;
-                TEST_ASSERT(count);
+                const auto count = std::min<std::size_t>(512U * 1024U, free);
                 OwnedBytes block(std::vector<std::uint8_t>(count, 'f'));
                 TEST_ASSERT_EQ(
                     (connection->send_stream(id, block, false)),
                     (MuxSendResult::Accepted)
                 );
             }
-            TEST_ASSERT(budget - connection->buffered_for_testing() < 12U);
         });
         fill_elapsed_ms += platform::monotonic_ms() - started;
     }
