@@ -53,14 +53,14 @@ struct PipeCancellation {
             if (cancel_io(pipe))
                 return {};
             const DWORD error = GetLastError();
-            return error_message_from_code("CancelIo(exec output)", error);
+            return error_message_from_code("CancelIo(pipe)", error);
         }
         IoStatusBlock status = {};
         const LONG result = cancel_native(pipe, &status);
         if (result >= 0)
             return {};
         std::ostringstream message;
-        message << "NtCancelIoFile(exec output) failed: NTSTATUS=0x" << std::hex
+        message << "NtCancelIoFile(pipe) failed: NTSTATUS=0x" << std::hex
                 << static_cast<ULONG>(result) << " IOSB.Status=0x"
                 << static_cast<ULONG>(status.status);
         return message.str();

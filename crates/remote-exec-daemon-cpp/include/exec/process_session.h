@@ -44,8 +44,7 @@ public:
         const std::string& shell,
         const std::string& windows_posix_root,
         bool login,
-        bool tty,
-        unsigned long stdin_write_timeout_ms
+        bool tty
     );
 
     // Owns OS-specific process handles, stdio/PTY handles, process waiting,

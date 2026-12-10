@@ -729,8 +729,7 @@ std::shared_ptr<ExecLaunch> ExecService::spawn_session(
             spec.shell,
             spec.windows_posix_root,
             spec.login_requested,
-            spec.tty_requested,
-            stdin_write_timeout_ms_
+            spec.tty_requested
         );
     // A successfully spawned child remains launch-owned until replay/setup
     // installs it in the source registry.

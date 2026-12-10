@@ -138,15 +138,8 @@ inline void test_windows_external_process_output_for_shell(
         root = test_fs::unique_test_root("cpp-output-redirect");
         command += " >" + test_commands::quote_shell_path(root / "stdout.txt") + " 2>&1";
     }
-    const auto process = ProcessSession::launch(
-        command,
-        executable.parent_path().string(),
-        shell,
-        "",
-        false,
-        false,
-        1000U
-    );
+    const auto process =
+        ProcessSession::launch(command, executable.parent_path().string(), shell, "", false, false);
     std::string output, carry;
     bool eof = false;
     platform::MonotonicDeadline deadline(5000U);

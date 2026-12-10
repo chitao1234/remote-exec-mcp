@@ -555,8 +555,7 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
     const std::string& shell,
     const std::string& windows_posix_root,
     bool login,
-    bool tty,
-    unsigned long
+    bool tty
 ) {
     prepare_posix_child_reaper();
     const std::vector<std::string> argv = platform::shell_argv(shell, login, command);

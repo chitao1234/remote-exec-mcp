@@ -1,5 +1,4 @@
 #include "platform/platform_macro.h"
-#include <condition_variable>
 #include <mutex>
 #ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 
@@ -12,7 +11,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -461,99 +459,6 @@ DWORD windows_pipe_creation_flags(DWORD environment_flags) {
     return environment_flags | (legacy_windows ? DETACHED_PROCESS : CREATE_NO_WINDOW);
 }
 
-void write_stdin_to_pipe(const UniqueHandle& stdin_write, const std::string& chars) {
-    const char* data = chars.data();
-    std::size_t remaining = chars.size();
-    while (remaining > 0U) {
-        DWORD written = 0;
-        if (WriteFile(stdin_write.get(), data, static_cast<DWORD>(remaining), &written, nullptr)
-            == 0) {
-            const DWORD error = GetLastError();
-            if (is_win32_pipe_closed_error(error)) {
-                throw ProcessStdinClosedError(
-                    "stdin is closed for this session; rerun "
-                    "exec_command with tty=true to keep stdin open"
-                );
-            }
-            throw std::runtime_error(last_error_message("WriteFile"));
-        }
-        if (written == 0U) {
-            throw std::runtime_error("WriteFile wrote zero bytes");
-        }
-        data += written;
-        remaining -= static_cast<std::size_t>(written);
-    }
-}
-
-struct PipeWriteState {
-    PipeWriteState(UniqueHandle write_handle_value, const std::string& chars_value)
-        : write_handle(std::move(write_handle_value)), chars(chars_value), completed(false) {}
-
-    UniqueHandle write_handle;
-    std::string chars;
-    std::mutex mutex;
-    std::condition_variable cond;
-    std::exception_ptr error;
-    bool completed;
-};
-
-void run_pipe_write(const std::shared_ptr<PipeWriteState>& state) {
-    std::exception_ptr error;
-    try {
-        write_stdin_to_pipe(state->write_handle, state->chars);
-    } catch (...) {
-        error = std::current_exception();
-    }
-
-    std::lock_guard<std::mutex> lock(state->mutex);
-    state->error = error;
-    state->completed = true;
-    state->cond.notify_all();
-}
-
-void write_stdin_to_pipe_with_timeout(
-    const UniqueHandle& stdin_write,
-    const std::string& chars,
-    unsigned long timeout_ms,
-    const std::function<void()>& terminate
-) {
-    if (!stdin_write.valid()) {
-        throw ProcessStdinClosedError(
-            "stdin is closed for this session; rerun exec_command with "
-            "tty=true to keep stdin open"
-        );
-    }
-
-    UniqueHandle duplicate =
-        duplicate_non_inheritable_handle(stdin_write.get(), "DuplicateHandle(stdin write)");
-    const std::shared_ptr<PipeWriteState> state =
-        std::make_shared<PipeWriteState>(std::move(duplicate), chars);
-    std::thread writer(run_pipe_write, state);
-
-    bool completed = false;
-    {
-        platform::MonotonicDeadline deadline(timeout_ms);
-        std::unique_lock<std::mutex> lock(state->mutex);
-        while (!state->completed && !deadline.expired()) {
-            state->cond.wait_for(lock, std::chrono::milliseconds(deadline.remaining_ms()));
-        }
-        completed = state->completed;
-    }
-
-    if (!completed) {
-        terminate();
-        writer.join();
-        std::ostringstream message;
-        message << "stdin write exceeded configured timeout of " << timeout_ms << " ms";
-        throw ProcessStdinWriteTimeoutError(message.str());
-    }
-
-    writer.join();
-    if (state->error) {
-        std::rethrow_exception(state->error);
-    }
-}
-
 bool process_has_exited(const UniqueHandle& process_handle, int* exit_code) {
     if (!process_handle.valid()) {
         *exit_code = 1;
@@ -585,10 +490,10 @@ bool needs_pipe_eof_fallback() {
     return (GetVersion() & 0x80000000UL) != 0U;
 }
 
-UniqueHandle create_exit_cancel_event() {
+UniqueHandle create_exec_event(const char* operation) {
     UniqueHandle event(CreateEvent(nullptr, TRUE, FALSE, nullptr));
     if (!event.valid())
-        throw std::runtime_error(last_error_message("CreateEvent(exec exit)"));
+        throw std::runtime_error(last_error_message(operation));
     return event;
 }
 
@@ -608,17 +513,9 @@ void wait_for_process_exit(HANDLE process, HANDLE cancel, int* exit_code, int* s
 
 class Win32ProcessSession : public ProcessSession {
 public:
-    Win32ProcessSession(
-        UniqueHandle process_handle,
-        DWORD process_id,
-        UniqueHandle stdin_write,
-        UniqueHandle stdout_read,
-        unsigned long stdin_write_timeout_ms
-    )
+    Win32ProcessSession(UniqueHandle process_handle, DWORD process_id, UniqueHandle stdout_read)
         : process_handle_(std::move(process_handle)), process_id_(process_id),
-          stdin_write_(std::move(stdin_write)), stdout_read_(std::move(stdout_read)),
-          stdin_write_timeout_ms_(stdin_write_timeout_ms),
-          needs_pipe_eof_fallback_(needs_pipe_eof_fallback())
+          stdout_read_(std::move(stdout_read)), needs_pipe_eof_fallback_(needs_pipe_eof_fallback())
 #ifdef REMOTE_EXEC_CPP_TESTING
           ,
           simulate_missing_pipe_eof_(simulate_missing_pipe_eof)
@@ -629,25 +526,12 @@ public:
     ~Win32ProcessSession() override { close_io(); }
     void close_io() override {
         output_reader_.finish(stdout_read_.get());
-        stdin_write_.reset();
         stdout_read_.reset();
         process_handle_.reset();
     }
 
-    void write_stdin(const std::string& chars) override {
-        UniqueHandle input;
-        {
-            std::lock_guard<std::mutex> lock(stop_mutex_);
-            if (!stdin_write_.valid())
-                throw ProcessStdinClosedError("stdin is closed");
-            input = duplicate_non_inheritable_handle(
-                stdin_write_.get(),
-                "DuplicateHandle(stdin write)"
-            );
-        }
-        write_stdin_to_pipe_with_timeout(input, chars, stdin_write_timeout_ms_, [this]() {
-            terminate();
-        });
+    void write_stdin(const std::string&) override {
+        throw ProcessStdinClosedError("stdin is closed");
     }
 
     void resize_pty(unsigned short rows, unsigned short cols) override {
@@ -711,7 +595,6 @@ public:
 
     void terminate() override {
         std::lock_guard<std::mutex> lock(stop_mutex_);
-        stdin_write_.reset();
         if (!process_handle_.valid()
             || WaitForSingleObject(process_handle_.get(), 0U) == WAIT_OBJECT_0)
             return;
@@ -746,11 +629,9 @@ private:
     CanonicalTextFilter canonical_filter_;
     std::mutex stop_mutex_;
     UniqueHandle process_handle_;
-    UniqueHandle exit_cancel_ = create_exit_cancel_event();
+    UniqueHandle exit_cancel_ = create_exec_event("CreateEvent(exec exit cancel)");
     DWORD process_id_;
-    UniqueHandle stdin_write_;
     UniqueHandle stdout_read_;
-    unsigned long stdin_write_timeout_ms_;
     bool needs_pipe_eof_fallback_;
 #ifdef REMOTE_EXEC_CPP_TESTING
     bool simulate_missing_pipe_eof_;
@@ -923,7 +804,7 @@ UniqueHandle open_winpty_pipe(LPCWSTR name, DWORD desired_access) {
         0,
         nullptr,
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | (desired_access == GENERIC_READ ? FILE_FLAG_OVERLAPPED : 0U),
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
         nullptr
     );
     if (handle == INVALID_HANDLE_VALUE) {
@@ -1001,13 +882,11 @@ public:
         UniqueHandle process_handle,
         DWORD process_id,
         UniqueHandle stdin_write,
-        UniqueHandle stdout_read,
-        unsigned long stdin_write_timeout_ms
+        UniqueHandle stdout_read
     )
         : winpty_(std::move(winpty)), agent_handle_(std::move(agent_handle)),
           process_handle_(std::move(process_handle)), process_id_(process_id),
           stdin_write_(std::move(stdin_write)), stdout_read_(std::move(stdout_read)),
-          stdin_write_timeout_ms_(stdin_write_timeout_ms),
           output_filter_(WINPTY_OUTPUT_DEBOUNCE_MS, WINPTY_OUTPUT_MAX_HOLD_MS) {}
 
     ~WinptyProcessSession() override { close_io(); }
@@ -1030,7 +909,11 @@ public:
     }
     void close_io() override {
         output_reader_.finish(stdout_read_.get());
-        stdin_write_.reset();
+        SetEvent(stdin_cancel_.get());
+        {
+            std::lock_guard<std::mutex> lock(stop_mutex_);
+            stdin_write_.reset();
+        }
         stdout_read_.reset();
         winpty_.reset();
         agent_handle_.reset();
@@ -1048,9 +931,8 @@ public:
                 "DuplicateHandle(stdin write)"
             );
         }
-        write_stdin_to_pipe_with_timeout(input, chars, stdin_write_timeout_ms_, [this]() {
-            terminate();
-        });
+        static const auto cancellation = remote_exec_win32::PipeCancellation::available();
+        write_cancellable_pipe(input.get(), stdin_cancel_.get(), chars, cancellation);
     }
 
     void resize_pty(unsigned short rows, unsigned short cols) override {
@@ -1114,6 +996,7 @@ public:
     void cancel_exit_wait() override { SetEvent(exit_cancel_.get()); }
 
     void terminate() override {
+        SetEvent(stdin_cancel_.get());
         std::lock_guard<std::mutex> lock(stop_mutex_);
         std::exception_ptr failure;
         if (process_handle_.valid()
@@ -1167,11 +1050,11 @@ private:
     UniqueWinpty winpty_;
     UniqueHandle agent_handle_;
     UniqueHandle process_handle_;
-    UniqueHandle exit_cancel_ = create_exit_cancel_event();
+    UniqueHandle exit_cancel_ = create_exec_event("CreateEvent(exec exit cancel)");
     DWORD process_id_;
     UniqueHandle stdin_write_;
     UniqueHandle stdout_read_;
-    unsigned long stdin_write_timeout_ms_;
+    UniqueHandle stdin_cancel_ = create_exec_event("CreateEvent(exec stdin cancel)");
     WinptyOutputFilter output_filter_;
 };
 
@@ -1180,8 +1063,7 @@ std::unique_ptr<ProcessSession> launch_winpty_process_session(
     const std::string& workdir,
     const std::string& shell,
     const std::string& windows_posix_root,
-    bool login,
-    unsigned long stdin_write_timeout_ms
+    bool login
 ) {
     UniqueWinpty winpty = open_winpty_session();
     UniqueHandle stdin_write(open_winpty_pipe(winpty_conin_name(winpty.get()), GENERIC_WRITE));
@@ -1202,8 +1084,7 @@ std::unique_ptr<ProcessSession> launch_winpty_process_session(
             ),
             process.process_id,
             std::move(stdin_write),
-            std::move(stdout_read),
-            stdin_write_timeout_ms
+            std::move(stdout_read)
         ));
     } catch (...) {
         stop_uninstalled_process(process.process_handle.get(), process.process_id);
@@ -1222,22 +1103,14 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
     const std::string& shell,
     const std::string& windows_posix_root,
     bool login,
-    bool tty,
-    unsigned long stdin_write_timeout_ms
+    bool tty
 ) {
     if (tty) {
 #ifdef REMOTE_EXEC_CPP_HAS_WINPTY
         if (!process_session_supports_pty()) {
             throw std::runtime_error("tty is not supported on this host");
         }
-        return launch_winpty_process_session(
-            command,
-            workdir,
-            shell,
-            windows_posix_root,
-            login,
-            stdin_write_timeout_ms
-        );
+        return launch_winpty_process_session(command, workdir, shell, windows_posix_root, login);
 #else
         throw std::runtime_error("tty is not supported on this host");
 #endif
@@ -1319,9 +1192,7 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
         return std::unique_ptr<ProcessSession>(new Win32ProcessSession(
             duplicate_non_inheritable_handle(process_handle.get(), "DuplicateHandle(exec owner)"),
             process_info.dwProcessId,
-            std::move(stdin_pipe.write_end),
-            std::move(stdout_pipe.read_end),
-            stdin_write_timeout_ms
+            std::move(stdout_pipe.read_end)
         ));
     } catch (...) {
         stop_uninstalled_process(process_handle.get(), process_info.dwProcessId);

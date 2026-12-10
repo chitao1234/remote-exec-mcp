@@ -158,7 +158,7 @@ inline void run_native_posix(const test_fs::path& root) {
                           + " ]; do sleep 0.01; done; printf LATE";
         const auto command = tty ? "printf BEFORE; " + wait : "printf BEFORE; (" + wait + ") &";
         const auto process =
-            ProcessSession::launch(command, root.string(), "/bin/sh", "", false, tty, 1000U);
+            ProcessSession::launch(command, root.string(), "/bin/sh", "", false, tty);
         int code = 1, signal = 0;
         if (!tty) {
             process->wait_for_exit(&code, &signal);

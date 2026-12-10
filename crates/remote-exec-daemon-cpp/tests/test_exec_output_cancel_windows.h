@@ -5,6 +5,8 @@
 #include <future>
 #include <thread>
 
+#include "../src/exec/win32_pipe_io.h"
+#include "core/blocking_pool.h"
 #include "exec/process_session.h"
 #include "platform/win32_pipe_reader.h"
 #include "platform/win32_scoped.h"
@@ -101,6 +103,110 @@ inline void test_windows_native_pipe_cancel() {
             TEST_ASSERT(!eof);
         }
         reader.finish(pipe.get());
+    }
+}
+
+inline void test_windows_stdin_pipe_cancel() {
+    const auto available_cancellation = remote_exec_win32::PipeCancellation::available();
+    if (!available_cancellation.supported())
+        return;
+    const auto open_pipe = [](const std::string& suffix) {
+        const auto name = "\\\\.\\pipe\\remote-exec-input-test-"
+                          + std::to_string(GetCurrentProcessId()) + "-" + suffix;
+        UniqueHandle reader(CreateNamedPipeA(
+            name.c_str(),
+            PIPE_ACCESS_INBOUND,
+            PIPE_TYPE_BYTE | PIPE_WAIT,
+            1U,
+            4096U,
+            4096U,
+            0U,
+            nullptr
+        ));
+        TEST_ASSERT(reader.valid());
+        UniqueHandle writer(CreateFileA(
+            name.c_str(),
+            GENERIC_WRITE,
+            0U,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            nullptr
+        ));
+        TEST_ASSERT(writer.valid());
+        const BOOL connected = ConnectNamedPipe(reader.get(), nullptr);
+        TEST_ASSERT(connected || GetLastError() == ERROR_PIPE_CONNECTED);
+        return std::make_pair(std::move(reader), std::move(writer));
+    };
+
+    BlockingPool pool(1U, 2U);
+    for (bool use_native : {false, true}) {
+        auto cancellation = available_cancellation;
+        if (use_native) {
+            if (!cancellation.cancel_native)
+                continue;
+            cancellation.cancel_io = nullptr;
+        }
+        auto blocked = open_pipe("blocked");
+        UniqueHandle cancel(CreateEvent(nullptr, TRUE, FALSE, nullptr));
+        TEST_ASSERT(cancel.valid());
+        std::promise<bool> done;
+        auto completed = done.get_future();
+        TEST_ASSERT(pool.post([&]() {
+            try {
+                write_cancellable_pipe(
+                    blocked.second.get(),
+                    cancel.get(),
+                    std::string(1024U * 1024U, 'x'),
+                    cancellation
+                );
+                done.set_value(false);
+            } catch (const ProcessStdinWriteTimeoutError&) {
+                done.set_value(true);
+            } catch (...) {
+                done.set_exception(std::current_exception());
+            }
+        }));
+        // Wait for the write to reach the pipe without consuming any bytes.
+        platform::MonotonicDeadline deadline(3000U);
+        DWORD pending = 0U;
+        do {
+            TEST_ASSERT(
+                PeekNamedPipe(blocked.first.get(), nullptr, 0U, nullptr, &pending, nullptr)
+            );
+            if (pending)
+                break;
+            Sleep(1U);
+        } while (!deadline.expired());
+        TEST_ASSERT(pending != 0U);
+        TEST_ASSERT_EQ(
+            (completed.wait_for(std::chrono::milliseconds(1))),
+            (std::future_status::timeout)
+        );
+        TEST_ASSERT(SetEvent(cancel.get()));
+        TEST_ASSERT_FUTURE_READY(completed, std::chrono::seconds(3));
+        TEST_ASSERT(completed.get());
+
+        // The reader stayed open throughout cancellation. A fresh pipe can
+        // now be written by the same worker, without waiting for process exit.
+        auto fresh = open_pipe("next");
+        TEST_ASSERT(ResetEvent(cancel.get()));
+        std::promise<void> next;
+        auto next_done = next.get_future();
+        TEST_ASSERT(pool.post([&]() {
+            try {
+                write_cancellable_pipe(fresh.second.get(), cancel.get(), "next", cancellation);
+                next.set_value();
+            } catch (...) {
+                next.set_exception(std::current_exception());
+            }
+        }));
+        TEST_ASSERT_FUTURE_READY(next_done, std::chrono::seconds(3));
+        next_done.get();
+        char bytes[4];
+        DWORD read = 0U;
+        TEST_ASSERT(ReadFile(fresh.first.get(), bytes, sizeof(bytes), &read, nullptr));
+        TEST_ASSERT_EQ((std::string(bytes, read)), ("next"));
     }
 }
 
@@ -266,8 +372,7 @@ inline void test_windows_output_reader_cancel() {
             test_commands::executable_path().string(),
             "",
             false,
-            tty,
-            1000U
+            tty
         );
         set_windows_missing_pipe_eof_for_test(false);
         const auto entered = std::make_shared<std::promise<void>>();

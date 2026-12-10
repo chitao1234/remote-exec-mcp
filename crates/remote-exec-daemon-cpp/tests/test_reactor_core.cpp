@@ -762,7 +762,12 @@ int main(int argc, char** argv) {
         || (argc == 3 && std::string(argv[1]) == "/C"
             && std::string(argv[2]) == "--exec-cancel-worker"))
         return run_windows_output_cancel_worker();
+    if (argc == 2 && std::string(argv[1]) == "--exec-input-cancel") {
+        test_windows_stdin_pipe_cancel();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--exec-cancel") {
+        test_windows_stdin_pipe_cancel();
         test_windows_output_reader_cancel();
         return 0;
     }
@@ -837,6 +842,7 @@ int main(int argc, char** argv) {
         error_mode_testing::test_startup();
         test_windows_external_process_output();
         test_console_shutdown_waits_for_cleanup();
+        test_windows_stdin_pipe_cancel();
         test_windows_output_reader_cancel();
     }
 #endif
