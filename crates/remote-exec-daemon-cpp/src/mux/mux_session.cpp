@@ -16,7 +16,6 @@
 #include "core/event_loop.h"
 #include "core/exception_message.h"
 #include "core/logging.h"
-#include "core/reconnect_diagnostics.h"
 #include "core/uuid.h"
 #include "core/worker_notify.h"
 #include "exec/exec_service.h"
@@ -92,10 +91,6 @@ struct ExecPumpResult {
     std::deque<ExecPendingFrame> frames;
     std::string read_failure;
 };
-struct ExecProgressWork {
-    explicit ExecProgressWork(std::uint64_t value) : requested(value) {}
-    std::atomic<std::uint64_t> requested;
-};
 struct ExecAttachState {
     std::uint32_t stream_id = 0U;
     std::string daemon_session_id;
@@ -104,8 +99,8 @@ struct ExecAttachState {
     std::uint64_t subscription = 0U;
     std::atomic<bool> wake_posted{false};
     std::shared_ptr<ExecPumpResult> pump;
-    std::shared_ptr<ExecProgressWork> progress;
-    ReconnectDiagnostics trim_diagnostics;
+    bool progress_pending = false;
+    std::uint64_t requested_progress = 0U;
     bool replay_prepared = false;
     std::shared_ptr<remote_exec::mux::ReceiveInput> input;
     std::deque<ExecPendingFrame> pending;
@@ -313,25 +308,25 @@ void MuxSession::on_stream_opened(std::uint32_t stream_id) {
 }
 
 MuxSession::StreamRole MuxSession::stream_role(std::uint32_t stream_id) const {
-    StreamRole role = StreamRole::None;
-    const auto claim = [&role](bool present, StreamRole candidate) {
-        if (present) {
-            assert(role == StreamRole::None && "mux stream has more than one handler");
-            role = candidate;
-        }
-    };
-    claim(handshake_stream_seen_ && stream_id == handshake_stream_id_, StreamRole::Control);
-    claim(streams_.count(stream_id) != 0U, StreamRole::Request);
-    claim(exec_attaches_.count(stream_id) != 0U, StreamRole::Exec);
+    if (handshake_stream_seen_ && stream_id == handshake_stream_id_)
+        return StreamRole::Control;
+    if (streams_.count(stream_id) != 0U)
+        return StreamRole::Request;
+    if (exec_attaches_.count(stream_id) != 0U)
+        return StreamRole::Exec;
 #ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
-    claim(transcript_sinks_.count(stream_id) != 0U, StreamRole::Transcript);
+    if (transcript_sinks_.count(stream_id) != 0U)
+        return StreamRole::Transcript;
 #endif
-    claim(transfer_exports_.count(stream_id) != 0U, StreamRole::Export);
-    claim(transfer_imports_.count(stream_id) != 0U, StreamRole::Import);
+    if (transfer_exports_.count(stream_id) != 0U)
+        return StreamRole::Export;
+    if (transfer_imports_.count(stream_id) != 0U)
+        return StreamRole::Import;
     // The forward manager's weak index routes to the forward-owned relay. It
     // does not transfer relay or backend ownership into this classification.
-    claim(forward_ && forward_->owns_stream(stream_id), StreamRole::Forward);
-    return role;
+    if (forward_ && forward_->owns_stream(stream_id))
+        return StreamRole::Forward;
+    return StreamRole::None;
 }
 
 void MuxSession::on_stream_data(std::uint32_t stream_id, std::vector<std::uint8_t> data) {
@@ -474,11 +469,6 @@ void MuxSession::on_stream_reset(std::uint32_t stream_id) {
     if (closed_) {
         return;
     }
-    cancel_replies(stream_id);
-    cancel_file_write(stream_id);
-    cancel_exec_input(stream_id);
-    cancel_rpc_timer(stream_id);
-    cancel_forward_request(stream_id);
     switch (stream_role(stream_id)) {
     case StreamRole::Control:
         if (handshake_ != Handshake::Active)
@@ -500,6 +490,11 @@ void MuxSession::on_stream_reset(std::uint32_t stream_id) {
         return;
 #endif
     case StreamRole::Request: {
+        cancel_replies(stream_id);
+        cancel_file_write(stream_id);
+        cancel_exec_input(stream_id);
+        cancel_rpc_timer(stream_id);
+        cancel_forward_request(stream_id);
         const auto request = streams_.find(stream_id);
         if (request->second.interest)
             request->second.interest->cancel();
@@ -507,6 +502,10 @@ void MuxSession::on_stream_reset(std::uint32_t stream_id) {
         return;
     }
     case StreamRole::None:
+        // Streamed responses outlive their request handler while the queued
+        // response remains owned by replies_.
+        cancel_replies(stream_id);
+        cancel_rpc_timer(stream_id);
         return;
     }
 }
@@ -1589,12 +1588,10 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
                     )
                     && progress.through_offset <= state->output->total_bytes();
             if (valid) {
-                if (state->progress)
-                    state->progress->requested.store(
-                        std::max(progress.through_offset, state->progress->requested.load())
-                    );
-                else {
-                    state->progress = std::make_shared<ExecProgressWork>(progress.through_offset);
+                state->requested_progress =
+                    std::max(progress.through_offset, state->requested_progress);
+                if (!state->progress_pending) {
+                    state->progress_pending = true;
                     pump_exec_progress(state);
                 }
             }
@@ -1609,8 +1606,7 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
 }
 
 void MuxSession::pump_exec_progress(const std::shared_ptr<ExecAttachState>& state) {
-    const auto work = state->progress;
-    const auto through = work->requested.load();
+    const auto through = state->requested_progress;
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     EventLoop* const completion_loop = options_.loop;
     // One coalesced trim per attachment bounds source I/O work even when many
@@ -1620,8 +1616,8 @@ void MuxSession::pump_exec_progress(const std::shared_ptr<ExecAttachState>& stat
             if (!state->output->discarded() && !state->output->trim_to(through))
                 throw std::runtime_error("failed to trim acknowledged exec output");
         },
-        [weak, state, work, through, completion_loop](std::exception_ptr failure) {
-            completion_loop->post([weak, state, work, through, failure]() {
+        [weak, state, through, completion_loop](std::exception_ptr failure) {
+            completion_loop->post([weak, state, through, failure]() {
                 const auto self = weak.lock();
                 if (!self)
                     return;
@@ -1629,28 +1625,16 @@ void MuxSession::pump_exec_progress(const std::shared_ptr<ExecAttachState>& stat
                 if (found == self->exec_attaches_.end() || found->second != state)
                     return;
                 if (failure) {
-                    const auto message = exception_message(failure);
-                    const auto level =
-                        state->trim_diagnostics.failed(platform::monotonic_ms(), message, false);
                     REMOTE_EXEC_CPP_LOG(
-                        level,
+                        LOG_WARN,
                         "exec_replay",
-                        "session=" + state->daemon_session_id + " trim: " + message
+                        "session=" + state->daemon_session_id
+                            + " trim: " + exception_message(failure)
                     );
-                } else {
-                    const auto recovery =
-                        state->trim_diagnostics.activated(platform::monotonic_ms());
-                    if (recovery.recovered)
-                        REMOTE_EXEC_CPP_LOG(
-                            LOG_INFO,
-                            "exec_replay",
-                            "session=" + state->daemon_session_id + " trim recovered"
-                        );
                 }
-                if (work->requested.load() > through)
+                state->progress_pending = false;
+                if (state->requested_progress > through)
                     self->pump_exec_progress(state);
-                else
-                    state->progress.reset();
             });
         }
     );
@@ -1886,18 +1870,15 @@ void MuxSession::dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecO
         );
     }
     const auto startup = std::make_shared<ExecStartup>(options_.exec, options_.connection_lease);
-    if (startup)
-        streams_[stream_id].startup = startup;
+    streams_[stream_id].startup = startup;
     ExecCallback done = [weak, stream_id, startup](const ExecRpcOutcome& outcome) {
         const std::shared_ptr<MuxSession> self = weak.lock();
         if (!self || self->closed_ || self->streams_.find(stream_id) == self->streams_.end()) {
-            if (startup)
-                startup->abandon();
+            startup->abandon();
             return;
         }
         if (outcome.has_error) {
-            if (startup)
-                startup->abandon();
+            startup->abandon();
             self->cancel_rpc_timer(stream_id);
             self->send_wire_error(stream_id, outcome.error);
             self->streams_.erase(stream_id);
@@ -1905,8 +1886,7 @@ void MuxSession::dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecO
         }
         const auto output = self->options_.exec->find_output(outcome.response.daemon_session_id);
         if (!output) {
-            if (startup)
-                startup->abandon();
+            startup->abandon();
             self->cancel_rpc_timer(stream_id);
             self->streams_.erase(stream_id);
             self->send_error(
@@ -1943,10 +1923,7 @@ void MuxSession::dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecO
         options_.connection_lease,
         done,
         options_.loop,
-        [startup](const std::string& id) {
-            if (startup)
-                startup->created(id);
-        }
+        [startup](const std::string& id) { startup->created(id); }
     );
 }
 
@@ -2163,14 +2140,6 @@ void MuxSession::send_stream(std::uint32_t stream_id, EncodedMessage message, bo
                 .quoted_field("kind", remote_exec::contract::message_kind_name(kind))
                 .field("finish", finish)
                 .str()
-        );
-        return;
-    }
-    if (!message_allowed(kind, protocol_minor_)) {
-        send_error(
-            stream_id,
-            remote_exec::contract::RpcErrorCode::Internal,
-            "response message requires a newer protocol minor"
         );
         return;
     }
