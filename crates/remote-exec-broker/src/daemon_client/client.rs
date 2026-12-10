@@ -27,12 +27,7 @@ impl Drop for ConnectionLifetime {
         self.cancel.cancel();
         self.slot.unavailable();
         self.cleanup.close();
-        if let Some(task) = self
-            .cleanup_task
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
+        if let Some(task) = self.cleanup_task.get_mut().unwrap().take() {
             task.abort();
         }
     }
@@ -96,10 +91,7 @@ impl DaemonClient {
                 .timeouts
                 .connect_timeout()
                 .saturating_add(config.timeouts.startup_probe_timeout())
-                .saturating_mul(
-                    u32::try_from(config.alternative_addresses.len().saturating_add(1))
-                        .unwrap_or(u32::MAX),
-                ),
+                .saturating_mul(config.alternative_addresses.len() as u32 + 1),
             _lifetime: Arc::new(ConnectionLifetime {
                 cancel,
                 slot: slot.clone(),
@@ -115,21 +107,11 @@ impl DaemonClient {
         self._lifetime.cancel.cancel();
         self._lifetime.cleanup.close();
         let link = self.link.close_current();
-        let task = self
-            ._lifetime
-            .task
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let task = self._lifetime.task.lock().unwrap().take();
         if let Some(task) = task {
             let _ = task.await;
         }
-        let cleanup_task = self
-            ._lifetime
-            .cleanup_task
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let cleanup_task = self._lifetime.cleanup_task.lock().unwrap().take();
         if let Some(task) = cleanup_task {
             let _ = task.await;
         }

@@ -114,19 +114,19 @@ impl EncodedMessage {
 /// message_codec::encode::<message::Hello>(&hello, 0);
 /// ```
 pub fn encode<M: TlvMessage>(value: &M::Payload, minor: u16) -> Result<EncodedMessage, CodecError> {
-    check_size::<M>(value, minor)?;
+    let length = check_size::<M>(value, minor)?;
     Ok(EncodedMessage {
         kind: M::KIND,
-        body: value::encode(value, minor)?,
+        body: value::encode_sized(value, minor, length)?,
     })
 }
 
-fn check_size<M: TlvMessage>(value: &M::Payload, minor: u16) -> Result<(), CodecError> {
+fn check_size<M: TlvMessage>(value: &M::Payload, minor: u16) -> Result<usize, CodecError> {
     let length = value.value_len(minor);
     if length >= M::KIND.max_envelope_bytes() as usize {
         return Err(CodecError::TooLarge);
     }
-    Ok(())
+    Ok(length)
 }
 
 pub fn decode<M: TlvMessage>(body: &[u8], minor: u16) -> Result<M::Payload, CodecError> {

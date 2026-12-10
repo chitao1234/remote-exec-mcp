@@ -76,13 +76,7 @@ impl CandidateIdentityClaim {
     }
 
     fn commit(mut self, install: impl FnOnce()) {
-        let mut directory = self
-            .binding
-            .0
-            .directory
-            .0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut directory = self.binding.0.directory.0.lock().unwrap();
         let target = Arc::downgrade(&self.binding.0);
 
         let previous = directory
@@ -128,15 +122,10 @@ impl Drop for CandidateIdentityClaim {
         if !self.reserved {
             return;
         }
-        let mut directory = self
-            .binding
-            .0
-            .directory
-            .0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        prune_dead_owners(&mut directory);
-
+        let Ok(mut directory) = self.binding.0.directory.0.lock() else {
+            // The directory already failed. Avoid a second panic during unwind.
+            return;
+        };
         let target = Arc::downgrade(&self.binding.0);
         let Some(owner) = directory.owners.get_mut(&self.daemon_id) else {
             return;
@@ -168,8 +157,7 @@ impl DaemonIdentityDirectory {
     }
 
     fn binding_for(&self, daemon_id: &str) -> Option<Arc<TargetIdentity>> {
-        let mut directory = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        prune_dead_owners(&mut directory);
+        let directory = self.0.lock().unwrap();
         let owner = directory.owners.get(daemon_id)?;
         owner.committed.then(|| owner.target.upgrade()).flatten()
     }
@@ -192,11 +180,7 @@ impl DaemonIdentityDirectory {
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<()> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .changes
-            .subscribe()
+        self.0.lock().unwrap().changes.subscribe()
     }
 }
 
@@ -228,12 +212,7 @@ impl TargetIdentityBinding {
     }
 
     fn claim(&self, daemon_id: &str) -> Result<CandidateIdentityClaim, DaemonClientError> {
-        let mut directory = self
-            .0
-            .directory
-            .0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut directory = self.0.directory.0.lock().unwrap();
         prune_dead_owners(&mut directory);
 
         let target = Arc::downgrade(&self.0);
@@ -269,7 +248,7 @@ impl TargetIdentityBinding {
 fn prune_dead_owners(directory: &mut Directory) {
     directory
         .owners
-        .retain(|_, owner| owner.target.upgrade().is_some());
+        .retain(|_, owner| owner.target.strong_count() != 0);
 }
 
 #[cfg(test)]

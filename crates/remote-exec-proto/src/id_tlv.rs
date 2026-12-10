@@ -43,9 +43,8 @@ impl Writer {
         if id == 0 {
             return Err(Error::FieldIdZero);
         }
-        let length = u64::try_from(payload.len()).map_err(|_| Error::LengthOutOfRange)?;
         write_uvarint(&mut self.bytes, u64::from(id));
-        write_uvarint(&mut self.bytes, length);
+        write_uvarint(&mut self.bytes, payload.len() as u64);
         self.bytes.extend_from_slice(payload);
         Ok(())
     }

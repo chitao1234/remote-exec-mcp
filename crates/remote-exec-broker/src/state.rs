@@ -285,7 +285,7 @@ impl BrokerState {
                     self.port_forwards.has_forward_involving(instance)
                 })
             }) {
-                tracing::info!(target = %name, "broker mux connection rotation requested");
+                tracing::info!(target = %name, "rotating idle daemon connection");
             }
         }
     }

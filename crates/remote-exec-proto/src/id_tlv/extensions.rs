@@ -190,36 +190,6 @@ impl ExtensionValue {
         }
     }
 
-    /// Explicit MCP/diagnostic projection. The wire codec does not call this.
-    pub fn to_mcp_json(&self) -> serde_json::Value {
-        use serde_json::Value as Json;
-        match self {
-            Self::Null => Json::Null,
-            Self::Bool(value) => Json::Bool(*value),
-            Self::Uint(value) => Json::from(*value),
-            Self::Sint(value) => Json::from(*value),
-            Self::Float64(bits) => {
-                let value = f64::from_bits(*bits);
-                serde_json::Number::from_f64(value)
-                    .map(Json::Number)
-                    .unwrap_or_else(|| self.tagged_mcp_json())
-            }
-            Self::String(value) => Json::from(value.clone()),
-            Self::Bytes(_) | Self::Opaque { .. } => self.tagged_mcp_json(),
-            Self::Array(values) => Json::Array(values.iter().map(Self::to_mcp_json).collect()),
-            Self::Map(values) => values.to_mcp_json(),
-        }
-    }
-
-    fn tagged_mcp_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "$id_tlv": {
-                "kind": self.kind(),
-                "payload": self.encoded_payload(),
-            }
-        })
-    }
-
     fn payload_len(&self) -> usize {
         match self {
             Self::Null => 0,
@@ -402,12 +372,7 @@ impl Extensions {
 
     /// Explicit MCP/diagnostic projection.
     pub fn to_mcp_json(&self) -> serde_json::Value {
-        serde_json::Value::Object(
-            self.0
-                .iter()
-                .map(|(key, value)| (key.clone(), value.to_mcp_json()))
-                .collect(),
-        )
+        serde_json::to_value(self).expect("extension maps always serialize as JSON")
     }
 }
 
@@ -657,7 +622,7 @@ mod tests {
         let bytes = encode(&map, 0).unwrap();
         assert_eq!(decode::<Extensions>(&bytes, 0).unwrap(), map);
         assert_eq!(
-            ExtensionValue::bytes(vec![0, 255]).to_mcp_json(),
+            serde_json::to_value(ExtensionValue::bytes(vec![0, 255])).unwrap(),
             serde_json::json!({"$id_tlv": {"kind": BYTES, "payload": [0, 255]}})
         );
     }
@@ -670,11 +635,11 @@ mod tests {
             future
         );
         assert_eq!(
-            future.to_mcp_json(),
+            serde_json::to_value(future).unwrap(),
             serde_json::json!({"$id_tlv": {"kind": 200, "payload": [1, 2, 3]}})
         );
         assert_eq!(
-            ExtensionValue::float64(f64::NAN).to_mcp_json()["$id_tlv"]["kind"],
+            serde_json::to_value(ExtensionValue::float64(f64::NAN)).unwrap()["$id_tlv"]["kind"],
             FLOAT64
         );
     }

@@ -42,7 +42,6 @@ pub enum HandshakeCodecError {
 
 /// Hello is always baseline encoded; only its range advertises later minors.
 pub fn encode_hello(hello: &Hello) -> Result<Vec<u8>, HandshakeCodecError> {
-    validate_hello_range(hello)?;
     Ok(with_preface(value::encode(hello, 0)?))
 }
 pub fn decode_hello(bytes: &[u8]) -> Result<Hello, HandshakeCodecError> {
@@ -97,7 +96,6 @@ pub fn validate_welcome_minor(minor: u16) -> Result<(), HandshakeCodecError> {
 }
 
 pub fn encode_welcome(welcome: &Welcome) -> Result<Vec<u8>, HandshakeCodecError> {
-    validate_welcome_minor(welcome.protocol_minor)?;
     Ok(with_preface(value::encode(
         welcome,
         welcome.protocol_minor,

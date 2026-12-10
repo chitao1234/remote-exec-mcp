@@ -1532,15 +1532,23 @@ fn mux_config() -> Config {
 }
 
 fn metadata_instance_id(value: &str) -> Option<[u8; 16]> {
-    let raw = value.strip_prefix("inst_")?.as_bytes();
-    if raw.len() != 32 {
-        return None;
-    }
     let mut bytes = [0u8; 16];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        let high = canonical_hex_digit(raw[index * 2])?;
-        let low = canonical_hex_digit(raw[index * 2 + 1])?;
-        *byte = (high << 4) | low;
+    if let Some(raw) = value.strip_prefix("inst_") {
+        let raw = raw.as_bytes();
+        if raw.len() != 32 {
+            return None;
+        }
+        for (byte, pair) in bytes.iter_mut().zip(raw.chunks_exact(2)) {
+            *byte = (canonical_hex_digit(pair[0])? << 4) | canonical_hex_digit(pair[1])?;
+        }
+    } else {
+        // Older C++ daemons send a decimal millisecond counter and mirror its
+        // first sixteen bytes in Welcome. Keep the full string as the identity.
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let len = bytes.len().min(value.len());
+        bytes[..len].copy_from_slice(&value.as_bytes()[..len]);
     }
     Some(bytes)
 }
@@ -2364,6 +2372,14 @@ mod instance_id_tests {
         );
         assert_eq!(metadata_instance_id("inst_0123456789abcdef"), None);
         assert_eq!(metadata_instance_id("not-an-instance-id"), None);
+        assert_eq!(
+            metadata_instance_id("123456789"),
+            Some(*b"123456789\0\0\0\0\0\0\0")
+        );
+        assert_eq!(
+            metadata_instance_id("12345678901234567890"),
+            Some(*b"1234567890123456")
+        );
     }
 }
 
