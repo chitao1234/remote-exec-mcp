@@ -59,8 +59,6 @@ struct Field {
     #[serde(rename = "type")]
     ty: String,
     presence: Presence,
-    #[serde(default)]
-    preserve_raw: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -162,7 +160,6 @@ fn validate(schema: &mut Schema) -> Result<()> {
             let mut names = BTreeSet::new();
             for field in &record.fields {
                 if !ident(&field.name)
-                    || field.name == "persistent_fields"
                     || field.id == 0
                     || !ids.insert(field.id)
                     || !names.insert(field.name.as_str())
@@ -189,12 +186,6 @@ fn validate(schema: &mut Schema) -> Result<()> {
                     && !types.contains(base)
                 {
                     bail!("{name}.{}: unknown field type {base}", field.name);
-                }
-                if field.preserve_raw && (!external(base) || array) {
-                    bail!(
-                        "{name}.{}: preserve_raw is for typed immutable messages",
-                        field.name
-                    );
                 }
                 if field.presence == Presence::Defaulted
                     && !(array || matches!(base, "string" | "u64" | "u8"))
@@ -269,16 +260,6 @@ fn is_enum(store: &Store, name: &str) -> bool {
     store.enums.iter().any(|item| item.name == name)
 }
 
-fn ids(record: &Record, raw_only: bool) -> String {
-    record
-        .fields
-        .iter()
-        .filter(|field| !raw_only || field.preserve_raw)
-        .map(|field| field.id.to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,12 +274,6 @@ mod tests {
         validate(&mut schema).unwrap();
         let broker = &schema.store["BrokerSessions"];
         assert_eq!(broker.magic.as_bytes(), b"REXSESS\0");
-        let session = broker
-            .records
-            .iter()
-            .find(|record| record.name == "Session")
-            .unwrap();
-        assert_eq!(ids(session, true), "8");
         assert_eq!(
             schema.store["RustTranscript"].magic.as_bytes(),
             b"REXTRSR\0"
@@ -323,9 +298,5 @@ mod tests {
         recursive.store.get_mut("BrokerSessions").unwrap().records[0].fields[0].ty =
             "Root[]".into();
         assert!(validate(&mut recursive).is_err());
-        let mut raw_scalar = schema();
-        raw_scalar.store.get_mut("BrokerSessions").unwrap().records[0].fields[0].preserve_raw =
-            true;
-        assert!(validate(&mut raw_scalar).is_err());
     }
 }

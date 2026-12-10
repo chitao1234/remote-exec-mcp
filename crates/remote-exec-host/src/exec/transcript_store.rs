@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use remote_exec_proto::generated::store_layouts::rust_transcript as layout;
-use remote_exec_proto::id_tlv::store::{self, Record};
+use remote_exec_proto::id_tlv::store;
 use remote_exec_proto::wire_contract::{BrokerCompletion, SourceOutcome, TranscriptSeal};
 
 // Rust and C++ use separate private layouts. Retention age is recovered from
@@ -24,8 +24,6 @@ pub struct TranscriptGap {
     pub reason: TranscriptGapReason,
     #[serde(skip)]
     marker_bytes: u64,
-    #[serde(skip)]
-    persistent_fields: Record,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,8 +69,6 @@ struct Entry {
     seal: Option<TranscriptSeal>,
     last_touched_ms: u64,
     gaps: Vec<TranscriptGap>,
-    schema_minor: u16,
-    persistent_fields: Record,
     output: Option<TranscriptOutput>,
     removed: bool,
     // A failed structural checkpoint is retried before any further payload.
@@ -405,8 +401,6 @@ impl TranscriptStore {
                         seal: None,
                         last_touched_ms: now,
                         gaps: Vec::new(),
-                        schema_minor: layout::CURRENT_MINOR,
-                        persistent_fields: Record::default(),
                         output: None,
                         removed: false,
                         checkpoint_pending: false,
@@ -835,7 +829,6 @@ impl TranscriptStore {
                 to_offset,
                 reason,
                 marker_bytes: gap_marker_len(from, to_offset, reason),
-                persistent_fields: Record::default(),
             });
             entry.total_bytes = to_offset;
             entry.last_touched_ms = now_ms();
@@ -1477,8 +1470,6 @@ impl TranscriptStore {
                 .as_millis()
                 .min(u64::MAX as u128) as u64,
             gaps: Vec::new(),
-            schema_minor: layout::CURRENT_MINOR,
-            persistent_fields: Record::default(),
             output: None,
             removed: false,
             checkpoint_pending: false,
@@ -1728,12 +1719,12 @@ fn compact_entry(entry: &mut Entry, target: u64) -> std::io::Result<u64> {
 }
 
 // Runtime adapters keep path/mapping semantics local. The generated layout
-// owns field IDs, presence, gap encoding and unknown/immutable raw preservation.
+// owns field IDs, presence and gap encoding.
 fn encode_entry(entry: &Entry) -> std::io::Result<Vec<u8>> {
     let gaps = entry
         .gaps
         .iter()
-        .map(|gap| layout::GapRef {
+        .map(|gap| layout::Gap {
             from_offset: gap.from_offset,
             to_offset: gap.to_offset,
             reason: match gap.reason {
@@ -1742,7 +1733,6 @@ fn encode_entry(entry: &Entry) -> std::io::Result<Vec<u8>> {
                 TranscriptGapReason::SinkOutage => layout::GapReason::SinkOutage,
             },
             marker_bytes: gap.marker_bytes,
-            persistent_fields: &gap.persistent_fields,
         })
         .collect::<Vec<_>>();
     layout::RootRef {
@@ -1752,9 +1742,8 @@ fn encode_entry(entry: &Entry) -> std::io::Result<Vec<u8>> {
         seal: entry.seal.as_ref(),
         gaps: &gaps,
         gap_markers: 1,
-        persistent_fields: &entry.persistent_fields,
     }
-    .encode_file(entry.schema_minor)
+    .encode_file(layout::CURRENT_MINOR)
 }
 fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
     let (schema_minor, record) = layout::Root::decode_file(bytes)?;
@@ -1815,7 +1804,6 @@ fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
                 to_offset: gap.to_offset,
                 reason,
                 marker_bytes: gap.marker_bytes,
-                persistent_fields: gap.persistent_fields,
             })
         })
         .collect::<std::io::Result<_>>()?;
@@ -1827,8 +1815,6 @@ fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
         seal: record.seal,
         last_touched_ms: 0,
         gaps,
-        schema_minor,
-        persistent_fields: record.persistent_fields,
         output: None,
         removed: false,
         checkpoint_pending: false,
@@ -2077,7 +2063,6 @@ fn prepare_layout(
         if !owner_path.try_exists()? {
             let bytes = owner_layout::RootRef {
                 broker_id: &broker_id.to_string(),
-                persistent_fields: &Record::default(),
             }
             .encode_file(owner_layout::CURRENT_MINOR)?;
             crate::state_lock::write_atomic(&owner_path, &bytes)?;
@@ -2663,7 +2648,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metadata_preserves_future_minor_fields_and_immutable_seal_payload() {
+    async fn rewriting_metadata_keeps_the_seal_and_gap_and_discards_unknown_fields() {
         use remote_exec_proto::id_tlv::{
             store::{self, Record},
             value::{self, Binary},
@@ -2688,8 +2673,7 @@ mod tests {
         let mut seal =
             Record::decode(&fields.required::<Binary>(layout::Root::SEAL).unwrap().0).unwrap();
         seal.set_raw(902, future.clone());
-        let seal_bytes = seal.encode().unwrap();
-        fields.set_raw(layout::Root::SEAL, seal_bytes.clone());
+        fields.set_raw(layout::Root::SEAL, seal.encode().unwrap());
         let mut gaps: Vec<Binary> = fields.required(layout::Root::GAPS).unwrap();
         let mut gap = Record::decode(&gaps[0].0).unwrap();
         gap.set_raw(903, future.clone());
@@ -2707,24 +2691,20 @@ mod tests {
         let log = std::fs::read_to_string(&opened.path).unwrap();
         assert!(log.starts_with("pre\n[remote-exec: output gap 3..8;"));
         assert!(log.ends_with("END"));
+        assert_eq!(restored.rotate_for_quota("future", 1).await.unwrap(), 1);
         let bytes = std::fs::read(&path).unwrap();
         let (minor, body) = store::decode_file(&bytes, layout::MAGIC, layout::MAJOR).unwrap();
-        assert_eq!(minor, 9);
+        assert_eq!(minor, layout::CURRENT_MINOR);
         let fields = Record::decode(body).unwrap();
-        assert_eq!(fields.required::<Binary>(901).unwrap().0, future);
+        assert!(fields.optional::<Binary>(901).unwrap().is_none());
         assert_eq!(
             fields.required::<Binary>(layout::Root::SEAL).unwrap().0,
-            seal_bytes
+            value::encode(&completed_seal(11), u16::MAX).unwrap()
         );
         let gaps: Vec<Binary> = fields.required(layout::Root::GAPS).unwrap();
-        assert_eq!(
-            Record::decode(&gaps[0].0)
-                .unwrap()
-                .required::<Binary>(903)
-                .unwrap()
-                .0,
-            future
-        );
+        let gap = Record::decode(&gaps[0].0).unwrap();
+        assert!(gap.optional::<Binary>(903).unwrap().is_none());
+        assert_eq!(gap.required::<u64>(layout::Gap::FROM_OFFSET).unwrap(), 3);
     }
 
     #[tokio::test]

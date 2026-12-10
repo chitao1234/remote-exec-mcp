@@ -5,7 +5,7 @@ use remote_exec_proto::generated::store_layouts::broker_sessions::{
     self as layout, DeliveryKind, EndpointKind,
 };
 use remote_exec_proto::id_tlv::extensions::ExtensionValue;
-use remote_exec_proto::id_tlv::store::{self, Record};
+use remote_exec_proto::id_tlv::store;
 #[cfg(test)]
 use remote_exec_proto::id_tlv::value::{self, Binary};
 use remote_exec_proto::rpc::RpcErrorCode;
@@ -67,8 +67,6 @@ pub struct SessionRecord {
     pub intent: Option<ExecCloseCause>,
     pub last_used_order: u64,
     pub transcript_endpoint: TranscriptEndpoint,
-    #[serde(skip)]
-    pub(crate) persistent_fields: Record,
 }
 
 impl SessionRecord {
@@ -119,8 +117,6 @@ struct StoreFile {
     // Runtime checkpoint state shares the authority lock; it is never encoded.
     checkpoint: checkpoint::Checkpoint,
     inserting: BTreeSet<String>,
-    schema_minor: u16,
-    persistent_fields: Record,
     broker_id: String,
     sessions: BTreeMap<String, SessionRecord>,
     next_use_order: u64,
@@ -281,8 +277,6 @@ impl SessionStore {
                 StoreFile {
                     checkpoint: checkpoint::Checkpoint::default(),
                     inserting: BTreeSet::new(),
-                    schema_minor: layout::CURRENT_MINOR,
-                    persistent_fields: Record::default(),
                     broker_id: broker_id.into(),
                     sessions: BTreeMap::new(),
                     next_use_order: 0,
@@ -823,7 +817,6 @@ impl SessionStore {
                 intent: None,
                 last_used_order: 0,
                 transcript_endpoint,
-                persistent_fields: Record::default(),
             },
             self.reserve_slot(),
             checkpoint_deadline(),
@@ -850,7 +843,7 @@ fn checkpoint_deadline() -> tokio::time::Instant {
         + std::time::Duration::from_millis(remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS)
 }
 // These adapters own the runtime semantics; the generated layout owns field
-// assignments, presence, enum encoding and unknown/raw preservation.
+// assignments, presence, and enum encoding.
 fn session_view(session: &SessionRecord) -> layout::SessionRef<'_> {
     let (endpoint_kind, endpoint_daemon_id) = match &session.transcript_endpoint {
         TranscriptEndpoint::EmbeddedLocal => (EndpointKind::EmbeddedLocal, None),
@@ -875,14 +868,9 @@ fn session_view(session: &SessionRecord) -> layout::SessionRef<'_> {
         last_used_order: session.last_used_order,
         endpoint_kind,
         endpoint_daemon_id,
-        persistent_fields: &session.persistent_fields,
     }
 }
-fn restore_session(mut session: layout::Session) -> std::io::Result<SessionRecord> {
-    // Previous broker stores retained original command text in field 6. The
-    // passive codec preserves unknown fields; this runtime no longer owns or
-    // writes that obsolete metadata, including after a progress checkpoint.
-    session.persistent_fields.remove(6);
+fn restore_session(session: layout::Session) -> std::io::Result<SessionRecord> {
     let delivery = match session.delivery_kind {
         DeliveryKind::Pending => SessionDelivery::Pending(session.delivered_through),
         DeliveryKind::TerminalDelivered => {
@@ -922,7 +910,6 @@ fn restore_session(mut session: layout::Session) -> std::io::Result<SessionRecor
         intent: session.intent,
         last_used_order: session.last_used_order,
         transcript_endpoint,
-        persistent_fields: session.persistent_fields,
     })
 }
 #[cfg(test)]
@@ -934,15 +921,11 @@ fn encode_store(file: &StoreFile) -> std::io::Result<Vec<u8>> {
     layout::RootRef {
         broker_id: &file.broker_id,
         sessions: &sessions,
-        persistent_fields: &file.persistent_fields,
     }
-    .encode_file(file.schema_minor)
+    .encode_file(layout::CURRENT_MINOR)
 }
 fn decode_store(bytes: &[u8]) -> std::io::Result<StoreFile> {
-    let (schema_minor, mut root) = layout::Root::decode_file(bytes)?;
-    // Field 3 held a counter derivable from the records. Do not keep writing
-    // its legacy value as an unknown field after rebuilding the runtime order.
-    root.persistent_fields.remove(3);
+    let (_, root) = layout::Root::decode_file(bytes)?;
     let mut sessions = BTreeMap::new();
     for record in root.sessions {
         let session = restore_session(record)?;
@@ -975,7 +958,6 @@ fn decode_store(bytes: &[u8]) -> std::io::Result<StoreFile> {
         checkpoint: checkpoint::Checkpoint::default(),
         inserting: BTreeSet::new(),
         cleanup_deadlines,
-        schema_minor,
         broker_id: root.broker_id,
         next_use_order: sessions
             .values()
@@ -983,7 +965,6 @@ fn decode_store(bytes: &[u8]) -> std::io::Result<StoreFile> {
             .max()
             .unwrap_or(0),
         sessions,
-        persistent_fields: root.persistent_fields,
     })
 }
 fn persist_file(path: &std::path::Path, file: &StoreFile) -> anyhow::Result<()> {
@@ -994,6 +975,7 @@ fn persist_file(path: &std::path::Path, file: &StoreFile) -> anyhow::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use remote_exec_proto::id_tlv::store::Record;
     use remote_exec_proto::wire_contract::{ProcessExit, SourceOutcome, SourceTerminal};
     pub(super) async fn store() -> (tempfile::TempDir, SessionStore, SessionRecord) {
         let dir = tempfile::tempdir().unwrap();
@@ -1447,7 +1429,7 @@ mod tests {
         let (_, body) = store::decode_file(&bytes, STORE_MAGIC, STORE_MAJOR).unwrap();
         let root = Record::decode(body).unwrap();
         assert!(root.optional::<u64>(3).unwrap().is_none());
-        assert_eq!(root.required::<Binary>(900).unwrap().0, vec![1, 2, 3]);
+        assert!(root.optional::<Binary>(900).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1591,7 +1573,7 @@ mod tests {
         assert_eq!(tokio::fs::read(path).await.unwrap(), legacy);
     }
     #[tokio::test]
-    async fn old_command_is_discarded_while_result_delivery_and_unknown_fields_survive() {
+    async fn checkpoint_preserves_known_session_facts_and_discards_unknown_fields() {
         let (_dir, store, record) = store().await;
         let completion = BrokerCompletion::Captured(SourceTerminal {
             final_offset: 9,
@@ -1641,21 +1623,6 @@ mod tests {
         assert_eq!(snapshot.captured_through, 9);
         assert_eq!(snapshot.delivery, SessionDelivery::Pending(4));
         assert_eq!(snapshot.completion, Some(completion.clone()));
-        assert!(
-            snapshot
-                .persistent_fields
-                .optional::<Binary>(6)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            snapshot
-                .persistent_fields
-                .required::<Binary>(902)
-                .unwrap()
-                .0,
-            future
-        );
         restored
             .set_intent(&record.session_id, ExecCloseCause::Abandoned)
             .await
@@ -1664,14 +1631,14 @@ mod tests {
         restored.shutdown().await.unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let (minor, body) = store::decode_file(&bytes, STORE_MAGIC, STORE_MAJOR).unwrap();
-        assert_eq!(minor, 7);
+        assert_eq!(minor, layout::CURRENT_MINOR);
         let root = Record::decode(body).unwrap();
-        assert_eq!(root.required::<Binary>(903).unwrap().0, future);
+        assert!(root.optional::<Binary>(903).unwrap().is_none());
         let records: Vec<Binary> = root.required(2).unwrap();
         let saved = Record::decode(&records[0].0).unwrap();
         assert!(saved.optional::<Binary>(6).unwrap().is_none());
-        assert_eq!(saved.required::<Binary>(902).unwrap().0, future);
-        assert_eq!(saved.required::<Binary>(8).unwrap().0, result_bytes);
+        assert!(saved.optional::<Binary>(902).unwrap().is_none());
+        assert_eq!(saved.required::<BrokerCompletion>(8).unwrap(), completion);
         let reloaded = SessionStore::load_unlocked_for_test(path, "broker-a", 64)
             .await
             .unwrap();

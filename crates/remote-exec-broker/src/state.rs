@@ -667,7 +667,6 @@ impl BrokerState {
             .as_ref()
             .context("exec transcripts are disabled")?;
         let mut record = SessionRecord {
-            persistent_fields: Default::default(),
             session_id: remote_exec_host::ids::new_public_session_id(),
             target: target_name.clone(),
             is_pty: request.tty,

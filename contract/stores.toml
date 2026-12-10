@@ -40,7 +40,7 @@ fields = [
   { name = "daemon_instance_id", id = 5, type = "string", presence = "required" },
   # Field 6 held original command text. It is no longer retained; do not reuse.
   { name = "captured_through", id = 7, type = "u64", presence = "required" },
-  { name = "completion", id = 8, type = "BrokerCompletion", presence = "optional", preserve_raw = true },
+  { name = "completion", id = 8, type = "BrokerCompletion", presence = "optional" },
   { name = "delivery_kind", id = 9, type = "DeliveryKind", presence = "required" },
   { name = "delivered_through", id = 10, type = "u64", presence = "required" },
   { name = "intent", id = 11, type = "ExecCloseCause", presence = "optional" },
@@ -86,7 +86,7 @@ fields = [
   { name = "id", id = 1, type = "string", presence = "required" },
   { name = "total_bytes", id = 2, type = "u64", presence = "required" },
   { name = "earliest_offset", id = 3, type = "u64", presence = "required" },
-  { name = "seal", id = 4, type = "TranscriptSeal", presence = "optional", preserve_raw = true },
+  { name = "seal", id = 4, type = "TranscriptSeal", presence = "optional" },
   # Fields 5/6 are retired. Retention age comes from file mtime.
   { name = "gaps", id = 7, type = "Gap[]", presence = "required" },
   # Current payloads contain rendered gap markers and store this as 1.
@@ -119,7 +119,7 @@ fields = [
   { name = "id", id = 1, type = "string", presence = "required" },
   { name = "total_bytes", id = 2, type = "u64", presence = "required" },
   { name = "earliest_offset", id = 3, type = "u64", presence = "required" },
-  { name = "seal", id = 4, type = "TranscriptSeal", presence = "optional", preserve_raw = true },
+  { name = "seal", id = 4, type = "TranscriptSeal", presence = "optional" },
   # Fields 5/6 are retired. Retention age comes from file mtime.
   { name = "gaps", id = 7, type = "Gap[]", presence = "required" },
   # Current payloads contain rendered gap markers and store this as 1.

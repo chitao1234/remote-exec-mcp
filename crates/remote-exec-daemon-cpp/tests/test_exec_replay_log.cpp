@@ -913,7 +913,7 @@ void test_transcript_old_gap_payload_is_isolated_without_rewriting_it() {
     TEST_ASSERT_EQ((test_fs::read_file_bytes(test_fs::path::physical(path))), (old_payload));
 }
 
-void test_transcript_future_minor_fields_survive_reopen_checkpoint() {
+void test_transcript_rewrite_keeps_known_fields() {
     const auto root = make_root("cpp-transcript-future-minor");
     TranscriptStore::Config config;
     config.dir = root.string();
@@ -978,15 +978,24 @@ void test_transcript_future_minor_fields_survive_reopen_checkpoint() {
             ("pre\n[remote-exec: output gap 3..8; 5 bytes unavailable; sink_outage]\nEND")
         );
     }
+    {
+        TranscriptStore store(config);
+        std::uint64_t freed = 0U;
+        TEST_ASSERT(
+            store.rotate_for_quota(transcript_test_broker_id(), "future", 1U, &freed, &error)
+        );
+        TEST_ASSERT_EQ((freed), (1U));
+    }
     std::uint16_t minor;
     fields = read_disk_record(path, &minor);
-    TEST_ASSERT_EQ((minor), (9U));
+    TEST_ASSERT_EQ((minor), (disk_layout::CURRENT_MINOR));
+    TEST_ASSERT(!fields.has(901U));
     std::vector<std::uint8_t> saved;
-    TEST_ASSERT(fields.get(901U, &saved, &error) && saved == future);
-    TEST_ASSERT(fields.get(disk_layout::Root::SEAL, &saved, &error) && saved == seal_bytes);
+    TEST_ASSERT(fields.get(disk_layout::Root::SEAL, &saved, &error));
+    TEST_ASSERT_EQ((saved), (remote_exec::id_tlv::encode(seal, 0U)));
     TEST_ASSERT(fields.get(disk_layout::Root::GAPS, &gaps, &error) && gaps.size() == 1U);
     TEST_ASSERT(gap.read(remote_exec::id_tlv::View{gaps[0].data(), gaps[0].size()}, &error));
-    TEST_ASSERT(gap.get(903U, &saved, &error) && saved == future);
+    TEST_ASSERT(!gap.has(903U));
 }
 
 void test_transcript_unknown_major_and_metadata_filename_errors_are_isolated() {
@@ -1643,7 +1652,7 @@ int main() {
         test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status();
         test_transcript_rotation_preserves_retained_gap_marker_mapping();
         test_transcript_old_gap_payload_is_isolated_without_rewriting_it();
-        test_transcript_future_minor_fields_survive_reopen_checkpoint();
+        test_transcript_rewrite_keeps_known_fields();
         test_transcript_unknown_major_and_metadata_filename_errors_are_isolated();
         test_transcript_control_characters_survive_metadata_reopen();
         test_transcript_invalid_utf8_does_not_publish_a_seal();

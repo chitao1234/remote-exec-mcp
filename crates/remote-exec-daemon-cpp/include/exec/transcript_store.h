@@ -2,7 +2,6 @@
 
 #include <mutex>
 
-#include "core/id_tlv_store.h"
 #include "core/owned_bytes.h"
 #include "core/state_lock.h"
 #include "generated/wire_types.h"
@@ -90,7 +89,6 @@ struct TranscriptGap {
     std::uint64_t to_offset;
     TranscriptGapReason reason;
     std::uint64_t marker_bytes;
-    remote_exec::id_tlv::store::Record persistent_fields;
 };
 
 struct TranscriptOpenResult {
@@ -285,8 +283,6 @@ private:
         std::shared_ptr<const remote_exec::wire::TranscriptSeal> seal;
         std::uint64_t last_touched_ms;
         std::vector<TranscriptGap> gaps;
-        std::uint16_t schema_minor;
-        remote_exec::id_tlv::store::Record persistent_fields;
         std::mutex mutex;
         ScopedFile output;
         std::string io_error;

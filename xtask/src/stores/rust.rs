@@ -7,20 +7,13 @@ pub(super) fn render(schema: &Schema) -> String {
     );
     for store in schema.store.values() {
         writeln!(out, "pub mod {} {{", store.module).unwrap();
-        out.push_str("use std::io;\nuse crate::id_tlv::store::{self, Record};\n");
+        out.push_str("use std::io;\nuse crate::id_tlv::{store, value};\n");
         let nested = store
             .records
             .iter()
             .flat_map(|record| &record.fields)
             .any(|field| field.ty.ends_with("[]"));
-        let raw = store
-            .records
-            .iter()
-            .flat_map(|record| &record.fields)
-            .any(|field| field.preserve_raw);
         if nested {
-            out.push_str("use crate::id_tlv::value::{self, Binary};\n");
-        } else if raw {
             out.push_str("use crate::id_tlv::value::Binary;\n");
         }
         if !store.enums.is_empty() {
@@ -48,7 +41,6 @@ const BASELINE_TESTS: &str = r#"
 #[cfg(test)]
 mod baseline_tests {
     use super::*;
-    use crate::id_tlv::store::Record;
 
     #[test]
     fn broker_sessions_break_the_old_layout_and_store_pty_mode() {
@@ -60,9 +52,8 @@ mod baseline_tests {
             delivered_through: 0, intent: None, last_used_order: 1,
             endpoint_kind: EndpointKind::EmbeddedLocal, endpoint_daemon_id: None,
             is_pty: 0,
-            persistent_fields: Record::default(),
         };
-        let root = Root {broker_id: "b".into(), sessions: vec![session], persistent_fields: Record::default()};
+        let root = Root {broker_id: "b".into(), sessions: vec![session]};
         let expected = b"REXSESS\0\x02\0\0\0\x01\x01b\x02\x23\x01\x21\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x0f\x01\0";
         assert_eq!(root.encode_file(0).unwrap(), expected);
         let (minor, decoded) = Root::decode_file(expected).unwrap();
@@ -77,10 +68,8 @@ mod baseline_tests {
         let rust = rust_transcript::Root {
             id: "s".into(), total_bytes: 9, earliest_offset: 0, seal: None,
             gaps: vec![rust_transcript::Gap { from_offset: 3, to_offset: 8,
-                reason: rust_transcript::GapReason::SinkOutage, marker_bytes: 42,
-                persistent_fields: Record::default() }],
+                reason: rust_transcript::GapReason::SinkOutage, marker_bytes: 42 }],
             gap_markers: 1,
-            persistent_fields: Record::default(),
         };
         let rust_bytes = b"\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0e\x01\x0c\x01\x01\x03\x02\x01\x08\x03\x01\x03\x04\x01\x2a\x08\x01\x01";
         assert_eq!(rust.encode().unwrap(), rust_bytes);
@@ -91,10 +80,8 @@ mod baseline_tests {
         let cpp = cpp_transcript::Root {
             id: "s".into(), total_bytes: 9, earliest_offset: 0, seal: None,
             gaps: vec![cpp_transcript::Gap { from_offset: 3, to_offset: 8,
-                reason: "gap".into(), marker_bytes: 42,
-                persistent_fields: Record::default() }],
+                reason: "gap".into(), marker_bytes: 42 }],
             gap_markers: 1,
-            persistent_fields: Record::default(),
         };
         let cpp_bytes = b"\x01\x01s\x02\x01\x09\x03\x01\0\x07\x10\x01\x0e\x01\x01\x03\x02\x01\x08\x03\x03gap\x04\x01\x2a\x08\x01\x01";
         assert_eq!(cpp.encode().unwrap(), cpp_bytes);
@@ -115,37 +102,7 @@ mod baseline_tests {
         assert!(cpp_transcript::Root::decode(root_without_marker_mapping).is_err());
     }
 
-    #[test]
-    fn borrowed_writers_retain_future_minor_root_gap_and_immutable_payload_bytes() {
-        use crate::id_tlv::value::{self, Binary};
-        use crate::wire_contract::{BrokerCompletion, ProcessExit, SourceOutcome, SourceTerminal, TranscriptSeal};
-        let seal = TranscriptSeal { captured_through: 9,
-            completion: BrokerCompletion::Captured(SourceTerminal {final_offset: 9,
-                outcome: SourceOutcome::Exited(ProcessExit::Code(0)), wall_time_ms: 1}) };
-        let mut raw_seal = Record::decode(&value::encode(&seal, u16::MAX).unwrap()).unwrap();
-        raw_seal.set_raw(99, vec![0, 255, 1]);
-        let raw_seal = raw_seal.encode().unwrap();
-        let mut preserved = Record::default();
-        preserved.set_raw(4, raw_seal.clone());
-        preserved.set_raw(100, vec![1, 254, 0]);
-        let id = "s".to_owned();
-        let mut gap_preserved = Record::default();
-        gap_preserved.set_raw(101, vec![2, 253, 1]);
-        let gap = rust_transcript::Gap {from_offset: 3, to_offset: 8,
-            reason: rust_transcript::GapReason::SinkOutage, marker_bytes: 42,
-            persistent_fields: gap_preserved};
-        let gaps = [gap.as_ref()];
-        let writer = rust_transcript::RootRef {id: &id, total_bytes: 9, earliest_offset: 0,
-            seal: Some(&seal), gaps: &gaps, gap_markers: 1, persistent_fields: &preserved};
-        let future_minor = rust_transcript::CURRENT_MINOR + 1;
-        let bytes = writer.encode_file(future_minor).unwrap();
-        let (minor, decoded) = rust_transcript::Root::decode_file(&bytes).unwrap();
-        assert_eq!(minor, future_minor);
-        assert_eq!(decoded.persistent_fields.required::<Binary>(4).unwrap().0, raw_seal);
-        assert_eq!(decoded.gaps[0].persistent_fields.required::<Binary>(101).unwrap().0, vec![2, 253, 1]);
-        for known in [1, 2, 3, 7, 8] { assert!(decoded.persistent_fields.optional::<Binary>(known).unwrap().is_none()); }
-        assert_eq!(decoded.encode_file(minor).unwrap(), bytes);
-    }
+
 }
 "#;
 
@@ -187,9 +144,13 @@ fn owned_type(field: &Field) -> String {
     }
 }
 
-fn borrowed_type(field: &Field) -> String {
+fn borrowed_type(store: &Store, field: &Field) -> String {
     let base = if let Some(item) = array_item(field) {
-        format!("&'a [{item}Ref<'a>]")
+        if record_borrows(store, item) {
+            format!("&'a [{item}Ref<'a>]")
+        } else {
+            format!("&'a [{item}]")
+        }
     } else {
         match field.ty.as_str() {
             "string" => "&'a String".into(),
@@ -238,27 +199,16 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
     for field in &record.fields {
         writeln!(out, "pub {}: {},", field.name, owned_type(field)).unwrap();
     }
-    out.push_str("/// Unknown fields and immutable raw payloads only; never a copy of the complete known record.\npub persistent_fields: Record,\n}\n");
-    writeln!(out, "#[derive(Clone, Copy)]\npub struct {name}Ref<'a> {{").unwrap();
-    for field in &record.fields {
-        writeln!(out, "pub {}: {},", field.name, borrowed_type(field)).unwrap();
+    out.push_str("}\n");
+    let borrowed = record.fields.iter().any(field_borrows);
+    if borrowed {
+        writeln!(out, "#[derive(Clone, Copy)]\npub struct {name}Ref<'a> {{").unwrap();
+        for field in &record.fields {
+            writeln!(out, "pub {}: {},", field.name, borrowed_type(store, field)).unwrap();
+        }
+        out.push_str("}\n");
     }
-    out.push_str("pub persistent_fields: &'a Record,\n}\n");
     writeln!(out, "impl {name} {{").unwrap();
-    writeln!(
-        out,
-        "pub const KNOWN_FIELDS: &'static [u32] = &[{}];",
-        ids(record, false)
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "pub const RAW_FIELDS: &'static [u32] = &[{}];",
-        ids(record, true)
-    )
-    .unwrap();
-    // Constants are the ordinary fixture API; corruption/unknown-field tests
-    // can still deliberately operate on the underlying Record directly.
     for field in &record.fields {
         writeln!(
             out,
@@ -268,43 +218,48 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
         )
         .unwrap();
     }
-    out.push_str(
-        "pub fn decode(bytes: &[u8]) -> io::Result<Self> {\nlet fields = Record::decode(bytes)?;\n",
-    );
+    out.push_str("pub fn decode(bytes: &[u8]) -> io::Result<Self> {\n");
     for field in &record.fields {
-        if let Some(item) = array_item(field) {
-            writeln!(out, "let {} = fields.{}::<Vec<Binary>>({})?{}.iter().map(|bytes| {item}::decode(&bytes.0)).collect::<io::Result<Vec<_>>>()?;", field.name, if field.presence == Presence::Defaulted {"optional"} else {"required"}, field.id, if field.presence == Presence::Defaulted {".unwrap_or_default()"} else {""}).unwrap();
-        }
+        writeln!(out, "let mut {} = None;", field.name).unwrap();
     }
-    out.push_str("let mut value = Self {\n");
+    out.push_str("let mut reader = crate::id_tlv::Reader::new(bytes);\nwhile let Some(field) = reader.next_field().map_err(|error| store::invalid(format!(\"invalid metadata TLV: {error:?}\")))? {\nmatch field.id {\n");
     for field in &record.fields {
-        if array_item(field).is_some() {
-            writeln!(out, "{},", field.name).unwrap();
-        } else {
-            let method = if field.presence == Presence::Required {
-                "required"
-            } else {
-                "optional"
-            };
-            let default = if field.presence == Presence::Defaulted {
-                ".unwrap_or_default()"
-            } else {
-                ""
-            };
-            writeln!(
-                out,
-                "{}: fields.{method}({})?{default},",
-                field.name, field.id
+        let Field { name, id, .. } = field;
+        writeln!(out, "{id} => {{\nif {name}.is_some() {{ return Err(store::invalid(\"duplicate metadata field {id}\")); }}").unwrap();
+        let read = if let Some(item) = array_item(field) {
+            format!(
+                "store::decode_value::<Vec<Binary>>(field.payload)?.iter().map(|bytes| {item}::decode(&bytes.0)).collect::<io::Result<Vec<_>>>()?"
             )
-            .unwrap();
-        }
+        } else {
+            "store::decode_value(field.payload)?".into()
+        };
+        writeln!(out, "{name} = Some({read});\n}}").unwrap();
     }
-    out.push_str("persistent_fields: fields,\n};\nfor id in Self::KNOWN_FIELDS {\nif !Self::RAW_FIELDS.contains(id) { value.persistent_fields.remove(*id); }\n}\nOk(value)\n}\n");
+    out.push_str("_ => {}\n}\n}\nOk(Self {\n");
+    for field in &record.fields {
+        let Field {
+            name, id, presence, ..
+        } = field;
+        let read = match presence {
+            Presence::Required => {
+                format!("{name}.ok_or_else(|| store::invalid(\"missing metadata field {id}\"))?")
+            }
+            Presence::Optional => name.clone(),
+            Presence::Defaulted => format!("{name}.unwrap_or_default()"),
+        };
+        writeln!(out, "{name}: {read},").unwrap();
+    }
+    out.push_str("})\n}\n");
+    if !borrowed {
+        render_encode(out, record);
+        out.push_str("}\n");
+        return;
+    }
     let params = record
         .fields
         .iter()
         .filter_map(|field| {
-            array_item(field).map(|item| format!(", {}: &'a [{item}Ref<'a>]", field.name))
+            array_item(field).map(|_| format!(", {}: {}", field.name, borrowed_type(store, field)))
         })
         .collect::<String>();
     if params.is_empty() {
@@ -328,25 +283,33 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
             writeln!(out, "{}: {value},", field.name).unwrap();
         }
     }
-    out.push_str("persistent_fields: &self.persistent_fields,\n}\n}\n");
+    out.push_str("}\n}\n");
     out.push_str("pub fn encode(&self) -> io::Result<Vec<u8>> {\n");
     for field in &record.fields {
-        if array_item(field).is_some() {
-            // Store schemas are trees; children with their own arrays encode
-            // through owned::encode rather than copying their known values.
-            writeln!(
-                out,
-                "let {} = self.{}.iter().map(|value| value.as_ref()).collect::<Vec<_>>();",
-                field.name, field.name
-            )
-            .unwrap();
+        if let Some(item) = array_item(field) {
+            if record_borrows(store, item) {
+                writeln!(
+                    out,
+                    "let {} = self.{}.iter().map(|value| value.as_ref()).collect::<Vec<_>>();",
+                    field.name, field.name
+                )
+                .unwrap();
+            } else {
+                writeln!(out, "let {} = &self.{};", field.name, field.name).unwrap();
+            }
         }
     }
     let args = record
         .fields
         .iter()
         .filter(|field| array_item(field).is_some())
-        .map(|field| format!("&{}", field.name))
+        .map(|field| {
+            if record_borrows(store, array_item(field).unwrap()) {
+                format!("&{}", field.name)
+            } else {
+                field.name.clone()
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     writeln!(out, "self.as_ref({args}).encode()\n}}").unwrap();
@@ -357,56 +320,64 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
         )
         .unwrap();
         out.push_str("Ok((minor, value))\n}\n");
-        writeln!(
-            out,
-            "pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {{\nlet fields = Record::decode(&self.encode()?)?;"
-        )
-        .unwrap();
-        out.push_str(
-            "let body = fields.encode()?;\nstore::encode_file(MAGIC, MAJOR, minor, &body)\n}\n",
-        );
+        render_encode_file(out);
     }
     out.push_str("}\n");
-    writeln!(out, "impl {name}Ref<'_> {{\npub fn encode(&self) -> io::Result<Vec<u8>> {{\nlet mut fields = self.persistent_fields.clone();").unwrap();
-    for field in &record.fields {
-        render_field_write(out, store, field);
-    }
-    out.push_str("fields.encode()\n}\n");
+    writeln!(out, "impl {name}Ref<'_> {{").unwrap();
+    render_encode(out, record);
     if *name == store.root {
-        writeln!(
-            out,
-            "pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {{\nlet fields = Record::decode(&self.encode()?)?;"
-        )
-        .unwrap();
-        out.push_str(
-            "let body = fields.encode()?;\nstore::encode_file(MAGIC, MAJOR, minor, &body)\n}\n",
-        );
+        render_encode_file(out);
     }
     out.push_str("}\n");
 }
 
-fn render_field_write(out: &mut String, store: &Store, field: &Field) {
-    let name = &field.name;
-    let id = field.id;
-    if array_item(field).is_some() {
-        writeln!(out, "let {name} = self.{name}.iter().map(|value| value.encode().map(Binary)).collect::<io::Result<Vec<_>>>()?;\nfields.set_raw({id}, value::encode(&{name}, 0).map_err(io::Error::other)?);").unwrap();
-        return;
-    }
-    if field.presence == Presence::Optional {
-        writeln!(out, "if let Some(value) = self.{name} {{").unwrap();
-        if matches!(field.ty.as_str(), "u8" | "u64") || is_enum(store, &field.ty) {
-            writeln!(out, "fields.set({id}, &value)?;").unwrap();
+fn render_encode_file(out: &mut String) {
+    out.push_str("pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {\nstore::encode_file(MAGIC, MAJOR, minor, &self.encode()?)\n}\n");
+}
+
+fn render_encode(out: &mut String, record: &Record) {
+    out.push_str("pub fn encode(&self) -> io::Result<Vec<u8>> {\nlet mut body = Vec::new();\n");
+    let borrowed = record.fields.iter().any(field_borrows);
+    for field in &record.fields {
+        let Field {
+            name, id, presence, ..
+        } = field;
+        if array_item(field).is_some() {
+            writeln!(out, "let {name} = self.{name}.iter().map(|value| value.encode().map(Binary)).collect::<io::Result<Vec<_>>>()?;\nvalue::field(&mut body, {id}, &{name}, 0);").unwrap();
+        } else if *presence == Presence::Optional {
+            let expr = if borrowed && field_borrows(field) {
+                format!("self.{name}")
+            } else {
+                format!("self.{name}.as_ref()")
+            };
+            writeln!(out, "if let Some(value) = {expr} {{\nvalue::field(&mut body, {id}, value, u16::MAX);\n}}").unwrap();
         } else {
-            writeln!(out, "fields.set({id}, value)?;").unwrap();
+            let prefix = if borrowed && field_borrows(field) {
+                ""
+            } else {
+                "&"
+            };
+            writeln!(
+                out,
+                "value::field(&mut body, {id}, {prefix}self.{name}, u16::MAX);"
+            )
+            .unwrap();
         }
-        out.push_str("} else {\n");
-        if field.preserve_raw {
-            writeln!(out, "if fields.optional::<Binary>({id})?.is_some() {{ return Err(io::Error::new(io::ErrorKind::InvalidData, \"cannot remove immutable stored payload\")); }}").unwrap();
-        }
-        writeln!(out, "fields.remove({id});\n}}").unwrap();
-    } else if matches!(field.ty.as_str(), "u8" | "u64") || is_enum(store, &field.ty) {
-        writeln!(out, "fields.set({id}, &self.{name})?;").unwrap();
-    } else {
-        writeln!(out, "fields.set({id}, self.{name})?;").unwrap();
     }
+    out.push_str("Ok(body)\n}\n");
+}
+
+fn field_borrows(field: &Field) -> bool {
+    field.ty == "string" || external(&field.ty) || array_item(field).is_some()
+}
+
+fn record_borrows(store: &Store, name: &str) -> bool {
+    store
+        .records
+        .iter()
+        .find(|record| record.name == name)
+        .unwrap()
+        .fields
+        .iter()
+        .any(field_borrows)
 }

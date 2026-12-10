@@ -196,14 +196,12 @@ fn transcript_retention_results_include_the_authoritative_earliest_offset() {
 #[test]
 fn transcript_owner_store_matches_its_private_file_vector() {
     use remote_exec_proto::generated::store_layouts::transcript_owner::Root;
-    use remote_exec_proto::id_tlv::store::Record;
 
     // Eight-byte magic, little-endian major 1/minor 0, then field 1's
     // eight-byte broker identity. This fixture does not use the store writer.
     let bytes = b"REXTOWN\0\x01\x00\x00\x00\x01\x08broker-a";
     let owner = Root {
         broker_id: "broker-a".into(),
-        persistent_fields: Record::default(),
     };
     assert_eq!(owner.encode_file(0).unwrap(), bytes);
     assert_eq!(Root::decode_file(bytes).unwrap(), (0, owner));

@@ -10,7 +10,6 @@ pub(super) fn render(schema: &Schema) -> String {
     );
     for store in schema.store.values().filter(|store| store.cpp) {
         writeln!(out, "namespace {} {{", store.module).unwrap();
-        out.push_str("using id_tlv::store::Record;\n");
         let magic = store
             .magic
             .bytes()
@@ -96,7 +95,6 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
     for field in &record.fields {
         writeln!(out, "{} {}{{}};", owned_type(field), field.name).unwrap();
     }
-    out.push_str("// Unknown fields plus immutable raw payloads, not a second known record.\nRecord persistent_fields;\n");
     for field in &record.fields {
         writeln!(
             out,
@@ -106,28 +104,6 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
         )
         .unwrap();
     }
-    writeln!(
-        out,
-        "static bool known_field(std::uint32_t id) {{ switch(id) {{"
-    )
-    .unwrap();
-    for field in &record.fields {
-        writeln!(out, "case {}U:", field.id).unwrap();
-    }
-    out.push_str("return true; default: return false; } }\n");
-    out.push_str("static bool preserves_raw(std::uint32_t id) { switch(id) {\n");
-    let raw = record
-        .fields
-        .iter()
-        .filter(|field| field.preserve_raw)
-        .collect::<Vec<_>>();
-    for field in &raw {
-        writeln!(out, "case {}U:", field.id).unwrap();
-    }
-    if !raw.is_empty() {
-        out.push_str("return true;\n");
-    }
-    out.push_str("default: return false; } }\n");
     writeln!(
         out,
         "static bool decode(id_tlv::View bytes, {name}* out, std::string* error);"
@@ -155,21 +131,35 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
     for field in &record.fields {
         writeln!(out, "{} {};", borrowed_type(store, field), field.name).unwrap();
     }
-    out.push_str("const Record& persistent_fields;\nstd::vector<std::uint8_t> encode() const;\n");
+    out.push_str("std::vector<std::uint8_t> encode() const;\n");
     if *name == store.root {
         out.push_str("std::string encode_file(std::uint16_t minor) const;\n");
     }
     out.push_str("};\n");
-    writeln!(out, "inline bool {name}::decode(id_tlv::View bytes, {name}* out, std::string* error) {{\nRecord fields;\nif (!fields.read(bytes, error)) return false;\n{name} value;").unwrap();
+    writeln!(out, "inline bool {name}::decode(id_tlv::View bytes, {name}* out, std::string* error) {{\nid_tlv::Reader reader(bytes.data, bytes.size);\n{name} value;").unwrap();
     for field in &record.fields {
+        writeln!(out, "bool found_{} = false;", field.name).unwrap();
+    }
+    out.push_str("id_tlv::Field field;\nfor (;;) {\nconst auto result = reader.next(&field);\nif (result == id_tlv::Result::End) break;\nif (result != id_tlv::Result::Field) return id_tlv::invalid(error, \"invalid metadata TLV framing\");\nswitch (field.id) {\n");
+    for field in &record.fields {
+        writeln!(out, "case {}U: {{\nif (found_{}) return id_tlv::invalid(error, \"duplicate metadata field {}\");\nfound_{} = true;", field.id, field.name, field.id, field.name).unwrap();
         render_field_read(out, store, field);
+        out.push_str("break;\n}\n");
     }
-    for field in record.fields.iter().filter(|field| !field.preserve_raw) {
-        writeln!(out, "fields.remove({}U);", field.id).unwrap();
+    out.push_str("default: break;\n}\n}\n");
+    for field in record
+        .fields
+        .iter()
+        .filter(|field| field.presence == Presence::Required)
+    {
+        writeln!(
+            out,
+            "if (!found_{}) return id_tlv::invalid(error, \"missing metadata field {}\");",
+            field.name, field.id
+        )
+        .unwrap();
     }
-    out.push_str(
-        "value.persistent_fields = std::move(fields);\n*out = std::move(value);\nreturn true;\n}\n",
-    );
+    out.push_str("*out = std::move(value);\nreturn true;\n}\n");
     writeln!(
         out,
         "inline {name}Ref {name}::as_ref({params}) const {{\nreturn {name}Ref{{"
@@ -185,7 +175,7 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
             writeln!(out, "{name},").unwrap();
         }
     }
-    out.push_str("persistent_fields};\n}\n");
+    out.push_str("};\n}\n");
     writeln!(
         out,
         "inline std::vector<std::uint8_t> {name}::encode() const {{"
@@ -204,11 +194,11 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
         .collect::<Vec<_>>()
         .join(", ");
     writeln!(out, "return as_ref({args}).encode();\n}}").unwrap();
-    writeln!(out, "inline std::vector<std::uint8_t> {name}Ref::encode() const {{\nauto fields = persistent_fields;").unwrap();
+    writeln!(out, "inline std::vector<std::uint8_t> {name}Ref::encode() const {{\nstd::vector<std::uint8_t> body;").unwrap();
     for field in &record.fields {
         render_field_write(out, store, field);
     }
-    out.push_str("return fields.bytes();\n}\n");
+    out.push_str("return body;\n}\n");
     if *name == store.root {
         writeln!(out, "inline bool {name}::decode_file(const std::string& bytes, std::uint16_t* minor, {name}* out, std::string* error) {{\nid_tlv::View body;\nif (!id_tlv::store::decode_file(bytes, MAGIC, MAJOR, minor, &body, error)) return false;\nif (!decode(body, out, error)) return false;").unwrap();
         out.push_str("return true;\n}\n");
@@ -221,59 +211,49 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
 
 fn render_field_read(out: &mut String, store: &Store, field: &Field) {
     let name = &field.name;
-    let id = field.id;
-    let guarded = field.presence != Presence::Required;
-    if guarded {
-        writeln!(out, "if (fields.has({id}U)) {{").unwrap();
-    }
+    let payload = "id_tlv::View{field.payload, field.length}";
     if let Some(item) = array_item(field) {
-        writeln!(out, "std::vector<std::vector<std::uint8_t>> {name}_bytes;\nif (!fields.get({id}U, &{name}_bytes, error)) return false;\nfor (const auto& bytes : {name}_bytes) {{\n{item} decoded;\nif (!{item}::decode(id_tlv::View{{bytes.data(), bytes.size()}}, &decoded, error)) return false;\nvalue.{name}.push_back(std::move(decoded));\n}}").unwrap();
-    } else {
-        let dest = if field.presence == Presence::Optional {
-            format!("value.{name}.value")
-        } else {
-            format!("value.{name}")
-        };
-        if is_enum(store, &field.ty) {
-            writeln!(out, "std::uint8_t {name}_raw;\nif (!fields.get({id}U, &{name}_raw, error) || !decode_enum({name}_raw, &{dest}, error)) return false;").unwrap();
-        } else {
-            writeln!(out, "if (!fields.get({id}U, &{dest}, error)) return false;").unwrap();
-        }
-        if field.presence == Presence::Optional {
-            writeln!(out, "value.{name}.has = true;").unwrap();
-        }
+        writeln!(out, "std::vector<std::vector<std::uint8_t>> records;\nif (!id_tlv::Codec<decltype(records)>::read({payload}, &records, 0U, error)) return false;\nfor (const auto& record : records) {{\n{item} decoded;\nif (!{item}::decode(id_tlv::View{{record.data(), record.size()}}, &decoded, error)) return false;\nvalue.{name}.push_back(std::move(decoded));\n}}").unwrap();
+        return;
     }
-    if guarded {
-        out.push_str("}\n");
+    let dest = if field.presence == Presence::Optional {
+        format!("value.{name}.value")
+    } else {
+        format!("value.{name}")
+    };
+    if is_enum(store, &field.ty) {
+        writeln!(out, "std::uint8_t raw;\nif (!id_tlv::Codec<std::uint8_t>::read({payload}, &raw, 0U, error) || !decode_enum(raw, &{dest}, error)) return false;").unwrap();
+    } else {
+        writeln!(out, "if (!id_tlv::Codec<decltype({dest})>::read({payload}, &{dest}, std::numeric_limits<std::uint16_t>::max(), error)) return false;").unwrap();
+    }
+    if field.presence == Presence::Optional {
+        writeln!(out, "value.{name}.has = true;").unwrap();
     }
 }
 
 fn render_field_write(out: &mut String, store: &Store, field: &Field) {
-    let name = &field.name;
-    let id = field.id;
+    let Field {
+        name, id, presence, ..
+    } = field;
     if array_item(field).is_some() {
-        writeln!(out, "std::vector<std::vector<std::uint8_t>> {name}_bytes;\n{name}_bytes.reserve({name}.size());\nfor (const auto& value : {name}) {name}_bytes.push_back(value.encode());\nfields.set_raw({id}U, id_tlv::encode({name}_bytes, 0U));").unwrap();
+        writeln!(out, "std::vector<std::vector<std::uint8_t>> {name}_records;\n{name}_records.reserve({name}.size());\nfor (const auto& value : {name}) {name}_records.push_back(value.encode());\nid_tlv::field(&body, {id}U, {name}_records, 0U);").unwrap();
         return;
     }
-    if field.presence == Presence::Optional {
-        writeln!(out, "if ({name}) {{").unwrap();
-        if is_enum(store, &field.ty) {
-            writeln!(
-                out,
-                "fields.set({id}U, static_cast<std::uint8_t>(*{name}));"
-            )
-            .unwrap();
-        } else {
-            writeln!(out, "fields.set({id}U, *{name});").unwrap();
-        }
-        out.push_str("} else {\n");
-        if field.preserve_raw {
-            writeln!(out, "if (fields.has({id}U)) throw std::runtime_error(\"cannot remove immutable stored payload\");").unwrap();
-        }
-        writeln!(out, "fields.remove({id}U);\n}}").unwrap();
-    } else if is_enum(store, &field.ty) {
-        writeln!(out, "fields.set({id}U, static_cast<std::uint8_t>({name}));").unwrap();
+    let value = if *presence == Presence::Optional {
+        format!("*{name}")
     } else {
-        writeln!(out, "fields.set({id}U, {name});").unwrap();
+        name.clone()
+    };
+    let value = if is_enum(store, &field.ty) {
+        format!("static_cast<std::uint8_t>({value})")
+    } else {
+        value
+    };
+    if *presence == Presence::Optional {
+        writeln!(out, "if ({name}) {{").unwrap();
+    }
+    writeln!(out, "id_tlv::store::write_field(&body, {id}U, {value});").unwrap();
+    if *presence == Presence::Optional {
+        out.push_str("}\n");
     }
 }

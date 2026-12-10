@@ -312,8 +312,8 @@ bool recover_utf8_tail(
 
 TranscriptStore::Entry::Entry()
     : broker_id(), id(), path(), total_bytes(0U), file_bytes(0U), earliest_offset(0U), seal(),
-      last_touched_ms(0U), gaps(), schema_minor(layout::CURRENT_MINOR), retired(false),
-      retained(0U), touched(0U), inactive(false), initialized(false), checkpoint_pending(false) {
+      last_touched_ms(0U), gaps(), retired(false), retained(0U), touched(0U), inactive(false),
+      initialized(false), checkpoint_pending(false) {
 }
 
 TranscriptStore::TranscriptStore(const Config& config) : mutex_(), config_(config), entries_() {
@@ -1075,18 +1075,18 @@ void TranscriptStore::load_existing() {
                     throw std::runtime_error(metadata_error);
                 layout::Root saved;
                 std::string error;
-                if (!layout::Root::decode_file(bytes, &entry.schema_minor, &saved, &error))
+                std::uint16_t schema_minor;
+                if (!layout::Root::decode_file(bytes, &schema_minor, &saved, &error))
                     throw std::runtime_error(error + " in `" + path + "`");
                 if (saved.id.empty() || saved.id.size() > 120U
                     || sanitize_component(saved.id) != saved.id)
                     throw std::runtime_error("invalid transcript metadata session ID");
-                if (entry.schema_minor < layout::CURRENT_MINOR || saved.gap_markers != 1U)
+                if (schema_minor < layout::CURRENT_MINOR || saved.gap_markers != 1U)
                     throw std::runtime_error(
                         "unsupported transcript payload format in `" + path + "`"
                     );
                 entry.total_bytes = saved.total_bytes;
                 entry.earliest_offset = saved.earliest_offset;
-                entry.persistent_fields = std::move(saved.persistent_fields);
                 const auto current_metadata = metadata_path(config_, broker_id, id);
                 if (saved.id != id || current_metadata != path)
                     throw std::runtime_error("transcript metadata ID does not match its filename");
@@ -1109,7 +1109,6 @@ void TranscriptStore::load_existing() {
                     gap.marker_bytes = saved_gap.marker_bytes;
                     if (gap.marker_bytes == 0U)
                         throw std::runtime_error("transcript gap has no marker length");
-                    gap.persistent_fields = std::move(saved_gap.persistent_fields);
                     entry.gaps.push_back(std::move(gap));
                 }
                 std::uint64_t file_size = 0U;
@@ -1163,8 +1162,6 @@ void TranscriptStore::load_existing() {
                 entry.total_bytes = entry.earliest_offset = 0U;
                 entry.seal.reset();
                 entry.gaps.clear();
-                entry.persistent_fields = remote_exec::id_tlv::store::Record();
-                entry.schema_minor = layout::CURRENT_MINOR;
                 entry.io_error = failure.what();
                 path_utils::PathMetadata payload;
                 if (path_utils::path_metadata_no_follow(entry.path, &payload)
@@ -1380,7 +1377,7 @@ bool TranscriptStore::persist(Entry& entry, std::string* error) const {
     std::string bytes;
     try {
         // Borrow known values from the operation owner. Generated code owns
-        // the disk layout and keeps only unknown fields plus immutable raw seal.
+        // the disk field assignments.
         std::vector<std::string> gap_reasons;
         gap_reasons.reserve(entry.gaps.size());
         for (const auto& gap : entry.gaps)
@@ -1391,13 +1388,7 @@ bool TranscriptStore::persist(Entry& entry, std::string* error) const {
         for (std::size_t index = 0U; index < entry.gaps.size(); ++index) {
             const auto& gap = entry.gaps[index];
             gaps.push_back(
-                layout::GapRef{
-                    gap.from_offset,
-                    gap.to_offset,
-                    gap_reasons[index],
-                    gap.marker_bytes,
-                    gap.persistent_fields
-                }
+                layout::GapRef{gap.from_offset, gap.to_offset, gap_reasons[index], gap.marker_bytes}
             );
         }
         bytes =
@@ -1407,10 +1398,9 @@ bool TranscriptStore::persist(Entry& entry, std::string* error) const {
                 entry.earliest_offset,
                 entry.seal.get(),
                 gaps,
-                1U,
-                entry.persistent_fields
+                1U
             }
-                .encode_file(entry.schema_minor);
+                .encode_file(layout::CURRENT_MINOR);
     } catch (...) {
         return failed(
             error,
