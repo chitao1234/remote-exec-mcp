@@ -84,6 +84,14 @@ pub(super) async fn execute_stream_transfer(
             }
         } => endpoints?,
     };
+    let _source_activity = source_endpoint
+        .link
+        .hold_activity()
+        .map_err(|error| client_error(error, "source", "setup"))?;
+    let _destination_activity = destination_endpoint
+        .link
+        .hold_activity()
+        .map_err(|error| client_error(error, "destination", "setup"))?;
     let destination_minor = destination_endpoint.link.protocol_minor();
     if request.destination_symlink_mode == TransferDestinationSymlinkMode::Follow
         && destination_minor < remote_exec_proto::transfer::TRANSFER_DESTINATION_SYMLINK_MODE_MINOR

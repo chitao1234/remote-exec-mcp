@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -65,22 +64,11 @@ pub struct BrokerState {
     owner_work: std::sync::Weak<OwnedWork>,
     pub(crate) _state_lock: Arc<remote_exec_host::state_lock::StateLock>,
     pub(crate) port_forwards: port_forward::PortForwardStore,
-    non_resumable_operations: Arc<AtomicUsize>,
     routes: Arc<TargetRoutes>,
     _reverse_transport: Option<crate::reverse_transport::ReverseTransportManager>,
 }
 
 type OwnedWork = StdMutex<Option<tokio::task::JoinSet<()>>>;
-
-pub(crate) struct OperationGuard {
-    counter: Arc<AtomicUsize>,
-}
-
-impl Drop for OperationGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
-    }
-}
 
 pub(crate) struct TargetStatusSnapshot {
     pub(crate) name: String,
@@ -124,7 +112,6 @@ impl BrokerState {
             owned_work,
             _state_lock: init.state_lock,
             port_forwards: init.port_forwards,
-            non_resumable_operations: Arc::new(AtomicUsize::new(0)),
             routes: Arc::new(init.routes),
             _reverse_transport: init.reverse_transport,
         };
@@ -272,21 +259,11 @@ impl BrokerState {
         }
     }
 
-    pub(crate) fn begin_non_resumable_operation(&self) -> OperationGuard {
-        self.non_resumable_operations.fetch_add(1, Ordering::AcqRel);
-        OperationGuard {
-            counter: self.non_resumable_operations.clone(),
-        }
-    }
-
     /// Rotate mux connections that are old enough and currently idle.
     pub(crate) async fn rotate_connections_if_due(&self) {
         let Some(min_age) = self.connection_rotate_after else {
             return;
         };
-        if self.non_resumable_operations.load(Ordering::Acquire) > 0 {
-            return;
-        }
         for (name, handle) in &self.routes.targets {
             if handle.backend().remote_client().is_some_and(|client| {
                 client.rotate_connection_if_idle(min_age, |instance| {
@@ -664,7 +641,6 @@ impl BrokerState {
         startup_cancel: tokio_util::sync::CancellationToken,
         mut new_session_id: impl FnMut() -> String + Send,
     ) -> anyhow::Result<StartedExecStream> {
-        let _setup = self.begin_non_resumable_operation();
         anyhow::ensure!(
             !startup_cancel.is_cancelled(),
             "exec creation was cancelled"
@@ -674,6 +650,7 @@ impl BrokerState {
             _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
             target = self.verified_target(&target_name) => target?,
         };
+        let _activity = target.link().hold_activity()?;
         let info = target.info();
         let yield_policy = info.exec_yield_policy;
         if !info.capabilities.supports_exec {
@@ -1309,54 +1286,6 @@ mod recovery_tests {
         assert!(fetch.fetch().text.contains("fresh"));
         fetch.accept();
         state.shutdown_connections().await;
-    }
-
-    #[tokio::test]
-    async fn cancelled_waiter_retains_rotation_guard_until_owned_cleanup_finishes() {
-        let dir = tempfile::tempdir().unwrap();
-        let config: BrokerConfig = serde_json::from_value(serde_json::json!({
-            "broker_id": "a30fbd32-9e0a-48ab-a42a-90cdf032596e",
-            "state_dir": dir.path().join("state"),
-            "exec_output": { "dir": dir.path().join("transcripts") },
-        }))
-        .unwrap();
-        let state = crate::build_state(config.into_validated().unwrap())
-            .await
-            .unwrap();
-        let owner_state = state.owned_worker_state();
-        let caller_state = state.clone();
-        let (started, started_rx) = tokio::sync::oneshot::channel();
-        let (cleanup, cleanup_rx) = tokio::sync::oneshot::channel();
-        let (finished, finished_rx) = tokio::sync::oneshot::channel();
-        let waiter = tokio::spawn(async move {
-            caller_state
-                .run_owned_work(async move {
-                    let guard = owner_state.begin_non_resumable_operation();
-                    let _ = started.send(());
-                    let _ = cleanup_rx.await;
-                    drop(guard);
-                    let _ = finished.send(());
-                    Ok(())
-                })
-                .await
-        });
-        started_rx.await.unwrap();
-        waiter.abort();
-        assert!(waiter.await.unwrap_err().is_cancelled());
-        assert_eq!(
-            state
-                .non_resumable_operations
-                .load(std::sync::atomic::Ordering::Acquire),
-            1
-        );
-        cleanup.send(()).unwrap();
-        finished_rx.await.unwrap();
-        assert_eq!(
-            state
-                .non_resumable_operations
-                .load(std::sync::atomic::Ordering::Acquire),
-            0
-        );
     }
 
     #[tokio::test]

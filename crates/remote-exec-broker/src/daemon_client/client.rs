@@ -171,9 +171,6 @@ impl DaemonClient {
                         self.target_name
                     )));
                 }
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(timeout());
-                }
                 // Mark the snapshot observed before checking it so installation
                 // between this check and changed() cannot lose its wakeup.
                 let link = changes.borrow_and_update().link.clone();
@@ -230,7 +227,10 @@ impl DaemonClient {
         if link.age() < min_age || !link.is_idle() || forward_involves(&link.info().into()) {
             return false;
         }
-        link.request_rotation();
+        if !link.begin_rotation() {
+            return false;
+        }
+        self.link.clear(&link);
         true
     }
     pub async fn patch_apply(
@@ -372,11 +372,6 @@ async fn supervise_link(
             return;
         }
         tokio::select! {
-            _ = link.rotation_requested() => {
-                if !link.is_idle() { continue; }
-                tracing::info!(target, "rotating idle daemon connection");
-                slot.clear(link); return;
-            }
             changed = installed.changed() => {
                 if changed.is_err() || !slot.snapshot().link.as_ref().is_some_and(|current| Arc::ptr_eq(current, link)) { return; }
             }
@@ -666,7 +661,8 @@ mod tests {
             .await
             .expect("the peer must receive a probe while its reply is held");
         assert!(!task.is_finished());
-        link.request_rotation();
+        assert!(link.begin_rotation());
+        slot.clear(&link);
         tokio::time::timeout(Duration::from_secs(3), task)
             .await
             .expect("rotation must be observed while a probe is pending")
