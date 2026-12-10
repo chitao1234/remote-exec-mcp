@@ -11,25 +11,18 @@ use tokio_util::sync::CancellationToken;
 
 use super::{ConnectionSnapshot, DaemonClientError, DaemonLinkSlot};
 use crate::config::{LivenessConfig, TargetConfig};
-use crate::port_forward::ForwardCleanupHandle;
 use crate::target::CachedTargetHealthStatus;
 
 struct ConnectionLifetime {
     cancel: CancellationToken,
     slot: DaemonLinkSlot,
-    _identity: super::TargetIdentityBinding,
+    identity: super::TargetIdentityBinding,
     task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    cleanup: ForwardCleanupHandle,
-    cleanup_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 impl Drop for ConnectionLifetime {
     fn drop(&mut self) {
         self.cancel.cancel();
         self.slot.unavailable();
-        self.cleanup.close();
-        if let Some(task) = self.cleanup_task.get_mut().unwrap().take() {
-            task.abort();
-        }
     }
 }
 
@@ -79,9 +72,6 @@ impl DaemonClient {
                 identity.clone(),
             )
         };
-        let (cleanup, cleanup_worker) =
-            ForwardCleanupHandle::remote(identity.directory(), cancel.clone());
-        let cleanup_task = tokio::spawn(cleanup_worker.run());
         Ok(Self {
             link: slot.clone(),
             reverse,
@@ -95,24 +85,17 @@ impl DaemonClient {
             _lifetime: Arc::new(ConnectionLifetime {
                 cancel,
                 slot: slot.clone(),
-                _identity: identity,
+                identity: identity,
                 task: std::sync::Mutex::new(Some(task)),
-                cleanup,
-                cleanup_task: std::sync::Mutex::new(Some(cleanup_task)),
             }),
         })
     }
 
     pub(crate) async fn shutdown(&self) {
         self._lifetime.cancel.cancel();
-        self._lifetime.cleanup.close();
         let link = self.link.close_current();
         let task = self._lifetime.task.lock().unwrap().take();
         if let Some(task) = task {
-            let _ = task.await;
-        }
-        let cleanup_task = self._lifetime.cleanup_task.lock().unwrap().take();
-        if let Some(task) = cleanup_task {
             let _ = task.await;
         }
         if let Some(link) = link {
@@ -120,8 +103,8 @@ impl DaemonClient {
         }
     }
 
-    pub(crate) fn forward_cleanup_handle(&self) -> ForwardCleanupHandle {
-        self._lifetime.cleanup.clone()
+    pub(crate) fn identity_directory(&self) -> super::DaemonIdentityDirectory {
+        self._lifetime.identity.directory()
     }
 
     pub(crate) fn request_timeout(&self) -> Duration {
@@ -546,10 +529,6 @@ mod tests {
         let slot = DaemonLinkSlot::default();
         slot.install(old.clone());
         let cancel = CancellationToken::new();
-        let (cleanup, _worker) = ForwardCleanupHandle::remote(
-            super::super::DaemonIdentityDirectory::default(),
-            cancel.clone(),
-        );
         let client = DaemonClient {
             link: slot.clone(),
             reverse: true,
@@ -559,10 +538,8 @@ mod tests {
             _lifetime: Arc::new(ConnectionLifetime {
                 cancel,
                 slot: slot.clone(),
-                _identity: super::super::DaemonIdentityDirectory::default().target("test"),
+                identity: super::super::DaemonIdentityDirectory::default().target("test"),
                 task: std::sync::Mutex::new(None),
-                cleanup,
-                cleanup_task: std::sync::Mutex::new(None),
             }),
         };
         let target =

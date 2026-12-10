@@ -16,7 +16,6 @@ fn listen_instance() -> DaemonInstance {
 fn add(store: &PortForwardStore, name: &str, state: RuntimeState) -> ForwardId {
     let id = ForwardId::new(name);
     let finished = matches!(state, RuntimeState::Finished { .. });
-    store.records.fetch_add(1, Ordering::Relaxed);
     store.state.write().unwrap().insert(
         id.clone(),
         Arc::new(Mutex::new(RuntimeData {
@@ -37,7 +36,6 @@ fn add(store: &PortForwardStore, name: &str, state: RuntimeState) -> ForwardId {
             cancel: CancellationToken::new(),
             completion: watch::channel(finished).0,
             active_tcp_streams: 0,
-            record: Arc::new(ForwardRecordPermit(store.records.clone())),
         })),
     );
     id
@@ -47,14 +45,14 @@ fn finished(reason: FinishReason) -> RuntimeState {
     RuntimeState::Finished {
         reason,
         cleanup: None,
-        expires_at: None,
+        expires_at: Instant::now() + MAX_FINISHED_RETENTION,
     }
 }
 
 fn expiry(store: &PortForwardStore, id: &ForwardId) -> Option<Instant> {
     let state = store.state.read().unwrap();
     match runtime_lock(state.get(id).unwrap()).state {
-        RuntimeState::Finished { expires_at, .. } => expires_at,
+        RuntimeState::Finished { expires_at, .. } => Some(expires_at),
         _ => None,
     }
 }
@@ -172,7 +170,7 @@ async fn batch_cancellation_and_start_transfer_ownership_once() {
 }
 
 #[tokio::test]
-async fn terminal_retention_starts_only_on_publication_and_never_refreshes() {
+async fn terminal_retention_shortens_on_first_publication_and_never_refreshes() {
     for reason in [
         FinishReason::RequestedClose,
         FinishReason::Failed(DomainError::new(
@@ -182,18 +180,19 @@ async fn terminal_retention_starts_only_on_publication_and_never_refreshes() {
     ] {
         let store = PortForwardStore::default();
         let id = add(&store, "terminal", finished(reason));
+        let original_deadline = expiry(&store, &id).unwrap();
         let entries = store.list(&all()).await;
         assert_eq!(entries.len(), 1);
         assert_eq!(
             expiry(&store, &id),
-            None,
-            "internal snapshot is not publication"
+            Some(original_deadline),
+            "internal snapshot keeps the original deadline"
         );
         drop(store.handoff(&entries));
         assert_eq!(
             expiry(&store, &id),
-            None,
-            "abandoned MCP result must not start retention"
+            Some(original_deadline),
+            "abandoned MCP result keeps the original deadline"
         );
         let filtered = store
             .list(&PortForwardFilter {
@@ -204,7 +203,7 @@ async fn terminal_retention_starts_only_on_publication_and_never_refreshes() {
         store.handoff(&filtered).accept();
         assert_eq!(
             expiry(&store, &id),
-            None,
+            Some(original_deadline),
             "filtered result did not contain the terminal entry"
         );
         let before = Instant::now();
@@ -247,10 +246,10 @@ async fn closing_observation_does_not_start_finished_retention_or_expire_live_wo
     );
     assert_eq!(store.list(&all()).await[0].phase, ForwardPortPhase::Closing);
     store.finished(&id, None);
-    assert_eq!(expiry(&store, &id), None);
+    let original_deadline = expiry(&store, &id).unwrap();
     // An accepted old Closing snapshot cannot retroactively observe Finished.
     store.handoff(&closing).accept();
-    assert_eq!(expiry(&store, &id), None);
+    assert_eq!(expiry(&store, &id), Some(original_deadline));
     assert!(!store.has_forward_involving(&listen_instance()));
 }
 
@@ -334,10 +333,8 @@ async fn dropped_batch_interest_closes_active_members_but_publication_releases_i
             error: None,
         },
     );
-    let interest = OpenBatchInterest::new(store.clone(), vec![first.clone()]);
-    drop(store.handoff(&[]).with_batch(interest));
-    let interest = OpenBatchInterest::new(store.clone(), vec![second.clone()]);
-    store.handoff(&[]).with_batch(interest).accept();
+    drop(store.open_batch_handoff(vec![first.clone()]));
+    store.open_batch_handoff(vec![second.clone()]).accept();
     let entries = store.list(&all()).await;
     assert_eq!(
         entries
@@ -361,6 +358,7 @@ async fn dropped_batch_interest_closes_active_members_but_publication_releases_i
 async fn text_only_mcp_result_also_publishes_terminal_observation() {
     let store = PortForwardStore::default();
     let id = add(&store, "text-only", finished(FinishReason::RequestedClose));
+    let original_deadline = expiry(&store, &id).unwrap();
     let entries = store.list(&all()).await;
     let output = crate::mcp_server::ToolCallOutput::text_and_structured(
         "closed".into(),
@@ -370,7 +368,7 @@ async fn text_only_mcp_result_also_publishes_terminal_observation() {
     let result = output.into_call_tool_result(false);
     assert!(result.structured_content.is_none());
     assert!(
-        expiry(&store, &id).is_some(),
+        expiry(&store, &id).unwrap() < original_deadline,
         "text-only publication has the same observation boundary"
     );
 }
@@ -384,7 +382,7 @@ async fn shutdown_closes_live_owner_when_expired_finished_history_exists() {
         RuntimeState::Finished {
             reason: FinishReason::RequestedClose,
             cleanup: None,
-            expires_at: Some(Instant::now() - Duration::from_secs(1)),
+            expires_at: Instant::now() - Duration::from_secs(1),
         },
     );
     let id = add(
@@ -464,22 +462,18 @@ async fn unconfirmed_cleanup_finishes_once_and_preserves_original_failure() {
 }
 
 #[tokio::test]
-async fn record_capacity_follows_history_and_real_cleanup_ownership() {
+async fn unread_history_expires_after_cleanup_finishes() {
     let store = PortForwardStore::default();
-    let id = add(&store, "record", finished(FinishReason::RequestedClose));
-    let remote_cleanup = runtime_lock(store.state.read().unwrap().get(&id).unwrap())
-        .record
-        .clone();
-    let terminal = store.list(&all()).await;
-    store.handoff(&terminal).accept();
+    let id = add(&store, "record", RuntimeState::Opening);
+    store.begin_close(&id, FinishReason::RequestedClose);
+    PortForwardStore::prune(
+        &mut store.state.write().unwrap(),
+        Instant::now() + MAX_FINISHED_RETENTION * 2,
+    );
+    assert_eq!(store.list(&all()).await[0].phase, ForwardPortPhase::Closing);
+
+    store.finished(&id, None);
     let deadline = expiry(&store, &id).unwrap();
     PortForwardStore::prune(&mut store.state.write().unwrap(), deadline);
-    assert!(store.list(&all()).await.is_empty());
-    assert_eq!(
-        store.records.load(Ordering::Relaxed),
-        1,
-        "history expiry cannot release actual cleanup capacity"
-    );
-    drop(remote_cleanup);
-    assert_eq!(store.records.load(Ordering::Relaxed), 0);
+    assert!(store.state.read().unwrap().is_empty());
 }

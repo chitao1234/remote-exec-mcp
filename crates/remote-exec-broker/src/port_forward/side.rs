@@ -3,9 +3,8 @@ use std::sync::Arc;
 use crate::TargetHandle;
 use crate::daemon_client::DaemonInstance;
 use crate::target::InstanceConnection;
-use remote_exec_proto::port_forward::ForwardId;
 
-use super::{CleanupWork, ForwardCleanupHandle, ForwardRecordPermit};
+use super::cleanup::CleanupSource;
 
 #[derive(Clone)]
 pub struct SideHandle {
@@ -34,21 +33,13 @@ impl SideHandle {
         self.instance == other.instance
     }
 
-    pub(super) fn cleanup_handle(&self) -> ForwardCleanupHandle {
-        self.handle.backend().forward_cleanup_handle()
-    }
-
-    pub(super) fn cleanup_work(
+    pub(super) fn cleanup_source(
         &self,
-        forward_id: ForwardId,
-        record: Arc<ForwardRecordPermit>,
-        deadline: tokio::time::Instant,
-    ) -> CleanupWork {
-        CleanupWork {
-            instance: self.instance.clone(),
-            forward_id,
-            record,
-            deadline,
+        registered: Arc<crate::daemon_link::DaemonLink>,
+    ) -> CleanupSource {
+        match self.handle.backend().remote_client() {
+            Some(client) => CleanupSource::Remote(client.identity_directory()),
+            None => CleanupSource::Local(registered),
         }
     }
 

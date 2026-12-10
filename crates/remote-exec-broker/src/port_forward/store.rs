@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -16,6 +15,7 @@ use super::{BrokerPortForwardLimits, FORWARD_CLOSE_TIMEOUT, SideHandle};
 use crate::daemon_client::DaemonInstance;
 
 const FINISHED_RETENTION: Duration = Duration::from_secs(60);
+const MAX_FINISHED_RETENTION: Duration = Duration::from_secs(3600);
 
 #[derive(Clone)]
 pub(super) struct RelayBinding {
@@ -53,7 +53,7 @@ enum RuntimeState {
     Finished {
         reason: FinishReason,
         cleanup: Option<ForwardCleanupResult>,
-        expires_at: Option<Instant>,
+        expires_at: Instant,
     },
 }
 
@@ -68,7 +68,6 @@ struct RuntimeData {
     cancel: CancellationToken,
     completion: watch::Sender<bool>,
     active_tcp_streams: u64,
-    record: Arc<ForwardRecordPermit>,
 }
 
 impl RuntimeData {
@@ -155,24 +154,6 @@ impl RuntimeData {
 #[derive(Clone, Default)]
 pub struct PortForwardStore {
     state: Arc<RwLock<HashMap<ForwardId, Arc<Mutex<RuntimeData>>>>>,
-    records: Arc<AtomicUsize>,
-}
-
-/// A single admitted forward keeps this permit through history and actual
-/// remote cleanup. Clones share one slot rather than charging each role.
-pub(crate) struct ForwardRecordPermit(Arc<AtomicUsize>);
-
-#[cfg(test)]
-impl ForwardRecordPermit {
-    pub(super) fn test_permit() -> Arc<Self> {
-        Arc::new(Self(Arc::new(AtomicUsize::new(1))))
-    }
-}
-
-impl Drop for ForwardRecordPermit {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 /// Owns a reservation before any remote side effect has started.
@@ -186,9 +167,6 @@ pub struct OpenForwardReservation {
 impl OpenForwardReservation {
     pub fn forward_id(&self) -> &ForwardId {
         &self.forward_id
-    }
-    pub(super) fn record_permit(&self) -> Arc<ForwardRecordPermit> {
-        runtime_lock(&self.runtime).record.clone()
     }
     pub(super) fn start(self) -> anyhow::Result<(ForwardId, CancellationToken)> {
         let state = self
@@ -226,8 +204,7 @@ impl Drop for OpenForwardReservation {
     }
 }
 
-/// Publication is the only event that starts terminal retention or transfers
-/// the initial batch interest. Internal snapshots do neither.
+/// Publication shortens terminal retention or hands an opened batch to the caller.
 pub struct ForwardResultHandoff {
     store: PortForwardStore,
     terminal_ids: Vec<ForwardId>,
@@ -246,45 +223,25 @@ impl ForwardResultHandoff {
             if let Some(runtime) = state.get(id) {
                 if let RuntimeState::Finished { expires_at, .. } = &mut runtime_lock(runtime).state
                 {
-                    expires_at.get_or_insert(now + FINISHED_RETENTION);
+                    *expires_at = (*expires_at).min(now + FINISHED_RETENTION);
                 }
             }
         }
         self.batch.clear();
     }
-
-    pub(crate) fn with_batch(mut self, mut batch: OpenBatchInterest) -> Self {
-        self.batch = std::mem::take(&mut batch.ids);
-        self
-    }
 }
 
 impl Drop for ForwardResultHandoff {
     fn drop(&mut self) {
-        self.store.abandon(&self.batch);
-    }
-}
-
-pub(crate) struct OpenBatchInterest {
-    store: PortForwardStore,
-    ids: Vec<ForwardId>,
-}
-
-impl OpenBatchInterest {
-    pub(crate) fn new(store: PortForwardStore, ids: Vec<ForwardId>) -> Self {
-        Self { store, ids }
-    }
-}
-
-impl Drop for OpenBatchInterest {
-    fn drop(&mut self) {
-        self.store.abandon(&self.ids);
+        if !self.batch.is_empty() {
+            self.store.abandon(&self.batch);
+        }
     }
 }
 
 impl PortForwardStore {
     fn prune(state: &mut HashMap<ForwardId, Arc<Mutex<RuntimeData>>>, now: Instant) {
-        state.retain(|_, runtime| !matches!(runtime_lock(runtime).state, RuntimeState::Finished { expires_at: Some(deadline), .. } if deadline <= now));
+        state.retain(|_, runtime| !matches!(runtime_lock(runtime).state, RuntimeState::Finished { expires_at: deadline, .. } if deadline <= now));
     }
 
     pub(crate) fn has_forward_involving(&self, instance: &DaemonInstance) -> bool {
@@ -312,37 +269,33 @@ impl PortForwardStore {
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
         Self::prune(&mut state, Instant::now());
-        let live_pair = state
-            .values()
-            .filter(|runtime| {
-                let runtime = runtime_lock(runtime);
-                runtime.occupies_open_slot()
-                    && runtime.listen_side == listen_side.name()
+        let mut live_pair = 0usize;
+        let mut open_total = 0usize;
+        for runtime in state.values() {
+            let runtime = runtime_lock(runtime);
+            if runtime.occupies_open_slot() {
+                open_total += 1;
+                if runtime.listen_side == listen_side.name()
                     && runtime.connect_side == connect_side.name()
-            })
-            .count();
+                {
+                    live_pair += 1;
+                }
+            }
+        }
         if live_pair.saturating_add(specs.len()) > limits.max_forwards_per_side_pair {
             return Err(limit_error(
                 "side_pair_forwards",
                 "broker side-pair forward limit reached",
             ));
         }
-        let open_total = state
-            .values()
-            .filter(|runtime| runtime_lock(runtime).occupies_open_slot())
-            .count();
         if open_total.saturating_add(specs.len()) > limits.max_open_forwards_total {
             return Err(limit_error(
                 "open_forwards",
                 "broker open forward limit reached",
             ));
         }
-        if self
-            .records
-            .load(Ordering::Relaxed)
-            .saturating_add(specs.len())
-            > limits.max_forward_records
-        {
+        // Closing entries stay in the registry while their owners release resources.
+        if state.len().saturating_add(specs.len()) > limits.max_forward_records {
             return Err(limit_error(
                 "forward_records",
                 "broker forward record capacity reached; retained results or remote cleanup still occupy records",
@@ -352,7 +305,6 @@ impl PortForwardStore {
         for spec in specs {
             let forward_id = remote_exec_host::ids::new_forward_id();
             let cancel = CancellationToken::new();
-            self.records.fetch_add(1, Ordering::Relaxed);
             let runtime = Arc::new(Mutex::new(RuntimeData {
                 forward_id: forward_id.clone(),
                 listen_side: listen_side.name().to_owned(),
@@ -364,7 +316,6 @@ impl PortForwardStore {
                 cancel: cancel.clone(),
                 completion: watch::channel(false).0,
                 active_tcp_streams: 0,
-                record: Arc::new(ForwardRecordPermit(self.records.clone())),
             }));
             state.insert(forward_id.clone(), runtime.clone());
             reservations.push(OpenForwardReservation {
@@ -478,7 +429,7 @@ impl PortForwardStore {
             runtime.state = RuntimeState::Finished {
                 reason,
                 cleanup,
-                expires_at: None,
+                expires_at: Instant::now() + MAX_FINISHED_RETENTION,
             };
             runtime.completion.send_replace(true);
         }
@@ -499,6 +450,14 @@ impl PortForwardStore {
                     runtime.begin_close(FinishReason::AbandonedOpening);
                 }
             }
+        }
+    }
+
+    pub(crate) fn open_batch_handoff(&self, ids: Vec<ForwardId>) -> ForwardResultHandoff {
+        ForwardResultHandoff {
+            store: self.clone(),
+            terminal_ids: Vec::new(),
+            batch: ids,
         }
     }
 

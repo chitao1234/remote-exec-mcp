@@ -8,7 +8,6 @@ use remote_exec_proto::rpc::{
 
 use crate::daemon_client::{DaemonClient, DaemonClientError};
 use crate::local::backend::LocalDaemonClient;
-use crate::port_forward::ForwardCleanupHandle;
 
 #[derive(Clone)]
 pub(crate) struct TargetBackend {
@@ -16,7 +15,6 @@ pub(crate) struct TargetBackend {
 }
 
 trait TargetBackendClient: Send + Sync {
-    fn forward_cleanup_handle(&self) -> ForwardCleanupHandle;
     fn shutdown(&self) -> BoxFuture<'_, ()>;
 
     fn patch_apply(
@@ -55,10 +53,6 @@ trait TargetBackendClient: Send + Sync {
 }
 
 impl TargetBackend {
-    pub(crate) fn forward_cleanup_handle(&self) -> ForwardCleanupHandle {
-        self.client.forward_cleanup_handle()
-    }
-
     pub(crate) async fn shutdown(&self) {
         self.client.shutdown().await;
     }
@@ -123,10 +117,6 @@ impl TargetBackend {
 }
 
 impl TargetBackendClient for DaemonClient {
-    fn forward_cleanup_handle(&self) -> ForwardCleanupHandle {
-        DaemonClient::forward_cleanup_handle(self)
-    }
-
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(DaemonClient::shutdown(self))
     }
@@ -177,10 +167,6 @@ impl TargetBackendClient for DaemonClient {
 }
 
 impl TargetBackendClient for LocalDaemonClient {
-    fn forward_cleanup_handle(&self) -> ForwardCleanupHandle {
-        LocalDaemonClient::forward_cleanup_handle(self)
-    }
-
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(LocalDaemonClient::shutdown(self))
     }

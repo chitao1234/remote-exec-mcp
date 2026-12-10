@@ -802,12 +802,6 @@ impl DaemonLink {
         self.forward_routes.lock().await.remove(forward_id);
     }
 
-    /// Called after broker relay children stop. Local detachment does not prove
-    /// that the daemon released its resource; the target cleanup owner does that.
-    pub(crate) async fn detach_forward(&self, forward_id: &str) {
-        self.remove_forward_route(forward_id).await;
-    }
-
     pub(crate) async fn register_forward(
         &self,
         registration: &ForwardRegister,
@@ -2292,7 +2286,7 @@ mod tests {
         };
         link.register_forward(&registration).await.unwrap();
         assert!(link.is_idle());
-        link.detach_forward("fwd-rotation-test").await;
+        link.remove_forward_route("fwd-rotation-test").await;
         assert!(link.is_idle());
         link.remove_forward_cleanup("fwd-rotation-test")
             .await
