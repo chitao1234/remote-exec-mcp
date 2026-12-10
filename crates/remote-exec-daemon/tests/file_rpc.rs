@@ -175,17 +175,17 @@ async fn write_and_edit_enforce_the_local_source_limit_while_read_selects_lines(
     let original = format!("first\n{}", "0".repeat(4 * 1024 * 1024));
     tokio::fs::write(&path, &original).await.unwrap();
 
-    let write = crate::support::rpc_codec::remote_error(
-        fixture
-            .file_write(&FileWriteRequest {
-                path: "large.txt".to_string(),
-                content: "small\n".to_string(),
-
-                encoding: None,
-            })
-            .await,
-    );
-    assert_eq!(write.wire_code(), "file_too_large");
+    let write = fixture
+        .file_write(&FileWriteRequest {
+            path: "large.txt".to_string(),
+            content: "small\n".to_string(),
+            encoding: None,
+        })
+        .await
+        .unwrap();
+    assert!(!write.created);
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), b"small\n");
+    tokio::fs::write(&path, &original).await.unwrap();
 
     let edit = crate::support::rpc_codec::remote_error(
         fixture
@@ -820,10 +820,10 @@ async fn autodetected_read_and_overwrite_do_not_validate_the_unsampled_tail() {
 }
 
 #[tokio::test]
-async fn write_without_autodetection_rejects_old_non_utf8_before_truncating() {
+async fn fixed_utf8_overwrite_does_not_decode_the_old_file() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let path = fixture.workdir.join("legacy.txt");
-    let original = encoded_bytes(SHIFT_JIS, "価格を更新します。\n");
+    let original = [0xff, 0xfe, 0x00, 0x80];
     tokio::fs::write(&path, &original).await.unwrap();
     let read = crate::support::rpc_codec::remote_error(
         fixture
@@ -837,18 +837,16 @@ async fn write_without_autodetection_rejects_old_non_utf8_before_truncating() {
             .await,
     );
     assert_eq!(read.wire_code(), "file_decode_failed");
-    let error = crate::support::rpc_codec::remote_error(
-        fixture
-            .file_write(&FileWriteRequest {
-                path: "legacy.txt".into(),
-                content: "must not replace encoded input".into(),
-
-                encoding: None,
-            })
-            .await,
-    );
-    assert_eq!(error.wire_code(), "file_decode_failed");
-    assert_eq!(tokio::fs::read(path).await.unwrap(), original);
+    let result = fixture
+        .file_write(&FileWriteRequest {
+            path: "legacy.txt".into(),
+            content: "replacement\n".into(),
+            encoding: None,
+        })
+        .await
+        .unwrap();
+    assert!(!result.created);
+    assert_eq!(tokio::fs::read(path).await.unwrap(), b"replacement\n");
 }
 
 #[tokio::test]

@@ -410,22 +410,21 @@ pub async fn open_file_write_cancellable(
     let autodetect = state
         .config
         .experimental_apply_patch_target_encoding_autodetect;
-    let target = ensure_writable_file_target(
-        &authority,
-        &resolved,
-        (explicit_encoding.is_none() && !autodetect).then_some(max_bytes),
-    )
-    .await?;
+    let target = ensure_writable_file_target(&authority, &resolved).await?;
     let encoding = if let Some(encoding) = explicit_encoding {
         TextEncoding::from_encoding(encoding)
     } else if target.created {
         crate::text_file::TextEncoding::Utf8
+    } else if !autodetect {
+        // A fixed UTF-8 overwrite discards the old bytes. Validate the new
+        // input as it arrives instead of scanning a file that will be truncated.
+        TextEncoding::Utf8
     } else {
         let mut original = authority
             .open_read(&resolved)
             .await
             .map_err(|err| text_read_error(resolved.path(), TextFileError::Io(err)))?;
-        probe_file_encoding(&mut original, autodetect, max_bytes, cancel)
+        probe_file_encoding(&mut original, true, max_bytes, cancel)
             .await
             .map_err(|err| text_read_error(resolved.path(), err))?
     };
@@ -662,16 +661,10 @@ fn resolve_file_path(
 async fn ensure_writable_file_target(
     authority: &PathAuthority<'_>,
     resolved: &ResolvedHostPath,
-    max_source_bytes: Option<u64>,
 ) -> Result<WritableFileTarget, FileError> {
     let path = resolved.path();
     match authority.stat(resolved).await {
-        Ok(metadata) if metadata.is_file() => {
-            if let Some(limit) = max_source_bytes {
-                enforce_max_bytes(path, metadata.len(), limit)?;
-            }
-            Ok(WritableFileTarget { created: false })
-        }
+        Ok(metadata) if metadata.is_file() => Ok(WritableFileTarget { created: false }),
         Ok(_) => Err(
             FileError::not_file(format!("file path `{}` is not a file", path.display()))
                 .with_fact("path", ExtensionValue::string(path.to_string_lossy())),

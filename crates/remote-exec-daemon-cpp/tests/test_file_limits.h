@@ -106,19 +106,16 @@ inline void run_file_limit_tests() {
 
     const std::string oversized(5U, static_cast<char>(0xff));
     test_fs::write_file_bytes(file, oversized);
-    for (unsigned action = 0U; action < 2U; ++action) {
-        bool limited = false;
-        try {
-            if (action == 0U)
-                edit_file_text(paths, settings, edit);
-            else
-                write_file_text(paths, settings, write);
-        } catch (const FileFailure& error) {
-            limited = error.code == remote_exec::contract::RpcErrorCode::FileTooLarge;
-        }
-        TEST_ASSERT(limited);
-        TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (oversized));
+    bool edit_limited = false;
+    try {
+        edit_file_text(paths, settings, edit);
+    } catch (const FileFailure& error) {
+        edit_limited = error.code == remote_exec::contract::RpcErrorCode::FileTooLarge;
     }
+    TEST_ASSERT(edit_limited);
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (oversized));
+    TEST_ASSERT(!write_file_text(paths, settings, write).created);
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (write.content));
 
     // Skipping a source line does not retain it or apply the formatted-output
     // budget to its bytes. A selected range stops before validating its suffix.
@@ -187,22 +184,26 @@ inline void run_file_limit_tests() {
     TEST_ASSERT_EQ((wide.output), ("2: selected\n\n(EOF reached, file has 2 lines)"));
     TEST_ASSERT(wide.has_total_lines && wide.total_lines == 2U);
 
-    // Invalid Unicode in a replacement target must be rejected before the
-    // write descriptor truncates it, including when detection is disabled.
+    // Fixed UTF-8 overwrite discards old bytes without decoding them. When
+    // autodetection is enabled, invalid source text still rejects the write.
     const std::string binary("\xff\xfe\0\0\0\0", 6U);
-    for (const auto allow : {false, true}) {
-        test_fs::write_file_bytes(file, binary);
-        TextDecodeSettings options;
-        options.allow_encoding_autodetect = allow;
-        bool rejected = false;
-        try {
-            open_file_write(paths, options, "bounded.txt", 128U, 1U);
-        } catch (const FileFailure& error) {
-            rejected = error.code == remote_exec::contract::RpcErrorCode::FileDecodeFailed;
-        }
-        TEST_ASSERT(rejected);
-        TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (binary));
+    test_fs::write_file_bytes(file, binary);
+    auto fixed_utf8 = open_file_write(paths, settings, "bounded.txt", 128U, 2U);
+    fixed_utf8->write("ok", 2U);
+    fixed_utf8->finish();
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), ("ok"));
+
+    test_fs::write_file_bytes(file, binary);
+    TextDecodeSettings autodetect_invalid;
+    autodetect_invalid.allow_encoding_autodetect = true;
+    bool rejected = false;
+    try {
+        open_file_write(paths, autodetect_invalid, "bounded.txt", 128U, 1U);
+    } catch (const FileFailure& error) {
+        rejected = error.code == remote_exec::contract::RpcErrorCode::FileDecodeFailed;
     }
+    TEST_ASSERT(rejected);
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (binary));
 
     {
         auto encoding = TextFile::from_bytes(

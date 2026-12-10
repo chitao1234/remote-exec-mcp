@@ -699,15 +699,14 @@ std::unique_ptr<FileWriteStream> open_file_write(
     } else if (exists) {
         if (!metadata.is_regular_file)
             throw FileFailure(RpcErrorCode::FileNotFile, "file path `" + path + "` is not a file");
-        if (!settings.allow_encoding_autodetect)
-            enforce_max_bytes(path, metadata.size, max_bytes, "file_bytes", "prepare");
-        // Old contents are needed only to determine a safe encoding. Keep the
-        // read descriptor and detection scratch inside this scope so neither
-        // survives opening/truncating the output on Windows or POSIX.
-        ScopedFile old = authority.open_read(path);
-        if (!old.valid())
-            file_io_failed(RpcErrorCode::FileReadFailed, "open for read", path);
-        encoding = probe_encoding(old.get(), settings, path, max_bytes);
+        if (settings.allow_encoding_autodetect) {
+            // Only autodetection needs the old bytes. Fixed UTF-8 overwrites
+            // discard them and validate the incoming text while writing.
+            ScopedFile old = authority.open_read(path);
+            if (!old.valid())
+                file_io_failed(RpcErrorCode::FileReadFailed, "open for read", path);
+            encoding = probe_encoding(old.get(), settings, path, max_bytes);
+        }
     }
     auto file = authority.open_write(path, true);
     if (!file.valid())
