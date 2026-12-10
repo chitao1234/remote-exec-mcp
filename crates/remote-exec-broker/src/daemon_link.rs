@@ -2535,17 +2535,6 @@ pub(crate) mod health_tests {
         peer_link_as("test", true).await
     }
 
-    pub(crate) async fn peer_link_with_exec_support(
-        supports_exec: bool,
-    ) -> (
-        Arc<DaemonLink>,
-        MuxHandle,
-        mpsc::Receiver<MuxStream>,
-        Arc<PauseGate>,
-    ) {
-        peer_link_as("test", supports_exec).await
-    }
-
     pub(crate) async fn peer_link_as(
         daemon: &str,
         supports_exec: bool,

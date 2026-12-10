@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -60,15 +60,29 @@ pub struct BrokerState {
     pub(crate) port_forward_limits: port_forward::BrokerPortForwardLimits,
     pub(crate) sessions: SessionStore,
     exec_admission: Arc<tokio::sync::Mutex<()>>,
-    owned_work: Arc<OwnedWork>,
-    owner_work: std::sync::Weak<OwnedWork>,
+    owned_work: OwnedWork,
     pub(crate) _state_lock: Arc<remote_exec_host::state_lock::StateLock>,
     pub(crate) port_forwards: port_forward::PortForwardStore,
     routes: Arc<TargetRoutes>,
     _reverse_transport: Option<crate::reverse_transport::ReverseTransportManager>,
 }
 
-type OwnedWork = StdMutex<Option<tokio::task::JoinSet<()>>>;
+type WorkGroup = StdMutex<Option<tokio::task::JoinSet<()>>>;
+
+#[derive(Clone)]
+enum OwnedWork {
+    Owner(Arc<WorkGroup>),
+    Worker(Weak<WorkGroup>),
+}
+
+impl OwnedWork {
+    fn group(&self) -> Option<Arc<WorkGroup>> {
+        match self {
+            Self::Owner(group) => Some(group.clone()),
+            Self::Worker(group) => group.upgrade(),
+        }
+    }
+}
 
 pub(crate) struct TargetStatusSnapshot {
     pub(crate) name: String,
@@ -92,7 +106,6 @@ pub(crate) struct ExecMappingReservation {
 
 impl BrokerState {
     pub(crate) fn new(init: BrokerStateInit) -> Self {
-        let owned_work = Arc::new(StdMutex::new(Some(tokio::task::JoinSet::new())));
         let state = Self {
             broker_id: init.broker_id,
             admin_enabled: init.admin_enabled,
@@ -108,8 +121,9 @@ impl BrokerState {
             port_forward_limits: init.port_forward_limits,
             sessions: init.sessions,
             exec_admission: Arc::new(tokio::sync::Mutex::new(())),
-            owner_work: Arc::downgrade(&owned_work),
-            owned_work,
+            owned_work: OwnedWork::Owner(Arc::new(StdMutex::new(
+                Some(tokio::task::JoinSet::new()),
+            ))),
             _state_lock: init.state_lock,
             port_forwards: init.port_forwards,
             routes: Arc::new(init.routes),
@@ -142,7 +156,9 @@ impl BrokerState {
     /// own that same group, otherwise a pending recovery keeps itself alive.
     pub(crate) fn owned_worker_state(&self) -> Self {
         let mut state = self.clone();
-        state.owned_work = Arc::new(StdMutex::new(None));
+        if let OwnedWork::Owner(group) = &self.owned_work {
+            state.owned_work = OwnedWork::Worker(Arc::downgrade(group));
+        }
         state
     }
 
@@ -153,11 +169,10 @@ impl BrokerState {
     pub(crate) async fn shutdown_connections(&self) {
         // Stop request continuations before closing their observer group. This
         // detaches broker streams; it does not stop resumable daemon commands.
-        let work = self
-            .owned_work
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let work = match &self.owned_work {
+            OwnedWork::Owner(group) => group.lock().unwrap().take(),
+            OwnedWork::Worker(_) => None,
+        };
         if let Some(mut work) = work {
             work.abort_all();
             while work.join_next().await.is_some() {}
@@ -389,9 +404,9 @@ impl BrokerState {
         record: &SessionRecord,
     ) -> remote_exec_proto::wire_contract::ExecYieldPolicy {
         self.routes
-            .bound(&record.daemon_id)
-            .and_then(|(_, target)| target.cached_daemon_info())
-            .filter(|info| info.daemon_id == record.daemon_id)
+            .identities
+            .connection(&record.daemon_id)
+            .last_info
             .map(|info| info.exec_yield_policy)
             .unwrap_or_else(|| remote_exec_host::config::YieldTimeConfig::default().into())
     }
@@ -489,12 +504,9 @@ impl BrokerState {
 
     async fn view_transcript_for(
         &self,
+        transcripts: &crate::exec_transcripts::ExecTranscripts,
         record: &crate::session_store::SessionRecord,
     ) -> anyhow::Result<crate::exec_transcripts::ViewTranscript> {
-        let transcripts = self
-            .exec_transcripts
-            .as_ref()
-            .context("exec transcripts are disabled")?;
         if !transcripts.output_enabled() {
             return Ok(crate::exec_transcripts::ViewTranscript::Memory);
         }
@@ -584,10 +596,10 @@ impl BrokerState {
         work: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> anyhow::Result<()> {
         let owner = self
-            .owner_work
-            .upgrade()
+            .owned_work
+            .group()
             .context("exec operation owner has ended")?;
-        let mut group = owner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut group = owner.lock().unwrap();
         let tasks = group
             .as_mut()
             .context("exec operation owner is shutting down")?;
@@ -623,12 +635,7 @@ impl BrokerState {
         let state = self.owned_worker_state();
         self.run_owned_work(async move {
             state
-                .start_exec_command_owned(
-                    target,
-                    request,
-                    startup_cancel,
-                    remote_exec_host::ids::new_public_session_id,
-                )
+                .start_exec_command_owned(target, request, startup_cancel)
                 .await
         })
         .await
@@ -639,12 +646,7 @@ impl BrokerState {
         target_name: String,
         request: ExecStartRequest,
         startup_cancel: tokio_util::sync::CancellationToken,
-        mut new_session_id: impl FnMut() -> String + Send,
     ) -> anyhow::Result<StartedExecStream> {
-        anyhow::ensure!(
-            !startup_cancel.is_cancelled(),
-            "exec creation was cancelled"
-        );
         let target = tokio::select! {
             biased;
             _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
@@ -666,7 +668,7 @@ impl BrokerState {
             .context("exec transcripts are disabled")?;
         let mut record = SessionRecord {
             persistent_fields: Default::default(),
-            session_id: new_session_id(),
+            session_id: remote_exec_host::ids::new_public_session_id(),
             target: target_name.clone(),
             is_pty: request.tty,
             daemon_id: info.daemon_id.clone(),
@@ -686,113 +688,82 @@ impl BrokerState {
         // Claim the actual archive before creating a process or evicting a
         // live mapping. History can outlive that mapping, so its owner must
         // distinguish new creation from reopening an earlier command.
-        let view = loop {
-            anyhow::ensure!(
-                !startup_cancel.is_cancelled(),
-                "exec creation was cancelled"
-            );
-            if self.sessions.get(&record.session_id).await.is_some() {
-                record.session_id = new_session_id();
-                continue;
-            }
-            let transcript = tokio::select! {
-                biased;
-                _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
-                transcript = tokio::time::timeout_at(target.deadline(), self.view_transcript_for(&record)) => transcript.map_err(|_| Error::new(RpcErrorCode::RequestTimeout, "exec transcript endpoint setup timed out"))??,
-            };
-            let created = tokio::select! {
-                biased;
-                _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
-                result = tokio::time::timeout_at(target.deadline(), transcripts.create_view(&record, self.sessions.clone(), transcript)) => result.map_err(|_| Error::new(RpcErrorCode::RequestTimeout, "exec transcript setup timed out"))?,
-            };
-            match created {
-                Ok(view) => break view,
-                Err(error)
-                    if error.downcast_ref::<Error>().is_some_and(|error| {
-                        error.code.as_str() == RpcErrorCode::TranscriptExists.wire_value()
-                    }) =>
-                {
-                    record.session_id = new_session_id();
-                }
-                Err(error) => return Err(error),
-            }
+        if self.sessions.snapshot(&record.session_id).is_some() {
+            return Err(Error::new(RpcErrorCode::TranscriptExists, "").into());
+        }
+        let transcript = tokio::select! {
+            biased;
+            _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
+            transcript = tokio::time::timeout_at(target.deadline(), self.view_transcript_for(transcripts, &record)) => transcript.map_err(|_| Error::new(RpcErrorCode::RequestTimeout, "exec transcript endpoint setup timed out"))??,
+        };
+        let view = tokio::select! {
+            biased;
+            _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
+            result = tokio::time::timeout_at(target.deadline(), transcripts.create_view(&record, self.sessions.clone(), transcript)) => result.map_err(|_| Error::new(RpcErrorCode::RequestTimeout, "exec transcript setup timed out"))??,
         };
         let unpublished_view = view.clone();
         let result = async {
-        anyhow::ensure!(
-            !startup_cancel.is_cancelled(),
-            "exec creation was cancelled"
-        );
-        let admission = self.reserve_exec_mapping(&startup_cancel).await?;
-        let starting = tokio::select! {
-            biased;
-            _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
-            result = target.start_exec(request) => result,
-        };
-        let pending = starting.map_err(DaemonClientError::into_anyhow)?;
-        let acknowledged_at = tokio::time::Instant::now();
-        let response = pending.response().clone();
-        anyhow::ensure!(
-            !response.daemon_session_id.is_empty() && !response.daemon_instance_id.is_empty(),
-            "daemon returned malformed exec acknowledgement: missing session or instance identifier"
-        );
-        record.daemon_session_id = response.daemon_session_id.clone();
-        record.daemon_instance_id = response.daemon_instance_id;
-        let record = tokio::select! {
-            biased;
-            _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
-            result = self.sessions.insert_allocated(record, admission.slot, target.deadline()) => result?,
-        };
-        if startup_cancel.is_cancelled() {
-            drop(pending);
-            self.abandon_exec_start(&record, view).await;
-            anyhow::bail!("exec creation was cancelled");
+            let admission = self.reserve_exec_mapping(&startup_cancel).await?;
+            let starting = tokio::select! {
+                biased;
+                _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
+                result = target.start_exec(request) => result,
+            };
+            let pending = starting.map_err(DaemonClientError::into_anyhow)?;
+            let acknowledged_at = tokio::time::Instant::now();
+            let response = pending.response().clone();
+            anyhow::ensure!(
+                !response.daemon_session_id.is_empty() && !response.daemon_instance_id.is_empty(),
+                "daemon returned malformed exec acknowledgement: missing session or instance identifier"
+            );
+            record.daemon_session_id = response.daemon_session_id.clone();
+            record.daemon_instance_id = response.daemon_instance_id;
+            let record = tokio::select! {
+                biased;
+                _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
+                result = self.sessions.insert_allocated(record, admission.slot, target.deadline()) => result?,
+            };
+            let accepting = tokio::select! {
+                biased;
+                _ = startup_cancel.cancelled() => Err(anyhow::anyhow!("exec creation was cancelled")),
+                result = pending.accept() => result.map_err(DaemonClientError::into_anyhow),
+            };
+            let stream = match accepting {
+                Ok(stream) => stream,
+                Err(error) => {
+                    // Takeover may have reached the daemon. Retain the mapping until cleanup.
+                    self.abandon_exec_start(&record, view, transcripts).await;
+                    return Err(error);
+                }
+            };
+            let mut warnings = response.warnings;
+            warnings.extend(
+                admission
+                    .evicted_session_ids
+                    .iter()
+                    .map(|id| remote_exec_proto::rpc::ExecWarning::session_evicted(id)),
+            );
+            let runtime = crate::exec_transcripts::ExecRuntimeStart {
+                view: view.clone(),
+                routes: Some(self.routes.clone()),
+                daemon_identity: record.daemon_instance(),
+                daemon_session_id: record.daemon_session_id,
+                stream: Some(stream),
+                startup_cancel: Some(startup_cancel),
+                sessions: self.sessions.clone(),
+            };
+            let view = transcripts
+                .get_or_start(&record.session_id, async move { Ok(runtime) })
+                .await?;
+            Ok(StartedExecStream {
+                public_session_id: record.session_id,
+                view,
+                warnings,
+                acknowledged_at,
+                yield_policy,
+            })
         }
-        let accepting = tokio::select! {
-            biased;
-            _ = startup_cancel.cancelled() => {
-                self.abandon_exec_start(&record, view).await;
-                anyhow::bail!("exec creation was cancelled");
-            }
-            result = pending.accept() => result,
-        };
-        let stream = match accepting {
-            Ok(stream) => stream,
-            Err(error) => {
-                // ACK0 may have reached the daemon. Keep the known ID and the
-                // owner until explicit cleanup finishes; caller cancellation
-                // cannot interrupt this continuation.
-                self.abandon_exec_start(&record, view).await;
-                return Err(error.into_anyhow());
-            }
-        };
-        let mut warnings = response.warnings;
-        warnings.extend(
-            admission
-                .evicted_session_ids
-                .iter()
-                .map(|id| remote_exec_proto::rpc::ExecWarning::session_evicted(id)),
-        );
-        let runtime = crate::exec_transcripts::ExecRuntimeStart {
-            view: view.clone(),
-            routes: Some(self.routes.clone()),
-            daemon_identity: record.daemon_instance(),
-            daemon_session_id: record.daemon_session_id,
-            stream: Some(stream),
-            startup_cancel: Some(startup_cancel),
-            sessions: self.sessions.clone(),
-        };
-        let view = transcripts
-            .get_or_start(&record.session_id, async move { Ok(runtime) })
-            .await?;
-        Ok(StartedExecStream {
-            public_session_id: record.session_id,
-            view,
-            warnings,
-            acknowledged_at,
-            yield_policy,
-        })
-        }.await;
+        .await;
         if result.is_err()
             && self
                 .sessions
@@ -809,10 +780,8 @@ impl BrokerState {
         &self,
         record: &SessionRecord,
         view: Arc<crate::exec_transcripts::ExecView>,
+        transcripts: &crate::exec_transcripts::ExecTranscripts,
     ) {
-        let Some(transcripts) = &self.exec_transcripts else {
-            return;
-        };
         let cancel = tokio_util::sync::CancellationToken::new();
         cancel.cancel();
         let runtime = crate::exec_transcripts::ExecRuntimeStart {
@@ -853,10 +822,11 @@ impl BrokerState {
         }
         let record = record.clone();
         let public_session_id = record.session_id.clone();
-        let state = self.clone();
+        let state = self.owned_worker_state();
+        let archives = transcripts.clone();
         transcripts
             .get_or_start(&public_session_id, async move {
-                state.prepare_exec_resume(record).await
+                state.prepare_exec_resume(&archives, record).await
             })
             .await
             .map(Some)
@@ -864,6 +834,7 @@ impl BrokerState {
 
     async fn prepare_exec_resume(
         &self,
+        transcripts: &crate::exec_transcripts::ExecTranscripts,
         record: SessionRecord,
     ) -> Result<
         crate::exec_transcripts::ExecRuntimeStart,
@@ -880,10 +851,6 @@ impl BrokerState {
             .sessions
             .snapshot(&record.session_id)
             .ok_or_else(|| unavailable("execution session was removed before observer recovery"))?;
-        let transcripts = self
-            .exec_transcripts
-            .as_ref()
-            .ok_or_else(|| unavailable("exec transcript recovery is unavailable"))?;
         let configured = match self.routes.classify(&record.daemon_id) {
             DaemonEndpoint::Removed => false,
             DaemonEndpoint::AwaitingIdentity(_) if record.completion.is_none() => self
@@ -897,9 +864,12 @@ impl BrokerState {
             _ => true,
         };
         let routes = configured.then(|| self.routes.clone());
-        let transcript = self.view_transcript_for(&record).await.map_err(|error| {
-            unavailable(&format!("exec archive endpoint is unavailable: {error:#}"))
-        })?;
+        let transcript = self
+            .view_transcript_for(transcripts, &record)
+            .await
+            .map_err(|error| {
+                unavailable(&format!("exec archive endpoint is unavailable: {error:#}"))
+            })?;
         let view = transcripts
             .open_view(&record, self.sessions.clone(), transcript)
             .await
@@ -935,17 +905,6 @@ impl BrokerState {
         // The binding was resolved once by the caller. Only mutable authority
         // needs rechecking after endpoint recovery; the snapshot is not a lease.
         self.sessions.check_use(&record.session_id, true)?;
-        let info = target.info();
-        if !info.capabilities.supports_exec {
-            return Err(Error::new(
-                RpcErrorCode::ExecDisabled,
-                format!(
-                    "target `{}` does not support command execution",
-                    target_name
-                ),
-            )
-            .into());
-        }
         let use_interrupt_rpc =
             !record.is_pty && pty_size.is_none() && is_non_pty_interrupt_command(&chars);
         let request = ExecWriteRequest {
@@ -1128,11 +1087,11 @@ mod recovery_tests {
     }
 
     #[tokio::test]
-    async fn stdin_checks_the_saved_daemon_and_current_exec_capability_before_dispatch() {
+    async fn stdin_checks_saved_identity_and_current_session_authority() {
         use crate::{
             config::TargetConfig,
             daemon_client::DaemonClient,
-            daemon_link::health_tests::peer_link_with_exec_support,
+            daemon_link::health_tests::peer_link,
             target::{TargetBackend, TargetHandle},
         };
         use remote_exec_proto::{error::Error, rpc::RpcErrorCode};
@@ -1145,7 +1104,7 @@ mod recovery_tests {
         let mut state = crate::build_state(config.into_validated().unwrap())
             .await
             .unwrap();
-        let (link, _peer, mut inbound, _gate) = peer_link_with_exec_support(false).await;
+        let (link, _peer, mut inbound, _gate) = peer_link().await;
         let info = link.cached_info();
         let config: TargetConfig = toml::from_str(r#"base_url = "reverse""#).unwrap();
         let client = DaemonClient::new("test", &config, true, "broker", Default::default(), {
@@ -1171,20 +1130,13 @@ mod recovery_tests {
                 )
                 .await
                 .unwrap();
-            let Err(error) = state
-                .write_exec_session(&record, "must not be sent".into(), None)
-                .await
-            else {
-                panic!("stdin accepted a session with unavailable exec");
-            };
             if daemon == "removed-daemon" {
+                let error = state
+                    .write_exec_session(&record, "must not be sent".into(), None)
+                    .await
+                    .expect_err("stdin accepted a session with unavailable exec");
                 assert!(error.to_string().contains("not configured"), "{error}");
             } else {
-                let error = error.downcast_ref::<Error>().unwrap();
-                assert_eq!(error.code.as_str(), RpcErrorCode::ExecDisabled.wire_value());
-
-                // Resolved metadata remains a snapshot. Reusing it must still
-                // observe a later close/removal in the authority before send.
                 assert!(record.intent.is_none());
                 state
                     .sessions
@@ -1214,78 +1166,6 @@ mod recovery_tests {
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty)
             ));
         }
-    }
-
-    #[tokio::test]
-    async fn new_exec_retries_a_retained_archive_name_before_starting_a_source() {
-        let dir = tempfile::tempdir().unwrap();
-        let config: BrokerConfig = serde_json::from_value(serde_json::json!({
-            "broker_id":"a30fbd32-9e0a-48ab-a42a-90cdf032596e", "state_dir":dir.path().join("state"),
-            "exec_output":{"dir":dir.path().join("transcripts")},
-            "local": {"default_workdir":dir.path(), "allow_login_shell":false, "pty":"none",
-                "exec_replay":{"dir":dir.path().join("replay")}}
-        })).unwrap();
-        let state = crate::build_state(config.into_validated().unwrap())
-            .await
-            .unwrap();
-        let store = state
-            .exec_transcripts
-            .as_ref()
-            .unwrap()
-            .local_store()
-            .await
-            .unwrap();
-        let occupied = "sess_0123456789abcdef";
-        let old = store.create_session(occupied).await.unwrap();
-        store
-            .append(occupied, 0, b"previous command")
-            .await
-            .unwrap();
-        let available = "sess_fedcba9876543210";
-        let mut ids = [occupied, available].into_iter();
-        let started = state
-            .start_exec_command_owned(
-                "local".into(),
-                remote_exec_proto::rpc::ExecStartRequest {
-                    cmd: if cfg!(windows) {
-                        "echo fresh"
-                    } else {
-                        "printf fresh"
-                    }
-                    .into(),
-                    workdir: None,
-                    shell: None,
-                    tty: false,
-                    login: Some(false),
-                },
-                tokio_util::sync::CancellationToken::new(),
-                || {
-                    ids.next()
-                        .expect("a collision must retry before spawning")
-                        .to_string()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(started.public_session_id, available);
-        assert!(state.sessions.get(occupied).await.is_none());
-        assert!(state.sessions.get(available).await.is_some());
-        assert_eq!(std::fs::read(old.path).unwrap(), b"previous command");
-        started
-            .view
-            .wait_until_finished(std::time::Duration::from_secs(5))
-            .await;
-        let fetch = started
-            .view
-            .prepare_fetch(
-                Some(100),
-                crate::exec_transcripts::ExecFetchHandoff::for_poll(),
-            )
-            .await
-            .unwrap();
-        assert!(fetch.fetch().text.contains("fresh"));
-        fetch.accept();
-        state.shutdown_connections().await;
     }
 
     #[tokio::test]
@@ -1754,8 +1634,9 @@ mod recovery_tests {
         }
         cancel.cancel();
         assert!(waiter.await.unwrap().is_err());
+        let group_owner = state.owned_work.group().unwrap();
         {
-            let mut group = state.owned_work.lock().unwrap();
+            let mut group = group_owner.lock().unwrap();
             let tasks = group.as_mut().unwrap();
             assert_eq!(
                 tasks.len(),
@@ -1773,6 +1654,8 @@ mod recovery_tests {
         let result = loop {
             if let Some(result) = state
                 .owned_work
+                .group()
+                .unwrap()
                 .lock()
                 .unwrap()
                 .as_mut()
