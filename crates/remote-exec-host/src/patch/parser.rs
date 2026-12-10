@@ -96,12 +96,14 @@ impl<'a> PatchParser<'a> {
         if remaining.next().map(trim_patch_whitespace) != Some("*** Begin Patch") {
             return Err(PatchFailureReason::InvalidHeader.into());
         }
-        if input.lines().last().map(trim_patch_whitespace) != Some("*** End Patch") {
-            return Err(PatchFailureReason::InvalidFooter.into());
-        }
+        let footer = remaining
+            .next_back()
+            .filter(|line| trim_patch_whitespace(line) == "*** End Patch")
+            .ok_or(PatchFailureReason::InvalidFooter)?;
+        let body_end = footer.as_ptr() as usize - input.as_ptr() as usize;
         let current = remaining.next();
         Ok(Self {
-            input,
+            input: &input[..body_end],
             remaining,
             current,
             environment_id: None,
@@ -309,7 +311,7 @@ impl<'a> PatchParser<'a> {
     }
 
     fn at_body_end(&self) -> bool {
-        self.current.is_none() || self.remaining.clone().next().is_none()
+        self.current.is_none()
     }
 
     fn current(&self) -> &'a str {

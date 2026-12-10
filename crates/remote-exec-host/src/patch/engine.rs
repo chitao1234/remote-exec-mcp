@@ -20,7 +20,6 @@ pub(super) fn apply_sequence<'a>(
                 lines.len() - frontier.index(),
                 std::iter::once(context),
                 1,
-                false,
             )
             .ok_or_else(|| {
                 PatchError::hunk_mismatch(PatchFailureReason::ContextNotFound, hunk_index + 1)
@@ -89,7 +88,6 @@ fn seek<'a>(
             lines.len() - start.index(),
             pattern.iter(),
             pattern.len(),
-            false,
         )?;
         return Some((found.begin.position(), found.end.position()));
     }
@@ -112,7 +110,6 @@ fn seek<'a>(
             pattern.len(),
             pattern.iter(),
             pattern.len(),
-            false,
         ) {
             return Some((found.begin.position(), found.end.position()));
         }
@@ -308,7 +305,6 @@ mod tests {
                             lines.len() - frontier,
                             std::iter::once(*context),
                             1,
-                            false,
                         )?
                         .index
                 }
@@ -323,7 +319,6 @@ mod tests {
                         lines.len() - start,
                         pattern.iter().map(String::as_str),
                         pattern.len(),
-                        false,
                     )
                     .map(|found| start + found.index);
                 }
@@ -347,7 +342,6 @@ mod tests {
                         pattern.len(),
                         pattern.iter().map(String::as_str),
                         pattern.len(),
-                        false,
                     )
                     .is_some()
                     {
