@@ -788,7 +788,8 @@ void MuxSession::handle_forward_register(std::uint32_t stream_id, const OwnedByt
                 true
             );
             self->streams_.erase(stream_id);
-        }
+        },
+        stream_id
     );
 }
 
@@ -844,7 +845,8 @@ void MuxSession::cancel_forward_request(std::uint32_t stream_id) {
     if (request != streams_.end() && forward_ && !request->second.registering_forward.empty()) {
         forward_->cancel_registration(
             request->second.registering_forward,
-            request->second.registering_role
+            request->second.registering_role,
+            stream_id
         );
     }
 }

@@ -56,7 +56,7 @@ public:
         const std::string& forward_id,
         const std::function<void()>& done
     );
-    void evict_owner(const std::string& owner_token, const std::function<void()>& done);
+    void evict_owner(const std::string& owner_token);
 #ifdef REMOTE_EXEC_CPP_TESTING
     void expire_detached_for_testing(std::uint64_t now_ms);
 #endif
@@ -74,7 +74,13 @@ private:
     std::uint64_t detached_retention_ms_;
     std::weak_ptr<MuxForwardRegistry> self_;
     std::mutex mutex_;
-    std::map<Key, std::shared_ptr<MuxForwardRole>> entries_;
+    struct Entry {
+        std::shared_ptr<MuxForwardRole> role;
+        std::function<void(const std::function<void()>&)> remove;
+        std::uint64_t detached_deadline = 0U;
+        bool removing = false;
+    };
+    std::map<Key, Entry> entries_;
     EventLoop::Timer sweep_timer_;
     bool stopping_;
 };
@@ -103,9 +109,14 @@ public:
     // returns to the connection loop; cancellation prevents a late bind commit.
     void register_forward_async(
         const remote_exec::wire::ForwardRegister& registration,
-        const RegisterDone& done
+        const RegisterDone& done,
+        std::uint32_t request_id = 0U
     );
-    void cancel_registration(const std::string& forward_id, remote_exec::wire::ForwardRole role);
+    void cancel_registration(
+        const std::string& forward_id,
+        remote_exec::wire::ForwardRole role,
+        std::uint32_t request_id
+    );
     void remove_forward_async(const std::string& forward_id, const std::function<void()>& done);
     void remove_forward(const std::string& forward_id);
     void set_owner(

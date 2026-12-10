@@ -288,7 +288,7 @@ void MuxService::evict_owner(const std::shared_ptr<MuxBrokerOwner>& owner) {
         "disconnected broker retention expired; evicting resources for `" + owner->principal + "`"
     );
     if (forward_registry_) {
-        forward_registry_->evict_owner(owner->token, std::function<void()>());
+        forward_registry_->evict_owner(owner->token);
     }
     if (exec_) {
         exec_->evict_owner_async(owner, std::function<void()>());

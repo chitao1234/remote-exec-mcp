@@ -342,4 +342,12 @@ void test_forward_connection_budget_preserves_udp_datagram() {
         }
         TEST_ASSERT_EQ((fixture.resets), (0U));
     });
+    on_loop(fixture.loop, [&]() {
+        fixture.manager->on_stream_reset(relay);
+        fixture.connection->reset_stream(relay);
+    });
+    const auto rebound = fixture.listen(true);
+    TEST_ASSERT_EQ((rebound.listen_endpoint.value), (ack.listen_endpoint.value));
+    fixture.wait_counts(5U, 1U);
+    on_loop(fixture.loop, [&]() { TEST_ASSERT(fixture.sent.back().stream != relay); });
 }

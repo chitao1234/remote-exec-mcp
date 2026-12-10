@@ -61,8 +61,16 @@ public:
     static EncodedMessage raw_data(std::string&& body) {
         return from_body(remote_exec::contract::MessageKind::RawData, OwnedBytes(std::move(body)));
     }
-    static OwnedBytes raw_data_envelope(std::vector<std::uint8_t>&& body, std::uint16_t minor) {
-        return raw_data(std::move(body)).take_envelope(minor);
+    // The UDP lane checks both message kinds before accepting datagrams.
+    static OwnedBytes datagram_envelopes(
+        const remote_exec::wire::DatagramHeader& header,
+        std::vector<std::uint8_t>&& body,
+        std::uint16_t minor
+    ) {
+        auto metadata = typed<remote_exec::contract::MessageKind::DatagramHeader>(header, minor);
+        auto data = raw_data(std::move(body));
+        metadata.frame_.append(std::move(data.frame_));
+        return std::move(metadata.frame_);
     }
     static EncodedMessage welcome(const remote_exec::wire::Welcome& value) {
         return from_body(
