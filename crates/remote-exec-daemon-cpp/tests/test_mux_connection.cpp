@@ -1695,18 +1695,9 @@ void test_handshake_control_and_metadata() {
         const auto cancelled = dial_udp();
         send_datagram(cancelled, "cancel before UDP resolution");
         TEST_ASSERT(client.reset_stream(cancelled));
-        const auto over_limit = dial_udp();
-        // The payload alone fits the queue. Its peer and header also count.
-        send_datagram(over_limit, std::string(udp_queue_limit, 'x'));
-        Event reset_over_limit;
-        TEST_ASSERT(wait_event(
-            client,
-            client_fd,
-            EventType::StreamReset,
-            over_limit,
-            3000U,
-            &reset_over_limit
-        ));
+        const std::string second_payload = "another packet before UDP resolution";
+        send_datagram(queued, second_payload);
+        native_ping(client, client_fd, 13U);
         TEST_ASSERT_EQ((wait_socket_readable(udp_socket, 0U)), (0));
 
         gate.release();
@@ -1715,15 +1706,18 @@ void test_handshake_control_and_metadata() {
         char received[256];
         sockaddr_storage sender = {};
         socklen_t sender_size = sizeof(sender);
-        const int count = recv_port_forward_datagram(
-            udp_socket,
-            received,
-            sizeof(received),
-            reinterpret_cast<sockaddr*>(&sender),
-            &sender_size
-        );
-        TEST_ASSERT_EQ((count), (static_cast<int>(queued_payload.size())));
-        TEST_ASSERT_EQ((std::string(received, count)), (queued_payload));
+        for (const auto& payload : {queued_payload, second_payload}) {
+            TEST_ASSERT_SOCKET_READABLE((udp_socket), (test_assert::timeout_ms(3000UL)));
+            const int count = recv_port_forward_datagram(
+                udp_socket,
+                received,
+                sizeof(received),
+                reinterpret_cast<sockaddr*>(&sender),
+                &sender_size
+            );
+            TEST_ASSERT_EQ((count), (static_cast<int>(payload.size())));
+            TEST_ASSERT_EQ((std::string(received, count)), (payload));
+        }
         TEST_ASSERT_EQ((wait_socket_readable(udp_socket, 20U)), (0));
         TEST_ASSERT(client.reset_stream(queued));
         pump(client, client_fd);

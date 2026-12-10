@@ -82,6 +82,7 @@ private:
     };
     struct Outbound {
         std::deque<OwnedBytes> chunks;
+        std::size_t bytes = 0U;
         std::size_t headers = 0U;
         bool finish = false;
     };

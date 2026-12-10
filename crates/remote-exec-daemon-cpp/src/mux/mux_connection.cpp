@@ -527,6 +527,7 @@ bool MuxConnection::encode_round() {
         pending.headers -= reserved_header;
         application_headers_ -= reserved_header;
         if (take) {
+            pending.bytes -= take;
             auto& chunk = pending.chunks.front();
             if (chunk.empty())
                 pending.chunks.pop_front();
@@ -706,10 +707,7 @@ MuxSendResult MuxConnection::send_stream(std::uint32_t stream_id, OwnedBytes& by
         return MuxSendResult::Accepted;
     }
 
-    std::size_t queued = 0U;
-    if (existing != pending_.end())
-        for (const auto& chunk : existing->second.chunks)
-            queued += chunk.size();
+    const auto queued = existing == pending_.end() ? 0U : existing->second.bytes;
     const auto headers = ((bytes.size() + DATA_CHUNK - 1U) / DATA_CHUNK + (finish ? 1U : 0U))
                          * remote_exec::mux::YAMUX_HEADER_LEN;
     if (bytes.retained_size() > DATA_BUDGET || headers > DATA_BUDGET - bytes.retained_size()) {
@@ -734,6 +732,7 @@ MuxSendResult MuxConnection::send_stream(std::uint32_t stream_id, OwnedBytes& by
     outbound.headers += headers;
     if (!bytes.empty()) {
         bytes.retain(std::make_shared<RetainedCharge>(retained_, bytes.retained_size()));
+        outbound.bytes += bytes.size();
         outbound.chunks.push_back(std::move(bytes));
     }
     if (finish) {
@@ -776,8 +775,5 @@ std::size_t MuxConnection::queued_stream_bytes(std::uint32_t stream_id) const {
     if (it == pending_.end()) {
         return 0U;
     }
-    std::size_t bytes = 0U;
-    for (const auto& chunk : it->second.chunks)
-        bytes += chunk.size();
-    return bytes;
+    return it->second.bytes;
 }
