@@ -1,5 +1,5 @@
-//! Target-owned daemon identity claims. Transport reconnects do not release a
-//! binding; two independent targets cannot take turns fencing the same daemon.
+//! Target-owned daemon identity claims.
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -38,19 +38,19 @@ impl From<&TargetInfoResponse> for DaemonInstance {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct DaemonIdentityDirectory(Arc<Directory>);
+pub(crate) struct DaemonIdentityDirectory(Arc<Mutex<Directory>>);
 
 #[derive(Default)]
 struct Directory {
-    claims: Mutex<HashMap<String, Weak<Claim>>>,
+    owners: HashMap<String, IdentityOwner>,
     changes: watch::Sender<()>,
 }
 
-struct Claim {
-    target: Arc<str>,
-    owner: Weak<TargetIdentity>,
-    daemon: String,
-    directory: DaemonIdentityDirectory,
+struct IdentityOwner {
+    target: Weak<TargetIdentity>,
+    target_name: Arc<str>,
+    committed: bool,
+    pending: usize,
 }
 
 #[derive(Clone)]
@@ -59,15 +59,14 @@ pub(crate) struct TargetIdentityBinding(Arc<TargetIdentity>);
 struct TargetIdentity {
     target: Arc<str>,
     directory: DaemonIdentityDirectory,
-    current: Mutex<Option<Arc<Claim>>>,
     slot: DaemonLinkSlot,
     activation: tokio::sync::Mutex<()>,
-    pending_driver: Mutex<Option<remote_exec_mux::MuxHandle>>,
 }
 
 struct CandidateIdentityClaim {
     binding: TargetIdentityBinding,
-    claim: Arc<Claim>,
+    daemon_id: String,
+    reserved: bool,
 }
 
 impl CandidateIdentityClaim {
@@ -76,22 +75,85 @@ impl CandidateIdentityClaim {
         self.commit(|| slot.install(link));
     }
 
-    fn commit(self, install: impl FnOnce()) {
-        let directory = &self.binding.0.directory;
-        // Publish the link and its lookup entry under the same directory lock.
-        // Claims can acquire this lock in Drop, so release the old claim outside it.
-        let claims = directory.0.claims.lock().unwrap_or_else(|p| p.into_inner());
-        install();
-        let previous = self
+    fn commit(mut self, install: impl FnOnce()) {
+        let mut directory = self
             .binding
             .0
-            .current
+            .directory
+            .0
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .replace(self.claim.clone());
-        drop(claims);
-        drop(previous);
-        directory.0.changes.send_replace(());
+            .unwrap_or_else(|poison| poison.into_inner());
+        let target = Arc::downgrade(&self.binding.0);
+
+        let previous = directory
+            .owners
+            .iter_mut()
+            .find(|(daemon_id, owner)| {
+                daemon_id.as_str() != self.daemon_id
+                    && owner.committed
+                    && owner.target.ptr_eq(&target)
+            })
+            .map(|(daemon_id, owner)| {
+                owner.committed = false;
+                daemon_id.clone()
+            });
+
+        let owner = directory
+            .owners
+            .get_mut(&self.daemon_id)
+            .expect("candidate identity reservation exists until commit");
+        owner.pending -= 1;
+        owner.committed = true;
+        self.reserved = false;
+        install();
+
+        if let Some(previous) = previous {
+            let release_previous = directory
+                .owners
+                .get(&previous)
+                .is_some_and(|owner| owner.pending == 0);
+            if release_previous {
+                directory.owners.remove(&previous);
+            }
+        }
+
+        let changes = directory.changes.clone();
+        drop(directory);
+        changes.send_replace(());
+    }
+}
+
+impl Drop for CandidateIdentityClaim {
+    fn drop(&mut self) {
+        if !self.reserved {
+            return;
+        }
+        let mut directory = self
+            .binding
+            .0
+            .directory
+            .0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        prune_dead_owners(&mut directory);
+
+        let target = Arc::downgrade(&self.binding.0);
+        let Some(owner) = directory.owners.get_mut(&self.daemon_id) else {
+            return;
+        };
+        if !owner.target.ptr_eq(&target) {
+            return;
+        }
+        owner.pending -= 1;
+
+        let release = directory
+            .owners
+            .get(&self.daemon_id)
+            .is_some_and(|owner| !owner.committed && owner.pending == 0);
+        if release {
+            directory.owners.remove(&self.daemon_id);
+        }
+        self.reserved = false;
     }
 }
 
@@ -100,27 +162,16 @@ impl DaemonIdentityDirectory {
         TargetIdentityBinding(Arc::new(TargetIdentity {
             target: Arc::from(target),
             directory: self.clone(),
-            current: Mutex::new(None),
             slot: DaemonLinkSlot::default(),
             activation: tokio::sync::Mutex::new(()),
-            pending_driver: Mutex::new(None),
         }))
     }
 
     fn binding_for(&self, daemon_id: &str) -> Option<Arc<TargetIdentity>> {
-        let claims = self.0.claims.lock().unwrap_or_else(|p| p.into_inner());
-        let claim = claims.get(daemon_id).and_then(Weak::upgrade);
-        let owner = claim.as_ref().and_then(|claim| claim.owner.upgrade());
-        let committed = owner.as_ref().is_some_and(|owner| {
-            let current = owner.current.lock().unwrap_or_else(|p| p.into_inner());
-            current.as_ref().is_some_and(|current| {
-                claim
-                    .as_ref()
-                    .is_some_and(|claim| Arc::ptr_eq(current, claim))
-            })
-        });
-        drop(claims);
-        owner.filter(|_| committed)
+        let mut directory = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        prune_dead_owners(&mut directory);
+        let owner = directory.owners.get(daemon_id)?;
+        owner.committed.then(|| owner.target.upgrade()).flatten()
     }
 
     pub(crate) fn target_for(&self, daemon_id: &str) -> Option<Arc<str>> {
@@ -141,7 +192,11 @@ impl DaemonIdentityDirectory {
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<()> {
-        self.0.changes.subscribe()
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .changes
+            .subscribe()
     }
 }
 
@@ -158,8 +213,7 @@ impl TargetIdentityBinding {
         &self,
         mut link: DaemonLink,
     ) -> Result<Arc<DaemonLink>, DaemonClientError> {
-        // Competing reverse candidates for one target must install in the same
-        // order in which they activate on the daemon.
+        // Serialize remote lease activation and local publication for this target.
         let _activation = self.0.activation.lock().await;
         let claim = self.claim(link.daemon_id())?;
         link.activate().await?;
@@ -173,122 +227,49 @@ impl TargetIdentityBinding {
         Ok(())
     }
 
-    pub(crate) fn track_candidate(&self, handle: remote_exec_mux::MuxHandle) {
-        let previous = self
-            .0
-            .pending_driver
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .replace(handle);
-        debug_assert!(
-            previous.is_none(),
-            "one direct candidate belongs to a target owner"
-        );
-        if let Some(previous) = previous {
-            previous.close();
-        }
-    }
-
-    pub(crate) fn activate_candidate(&self) {
-        self.0
-            .pending_driver
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-    }
-
-    pub(crate) fn cancel_candidate(&self) {
-        if let Some(handle) = self
-            .0
-            .pending_driver
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            handle.close();
-        }
-    }
-
-    pub(crate) async fn join_candidate(&self) {
-        let handle = self
-            .0
-            .pending_driver
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        if let Some(handle) = handle {
-            handle.close();
-            handle.wait_closed().await;
-        }
-    }
-
     fn claim(&self, daemon_id: &str) -> Result<CandidateIdentityClaim, DaemonClientError> {
-        let mut claims = self
+        let mut directory = self
             .0
             .directory
             .0
-            .claims
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let owner = Arc::downgrade(&self.0);
-        if let Some(claim) = claims.get(daemon_id).and_then(Weak::upgrade) {
-            // Release the directory lock before dropping a possibly last
-            // strong claim: its destructor removes its own directory entry.
-            drop(claims);
-            if !claim.owner.ptr_eq(&owner) {
+            .unwrap_or_else(|poison| poison.into_inner());
+        prune_dead_owners(&mut directory);
+
+        let target = Arc::downgrade(&self.0);
+        if let Some(owner) = directory.owners.get_mut(daemon_id) {
+            if !owner.target.ptr_eq(&target) {
                 return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
                     "target `{}` cannot bind daemon `{daemon_id}` because it is already bound to target `{}`; two targets for the same daemon are not supported",
                     self.0.target,
-                    claim.target,
+                    owner.target_name,
                 )));
             }
-            return Ok(CandidateIdentityClaim {
-                binding: self.clone(),
-                claim,
-            });
+            owner.pending += 1;
+        } else {
+            directory.owners.insert(
+                daemon_id.to_owned(),
+                IdentityOwner {
+                    target,
+                    target_name: self.0.target.clone(),
+                    committed: false,
+                    pending: 1,
+                },
+            );
         }
-        let claim = Arc::new(Claim {
-            target: self.0.target.clone(),
-            owner,
-            daemon: daemon_id.to_owned(),
-            directory: self.0.directory.clone(),
-        });
-        claims.insert(daemon_id.to_owned(), Arc::downgrade(&claim));
+
         Ok(CandidateIdentityClaim {
             binding: self.clone(),
-            claim,
+            daemon_id: daemon_id.to_owned(),
+            reserved: true,
         })
     }
 }
 
-impl Drop for TargetIdentity {
-    fn drop(&mut self) {
-        if let Some(handle) = self
-            .pending_driver
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            handle.close();
-        }
-    }
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        let mut claims = self
-            .directory
-            .0
-            .claims
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if claims
-            .get(&self.daemon)
-            .is_some_and(|claim| std::ptr::eq(claim.as_ptr(), self))
-        {
-            claims.remove(&self.daemon);
-        }
-    }
+fn prune_dead_owners(directory: &mut Directory) {
+    directory
+        .owners
+        .retain(|_, owner| owner.target.upgrade().is_some());
 }
 
 #[cfg(test)]
@@ -306,10 +287,7 @@ mod tests {
         assert!(error.contains("first") && error.contains("second") && error.contains("daemon-a"));
         second.claim("daemon-b").unwrap().commit(|| {});
         assert!(first.claim("daemon-b").is_err());
-        assert!(
-            second.claim("daemon-a").is_err(),
-            "a failed claim cannot discard its existing binding"
-        );
+        assert!(second.claim("daemon-a").is_err());
         first.claim("daemon-c").unwrap().commit(|| {});
         second.claim("daemon-a").unwrap().commit(|| {});
         drop(second);
@@ -317,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn a_candidate_preserves_the_old_binding_and_only_successful_activation_swaps_it() {
+    fn a_candidate_keeps_the_old_binding_until_it_commits() {
         let directory = DaemonIdentityDirectory::default();
         let first = directory.target("first");
         let second = directory.target("second");
@@ -340,6 +318,17 @@ mod tests {
         assert!(second.claim("new").is_err());
         second.claim("old").unwrap().commit(|| {});
         assert_eq!(directory.target_for("old").as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn a_dropped_target_releases_its_identity_claim_on_the_next_directory_access() {
+        let directory = DaemonIdentityDirectory::default();
+        let first = directory.target("first");
+        first.claim("daemon-a").unwrap().commit(|| {});
+        drop(first);
+        let second = directory.target("second");
+        second.claim("daemon-a").unwrap().commit(|| {});
+        assert_eq!(directory.target_for("daemon-a").as_deref(), Some("second"));
     }
 
     #[test]

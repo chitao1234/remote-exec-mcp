@@ -25,7 +25,6 @@ struct ConnectionLifetime {
 impl Drop for ConnectionLifetime {
     fn drop(&mut self) {
         self.cancel.cancel();
-        self._identity.cancel_candidate();
         self.slot.unavailable();
         self.cleanup.close();
         if let Some(task) = self
@@ -134,7 +133,6 @@ impl DaemonClient {
         if let Some(task) = cleanup_task {
             let _ = task.await;
         }
-        self._lifetime._identity.join_candidate().await;
         if let Some(link) = link {
             link.wait_closed().await;
         }
@@ -341,7 +339,6 @@ fn spawn_forward_reconnect(
         if let Some(link) = link {
             link.wait_closed().await;
         }
-        identity.join_candidate().await;
     })
 }
 

@@ -310,9 +310,6 @@ impl DaemonLink {
         {
             let candidate =
                 Self::connect_candidate(target_name, config, broker_id, address, identity).await;
-            if candidate.is_err() {
-                identity.join_candidate().await;
-            }
             match candidate {
                 Ok(link) => {
                     let report = diagnostics.connected(index);
@@ -378,11 +375,9 @@ impl DaemonLink {
             + config.timeouts.startup_probe_timeout();
         tokio::time::timeout_at(deadline, async {
             let io = connect_transport(config, address).await?;
-            let link = Self::connect_io_owned(target_name, io, broker_id, deadline, Some(identity))
-                .await?;
+            let link = Self::connect_io_until(target_name, io, broker_id, deadline).await?;
             link.initialize(target_name, config).await?;
             let link = identity.activate(link).await?;
-            identity.activate_candidate();
             Ok(link)
         })
         .await
@@ -442,20 +437,7 @@ impl DaemonLink {
         broker_id: &str,
         deadline: tokio::time::Instant,
     ) -> Result<Self, DaemonClientError> {
-        Self::connect_io_owned(target_name, io, broker_id, deadline, None).await
-    }
-
-    async fn connect_io_owned(
-        target_name: &str,
-        io: BoxedIo,
-        broker_id: &str,
-        deadline: tokio::time::Instant,
-        owner: Option<&crate::daemon_client::TargetIdentityBinding>,
-    ) -> Result<Self, DaemonClientError> {
         let (handle, mut inbound, _state) = start_client(io, mux_config());
-        if let Some(owner) = owner {
-            owner.track_candidate(handle.clone());
-        }
         let mut close_on_cancel = CandidateClose(Some(handle.clone()));
         let forward_routes = Arc::new(Mutex::new(HashMap::new()));
 
@@ -501,15 +483,11 @@ impl DaemonLink {
                 "daemon identity",
             )?;
             anyhow::ensure!(
-                !info.daemon_instance_id.is_empty(),
-                "daemon advertised an empty instance identity"
-            );
-            anyhow::ensure!(
                 info.daemon_id == welcome.daemon_id,
                 "daemon metadata identity differs from Welcome"
             );
             anyhow::ensure!(
-                metadata_instance_id(&info.daemon_instance_id) == welcome.instance_id.0,
+                metadata_instance_id(&info.daemon_instance_id) == Some(welcome.instance_id.0),
                 "daemon metadata instance differs from Welcome"
             );
             for bucket in [
@@ -528,11 +506,7 @@ impl DaemonLink {
         checked.map_err(DaemonClientError::ConnectionRejected)?;
         handle
             .bind_protocol_minor(welcome.protocol_minor)
-            .map_err(|previous| {
-                DaemonClientError::ConnectionRejected(anyhow::anyhow!(
-                    "mux link was already bound to protocol minor {previous}"
-                ))
-            })?;
+            .expect("a newly-created mux handle has no bound protocol minor");
         let dispatcher_routes = forward_routes.clone();
         tokio::spawn(async move {
             run_inbound_dispatcher(&mut inbound, dispatcher_routes).await;
@@ -1596,26 +1570,26 @@ fn mux_config() -> Config {
     Config::default()
 }
 
-fn metadata_instance_id(value: &str) -> [u8; 16] {
-    let mut bytes = [0u8; 16];
-    if let Some(raw) = value.strip_prefix("inst_") {
-        for (index, byte) in bytes.iter_mut().enumerate() {
-            let digit = |offset| {
-                raw.as_bytes()
-                    .get(offset)
-                    .copied()
-                    .and_then(|value| (value as char).to_digit(16))
-                    .unwrap_or(0) as u8
-            };
-            *byte = (digit(index * 2) << 4) | digit(index * 2 + 1);
-        }
-    } else {
-        // The C++ daemon's runtime instance string is copied into the fixed
-        // wire id as bytes. Preserve its source identity string unchanged.
-        let length = value.len().min(bytes.len());
-        bytes[..length].copy_from_slice(&value.as_bytes()[..length]);
+fn metadata_instance_id(value: &str) -> Option<[u8; 16]> {
+    let raw = value.strip_prefix("inst_")?.as_bytes();
+    if raw.len() != 32 {
+        return None;
     }
-    bytes
+    let mut bytes = [0u8; 16];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let high = canonical_hex_digit(raw[index * 2])?;
+        let low = canonical_hex_digit(raw[index * 2 + 1])?;
+        *byte = (high << 4) | low;
+    }
+    Some(bytes)
+}
+
+fn canonical_hex_digit(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -2207,7 +2181,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_direct_candidate_remains_joinable_by_its_target_owner() {
+    async fn cancelled_direct_candidate_closes_its_transport() {
         use tokio::io::AsyncReadExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = target_config(listener.local_addr().unwrap());
@@ -2228,13 +2202,10 @@ mod tests {
         peer.read_exact(&mut first).await.unwrap();
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
-        tokio::time::timeout(Duration::from_secs(1), binding.join_candidate())
-            .await
-            .expect("target owner must join its cancelled handshake driver");
         let mut remaining = Vec::new();
         tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut remaining))
             .await
-            .expect("joined candidate must have dropped its actual transport")
+            .expect("cancelled candidate must close its transport")
             .unwrap();
     }
 
@@ -2425,7 +2396,13 @@ mod instance_id_tests {
         ];
         let value = format!("inst_{}", hex_id(&bytes));
         assert_eq!(value, "inst_0123456789abcdef0123456789abcdef");
-        assert_eq!(metadata_instance_id(&value), bytes);
+        assert_eq!(metadata_instance_id(&value), Some(bytes));
+        assert_eq!(
+            metadata_instance_id("inst_0123456789ABCDEF0123456789abcdef"),
+            None
+        );
+        assert_eq!(metadata_instance_id("inst_0123456789abcdef"), None);
+        assert_eq!(metadata_instance_id("not-an-instance-id"), None);
     }
 }
 
