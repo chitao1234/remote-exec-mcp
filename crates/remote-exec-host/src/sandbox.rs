@@ -291,6 +291,20 @@ fn compile_root(access_label: &str, list_label: &str, raw: &str) -> Result<PathB
 
 pub(crate) fn canonicalize_for_sandbox(path: &Path) -> Result<PathBuf, SandboxError> {
     let normalized = host_path::lexical_normalize(path);
+    match std::fs::canonicalize(&normalized) {
+        Ok(canonical) => return Ok(host_path::lexical_normalize(&canonical)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(SandboxError::denied(format!(
+                "unable to canonicalize `{}`: {error}",
+                normalized.display()
+            )));
+        }
+    }
+
+    // A missing suffix or dangling link still needs component-wise handling
+    // to recover the canonical existing ancestor. Existing paths took the
+    // direct canonicalize path above.
     let mut probe = normalized.as_path();
     let mut missing_components = Vec::<OsString>::new();
 
