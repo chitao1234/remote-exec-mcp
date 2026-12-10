@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <new>
@@ -93,9 +94,12 @@ public:
     ~OwnedBytes() { destroy_storage(); }
 
     static OwnedBytes copy(ByteView bytes) {
-        return bytes.size
-                   ? OwnedBytes(std::vector<std::uint8_t>(bytes.data, bytes.data + bytes.size))
-                   : OwnedBytes();
+        if (!bytes.size)
+            return OwnedBytes();
+        assert(bytes.data != nullptr);
+        std::vector<std::uint8_t> copy(bytes.size);
+        std::memcpy(copy.data(), bytes.data, bytes.size);
+        return OwnedBytes(std::move(copy));
     }
     // A short read does not hand its whole reusable socket allocation to a
     // delayed consumer. Full blocks still move without copying their payload.

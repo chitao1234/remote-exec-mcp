@@ -140,6 +140,12 @@ void test_header_round_trip() {
     TEST_ASSERT_EQ((decoded.length), (update.length));
 }
 
+void test_owned_bytes_copy_from_an_offset_view() {
+    const std::uint8_t source[] = {0x10U, 0x21U, 0x32U, 0x43U, 0x54U, 0x65U};
+    auto copied = OwnedBytes::copy(ByteView(source + 1U, 4U));
+    TEST_ASSERT_EQ((copied.flatten()), (std::vector<std::uint8_t>{0x21U, 0x32U, 0x43U, 0x54U}));
+}
+
 void test_header_rejects() {
     FrameHeader decoded;
     const std::vector<std::uint8_t> header = make_header(0U, 0U, 0U, 1U, 0U);
@@ -974,6 +980,7 @@ int main() {
     test_tiny_reads_use_one_frame_assembly();
     test_stream_reader_preserves_partial_frames_and_owned_body();
     test_header_round_trip();
+    test_owned_bytes_copy_from_an_offset_view();
     test_header_rejects();
     test_handshake_and_bidirectional_data();
     test_send_window_exhaustion();
