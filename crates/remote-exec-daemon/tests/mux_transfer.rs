@@ -1000,13 +1000,10 @@ async fn compressed_import_keeps_original_raw_boundaries_across_native_pieces() 
         )
         .await
         .unwrap();
-        let mut encoded = Vec::new();
-        for half in original.chunks(128 * 1024) {
-            let mut compressor = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
-            compressor.include_checksum(true).unwrap();
-            compressor.write_all(half).unwrap();
-            encoded.extend(compressor.finish().unwrap());
-        }
+        let mut compressor = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+        compressor.include_checksum(true).unwrap();
+        compressor.write_all(&original).unwrap();
+        let mut encoded = compressor.finish().unwrap();
         assert!(encoded.len() > 64 * 1024);
         if case == "checksum" {
             *encoded.last_mut().unwrap() ^= 1;

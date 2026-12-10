@@ -25,7 +25,7 @@ impl DestinationPaths {
         &mut self,
         root: &Path,
         relative: &Path,
-        metadata_limit: u64,
+        resolve_existing_spelling: bool,
     ) -> Result<PathBuf, TransferError> {
         let mut path = root.to_path_buf();
         if !relative.as_os_str().is_empty()
@@ -55,10 +55,11 @@ impl DestinationPaths {
                             ExtensionValue::string(crate::host_path::display_path(&candidate)),
                         ));
                     }
-                    path.push(
-                        self.names
-                            .existing_name(&candidate, &metadata, metadata_limit)?,
-                    );
+                    path.push(self.names.existing_name(
+                        &candidate,
+                        &metadata,
+                        resolve_existing_spelling,
+                    )?);
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => path.push(name),
                 Err(error) => return Err(destination_path_error_at(&candidate, error)),

@@ -58,12 +58,9 @@ enum WriterOperation {
     Stop(DomainError),
 }
 
-enum WriterCommand {
-    Operation {
-        operation: WriterOperation,
-        ack: Option<oneshot::Sender<Result<(), DomainError>>>,
-    },
-    Cancel,
+struct WriterCommand {
+    operation: WriterOperation,
+    ack: Option<oneshot::Sender<Result<(), DomainError>>>,
 }
 
 type ImportOutcome = Result<TransferComplete, TransferFailure>;
@@ -134,24 +131,19 @@ impl ImportWriter {
         self.command(WriterOperation::EndEntry).await
     }
     pub async fn finish(&self) -> ImportOutcome {
-        match self.command(WriterOperation::Finish).await {
-            Ok(()) => self.completed().await,
-            Err(cause) => match self.completed().await {
-                Err(failure) => Err(failure),
-                Ok(snapshot) => Err(TransferFailure::with_snapshot(cause, snapshot)),
-            },
-        }
+        let _ = self.enqueue(WriterOperation::Finish).await;
+        self.completed().await
     }
-    pub fn cancel(&self) {
-        if self.outcome.borrow().is_some() {
-            return;
-        }
-        self.stop.cancel();
-        // Wake an idle blocking receiver. A full queue is already a wakeup.
-        let _ = self.command_tx.try_send(WriterCommand::Cancel);
+    pub async fn cancel(self) -> ImportOutcome {
+        let outcome = self.outcome.clone();
+        drop(self);
+        Self::wait_outcome(outcome).await
     }
     pub async fn completed(&self) -> ImportOutcome {
-        let mut outcome = self.outcome.clone();
+        Self::wait_outcome(self.outcome.clone()).await
+    }
+
+    async fn wait_outcome(mut outcome: watch::Receiver<Option<ImportOutcome>>) -> ImportOutcome {
         loop {
             if let Some(result) = outcome.borrow_and_update().clone() {
                 return result;
@@ -168,7 +160,7 @@ impl ImportWriter {
         }
     }
     pub async fn fail(&self, error: DomainError) -> TransferFailure {
-        let _ = self.command(WriterOperation::Stop(error)).await;
+        let _ = self.enqueue(WriterOperation::Stop(error)).await;
         match self.completed().await {
             Err(error) => error,
             Ok(summary) => TransferFailure::with_snapshot(
@@ -187,7 +179,7 @@ impl ImportWriter {
         let (ack, rx) = oneshot::channel();
         if self
             .command_tx
-            .send(WriterCommand::Operation {
+            .send(WriterCommand {
                 operation,
                 ack: Some(ack),
             })
@@ -215,7 +207,7 @@ impl ImportWriter {
         }
         if self
             .command_tx
-            .send(WriterCommand::Operation {
+            .send(WriterCommand {
                 operation,
                 ack: None,
             })
@@ -628,9 +620,7 @@ struct Writer {
     plan: ImportPlan,
     current: Option<CurrentEntry>,
     written: Vec<BTreeSet<PathBuf>>,
-    // Root locations are refreshed at their own start, then retained for later
-    // overlap checks. External changes to earlier roots are not re-resolved.
-    started_locations: Vec<Option<PathBuf>>,
+    started_roots: Vec<bool>,
     entries: u64,
     files: u64,
     directories: u64,
@@ -700,10 +690,12 @@ impl ChunkDecoder {
         let mut read = 0;
         loop {
             if active.remaining == Some(0) {
-                if read == bytes.len() {
-                    break;
+                if read != bytes.len() {
+                    return Err(TransferError::invalid_sequence(
+                        "compressed RawData contains more than one zstd frame",
+                    ));
                 }
-                self.context.reinit().map_err(decompression_error)?;
+                break;
             }
             let status = self
                 .context
@@ -766,7 +758,7 @@ impl Writer {
             plan,
             current: None,
             written: vec![BTreeSet::new(); root_count],
-            started_locations: vec![None; root_count],
+            started_roots: vec![false; root_count],
             entries: 0,
             files: 0,
             directories: 0,
@@ -783,12 +775,7 @@ impl Writer {
     }
 
     fn run(&mut self, mut rx: mpsc::Receiver<WriterCommand>) -> ImportOutcome {
-        while let Some(command) = rx.blocking_recv() {
-            let WriterCommand::Operation { operation, ack } = command else {
-                // Cancel is a control-plane wake, not a failed writer operation.
-                let error = self.failure(cancelled_error());
-                return Err(error);
-            };
+        while let Some(WriterCommand { operation, ack }) = rx.blocking_recv() {
             if self.stop.is_cancelled() || ack.as_ref().is_some_and(oneshot::Sender::is_closed) {
                 let error = self.failure(cancelled_error());
                 if let Some(ack) = ack {
@@ -807,24 +794,9 @@ impl Writer {
                 } => self.write_data(&bytes, body_bytes, first, end),
                 WriterOperation::EndEntry => self.end_entry(),
                 WriterOperation::Finish => {
-                    let result = self.finish().map_err(|error| self.failure(error.into()));
-                    if let Some(ack) = ack {
-                        let _ = ack.send(
-                            result
-                                .as_ref()
-                                .map(|_| ())
-                                .map_err(|failure| failure.cause.clone()),
-                        );
-                    }
-                    return result;
+                    return self.finish().map_err(|error| self.failure(error.into()));
                 }
-                WriterOperation::Stop(error) => {
-                    let error = self.failure(error);
-                    if let Some(ack) = ack {
-                        let _ = ack.send(Err(error.cause.clone()));
-                    }
-                    return Err(error);
-                }
+                WriterOperation::Stop(error) => return Err(self.failure(error)),
             };
             match result {
                 Ok(()) => {
@@ -846,23 +818,7 @@ impl Writer {
 
     fn failure(&mut self, error: DomainError) -> TransferFailure {
         self.current.take();
-        // Best-effort mode restoration releases what this failed operation
-        // still owns. It must not revise the already determined partial result.
         let partial = self.partial();
-        if !self.stop.is_cancelled() {
-            for index in 0..self.directory_modes.len() {
-                while !self.directory_modes[index].is_empty() && !self.stop.is_cancelled() {
-                    if let Err(cleanup) = self.finalize_directories(index) {
-                        if self.stop.is_cancelled() {
-                            break;
-                        }
-                        let failed = self.directory_modes[index].pop();
-                        let path = failed.as_ref().map(|(path, _)| path.display().to_string());
-                        tracing::warn!(?path, %cleanup, "failed to restore transfer directory mode after primary failure");
-                    }
-                }
-            }
-        }
         TransferFailure::with_snapshot(error, partial)
     }
 
@@ -873,7 +829,7 @@ impl Writer {
                 "transfer referenced an unknown root",
             ));
         }
-        if self.started_locations[index].is_some() {
+        if self.started_roots[index] {
             return Err(TransferError::invalid_sequence(
                 "transfer root started twice",
             ));
@@ -889,21 +845,10 @@ impl Writer {
             ));
         }
         check_cancel(&self.stop)?;
-        let root_path = &self.plan.root_paths[index];
-        let location = root_location(root_path, false)
-            .map_err(|error| destination_path_error_at(root_path, error))?;
-        for earlier in self.started_locations.iter().flatten() {
-            check_cancel(&self.stop)?;
-            if overlap(&location, earlier) {
-                return Err(TransferError::destination_exists(
-                    "transfer destination roots alias an earlier root",
-                ));
-            }
-        }
         if self.plan.overwrite != TransferOverwrite::Replace {
             self.commit_current_root()?;
         }
-        self.started_locations[index] = Some(location);
+        self.started_roots[index] = true;
         self.current_root = Some(index);
         Ok(())
     }
@@ -921,21 +866,20 @@ impl Writer {
                 "transfer entry referenced an unknown root",
             ));
         }
-        self.entries_started = self
-            .entries_started
-            .checked_add(1)
-            .ok_or_else(|| TransferError::limit_exceeded("entry count overflow"))?;
-        if self.entries_started > self.plan.limits.max_entries {
+        if self.entries_started == self.plan.limits.max_entries {
             return Err(TransferError::limit("max_entries"));
         }
+        self.entries_started += 1;
         if entry.rel_path.len() as u64 > self.plan.limits.max_path_bytes {
             return Err(TransferError::limit("max_path_bytes"));
         }
         let rel = safe_relative_path(&entry.rel_path)?;
         let root = self.plan.root_paths[index].clone();
-        let path = self
-            .destination_paths
-            .entry(&root, &rel, self.plan.limits.max_entries)?;
+        let path = self.destination_paths.entry(
+            &root,
+            &rel,
+            self.plan.overwrite == TransferOverwrite::Replace,
+        )?;
         let actual_rel = path
             .strip_prefix(&root)
             .map_err(|_| TransferError::internal("destination escaped its root"))?;
@@ -1049,18 +993,8 @@ impl Writer {
                 "transfer data arrived without a file entry",
             ));
         };
-        let entry_remaining = self
-            .plan
-            .limits
-            .max_entry_bytes
-            .checked_sub(current.written)
-            .ok_or_else(|| TransferError::limit_exceeded("entry byte limit exhausted"))?;
-        let total_remaining = self
-            .plan
-            .limits
-            .max_archive_bytes
-            .checked_sub(self.bytes)
-            .ok_or_else(|| TransferError::limit_exceeded("transfer byte budget exhausted"))?;
+        let entry_remaining = self.plan.limits.max_entry_bytes - current.written;
+        let total_remaining = self.plan.limits.max_archive_bytes - self.bytes;
         let data = match self.plan.compression {
             TransferCompression::None => {
                 if first && body_bytes as u64 > entry_remaining {
@@ -1156,7 +1090,7 @@ impl Writer {
             ));
         }
         check_cancel(&self.stop)?;
-        if self.started_locations.iter().any(Option::is_none) {
+        if self.started_roots.iter().any(|started| !started) {
             return Err(TransferError::invalid_sequence(
                 "transfer ended without all negotiated roots",
             ));
@@ -1534,10 +1468,9 @@ mod decoder_tests {
     }
 
     #[test]
-    fn compressed_unit_spans_pieces_and_concatenated_frames_without_early_output() {
+    fn compressed_unit_spans_pieces_and_rejects_a_second_frame() {
         let original = payload(remote_exec_proto::transfer::TRANSFER_CHUNK_BYTES);
-        let mut encoded = compressed(&original[..100_000]);
-        encoded.extend(compressed(&original[100_000..]));
+        let encoded = compressed(&original);
         let mut decoder = ChunkDecoder::new().unwrap();
         let count = encoded.chunks(64 * 1024).count();
         for (index, piece) in encoded.chunks(64 * 1024).enumerate() {
@@ -1550,6 +1483,15 @@ mod decoder_tests {
                 assert!(decoded.is_none());
             }
         }
+
+        let mut concatenated = encoded;
+        concatenated.extend(compressed(b"second frame"));
+        let mut decoder = ChunkDecoder::new().unwrap();
+        assert!(
+            decoder
+                .decode_piece(&concatenated, original.len(), true, true)
+                .is_err()
+        );
     }
 
     #[test]

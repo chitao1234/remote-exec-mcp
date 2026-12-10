@@ -376,8 +376,7 @@ pub(crate) async fn serve_import(
             }
         }
     }
-    writer.cancel();
-    let _ = writer.completed().await;
+    let _ = writer.cancel().await;
 }
 
 fn import_writer_ended(outcome: Result<TransferComplete, TransferFailure>) -> TransferFailure {

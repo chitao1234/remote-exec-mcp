@@ -73,18 +73,9 @@ pub async fn prepare_export(
     let worker = tokio::task::spawn_blocking(move || {
         prepare_export_sync(&context, sources, symlink_mode, exclude, &stop)
     });
-    let (ready, receiver) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let result = worker.await.unwrap_or_else(|error| {
-            Err(TransferError::internal(format!(
-                "transfer export prepare failed: {error}"
-            )))
-        });
-        let _ = ready.send(result);
-    });
-    receiver
-        .await
-        .map_err(|_| TransferError::internal("transfer export prepare stopped"))?
+    worker.await.map_err(|error| {
+        TransferError::internal(format!("transfer export prepare failed: {error}"))
+    })?
 }
 
 fn prepare_export_sync(
@@ -494,17 +485,15 @@ fn send_file(
         let permit = tokio::runtime::Handle::current()
             .block_on(sender.reserve())
             .map_err(|_| TransferError::failed("transfer export cancelled"))?;
-        // Use the initial size as a chunk-sizing hint. After that point, read
-        // one ordinary byte and continue in full chunks if the file grew.
+        // Use the initial size as a chunk-sizing hint, then continue in normal
+        // chunks until EOF if the file grew.
         let remaining_hint = size.saturating_sub(entry_bytes);
-        let wanted = if remaining_hint > 0 {
-            remaining_hint.min(EXPORT_CHUNK_BYTES as u64) as usize
-        } else if entry_bytes == size {
-            1
-        } else {
+        let wanted = if remaining_hint == 0 {
             EXPORT_CHUNK_BYTES
+        } else {
+            remaining_hint.min(EXPORT_CHUNK_BYTES as u64) as usize
         };
-        let read = if compressor.is_some() {
+        let read = if compressor.is_some() && remaining_hint > 0 {
             // Compression retains and reuses this initialized scratch.
             buffer.resize(wanted, 0);
             std::io::Read::read(&mut file, &mut buffer)
@@ -513,7 +502,10 @@ fn send_file(
             // File/Take's read_to_end appends initialized bytes into spare
             // capacity. This allocation moves to the consumer, so zeroing the
             // next owned chunk before the file overwrites it serves no purpose.
-            buffer.reserve(wanted);
+            buffer.clear();
+            if remaining_hint > 0 {
+                buffer.reserve(wanted);
+            }
             std::io::Read::read_to_end(
                 &mut std::io::Read::take(&mut file, wanted as u64),
                 &mut buffer,
@@ -523,21 +515,14 @@ fn send_file(
         if read == 0 {
             break;
         }
-        let next_entry_bytes = entry_bytes
-            .checked_add(read as u64)
-            .ok_or_else(|| TransferError::limit_exceeded("entry byte count overflow"))?;
-        if next_entry_bytes > counters.limits.max_entry_bytes {
+        if read as u64 > counters.limits.max_entry_bytes - entry_bytes {
             return Err(TransferError::limit("max_entry_bytes"));
         }
-        let next_total_bytes = counters
-            .bytes
-            .checked_add(read as u64)
-            .ok_or_else(|| TransferError::limit_exceeded("transfer byte count overflow"))?;
-        if next_total_bytes > counters.limits.max_archive_bytes {
+        if read as u64 > counters.limits.max_archive_bytes - counters.bytes {
             return Err(TransferError::limit("max_archive_bytes"));
         }
-        entry_bytes = next_entry_bytes;
-        counters.bytes = next_total_bytes;
+        entry_bytes += read as u64;
+        counters.bytes += read as u64;
         let chunk = if let Some(compressor) = compressor {
             compressor.compress(&buffer[..read]).map_err(|error| {
                 TransferError::internal(format!("transfer compression failed: {error}"))
@@ -590,13 +575,10 @@ struct Counters {
 
 impl Counters {
     fn start_entry(&mut self, entry: &EntryStart) -> Result<(), TransferError> {
-        self.entries = self
-            .entries
-            .checked_add(1)
-            .ok_or_else(|| TransferError::limit_exceeded("transfer entry count overflow"))?;
-        if self.entries > self.limits.max_entries {
+        if self.entries == self.limits.max_entries {
             return Err(TransferError::limit("max_entries"));
         }
+        self.entries += 1;
         check_path_budget(&entry.rel_path, self.limits.max_path_bytes)?;
         Ok(())
     }
