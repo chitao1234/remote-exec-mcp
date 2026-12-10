@@ -2,10 +2,10 @@
 
 #include <cstring>
 
-#include "core/text_file.h"
 #include "platform/scoped_file.h"
 #include "test_allocation.h"
 #include "test_filesystem.h"
+#include "test_text_encoding.h"
 
 namespace test_patch_codecs {
 
@@ -61,7 +61,6 @@ inline void run(const test_fs::path& root) {
         DetectedTextEncoding encoding;
         encoding.kind_id = little ? 1U : 2U;
         encoding.bom = little ? "\xff\xfe" : "\xfe\xff";
-        encoding.bom_length = 2U;
         check_load(path, encode_text(encoding, text), text, encoding.kind_id);
     }
 

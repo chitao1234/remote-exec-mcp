@@ -71,17 +71,12 @@ std::string read_file_bytes(
     std::string bytes;
     char buffer[8192];
     while (true) {
-        const std::uint64_t remaining = max_bytes - static_cast<std::uint64_t>(bytes.size());
-        // Read at most one byte beyond the budget to distinguish an exact-size
-        // file from one that grew after its metadata was checked.
-        const std::size_t wanted =
-            remaining < sizeof(buffer) ? static_cast<std::size_t>(remaining) + 1U : sizeof(buffer);
-        const std::size_t received = stdio_retry::fread_some(input.get(), buffer, wanted);
+        const auto received = stdio_retry::fread_some(input.get(), buffer, sizeof(buffer));
         if (received > 0U) {
             enforce_max_bytes(path, static_cast<std::uint64_t>(bytes.size()) + received, max_bytes);
             bytes.append(buffer, received);
         }
-        if (received < wanted) {
+        if (received < sizeof(buffer)) {
             if (std::ferror(input.get()) != 0) {
                 file_io_failed(RpcErrorCode::FileReadFailed, "read", path);
             }
@@ -173,24 +168,10 @@ TextFile decode_text(
     );
 }
 
-DetectedTextEncoding probe_encoding(
-    FILE* file,
-    const TextDecodeSettings& settings,
-    const std::string& path,
-    std::uint64_t max_bytes
-) {
+DetectedTextEncoding probe_encoding(FILE* file, const std::string& path) {
     try {
-        return probe_file_encoding(file, settings.allow_encoding_autodetect, max_bytes);
+        return probe_file_encoding(file);
     } catch (const TextFileError& error) {
-        if (error.kind() == TextFileError::TOO_LARGE)
-            throw FileFailure(
-                RpcErrorCode::FileTooLarge,
-                "file `" + path + "` exceeds max_read_bytes " + std::to_string(max_bytes),
-                path
-            )
-                .with_fact("phase", "read")
-                .with_fact("limit_resource", "file_bytes")
-                .with_fact("limit_bytes", max_bytes);
         if (error.kind() == TextFileError::READ_FAILED)
             throw FileFailure(
                 RpcErrorCode::FileReadFailed,
@@ -537,24 +518,6 @@ std::unique_ptr<FileReadStream> open_file_read(
     ));
 }
 
-FileReadOutcome read_file_text(
-    const PathResolutionContext& paths,
-    const TextDecodeSettings& settings,
-    const FileReadRequestSpec& request
-) {
-    auto source = open_file_read(paths, settings, request);
-    FileReadOutcome result;
-    std::string chunk;
-    while (source->next(&chunk))
-        result.output += chunk;
-    const auto& summary = source->completion();
-    result.lines_returned = summary.lines_returned;
-    result.has_total_lines = summary.has_total_lines;
-    result.total_lines = summary.total_lines;
-    result.eof = summary.eof;
-    return result;
-}
-
 struct FileWriteStream::Impl {
     ScopedFile file;
     std::string path;
@@ -604,31 +567,11 @@ struct FileWriteStream::Impl {
             size = combined.size();
             carry.clear();
         }
-        std::size_t valid = 0U;
-        while (valid < size) {
-            const auto lead = static_cast<unsigned char>(data[valid]);
-            const auto width = utf8_text::sequence_length(lead);
-            if (!width)
-                throw TextFileError(
-                    TextFileError::ENCODE_FAILED,
-                    "updated text is not valid UTF-8"
-                );
-            for (std::size_t i = 1U; i < width && valid + i < size; ++i)
-                if (!utf8_text::is_valid_sequence_byte(
-                        lead,
-                        i,
-                        static_cast<unsigned char>(data[valid + i])
-                    ))
-                    throw TextFileError(
-                        TextFileError::ENCODE_FAILED,
-                        "updated text is not valid UTF-8"
-                    );
-            if (width > size - valid)
-                break;
-            valid += width;
-        }
+        std::size_t valid;
+        if (!utf8_text::valid_prefix(data, size, &valid))
+            throw TextFileError(TextFileError::ENCODE_FAILED, "updated text is not valid UTF-8");
         carry.assign(data + valid, size - valid);
-        encoder.feed(data, valid, [&](const char* bytes, std::size_t count) {
+        encoder.feed_validated(data, valid, [&](const char* bytes, std::size_t count) {
             sink(bytes, count);
         });
     }
@@ -705,7 +648,7 @@ std::unique_ptr<FileWriteStream> open_file_write(
             ScopedFile old = authority.open_read(path);
             if (!old.valid())
                 file_io_failed(RpcErrorCode::FileReadFailed, "open for read", path);
-            encoding = probe_encoding(old.get(), settings, path, max_bytes);
+            encoding = probe_encoding(old.get(), path);
         }
     }
     auto file = authority.open_write(path, true);
@@ -721,27 +664,6 @@ std::unique_ptr<FileWriteStream> open_file_write(
     ));
     impl->sink(impl->encoding.bom.data(), impl->encoding.bom.size());
     return std::unique_ptr<FileWriteStream>(new FileWriteStream(std::move(impl)));
-}
-
-FileWriteOutcome write_file_text(
-    const PathResolutionContext& paths,
-    const TextDecodeSettings& settings,
-    const FileWriteRequestSpec& request
-) {
-    auto output = open_file_write(
-        paths,
-        settings,
-        request.path,
-        request.max_bytes,
-        request.content.size(),
-        request.encoding
-    );
-    for (std::size_t at = 0U; at < request.content.size();) {
-        const auto count = std::min<std::size_t>(32U * 1024U, request.content.size() - at);
-        output->write(request.content.data() + at, count);
-        at += count;
-    }
-    return output->finish();
 }
 
 FileEditOutcome edit_file_text(

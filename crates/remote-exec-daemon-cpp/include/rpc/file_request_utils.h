@@ -36,13 +36,6 @@ struct FileReadRequestSpec {
     std::string encoding;
 };
 
-struct FileWriteRequestSpec {
-    std::string path;
-    std::string content;
-    std::uint64_t max_bytes;
-    std::string encoding;
-};
-
 // A synchronous operation borrows its immutable request body. Reject temporary
 // strings so a spec cannot silently outlive an encoding scratch allocation.
 class TextView {

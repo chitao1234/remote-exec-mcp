@@ -1,5 +1,7 @@
 #pragma once
 
+#include "test_file_ops.h"
+
 #include "platform/path_encoding.h"
 #include "platform/platform_macro.h"
 

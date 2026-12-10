@@ -1,13 +1,15 @@
 #pragma once
 
+#include "test_file_ops.h"
+
 #include <string>
 
-#include "core/text_file.h"
 #include "policy/file_ops.h"
 #include "rpc/file_request_utils.h"
 #include "runtime/route_context.h"
 #include "test_assert.h"
 #include "test_filesystem.h"
+#include "test_text_encoding.h"
 
 inline void run_file_limit_tests() {
     const auto root = test_fs::unique_test_root("cpp-file-limits");
@@ -216,7 +218,6 @@ inline void run_file_limit_tests() {
         )
                             .encoding();
         encoding.bom.clear();
-        encoding.bom_length = 0U;
         auto source = encode_text(encoding, "first café\n" + std::string(512U * 1024U, 'x') + "\n");
         source.push_back('x');
         test_fs::write_file_bytes(file, source);

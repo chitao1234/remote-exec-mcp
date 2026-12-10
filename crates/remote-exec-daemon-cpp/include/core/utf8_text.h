@@ -59,20 +59,81 @@ inline bool is_valid_sequence_byte(unsigned char lead, std::size_t offset, unsig
     return is_continuation_byte(ch);
 }
 
-// Strict UTF-8 validation without allocating a decoded string.
-inline bool valid(const std::uint8_t* bytes, std::size_t size) {
-    for (std::size_t offset = 0U; offset < size;) {
-        const unsigned char lead = bytes[offset];
-        const std::size_t length = sequence_length(lead);
-        if (length == 0U || length > size - offset)
+// Scan complete UTF-8 sequences and leave an incomplete final sequence
+// unconsumed. False identifies malformed bytes after the valid prefix.
+inline bool valid_prefix(const char* bytes, std::size_t size, std::size_t* through) {
+    *through = 0U;
+    while (*through < size) {
+        const auto lead = static_cast<unsigned char>(bytes[*through]);
+        const auto width = sequence_length(lead);
+        if (!width)
             return false;
-        for (std::size_t index = 1U; index < length; ++index) {
-            if (!is_valid_sequence_byte(lead, index, bytes[offset + index]))
+        const auto remaining = size - *through;
+        for (std::size_t index = 1U; index < width && index < remaining; ++index)
+            if (!is_valid_sequence_byte(
+                    lead,
+                    index,
+                    static_cast<unsigned char>(bytes[*through + index])
+                ))
                 return false;
-        }
-        offset += length;
+        if (width > remaining)
+            break;
+        *through += width;
     }
     return true;
+}
+
+inline bool valid(const std::uint8_t* bytes, std::size_t size) {
+    std::size_t through;
+    return valid_prefix(reinterpret_cast<const char*>(bytes), size, &through) && through == size;
+}
+
+// Consume one scalar, leaving the offset unchanged on malformed input.
+inline bool next_code_point(
+    const char* bytes,
+    std::size_t size,
+    std::size_t* offset,
+    std::uint32_t* value
+) {
+    if (*offset == size)
+        return false;
+    const auto lead = static_cast<unsigned char>(bytes[*offset]);
+    const auto width = sequence_length(lead);
+    if (!width || width > size - *offset)
+        return false;
+    const unsigned char masks[] = {0U, 0x7fU, 0x1fU, 0x0fU, 0x07U};
+    std::uint32_t code_point = lead & masks[width];
+    for (std::size_t index = 1U; index < width; ++index) {
+        const auto byte = static_cast<unsigned char>(bytes[*offset + index]);
+        if (!is_valid_sequence_byte(lead, index, byte))
+            return false;
+        code_point = (code_point << 6U) | (byte & 0x3fU);
+    }
+    *offset += width;
+    *value = code_point;
+    return true;
+}
+
+inline void append_code_point(std::uint32_t code_point, std::string* out) {
+    if (code_point <= 0x7FU) {
+        out->push_back(static_cast<char>(code_point));
+        return;
+    }
+    if (code_point <= 0x7FFU) {
+        out->push_back(static_cast<char>(0xC0U | (code_point >> 6)));
+        out->push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
+        return;
+    }
+    if (code_point <= 0xFFFFU) {
+        out->push_back(static_cast<char>(0xE0U | (code_point >> 12)));
+        out->push_back(static_cast<char>(0x80U | ((code_point >> 6) & 0x3FU)));
+        out->push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
+        return;
+    }
+    out->push_back(static_cast<char>(0xF0U | (code_point >> 18)));
+    out->push_back(static_cast<char>(0x80U | ((code_point >> 12) & 0x3FU)));
+    out->push_back(static_cast<char>(0x80U | ((code_point >> 6) & 0x3FU)));
+    out->push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
 }
 
 // Native POSIX names and exception text can contain arbitrary bytes. This is

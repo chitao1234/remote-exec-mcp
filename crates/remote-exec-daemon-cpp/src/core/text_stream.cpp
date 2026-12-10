@@ -92,31 +92,6 @@ std::size_t sequence_size(
     return 0U;
 }
 
-struct Utf8Probe {
-    unsigned char lead = 0U;
-    std::size_t offset = 0U;
-    std::size_t length = 0U;
-    bool valid = true;
-    void feed(const char* bytes, std::size_t size) {
-        for (std::size_t i = 0U; valid && i < size; ++i) {
-            const auto byte = static_cast<unsigned char>(bytes[i]);
-            if (!offset) {
-                length = utf8_text::sequence_length(byte);
-                if (!length) {
-                    valid = false;
-                    break;
-                }
-                lead = byte;
-                if (length > 1U)
-                    offset = 1U;
-            } else if (!utf8_text::is_valid_sequence_byte(lead, offset, byte))
-                valid = false;
-            else if (++offset == length)
-                offset = 0U;
-        }
-    }
-};
-
 struct TextProbe {
     std::uint64_t controls = 0U;
     std::uint64_t characters = 0U;
@@ -183,7 +158,6 @@ DetectedTextEncoding classify_prefix(const char* bytes, std::size_t size, bool e
         && (std::memcmp(bytes, "\xff\xfe", 2U) == 0 || std::memcmp(bytes, "\xfe\xff", 2U) == 0)) {
         encoding.kind_id = static_cast<unsigned char>(bytes[0]) == 0xffU ? 1U : 2U;
         encoding.bom.assign(bytes, 2U);
-        encoding.bom_length = 2U;
         return encoding;
     }
 
@@ -219,9 +193,8 @@ DetectedTextEncoding classify_prefix(const char* bytes, std::size_t size, bool e
         break;
     }
 
-    Utf8Probe utf8;
-    utf8.feed(bytes, size);
-    if (utf8.valid && (!eof || !utf8.offset))
+    std::size_t through;
+    if (utf8_text::valid_prefix(bytes, size, &through) && (!eof || through == size))
         return encoding;
 
     std::size_t odd = 0U, even = 0U;
@@ -391,38 +364,24 @@ DetectedTextEncoding detect_file_encoding(FILE* file) {
     return classify_prefix(sample.data(), sample.size(), sample.size() < MAX_ENCODING_SAMPLE_BYTES);
 }
 
-DetectedTextEncoding probe_file_encoding(
-    FILE* file,
-    bool allow_autodetect,
-    std::uint64_t max_bytes
-) {
+DetectedTextEncoding probe_file_encoding(FILE* file) {
     try {
-        DetectedTextEncoding encoding;
-        if (allow_autodetect) {
-            const auto sample = read_encoding_sample(file);
-            const bool eof = sample.size() < MAX_ENCODING_SAMPLE_BYTES;
-            encoding = classify_prefix(sample.data(), sample.size(), eof);
-            if (encoding.kind_id == 0U) {
-                Utf8Probe utf8;
-                utf8.feed(sample.data(), sample.size());
-                if (!utf8.valid || (eof && utf8.offset))
-                    decode_failed("target file is not valid utf-8 text");
-            } else {
-                decode_checked(
-                    encoding,
-                    [&](const std::function<void(const char*, std::size_t, bool)>& visitor) {
-                        visit_text_bytes(sample.data(), sample.size(), eof, visitor);
-                    },
-                    [](const char*, std::size_t) {}
-                );
-            }
-        } else {
-            rewind_file(file);
-            Utf8Probe utf8;
-            scan(file, max_bytes, [&](const char* data, std::size_t size, bool) {
-                utf8.feed(data, size);
-            });
-            if (!utf8.valid || utf8.offset)
+        const auto sample = read_encoding_sample(file);
+        const bool eof = sample.size() < MAX_ENCODING_SAMPLE_BYTES;
+        const auto encoding = classify_prefix(sample.data(), sample.size(), eof);
+        if (encoding.kind_id != 0U) {
+            decode_checked(
+                encoding,
+                [&](const std::function<void(const char*, std::size_t, bool)>& visitor) {
+                    visit_text_bytes(sample.data(), sample.size(), eof, visitor);
+                },
+                [](const char*, std::size_t) {}
+            );
+        } else if (sample.compare(0U, 3U, "\xef\xbb\xbf") == 0) {
+            // BOM selection returns before checking the rest of the sample.
+            std::size_t through;
+            if (!utf8_text::valid_prefix(sample.data(), sample.size(), &through)
+                || (eof && through != sample.size()))
                 decode_failed("target file is not valid utf-8 text");
         }
         rewind_file(file);

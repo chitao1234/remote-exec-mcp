@@ -7,17 +7,8 @@
 #include "core/text_file.h"
 
 struct FileReadRequestSpec;
-struct FileWriteRequestSpec;
 struct FileEditRequestSpec;
 struct PathResolutionContext;
-
-struct FileReadOutcome {
-    std::string output;
-    std::uint64_t lines_returned;
-    std::uint64_t total_lines;
-    bool has_total_lines;
-    bool eof;
-};
 
 struct FileWriteOutcome {
     bool created;
@@ -98,18 +89,6 @@ std::unique_ptr<FileWriteStream> open_file_write(
     std::uint64_t max_bytes,
     std::uint64_t content_bytes,
     const std::string& encoding = std::string()
-);
-
-FileReadOutcome read_file_text(
-    const PathResolutionContext& paths,
-    const TextDecodeSettings& settings,
-    const FileReadRequestSpec& request
-);
-
-FileWriteOutcome write_file_text(
-    const PathResolutionContext& paths,
-    const TextDecodeSettings& settings,
-    const FileWriteRequestSpec& request
 );
 
 FileEditOutcome edit_file_text(

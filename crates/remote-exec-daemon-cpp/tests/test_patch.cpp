@@ -115,7 +115,7 @@ static void test_encoding_probe_preserves_native_read_failures() {
     TEST_ASSERT(input);
     std::string failure;
     try {
-        (void)probe_file_encoding(input, true, 1024U);
+        (void)probe_file_encoding(input);
     } catch (const TextFileError& error) {
         TEST_ASSERT_EQ((error.kind()), (TextFileError::READ_FAILED));
         failure = error.what();
@@ -131,7 +131,7 @@ static void test_encoding_probe_preserves_native_read_failures() {
     TEST_ASSERT(output);
     failure.clear();
     try {
-        (void)probe_file_encoding(output, true, 1024U);
+        (void)probe_file_encoding(output);
     } catch (const TextFileError& error) {
         TEST_ASSERT_EQ((error.kind()), (TextFileError::READ_FAILED));
         failure = error.what();
@@ -153,7 +153,8 @@ static void assert_text_ownership_and_chunk_encoding() {
     auto text = file.take_text();
     TEST_ASSERT_EQ((text.data()), (allocation));
     std::size_t emitted = 0U;
-    encode_text_span(encoding, text.data(), text.size(), [&](const char* bytes, std::size_t size) {
+    TextEncoder utf8_encoder(encoding);
+    utf8_encoder.feed(text.data(), text.size(), [&](const char* bytes, std::size_t size) {
         TEST_ASSERT_EQ((bytes), (allocation));
         emitted += size;
     });
@@ -173,15 +174,11 @@ static void assert_text_ownership_and_chunk_encoding() {
     const auto unicode = std::string(32U * 1024U - 1U, 'a') + "🙂中tail";
     std::string encoded = utf16.bom;
     std::size_t largest = 0U;
-    encode_text_span(
-        utf16,
-        unicode.data(),
-        unicode.size(),
-        [&](const char* bytes, std::size_t size) {
-            largest = std::max(largest, size);
-            encoded.append(bytes, size);
-        }
-    );
+    TextEncoder utf16_encoder(utf16);
+    utf16_encoder.feed(unicode.data(), unicode.size(), [&](const char* bytes, std::size_t size) {
+        largest = std::max(largest, size);
+        encoded.append(bytes, size);
+    });
     TEST_ASSERT_EQ((encoded), (encode_text(utf16, unicode)));
     TEST_ASSERT(largest <= 64U * 1024U);
     TEST_ASSERT_EQ((TextFile::from_bytes(std::move(encoded), true).text()), (unicode));
@@ -233,29 +230,15 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
     ScopedFile file(fs::open_file(path, "rb"));
     TEST_ASSERT(file.valid());
     TEST_ASSERT_EQ((std::fseek(file.get(), 3L, SEEK_SET)), (0));
-    const auto found = probe_file_encoding(file.get(), true, raw.size());
+    const auto found = probe_file_encoding(file.get());
     TEST_ASSERT(found.kind_id == utf16le.kind_id && found.bom == utf16le.bom);
     TEST_ASSERT_EQ((std::ftell(file.get())), (0L));
-    bool limited = false;
-    try {
-        probe_file_encoding(file.get(), false, raw.size() - 1U);
-    } catch (const TextFileError& error) {
-        limited = error.kind() == TextFileError::TOO_LARGE;
-    }
-    TEST_ASSERT(limited && std::ftell(file.get()) == 0L);
-    bool rejected = false;
-    try {
-        probe_file_encoding(file.get(), false, raw.size());
-    } catch (const TextFileError& error) {
-        rejected = error.kind() == TextFileError::DECODE_FAILED;
-    }
-    TEST_ASSERT(rejected && std::ftell(file.get()) == 0L);
     file.close();
     write_text(path, std::string("\xff\xfe\0\0\xe9\0", 6U));
     file.reset(fs::open_file(path, "rb"));
-    rejected = false;
+    bool rejected = false;
     try {
-        probe_file_encoding(file.get(), true, 100U);
+        probe_file_encoding(file.get());
     } catch (const TextFileError& error) {
         rejected = error.kind() == TextFileError::BINARY;
     }
@@ -353,7 +336,7 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
     write_text(path, long_iso_bytes);
     file.reset(fs::open_file(path, "rb"));
     TEST_ASSERT(file.valid());
-    const auto detected_iso = probe_file_encoding(file.get(), true, long_iso_bytes.size());
+    const auto detected_iso = probe_file_encoding(file.get());
     TEST_ASSERT_EQ((detected_iso.kind_id), (3U));
     TEST_ASSERT_EQ((detected_iso.legacy.id), (LEGACY_ENCODING_ISO_2022_JP));
     TEST_ASSERT_EQ((std::ftell(file.get())), (0L));

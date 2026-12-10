@@ -18,15 +18,13 @@
 // the bytes around the change.
 
 struct DetectedTextEncoding {
-    DetectedTextEncoding() : kind_id(0U), bom_length(0U) {}
+    DetectedTextEncoding() : kind_id(0U) {}
 
     // Stable identifier for the detected encoding. Only the decoder in this
     // translation unit interprets it.
     std::uint32_t kind_id;
     // Leading bytes reproduced verbatim when the text is written back.
     std::string bom;
-    // Length of the byte-order mark removed from the original content.
-    std::size_t bom_length;
     // Set when kind_id identifies a statistically detected legacy encoding.
     LegacyEncoding legacy;
 };
@@ -81,22 +79,6 @@ private:
 
 bool text_encoding_from_label(const std::string& label, DetectedTextEncoding* encoding);
 
-// True when decoded text looks like text rather than a binary blob: no NUL
-// bytes, and only a small share of control characters.
-bool looks_like_text(const std::string& text);
-
-// Encoding metadata is independent of the original file contents.
-std::string encode_text(const DetectedTextEncoding& encoding, const std::string& text);
-
-// Encode a complete UTF-8 span, without a BOM. The sink consumes each borrowed
-// chunk synchronously. Callers emit encoding.bom once at the file boundary.
-void encode_text_span(
-    const DetectedTextEncoding& encoding,
-    const char* text,
-    std::size_t size,
-    const std::function<void(const char*, std::size_t)>& sink
-);
-
 // Maintains stateful encoding state across text spans in one output file.
 class TextEncoder {
 public:
@@ -145,13 +127,8 @@ private:
 // Select an encoding using a bounded prefix, then rewind the descriptor.
 DetectedTextEncoding detect_file_encoding(FILE* file);
 
-// Check the old content before a full replacement. Autodetection checks only
-// the sample. With autodetection disabled, enforce the whole-source UTF-8 policy.
-DetectedTextEncoding probe_file_encoding(
-    FILE* file,
-    bool allow_autodetect,
-    std::uint64_t max_bytes
-);
+// Check the encoding of an old file from its bounded sample, then rewind.
+DetectedTextEncoding probe_file_encoding(FILE* file);
 
 class TextDecoder {
 public:
