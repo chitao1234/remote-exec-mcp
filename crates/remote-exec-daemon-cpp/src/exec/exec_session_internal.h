@@ -73,9 +73,7 @@ struct ExecSession {
     bool accepts_stdin = false; // Immutable launch capability, not a lifecycle mirror.
     bool output_finished = false;
     std::atomic<bool> process_exited{false};
-    std::atomic<bool> closing{false};
     std::atomic<bool> retiring{false};
-    std::atomic<bool> eviction_claimed{false};
     std::shared_ptr<const ProcessExitResult> process_exit;
     std::shared_ptr<ExecCloseRequest> close;
     std::shared_ptr<ExecCaptureBatch> capture;

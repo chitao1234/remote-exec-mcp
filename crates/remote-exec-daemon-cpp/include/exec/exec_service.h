@@ -160,7 +160,17 @@ public:
 private:
     // Called with mutex_ held.
     EventLoop* select_session_loop();
-    void admit_starts();
+    ExecRpcOutcome start_availability(const ExecStartWork& work) const;
+    void admit_starts(
+        const std::shared_ptr<ExecStartWork>& prepared_here = {},
+        std::shared_ptr<ExecStartRequestSpec> spec = {}
+    );
+    void submit_start(
+        const std::shared_ptr<ExecStartWork>& work,
+        void (ExecService::*stage)(const std::shared_ptr<ExecStartWork>&)
+    );
+    void fail_start(const std::shared_ptr<ExecStartWork>& work, const ExecRpcOutcome& error);
+    void prepare_start(const std::shared_ptr<ExecStartWork>& work);
     void launch_start(const std::shared_ptr<ExecStartWork>& work);
     void pump_controls(const std::shared_ptr<ExecSession>& session);
     void write_native_input(
@@ -231,8 +241,6 @@ private:
     bool allow_exec_;
     std::vector<EventLoop*> session_loops_;
     std::size_t next_session_loop_;
-    bool admission_pumping_ = false;
-    bool admission_requested_ = false;
     BlockingPool* pool_;
     ExecReplayRoot replay_root_;
 
