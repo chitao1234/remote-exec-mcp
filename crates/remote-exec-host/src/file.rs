@@ -20,6 +20,7 @@ use crate::text_file::{
     TextEncoding, TextFile, TextFileError, TextWriter, detect_file_encoding, probe_file_encoding,
 };
 
+const FILE_READ_BLOCK_BYTES: usize = 32 * 1024;
 const MAX_FILE_WRITE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_FILE_EDIT_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -57,17 +58,13 @@ pub struct FileReadStream {
     input: Box<[u8]>,
     input_at: usize,
     input_len: usize,
-    legacy: Option<LegacyReadDecoder>,
+    source_eof: bool,
+    decoder: encoding_rs::Decoder,
+    malformed: bool,
+    text_block: String,
+    text_at: usize,
     selection: ReadSelection,
     summary: Option<FileReadSummary>,
-}
-
-struct LegacyReadDecoder {
-    decoder: encoding_rs::Decoder,
-    output: Box<[u8]>,
-    at: usize,
-    len: usize,
-    finished: bool,
 }
 
 pub async fn open_file_read(
@@ -101,38 +98,32 @@ pub async fn open_file_read(
     let autodetect = state
         .config
         .experimental_apply_patch_target_encoding_autodetect;
-    let mut legacy = None;
-    if explicit_encoding.is_some() || autodetect {
-        let descriptor = if let Some(encoding) = explicit_encoding {
-            TextEncoding::from_encoding(encoding)
-        } else {
-            detect_file_encoding(&mut file)
-                .await
-                .map_err(|err| text_read_error(&path, err))?
-        };
-        if !matches!(descriptor, TextEncoding::Utf8) {
-            let bom = descriptor.bom().len() as u64;
-            if bom != 0 {
-                file.seek(std::io::SeekFrom::Start(bom))
-                    .await
-                    .map_err(|err| text_read_error(&path, TextFileError::Io(err)))?;
-            }
-            legacy = Some(LegacyReadDecoder {
-                decoder: descriptor.decoder(),
-                output: vec![0; 32 * 1024].into_boxed_slice(),
-                at: 0,
-                len: 0,
-                finished: false,
-            });
-        }
+    let encoding = if let Some(encoding) = explicit_encoding {
+        TextEncoding::from_encoding(encoding)
+    } else if autodetect {
+        detect_file_encoding(&mut file)
+            .await
+            .map_err(|err| text_read_error(&path, err))?
+    } else {
+        TextEncoding::Utf8
+    };
+    let bom = encoding.bom().len() as u64;
+    if bom != 0 {
+        file.seek(std::io::SeekFrom::Start(bom))
+            .await
+            .map_err(|err| text_read_error(&path, TextFileError::Io(err)))?;
     }
     Ok(FileReadStream {
         file,
         path,
-        input: vec![0; 32 * 1024].into_boxed_slice(),
+        input: vec![0; FILE_READ_BLOCK_BYTES].into_boxed_slice(),
         input_at: 0,
         input_len: 0,
-        legacy,
+        source_eof: false,
+        decoder: encoding.decoder(),
+        malformed: false,
+        text_block: String::with_capacity(FILE_READ_BLOCK_BYTES),
+        text_at: 0,
         selection: ReadSelection::new(req.offset, req.limit, max_response_bytes),
         summary: None,
     })
@@ -143,37 +134,10 @@ impl FileReadStream {
         self.summary
     }
 
-    async fn next_byte(&mut self) -> Result<Option<u8>, FileError> {
-        if self.legacy.is_some() {
-            return self.next_legacy_byte().await;
-        }
-        if self.input_at == self.input_len {
-            self.input_len = self
-                .file
-                .read(&mut self.input)
-                .await
-                .map_err(|err| text_read_error(&self.path, TextFileError::Io(err)))?;
-            self.input_at = 0;
-            if self.input_len == 0 {
-                return Ok(None);
-            }
-        }
-        let byte = self.input[self.input_at];
-        self.input_at += 1;
-        Ok(Some(byte))
-    }
-
-    async fn next_legacy_byte(&mut self) -> Result<Option<u8>, FileError> {
-        loop {
-            let legacy = self.legacy.as_mut().expect("legacy reader");
-            if legacy.at < legacy.len {
-                let byte = legacy.output[legacy.at];
-                legacy.at += 1;
-                return Ok(Some(byte));
-            }
-            if legacy.finished {
-                return Ok(None);
-            }
+    async fn refill_text_block(&mut self) -> Result<(), FileError> {
+        self.text_block.clear();
+        self.text_at = 0;
+        while self.text_block.is_empty() && !self.source_eof && !self.malformed {
             if self.input_at == self.input_len {
                 self.input_len = self
                     .file
@@ -181,21 +145,22 @@ impl FileReadStream {
                     .await
                     .map_err(|err| text_read_error(&self.path, TextFileError::Io(err)))?;
                 self.input_at = 0;
+                self.source_eof = self.input_len == 0;
             }
-            let (result, consumed, written) = legacy.decoder.decode_to_utf8_without_replacement(
+
+            let (result, consumed) = self.decoder.decode_to_string_without_replacement(
                 &self.input[self.input_at..self.input_len],
-                &mut legacy.output,
-                self.input_len == 0,
+                &mut self.text_block,
+                self.source_eof,
             );
             self.input_at += consumed;
-            legacy.at = 0;
-            legacy.len = written;
-            legacy.finished =
-                self.input_len == 0 && result == encoding_rs::DecoderResult::InputEmpty;
-            if matches!(result, encoding_rs::DecoderResult::Malformed(_, _)) {
+            self.malformed = matches!(result, encoding_rs::DecoderResult::Malformed(_, _));
+            // UTF-8 range reads may stop at a newline before the invalid bytes.
+            if self.malformed && self.decoder.encoding() != encoding_rs::UTF_8 {
                 return Err(self.invalid_text());
             }
         }
+        Ok(())
     }
 
     fn invalid_text(&self) -> FileError {
@@ -204,28 +169,6 @@ impl FileReadStream {
             self.path.display()
         ))
         .with_fact("path", ExtensionValue::string(self.path.to_string_lossy()))
-    }
-
-    async fn next_character(&mut self) -> Result<Option<char>, FileError> {
-        let Some(first) = self.next_byte().await? else {
-            return Ok(None);
-        };
-        if first < 0x80 {
-            return Ok(Some(char::from(first)));
-        }
-        let width = match first {
-            0xc2..=0xdf => 2,
-            0xe0..=0xef => 3,
-            0xf0..=0xf4 => 4,
-            _ => return Err(self.invalid_text()),
-        };
-        let mut bytes = [0u8; 4];
-        bytes[0] = first;
-        for byte in &mut bytes[1..width] {
-            *byte = self.next_byte().await?.ok_or_else(|| self.invalid_text())?;
-        }
-        let text = std::str::from_utf8(&bytes[..width]).map_err(|_| self.invalid_text())?;
-        Ok(text.chars().next())
     }
 
     pub async fn next_chunk(&mut self) -> Result<Option<String>, FileError> {
@@ -246,19 +189,24 @@ impl FileReadStream {
             return Ok(None);
         }
         let mut chunk = String::new();
-        while chunk.len() < 32 * 1024 {
+        while chunk.len() < FILE_READ_BLOCK_BYTES {
+            if self.text_at == self.text_block.len() {
+                self.refill_text_block().await?;
+            }
+            let text = &self.text_block[self.text_at..];
             if self.selection.range_finished() {
-                let eof = self.next_byte().await?.is_none();
-                let summary = self.selection.finish(eof, &mut chunk)?;
-                self.summary = Some(summary);
+                let eof = text.is_empty() && !self.malformed;
+                self.summary = Some(self.selection.finish(eof, &mut chunk)?);
                 break;
             }
-            let Some(character) = self.next_character().await? else {
-                let summary = self.selection.finish(true, &mut chunk)?;
-                self.summary = Some(summary);
+            if text.is_empty() {
+                if self.malformed {
+                    return Err(self.invalid_text());
+                }
+                self.summary = Some(self.selection.finish(true, &mut chunk)?);
                 break;
-            };
-            self.selection.push(character, &mut chunk)?;
+            }
+            self.text_at += self.selection.push_block(text, &mut chunk)?;
         }
         Ok((!chunk.is_empty()).then_some(chunk))
     }
@@ -309,30 +257,34 @@ impl ReadSelection {
     fn range_finished(&self) -> bool {
         self.line > self.end
     }
-    fn push(&mut self, ch: char, output: &mut String) -> Result<(), FileError> {
-        let selected = self.line >= self.start && self.line <= self.end;
-        if !self.active {
-            self.active = true;
-            if selected {
-                let separator = if self.returned == 0 { "" } else { "\n" };
-                self.append(&format!("{separator}{}: ", self.line), output)?;
-                self.returned += 1;
+    fn push_block(&mut self, text: &str, output: &mut String) -> Result<usize, FileError> {
+        let mut consumed = 0;
+        for segment in text.split_inclusive('\n') {
+            if self.range_finished() || output.len() >= FILE_READ_BLOCK_BYTES {
+                break;
             }
+            let end_of_line = segment.ends_with('\n');
+            if self.line >= self.start {
+                if !self.active {
+                    let separator = if self.returned == 0 { "" } else { "\n" };
+                    self.append(&format!("{separator}{}: ", self.line), output)?;
+                    self.returned += 1;
+                }
+
+                let body = segment.strip_suffix('\n').unwrap_or(segment);
+                if self.pending_cr && !body.is_empty() {
+                    self.append("\r", output)?;
+                }
+                let trimmed = body.strip_suffix('\r').unwrap_or(body);
+                // Keep a block's last CR until we know whether LF follows it.
+                self.pending_cr = !end_of_line && trimmed.len() != body.len();
+                self.append(trimmed, output)?;
+            }
+            self.active = !end_of_line;
+            self.line = self.line.saturating_add(u64::from(end_of_line));
+            consumed += segment.len();
         }
-        if ch == '\n' {
-            self.pending_cr = false;
-            self.active = false;
-            self.line = self.line.saturating_add(1);
-        } else if selected {
-            if self.pending_cr {
-                self.append("\r", output)?;
-            }
-            self.pending_cr = ch == '\r';
-            if !self.pending_cr {
-                self.append(ch.encode_utf8(&mut [0; 4]), output)?;
-            }
-        }
-        Ok(())
+        Ok(consumed)
     }
     fn finish(&mut self, eof: bool, output: &mut String) -> Result<FileReadSummary, FileError> {
         if self.pending_cr {
@@ -828,7 +780,7 @@ mod tests {
 
     #[tokio::test]
     async fn truncated_legacy_character_maps_to_file_decode_failed() {
-        use super::{FileReadStream, LegacyReadDecoder};
+        use super::FileReadStream;
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("legacy.txt");
         let expected_path = path.to_string_lossy().into_owned();
@@ -839,13 +791,11 @@ mod tests {
             input: vec![0; 32].into_boxed_slice(),
             input_at: 0,
             input_len: 0,
-            legacy: Some(LegacyReadDecoder {
-                decoder: encoding_rs::SHIFT_JIS.new_decoder_without_bom_handling(),
-                output: vec![0; 32].into_boxed_slice(),
-                at: 0,
-                len: 0,
-                finished: false,
-            }),
+            source_eof: false,
+            decoder: encoding_rs::SHIFT_JIS.new_decoder_without_bom_handling(),
+            malformed: false,
+            text_block: String::with_capacity(32),
+            text_at: 0,
             selection: ReadSelection::new(None, 2, 128),
             summary: None,
         };
@@ -904,9 +854,13 @@ mod tests {
     fn selected_lines_stream_crlf_and_unknown_total() {
         let mut selection = ReadSelection::new(Some(0), 2, 1024);
         let mut output = String::new();
-        for ch in "a\r\nb\n".chars() {
-            selection.push(ch, &mut output).unwrap();
-        }
+        assert_eq!(selection.push_block("a\r", &mut output).unwrap(), 2);
+        assert_eq!(
+            selection
+                .push_block("\nb\ninvalid tail", &mut output)
+                .unwrap(),
+            3
+        );
         assert!(selection.range_finished());
         let summary = selection.finish(false, &mut output).unwrap();
         assert_eq!(
