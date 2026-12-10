@@ -36,7 +36,7 @@ void validate_native_component(const std::string& part) {
 
 std::string actual_components(const std::string& path) {
     path_utils::AbsolutePathPrefix prefix;
-    if (!path_utils::parse_absolute_path_prefix(path, &prefix))
+    if (!path_utils::parse_absolute_path_prefix(path, prefix))
         throw TransferFailure(
             remote_exec::contract::RpcErrorCode::BadRequest,
             "transfer root path is not absolute"

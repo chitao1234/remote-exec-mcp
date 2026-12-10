@@ -213,7 +213,7 @@ NormalizedPathPrefix normalized_path_prefix(const std::string& raw, NormalizedPa
     }
 
     path_utils::AbsolutePathPrefix parsed_prefix;
-    if (!path_utils::parse_absolute_path_prefix(raw, &parsed_prefix)) {
+    if (!path_utils::parse_absolute_path_prefix(raw, parsed_prefix)) {
         throw std::runtime_error("absolute patch path is not supported");
     }
     prefix.value = parsed_prefix.value;

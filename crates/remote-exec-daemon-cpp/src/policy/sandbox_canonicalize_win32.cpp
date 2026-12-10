@@ -94,7 +94,7 @@ std::string long_windows_leaf_for_existing_path(const std::string& path) {
 std::string canonicalize_existing_windows_path(const std::string& path) {
     const std::string full = full_windows_path_for_existing_path(path);
     path_utils::AbsolutePathPrefix parsed;
-    if (!path_utils::parse_absolute_path_prefix(full, &parsed))
+    if (!path_utils::parse_absolute_path_prefix(full, parsed))
         throw SandboxError("canonical Windows path has no absolute root");
     // Drive and UNC-share roots are anchors, not entries to probe with
     // FindFirstFile. Resolve spelling/reparse status only below this root.

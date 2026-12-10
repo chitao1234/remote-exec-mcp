@@ -925,7 +925,7 @@ void test_transfer_converts_native_names_and_targets_at_wire_boundaries() {
         ("contents")
     );
     std::string target;
-    TEST_ASSERT(path_utils::read_symlink_target(native_destination + "/link", &target));
+    TEST_ASSERT(path_utils::read_symlink_target(native_destination + "/link", target));
     TEST_ASSERT_EQ((target), (native_name));
 
     // An unrepresentable link target must fail before replacing an existing

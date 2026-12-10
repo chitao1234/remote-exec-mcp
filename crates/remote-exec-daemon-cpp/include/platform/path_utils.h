@@ -48,7 +48,7 @@ char native_separator();
 bool is_separator(char ch);
 // Detects the absolute prefix of a path: "/" for POSIX roots, "C:\" for
 // Windows drive letters, and a complete server/share root for UNC paths.
-bool parse_absolute_path_prefix(const std::string& path, AbsolutePathPrefix* prefix);
+bool parse_absolute_path_prefix(const std::string& path, AbsolutePathPrefix& prefix);
 bool is_absolute_path(const std::string& path);
 // Native lexical components, without input aliases, filesystem lookups or
 // dot-component normalization. Roots have neither a parent nor a leaf.
@@ -67,11 +67,11 @@ FILE* open_file_exclusive(const std::string& path);
 bool path_metadata(const std::string& path, PathMetadata* metadata);
 bool path_metadata_no_follow(const std::string& path, PathMetadata* metadata);
 // Resolve an existing path through its final symbolic link or reparse point.
-bool resolve_followed_path(const std::string& path, std::string* resolved);
+bool resolve_followed_path(const std::string& path, std::string& resolved);
 // Wall-clock modification time in milliseconds since the Unix epoch.
 bool modified_time_ms(const std::string& path, std::uint64_t* time);
-bool file_identity(const std::string& path, FileIdentity* identity);
-bool file_identity_no_follow(const std::string& path, FileIdentity* identity);
+bool file_identity(const std::string& path, FileIdentity& identity);
+bool file_identity_no_follow(const std::string& path, FileIdentity& identity);
 // Native lookup spelling for one existing leaf, without enumerating its parent.
 // POSIX callers use their directory/identity cache when this is unavailable.
 bool native_entry_name(const std::string& path, std::string* name);
@@ -80,7 +80,7 @@ bool remove_directory(const std::string& path);
 bool remove_tree(const std::string& path);
 bool rename_path(const std::string& source, const std::string& destination);
 bool set_path_mode(const std::string& path, unsigned int mode);
-bool read_symlink_target(const std::string& path, std::string* target);
+bool read_symlink_target(const std::string& path, std::string& target);
 bool create_symlink(const std::string& target, const std::string& path);
 std::vector<DirectoryEntryInfo> read_directory_entries(
     const std::string& path,

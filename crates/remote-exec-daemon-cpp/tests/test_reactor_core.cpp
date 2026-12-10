@@ -194,6 +194,10 @@ int test_event_loop_observes_failed_nonblocking_connect() {
     SocketReadyEvents completion_events;
     TEST_ASSERT(loop.add(socket.get(), IO_WRITE, [&](const SocketReadyEvents& events) {
         completion_events = events;
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
+        errno = EDOM;
+        TEST_ASSERT_EQ((wait_socket_readable(socket.get(), 0U)), (1));
+#endif
         const SocketConnectResult result = finish_socket_connect(socket.get(), events);
         if (result.status == SocketConnectStatus::Pending)
             return;

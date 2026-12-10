@@ -102,7 +102,7 @@ void test_native_path_roots() {
     TEST_ASSERT(!path_utils::is_absolute_path("\\file"));
     TEST_ASSERT(!path_utils::is_absolute_path("/c/file"));
     path_utils::AbsolutePathPrefix prefix;
-    TEST_ASSERT(path_utils::parse_absolute_path_prefix("//server/share/dir/file", &prefix));
+    TEST_ASSERT(path_utils::parse_absolute_path_prefix("//server/share/dir/file", prefix));
     TEST_ASSERT_EQ((prefix.value), ("\\\\server\\share\\"));
     TEST_ASSERT(prefix.start == std::string("//server/share/").size());
     TEST_ASSERT(path_utils::parent_directory("//server/share/file") == prefix.value);
@@ -118,7 +118,7 @@ void test_native_path_roots() {
         path_utils::lexical_normalize("//server/share/a/../../file") == "\\\\server\\share\\file"
     );
     TEST_ASSERT_EQ((path_utils::lexical_normalize("C:/a/../../file")), ("C:\\file"));
-    TEST_ASSERT(path_utils::parse_absolute_path_prefix("\\\\?\\UNC\\server\\share\\dir", &prefix));
+    TEST_ASSERT(path_utils::parse_absolute_path_prefix("\\\\?\\UNC\\server\\share\\dir", prefix));
     TEST_ASSERT_EQ((prefix.value), ("\\\\?\\UNC\\server\\share\\"));
 #elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     TEST_ASSERT_EQ((path_utils::parent_directory("/file")), ("/"));
@@ -164,7 +164,7 @@ void test_cached_authorization_preserves_drive_root(const fs::path& root) {
     fs::create_directories(allowed);
     const std::string full_allowed = canonicalize_for_sandbox(allowed.string());
     path_utils::AbsolutePathPrefix prefix;
-    TEST_ASSERT(path_utils::parse_absolute_path_prefix(full_allowed, &prefix));
+    TEST_ASSERT(path_utils::parse_absolute_path_prefix(full_allowed, prefix));
     if (prefix.value.size() != 3U || prefix.value[1] != ':')
         return; // UNC shares have no drive-relative current-directory state.
     const std::string leaf =

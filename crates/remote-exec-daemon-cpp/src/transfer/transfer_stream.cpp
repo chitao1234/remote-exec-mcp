@@ -554,7 +554,7 @@ bool ExportStream::next_entry(ExportStep* step) {
             }
             if (export_request_.symlink_mode == TransferSymlinkMode::Preserve) {
                 std::string target;
-                if (!path_utils::read_symlink_target(path, &target)) {
+                if (!path_utils::read_symlink_target(path, target)) {
                     const int native_code = errno;
                     throw transfer_io_failure(
                         RpcErrorCode::FileReadFailed,
@@ -599,7 +599,7 @@ bool ExportStream::next_entry(ExportStep* step) {
             }
             path_utils::FileIdentity identity;
             const bool has_identity = export_request_.symlink_mode == TransferSymlinkMode::Follow
-                                      && path_utils::file_identity(path, &identity)
+                                      && path_utils::file_identity(path, identity)
                                       && identity.valid;
             const std::pair<unsigned long long, unsigned long long> key(
                 identity.device,
@@ -877,7 +877,7 @@ PreparedImport prepare_import(
     if (destination_is_symlink
         && destination_symlink_mode == remote_exec::wire::TransferDestinationSymlinkMode::Follow) {
         std::string followed_path;
-        if (!path_utils::resolve_followed_path(destination, &followed_path)) {
+        if (!path_utils::resolve_followed_path(destination, followed_path)) {
             throw TransferFailure(
                 RpcErrorCode::TransferDestinationUnsupported,
                 "unable to resolve destination symlink target"
@@ -1005,8 +1005,8 @@ PreparedImport prepare_import(
                 }
                 path_utils::FileIdentity source_id, destination_id;
                 if (root.kind == remote_exec::wire::RootKind::File
-                    && path_utils::file_identity_no_follow(source, &source_id)
-                    && path_utils::file_identity_no_follow(positions[i], &destination_id)
+                    && path_utils::file_identity_no_follow(source, source_id)
+                    && path_utils::file_identity_no_follow(positions[i], destination_id)
                     && source_id.device == destination_id.device
                     && source_id.file == destination_id.file) {
                     throw TransferFailure(
