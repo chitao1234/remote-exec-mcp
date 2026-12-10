@@ -799,8 +799,6 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
     work->run =
         [batch, malformed, incomplete, trailing](TransferBackend& backend, TransferResult& result) {
             for (std::size_t index = 0U; index < batch->size(); ++index) {
-                if (backend.stop->stopped())
-                    throw TransferFailure(RpcErrorCode::TransferFailed, "transfer cancelled");
                 const auto& message = (*batch)[index];
                 const auto kind = message.kind;
                 const auto& body = message.body;
@@ -818,9 +816,7 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
                         )
                     );
                 else if (kind == remote_exec::contract::MessageKind::RawData) {
-                    if (message.first)
-                        backend.writer->validate_data_length(message.body_length);
-                    backend.writer->data(body);
+                    backend.writer->data(body, message.first ? message.body_length : body.size());
                 } else if (kind == remote_exec::contract::MessageKind::EntryEnd) {
                     (void)decode_body<remote_exec::contract::MessageKind::EntryEnd>(
                         body,

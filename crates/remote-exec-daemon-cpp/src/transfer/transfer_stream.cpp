@@ -717,12 +717,11 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
             if (entry_phase_ == EntryPhase::File) {
                 const std::uint64_t remaining_hint =
                     entry_size_hint_ > entry_bytes_ ? entry_size_hint_ - entry_bytes_ : 0U;
-                const std::size_t wanted =
-                    remaining_hint > 0U
-                        ? static_cast<std::size_t>(
-                              std::min<std::uint64_t>(remaining_hint, EXPORT_CHUNK_BYTES)
-                          )
-                        : (entry_bytes_ == entry_size_hint_ ? 1U : EXPORT_CHUNK_BYTES);
+                const auto wanted =
+                    remaining_hint ? static_cast<std::size_t>(
+                                         std::min<std::uint64_t>(remaining_hint, EXPORT_CHUNK_BYTES)
+                                     )
+                                   : EXPORT_CHUNK_BYTES;
                 std::vector<std::uint8_t> buffer(wanted);
                 const std::size_t received =
                     stdio_retry::fread_some(file_, reinterpret_cast<char*>(buffer.data()), wanted);
@@ -1163,15 +1162,14 @@ void ImportWriter::begin_root(std::uint32_t root_index, const std::string& name)
     has_current_root_ = true;
 }
 
-void ImportWriter::ensure_parent(const std::string& path) {
-    check_active();
+bool ImportWriter::ensure_parent(const std::string& path) {
     const std::string parent = parent_of(path);
-    if (parent.empty() || path_exists_no_follow(parent)) {
-        return;
-    }
+    if (parent.empty() || path_exists_no_follow(parent))
+        return false;
     check_active();
     modified_ = true;
     path_utils::create_parent_directories(path);
+    return true;
 }
 
 void ImportWriter::remove_existing(const std::string& path) {
@@ -1219,7 +1217,7 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
             throw TransferFailure(RpcErrorCode::BadRequest, "symlink entry is missing a target");
         symlink_target = native_path(entry.symlink_target.value, plan_.filename_encoding);
     }
-    const std::string rel = entry_key(index, native_relative);
+    std::string rel = entry_key(index, native_relative);
     std::set<std::string>& written = written_[index];
     if (written.find(rel) != written.end()) {
         throw TransferFailure(
@@ -1233,7 +1231,7 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
     if (plan_.authorizer) {
         plan_.authorizer(path);
     }
-    ensure_parent(path);
+    const bool created_parents = ensure_parent(path);
     current_path_ = path;
     current_rel_ = rel;
     current_written_ = 0U;
@@ -1241,9 +1239,9 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
     current_mode_ = entry.mode.has ? entry.mode.value : 0U;
 
     if (entry.kind == remote_exec::wire::EntryKind::Directory) {
-        if (path_exists_no_follow(path) && !is_directory_no_follow(path)) {
-            path_utils::PathMetadata existing;
-            (void)path_utils::path_metadata_no_follow(path, &existing);
+        path_utils::PathMetadata existing;
+        bool exists = path_utils::path_metadata_no_follow(path, &existing);
+        if (exists && (!existing.is_directory || existing.is_symlink)) {
             if (plan_.overwrite == TransferOverwrite::Fail
                 || (!existing.is_symlink && plan_.overwrite != TransferOverwrite::Replace)) {
                 throw TransferFailure(
@@ -1252,17 +1250,18 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
                 );
             }
             remove_existing(path);
-        } else if (path_exists_no_follow(path) && plan_.overwrite == TransferOverwrite::Fail) {
+            exists = false;
+        } else if (exists && plan_.overwrite == TransferOverwrite::Fail) {
             throw TransferFailure(
                 RpcErrorCode::TransferDestinationExists,
                 "destination entry `" + path + "` already exists"
             );
         }
-        check_active();
-        if (!path_exists_no_follow(path)) {
+        if (!exists) {
+            check_active();
             modified_ = true;
+            transfer_filesystem::make_directory_if_missing(path);
         }
-        transfer_filesystem::make_directory_if_missing(path);
     } else if (entry.kind == remote_exec::wire::EntryKind::File) {
         path_utils::PathMetadata existing;
         if (path_utils::path_metadata_no_follow(path, &existing)) {
@@ -1320,9 +1319,18 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
     }
     ++accepted_entries_;
     // Entry keys, seen sets and pending modes share the admitted entry budget.
-    if (!rel.empty())
+    if (!rel.empty()) {
         names_->remember(path);
-    written.insert(entry_key(index, rel));
+        if (created_parents) {
+            // Implicit parents can acquire native spellings during creation.
+            rel = entry_key(index, rel);
+        } else {
+            const auto separator = rel.find_last_of('/');
+            const auto leaf = separator == std::string::npos ? 0U : separator + 1U;
+            rel.replace(leaf, std::string::npos, names_->actual(path));
+        }
+    }
+    written.insert(std::move(rel));
     entry_phase_ = entry.kind == remote_exec::wire::EntryKind::Directory ? EntryPhase::Directory
                    : entry.kind == remote_exec::wire::EntryKind::File    ? EntryPhase::File
                                                                          : EntryPhase::Symlink;
@@ -1356,7 +1364,8 @@ std::string ImportWriter::entry_key(std::size_t index, const std::string& relati
 }
 
 void ImportWriter::data(const std::vector<std::uint8_t>& bytes) {
-    data(ByteView(bytes.data(), bytes.size()));
+    validate_data_length(bytes.size());
+    write_data(ByteView(bytes.data(), bytes.size()));
 }
 void ImportWriter::validate_data_length(std::uint64_t length) const {
     check_active();
@@ -1378,38 +1387,15 @@ void ImportWriter::validate_data_length(std::uint64_t length) const {
             "max_archive_bytes"
         );
 }
-void ImportWriter::data(const OwnedBytes& bytes) {
-    validate_data_length(bytes.size());
-    bytes.for_each([this](ByteView part) { data(part); });
+void ImportWriter::data(const OwnedBytes& bytes, std::uint64_t length_to_check) {
+    // At the first piece, check the whole envelope before writing any bytes.
+    validate_data_length(std::max<std::uint64_t>(length_to_check, bytes.size()));
+    bytes.for_each([this](ByteView part) { write_data(part); });
 }
-void ImportWriter::data(ByteView bytes) {
-    check_active();
-    if (entry_phase_ != EntryPhase::File || current_file_ == nullptr) {
-        throw TransferFailure(
-            RpcErrorCode::BadRequest,
-            "transfer data arrived without a file entry"
-        );
-    }
-    if (current_written_ > plan_.limits.max_entry_bytes
-        || bytes.size > plan_.limits.max_entry_bytes - current_written_)
-        throw TransferFailure(
-            RpcErrorCode::TransferLimitExceeded,
-            "transfer entry exceeds transfer_limits.max_entry_bytes",
-            "limit_resource",
-            "max_entry_bytes"
-        );
-    if (bytes_ > plan_.limits.max_archive_bytes
-        || bytes.size > plan_.limits.max_archive_bytes - bytes_) {
-        throw TransferFailure(
-            RpcErrorCode::TransferLimitExceeded,
-            "transfer exceeds transfer_limits.max_archive_bytes",
-            "limit_resource",
-            "max_archive_bytes"
-        );
-    }
+void ImportWriter::write_data(ByteView bytes) {
     std::size_t offset = 0U;
     while (offset < bytes.size) {
-        check_active();
+        check_stop(plan_.stop);
         errno = 0;
         const std::size_t accepted = std::fwrite(
             bytes.data + offset,
