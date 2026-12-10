@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -261,13 +260,15 @@ DetectedTextEncoding request_text_encoding(const std::string& label) {
 struct FileReadStream::Impl {
     ScopedFile file;
     std::string path;
-    std::array<char, 32U * 1024U> input;
-    std::size_t input_at = 0U;
-    std::size_t input_size = 0U;
+    static constexpr std::size_t BLOCK_BYTES = 32U * 1024U;
+    std::array<char, BLOCK_BYTES + 3U> input;
     std::unique_ptr<TextDecoder> decoder;
     std::string decoded;
-    std::size_t decoded_at = 0U;
-    bool decoder_finished = false;
+    std::size_t text_at = 0U;
+    std::size_t text_size = 0U;
+    std::size_t carry_size = 0U;
+    bool source_eof = false;
+    bool malformed = false;
     std::uint64_t start;
     std::uint64_t end;
     std::uint64_t max_bytes;
@@ -306,9 +307,6 @@ struct FileReadStream::Impl {
             decode_failed(error.what());
         }
     }
-    void read_failed() const {
-        file_io_failed(RpcErrorCode::FileReadFailed, "open for read", path);
-    }
     void decode_failed(const std::string& cause = "invalid or incomplete Unicode") const {
         throw FileFailure(
             RpcErrorCode::FileDecodeFailed,
@@ -316,76 +314,38 @@ struct FileReadStream::Impl {
             path
         );
     }
-    int byte() {
-        if (decoder) {
-            while (decoded_at == decoded.size()) {
-                if (decoder_finished)
-                    return -1;
+    void refill() {
+        if (carry_size)
+            std::memmove(input.data(), input.data() + text_size, carry_size);
+        text_at = text_size = 0U;
+        while (!text_size && !source_eof && !malformed) {
+            const auto count =
+                stdio_retry::fread_some(file.get(), input.data() + carry_size, BLOCK_BYTES);
+            if (std::ferror(file.get()))
+                file_io_failed(RpcErrorCode::FileReadFailed, "read", path);
+            source_eof = std::feof(file.get()) != 0;
+            if (decoder) {
                 decoded.clear();
-                decoded_at = 0U;
-                const auto size = stdio_retry::fread_some(file.get(), input.data(), input.size());
-                if (std::ferror(file.get()))
-                    read_failed();
-                decoder_finished = std::feof(file.get()) != 0;
                 try {
                     decoder->feed(
                         input.data(),
-                        size,
-                        decoder_finished,
-                        [&](const char* bytes, std::size_t count) { decoded.append(bytes, count); }
+                        count,
+                        source_eof,
+                        [&](const char* bytes, std::size_t size) { decoded.append(bytes, size); }
                     );
-                } catch (const TextFileError&) {
-                    decode_failed(exception_message(std::current_exception()));
+                } catch (const TextFileError& error) {
+                    decode_failed(error.what());
                 }
+                text_size = decoded.size();
+            } else {
+                const auto total = count + carry_size;
+                malformed = !utf8_text::valid_prefix(input.data(), total, &text_size)
+                            || (source_eof && text_size != total);
+                carry_size = malformed ? 0U : total - text_size;
             }
-            return static_cast<unsigned char>(decoded[decoded_at++]);
         }
-        if (input_at == input_size) {
-            input_size = stdio_retry::fread_some(file.get(), input.data(), input.size());
-            input_at = 0U;
-            if (std::ferror(file.get()))
-                read_failed();
-            if (!input_size)
-                return -1;
-        }
-        return static_cast<unsigned char>(input[input_at++]);
     }
-    unsigned required_byte() {
-        const int value = byte();
-        if (value < 0)
-            decode_failed();
-        return static_cast<unsigned>(value);
-    }
-    bool character(std::string* text) {
-        const int first = byte();
-        if (first < 0)
-            return false;
-        if (decoder) {
-            // TextDecoder already validates and emits complete UTF-8
-            // sequences. Consume its current chunk without decoding it again.
-            const auto width = utf8_text::sequence_length(static_cast<unsigned char>(first));
-            assert(width && width - 1U <= decoded.size() - decoded_at);
-            text->append(decoded.data() + decoded_at - 1U, width);
-            decoded_at += width - 1U;
-            return true;
-        }
-        const auto width = utf8_text::sequence_length(static_cast<unsigned char>(first));
-        if (!width)
-            decode_failed();
-        text->push_back(static_cast<char>(first));
-        for (std::size_t i = 1U; i < width; ++i) {
-            const auto next = required_byte();
-            if (!utf8_text::is_valid_sequence_byte(
-                    static_cast<unsigned char>(first),
-                    i,
-                    static_cast<unsigned char>(next)
-                ))
-                decode_failed();
-            text->push_back(static_cast<char>(next));
-        }
-        return true;
-    }
-    void append(const std::string& text, std::string* chunk) {
+    void append_span(TextView text, std::string* chunk) {
         if (text.size() > max_bytes - emitted)
             throw FileFailure(
                 RpcErrorCode::FileTooLarge,
@@ -397,8 +357,9 @@ struct FileReadStream::Impl {
                 .with_fact("limit_bytes", max_bytes)
                 .with_fact("limit_resource", "formatted_bytes");
         emitted += text.size();
-        chunk->append(text);
+        chunk->append(text.data(), text.size());
     }
+    void append(const std::string& text, std::string* chunk) { append_span(TextView(text), chunk); }
     void finish(bool eof, std::string* chunk) {
         if (pending_cr) {
             append("\r", chunk);
@@ -433,35 +394,45 @@ struct FileReadStream::Impl {
         chunk->clear();
         if (done)
             return false;
-        while (chunk->size() < 32U * 1024U) {
+        while (chunk->size() < BLOCK_BYTES) {
+            if (text_at == text_size)
+                refill();
             if (line > end) {
-                finish(byte() < 0, chunk);
+                finish(text_at == text_size && !malformed, chunk);
                 break;
             }
-            std::string ch;
-            if (!character(&ch)) {
+            if (text_at == text_size) {
+                if (malformed)
+                    decode_failed();
                 finish(true, chunk);
                 break;
             }
-            const bool selected = line >= start;
-            if (!active) {
-                active = true;
-                if (selected) {
-                    append((summary.lines_returned ? "\n" : "") + format_u64(line) + ": ", chunk);
+
+            const char* data = decoder ? decoded.data() : input.data();
+            const TextView remaining(data + text_at, text_size - text_at);
+            const auto newline = remaining.find('\n', 0U);
+            const bool end_of_line = newline != std::string::npos;
+            const auto length = end_of_line ? newline : remaining.size();
+            if (line >= start) {
+                if (!active) {
+                    const auto number =
+                        (summary.lines_returned ? "\n" : "") + format_u64(line) + ": ";
+                    append(number, chunk);
                     ++summary.lines_returned;
                 }
-            }
-            if (ch == "\n") {
-                pending_cr = false;
-                active = false;
-                ++line;
-            } else if (selected) {
-                if (pending_cr)
+                if (pending_cr && length)
                     append("\r", chunk);
-                pending_cr = ch == "\r";
-                if (!pending_cr)
-                    append(ch, chunk);
+                const bool trailing_cr = length && remaining[length - 1U] == '\r';
+                pending_cr = !end_of_line && trailing_cr;
+                append_span(
+                    TextView(remaining.data(), length - static_cast<std::size_t>(trailing_cr)),
+                    chunk
+                );
             }
+            text_at += length + static_cast<std::size_t>(end_of_line);
+            active = !end_of_line;
+            if (end_of_line)
+                ++line;
         }
         return !chunk->empty();
     }

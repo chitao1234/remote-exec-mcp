@@ -166,6 +166,22 @@ inline void run_file_limit_tests() {
     TEST_ASSERT_EQ((last.output), ("2: b\n\n(EOF reached, file has 2 lines)"));
     TEST_ASSERT(last.has_total_lines && last.total_lines == 2U && last.eof);
 
+    // The selected CRLF crosses the read boundary, and the undecodable
+    // suffix shares the next block with the selected newline.
+    test_fs::write_file_bytes(file, std::string(32U * 1024U - 4U, 'x') + "\nab\r\n\xff");
+    const auto split = read_file_text(paths, settings, read);
+    TEST_ASSERT_EQ((split.output), ("2: ab\n\n(showing lines 2-2; total lines unknown)"));
+    TEST_ASSERT(!split.eof);
+    auto tail = read;
+    tail.offset = 3U;
+    bool malformed_tail = false;
+    try {
+        read_file_text(paths, settings, tail);
+    } catch (const FileFailure& error) {
+        malformed_tail = error.code == remote_exec::contract::RpcErrorCode::FileDecodeFailed;
+    }
+    TEST_ASSERT(malformed_tail);
+
     // The UTF-16 decoder retains byte order and surrogate state across the
     // same native read boundary used for UTF-8.
     std::string utf16("\xff\xfe", 2U);
