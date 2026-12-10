@@ -52,8 +52,6 @@ pub async fn read_image_local(
                 .with_fact("phase", ExtensionValue::string("metadata")),
         );
     }
-
-    check_bytes(path, path_metadata.len(), MAX_IMAGE_BYTES)?;
     let mut file = authority
         .open_read(&resolved_path)
         .await
@@ -62,6 +60,13 @@ pub async fn read_image_local(
         .metadata()
         .await
         .map_err(|err| image_io_error(path, "metadata", err))?;
+    if !source_metadata.is_file() {
+        return Err(
+            ImageError::not_file(format!("image path `{}` is not a file", path.display()))
+                .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+                .with_fact("phase", ExtensionValue::string("metadata")),
+        );
+    }
     let mut bytes = crate::bounded_read::read_up_to(&mut file, 32)
         .await
         .map_err(|err| image_io_error(path, "read", err))?;
@@ -237,34 +242,21 @@ fn render_image_bytes(
     if width == 0 || height == 0 {
         return Err(process_error(path, "empty image dimensions"));
     }
-    if width > MAX_DIMENSION
-        || height > MAX_DIMENSION
-        || u64::from(width) * u64::from(height) > MAX_PIXELS
-        || decoder.total_bytes() > MAX_DECODE_BYTES
-    {
-        let resource = if width > MAX_DIMENSION || height > MAX_DIMENSION {
-            "max_dimension"
-        } else if u64::from(width) * u64::from(height) > MAX_PIXELS {
-            "max_pixels"
-        } else {
-            "max_decode_bytes"
-        };
-        let limit = match resource {
-            "max_dimension" => u64::from(MAX_DIMENSION),
-            "max_pixels" => MAX_PIXELS,
-            _ => MAX_DECODE_BYTES,
-        };
-        let failure = ImageError::limit_exceeded("")
+    let dimension_limit = if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        Some(("max_dimension", u64::from(MAX_DIMENSION)))
+    } else {
+        None
+    };
+    let pixel_limit =
+        (u64::from(width) * u64::from(height) > MAX_PIXELS).then_some(("max_pixels", MAX_PIXELS));
+    if let Some((resource, limit)) = dimension_limit.or(pixel_limit) {
+        return Err(ImageError::limit_exceeded("")
             .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
             .with_fact("phase", ExtensionValue::string("decode"))
             .with_fact("limit_resource", ExtensionValue::string(resource))
             .with_fact("width", ExtensionValue::uint(u64::from(width)))
-            .with_fact("height", ExtensionValue::uint(u64::from(height)));
-        return Err(if resource == "max_decode_bytes" {
-            failure.with_fact("limit_bytes", ExtensionValue::uint(limit))
-        } else {
-            failure.with_fact("limit", ExtensionValue::uint(limit))
-        });
+            .with_fact("height", ExtensionValue::uint(u64::from(height)))
+            .with_fact("limit", ExtensionValue::uint(limit)));
     }
     if passthrough_format(source_format) {
         drop(decoder);

@@ -84,11 +84,11 @@ pub async fn open_file_read(
     let authority = PathAuthority::for_state(&state);
     let resolved = resolve_file_path(&authority, &req.path, SandboxAccess::Read)?;
     let path = resolved.path().to_path_buf();
-    let metadata = authority
+    let path_metadata = authority
         .stat(&resolved)
         .await
         .map_err(|err| metadata_error(&path, err))?;
-    if !metadata.is_file() {
+    if !path_metadata.is_file() {
         return Err(
             FileError::not_file(format!("file path `{}` is not a file", path.display()))
                 .with_fact("path", ExtensionValue::string(path.to_string_lossy())),
@@ -97,7 +97,7 @@ pub async fn open_file_read(
     let mut file = authority
         .open_read(&resolved)
         .await
-        .map_err(|err| text_read_error(&path, TextFileError::Io(err)))?;
+        .map_err(|err| metadata_error(&path, err))?;
     let autodetect = state
         .config
         .experimental_apply_patch_target_encoding_autodetect;
@@ -560,8 +560,6 @@ pub async fn edit_file_local(
             path.display()
         )));
     }
-    enforce_max_bytes(path, metadata.len(), MAX_FILE_EDIT_SOURCE_BYTES)?;
-
     let text = read_text_file_with_max_bytes(
         &state,
         &authority,
@@ -695,11 +693,17 @@ async fn read_text_file_with_max_bytes(
     let mut file = authority
         .open_read(resolved)
         .await
-        .map_err(|err| text_read_error(path, TextFileError::Io(err)))?;
+        .map_err(|err| metadata_error(path, err))?;
     let metadata = file
         .metadata()
         .await
-        .map_err(|err| text_read_error(path, TextFileError::Io(err)))?;
+        .map_err(|err| metadata_error(path, err))?;
+    if !metadata.is_file() {
+        return Err(FileError::not_file(format!(
+            "file path `{}` is not a file",
+            path.display()
+        )));
+    }
     enforce_max_bytes(path, metadata.len(), max_bytes)?;
     let bytes = crate::bounded_read::read_up_to(&mut file, max_bytes.saturating_add(1))
         .await
