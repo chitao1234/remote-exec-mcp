@@ -85,7 +85,7 @@ impl DaemonClient {
             _lifetime: Arc::new(ConnectionLifetime {
                 cancel,
                 slot: slot.clone(),
-                identity: identity,
+                identity,
                 task: std::sync::Mutex::new(Some(task)),
             }),
         })
