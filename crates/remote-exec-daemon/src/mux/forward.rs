@@ -15,7 +15,7 @@ use std::task::{Context, Poll};
 
 #[cfg(test)]
 use remote_exec_mux::read_frame;
-use remote_exec_mux::{FrameRead, FrameWrite, MuxHandle, MuxStream, write_message};
+use remote_exec_mux::{FrameRead, MuxHandle, MuxStream, write_message};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::RpcErrorCode;
@@ -1166,8 +1166,7 @@ async fn run_udp_listener(
         opened = handle.open_stream() => opened,
     };
     let mut stream = opened.context("opening UDP listener lane")?;
-    let minor = stream.protocol_minor();
-    let mut guard = stream.abort_guard();
+    let guard = stream.abort_guard();
     let accept = ForwardAccept {
         forward_id: forward_id.clone(),
         stream_seq: 0,
@@ -1179,146 +1178,28 @@ async fn run_udp_listener(
     };
     preface.context("sending UDP listener preface")?;
     diagnostics.connected();
-    stream.set_raw_data_limit(65_536);
-    let mut buffer = vec![0u8; 65_536];
-    let mut pending_header = None;
-    let mut outgoing = None;
-    let mut incoming: Option<(SocketAddr, Vec<u8>)> = None;
-    let mut peer_fin = false;
-    loop {
-        if peer_fin && outgoing.is_none() && incoming.is_none() {
-            if let Err(error) = guard.finish_terminal_ref(&mut stream).await {
-                tracing::debug!(%forward_id, %error, "UDP lane FIN failed after graceful completion");
-            }
-            return Ok(());
-        }
-        let event = tokio::select! {
-            _ = cancel.cancelled() => break,
-            event = std::future::poll_fn(|cx| {
-                let progress = remote_exec_mux::duplex::poll_duplex(
-                    &mut stream, cx, !peer_fin && incoming.is_none(),
-                );
-                let sent = match &incoming {
-                    Some((peer, body)) => match socket.poll_send_to(cx, body, *peer) {
-                        Poll::Ready(result) => Some(result), Poll::Pending => None,
-                    },
-                    None => None,
-                };
-                let received = if !peer_fin && outgoing.is_none() {
-                    let mut bytes = tokio::io::ReadBuf::new(&mut buffer);
-                    match socket.poll_recv_from(cx, &mut bytes) {
-                        Poll::Ready(result) => Some(result.map(|peer| (bytes.filled().len(), peer))),
-                        Poll::Pending => None,
-                    }
-                } else { None };
-                let progress = match progress { Poll::Ready(value) => Some(value), Poll::Pending => None };
-                if progress.is_some() || sent.is_some() || received.is_some() {
-                    Poll::Ready((progress, sent, received))
-                } else { Poll::Pending }
-            }) => event,
-        };
-        let (progress, sent, received) = event;
-        if let Some(result) = sent {
-            if let Err(error) = result {
-                let domain = system_error::write_error("udp listener", &error);
-                if !matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
-                ) {
-                    return Err(anyhow::Error::new(domain));
-                }
-            }
-            incoming = None;
-        }
-        if let Some(progress) = progress {
-            if let Some(result) = progress.flushed {
-                result.context("flushing UDP listener frame")?;
-                advance_datagram(&mut stream, &mut outgoing)
-                    .context("queuing UDP listener payload")?;
-            }
-            if let Some(frame) = progress.frame {
-                if matches!(frame, Err(remote_exec_mux::FrameError::Eof))
-                    && pending_header.is_none()
-                    && !stream.get_ref().get_ref().is_closed()
-                {
-                    peer_fin = true;
-                } else {
-                    let (kind, body) = datagram_frame(frame, pending_header.as_ref())?;
-                    let datagram = decode_datagram_frame(&mut pending_header, kind, body, minor)?;
-                    if let Some((peer, body)) = datagram {
-                        let peer = peer
-                            .parse::<SocketAddr>()
-                            .with_context(|| format!("invalid UDP reply peer `{peer}`"))?;
-                        incoming = Some((peer, body));
-                    }
-                }
-            }
-        }
-        if let Some(received) = received {
-            let (length, peer) = match received {
-                Ok(value) => value,
-                Err(error) => {
-                    let domain = system_error::read_error("udp listener", &error);
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
-                    ) {
-                        continue;
-                    }
-                    return Err(anyhow::Error::new(domain));
-                }
-            };
-            queue_datagram(
-                &mut stream,
-                &mut outgoing,
-                &peer.to_string(),
-                &buffer[..length],
-            )
-            .context("queuing UDP listener datagram")?;
-        }
-    }
-    Ok(())
+    relay_udp_lane(
+        &mut stream,
+        guard,
+        UdpEndpoint::Listener(&socket),
+        &cancel,
+        &diagnostics,
+    )
+    .await
 }
 
-/// One datagram owns its body while the header is pending, then transfers it
-/// into the stream. No next socket read is admitted until that body drains.
-enum PendingDatagram {
-    Header(remote_exec_proto::message_codec::MessageBody),
-    Payload,
-}
+const UDP_MAX_DATAGRAM: usize = 65_536;
+const UDP_SEND_TARGET: usize = 256 * 1024;
 
-fn queue_datagram(
-    stream: &mut MuxStream,
-    outgoing: &mut Option<PendingDatagram>,
-    peer: &str,
-    bytes: &[u8],
-) -> Result<(), remote_exec_mux::FrameError> {
-    debug_assert!(outgoing.is_none());
+fn queue_datagram(stream: &mut MuxStream, peer: String, bytes: &[u8]) -> anyhow::Result<()> {
     let header = message_codec::encode::<msg::DatagramHeader>(
         &DatagramHeader {
-            peer: peer.to_owned(),
+            peer,
             length: bytes.len() as u32,
         },
         stream.protocol_minor(),
-    )
-    .map_err(|error| {
-        remote_exec_mux::FrameError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-    })?;
-    stream.enqueue_encoded(header)?;
-    *outgoing = Some(PendingDatagram::Header(
-        remote_exec_proto::message_codec::MessageBody::new(bytes::Bytes::copy_from_slice(bytes)),
-    ));
-    Ok(())
-}
-
-fn advance_datagram(
-    stream: &mut MuxStream,
-    outgoing: &mut Option<PendingDatagram>,
-) -> Result<(), remote_exec_mux::FrameError> {
-    if let Some(PendingDatagram::Header(mut body)) = outgoing.take() {
-        stream.enqueue_owned_frame(MessageKind::RawData, &mut body)?;
-        *outgoing = Some(PendingDatagram::Payload);
-    }
+    )?;
+    stream.append_data_message(header, bytes::Bytes::copy_from_slice(bytes))?;
     Ok(())
 }
 
@@ -1360,17 +1241,9 @@ fn poll_udp_reply(
 }
 
 #[cfg(test)]
-async fn write_datagram(
-    stream: &mut MuxStream,
-    peer: &str,
-    bytes: &[u8],
-) -> Result<(), remote_exec_mux::FrameError> {
-    let mut outgoing = None;
-    queue_datagram(stream, &mut outgoing, peer, bytes)?;
-    while outgoing.is_some() {
-        remote_exec_mux::flush_frame(stream).await?;
-        advance_datagram(stream, &mut outgoing)?;
-    }
+async fn write_datagram(stream: &mut MuxStream, peer: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    queue_datagram(stream, peer.to_owned(), bytes)?;
+    remote_exec_mux::flush_frame(stream).await?;
     Ok(())
 }
 
@@ -1404,8 +1277,7 @@ async fn relay_udp_connect(
     connect_timeout: std::time::Duration,
     diagnostics: &RelayDiagnostics,
 ) -> anyhow::Result<()> {
-    let minor = stream.protocol_minor();
-    let mut guard = stream.abort_guard();
+    let guard = stream.abort_guard();
     let destination = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(()),
@@ -1417,146 +1289,259 @@ async fn relay_udp_connect(
         }
     };
     diagnostics.connected();
-    let mut peers: HashMap<String, UdpPeer> = HashMap::new();
-    let mut peer_order = VecDeque::new();
-    let mut sequence = 0u64;
-    stream.set_raw_data_limit(65_536);
-    let mut buffer = vec![0u8; 65_536];
-    let mut pending_header = None;
-    let mut outgoing = None;
-    let mut incoming: Option<(String, Vec<u8>)> = None;
-    let mut peer_fin = false;
-    loop {
-        if peer_fin && outgoing.is_none() && incoming.is_none() {
-            if let Err(error) = guard.finish_terminal_ref(&mut stream).await {
-                tracing::debug!(forward_id = %diagnostics.forward_id, %error, "UDP lane FIN failed after graceful completion");
+    relay_udp_lane(
+        &mut stream,
+        guard,
+        UdpEndpoint::Connect {
+            destination,
+            max_peers: max_udp_peers,
+            peers: HashMap::new(),
+            peer_order: VecDeque::new(),
+        },
+        &cancel,
+        diagnostics,
+    )
+    .await
+}
+
+enum UdpEndpoint<'a> {
+    Listener(&'a UdpSocket),
+    Connect {
+        destination: SocketAddr,
+        max_peers: usize,
+        peers: HashMap<String, UdpPeer>,
+        peer_order: VecDeque<String>,
+    },
+}
+
+enum UdpSendTarget {
+    Address(SocketAddr),
+    Peer(String),
+}
+
+impl UdpEndpoint<'_> {
+    async fn send_target(&mut self, peer: String, sequence: u64) -> anyhow::Result<UdpSendTarget> {
+        let Self::Connect {
+            destination,
+            max_peers,
+            peers,
+            peer_order,
+        } = self
+        else {
+            let address = peer
+                .parse()
+                .with_context(|| format!("invalid UDP reply peer `{peer}`"))?;
+            return Ok(UdpSendTarget::Address(address));
+        };
+        if !peers.contains_key(&peer) {
+            if peers.len() >= *max_peers {
+                if let Some(oldest) = peers
+                    .iter()
+                    .min_by_key(|(_, state)| state.last_used)
+                    .map(|(peer, _)| peer.clone())
+                {
+                    peers.remove(&oldest);
+                    peer_order.retain(|peer| peer != &oldest);
+                }
             }
-            return Ok(());
+            let family = if destination.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+            let socket = bind_udp_peer(family)
+                .await
+                .map_err(|error| system_error::bind_error(family, &error))?;
+            peers.insert(
+                peer.clone(),
+                UdpPeer {
+                    socket,
+                    last_used: sequence,
+                    #[cfg(test)]
+                    _lifetime: UDP_PEER_LIFETIME.try_with(Arc::clone).ok(),
+                },
+            );
+            peer_order.push_back(peer.clone());
         }
+        peers.get_mut(&peer).unwrap().last_used = sequence;
+        Ok(UdpSendTarget::Peer(peer))
+    }
+
+    fn poll_send(
+        &self,
+        target: &UdpSendTarget,
+        body: &[u8],
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<usize>> {
+        match (self, target) {
+            (Self::Listener(socket), UdpSendTarget::Address(peer)) => {
+                socket.poll_send_to(cx, body, *peer)
+            }
+            (
+                Self::Connect {
+                    destination, peers, ..
+                },
+                UdpSendTarget::Peer(peer),
+            ) => peers[peer].socket.poll_send_to(cx, body, *destination),
+            _ => unreachable!("UDP send target belongs to its endpoint"),
+        }
+    }
+
+    fn poll_recv(
+        &mut self,
+        buffer: &mut [u8],
+        cx: &mut Context<'_>,
+    ) -> Poll<(String, std::io::Result<usize>)> {
+        match self {
+            Self::Listener(socket) => {
+                let mut bytes = tokio::io::ReadBuf::new(buffer);
+                match std::task::ready!(socket.poll_recv_from(cx, &mut bytes)) {
+                    Ok(peer) => Poll::Ready((peer.to_string(), Ok(bytes.filled().len()))),
+                    Err(error) => Poll::Ready((String::new(), Err(error))),
+                }
+            }
+            Self::Connect {
+                peers, peer_order, ..
+            } => poll_udp_reply(peers, peer_order, buffer, cx),
+        }
+    }
+
+    fn socket_error(
+        &mut self,
+        peer: Option<&str>,
+        error: std::io::Error,
+        send: bool,
+        diagnostics: &RelayDiagnostics,
+    ) -> anyhow::Result<()> {
+        let endpoint = match self {
+            Self::Listener(_) => "udp listener",
+            Self::Connect {
+                peers, peer_order, ..
+            } => {
+                let peer = peer.expect("UDP connect socket has a peer");
+                peers.remove(peer);
+                peer_order.retain(|candidate| candidate != peer);
+                peer
+            }
+        };
+        let domain = if send {
+            system_error::write_error(endpoint, &error)
+        } else {
+            system_error::read_error(endpoint, &error)
+        };
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+        ) {
+            tracing::debug!(forward_id = %diagnostics.forward_id, %error, "UDP socket unreachable");
+        } else if matches!(self, Self::Listener(_)) {
+            return Err(domain.into());
+        } else {
+            diagnostics.failed(
+                if send {
+                    "UDP peer send"
+                } else {
+                    "UDP peer receive"
+                },
+                &domain.into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+async fn relay_udp_lane(
+    stream: &mut MuxStream,
+    mut guard: remote_exec_mux::StreamAbortGuard,
+    mut endpoint: UdpEndpoint<'_>,
+    cancel: &CancellationToken,
+    diagnostics: &RelayDiagnostics,
+) -> anyhow::Result<()> {
+    let minor = stream.protocol_minor();
+    stream.set_raw_data_limit(UDP_MAX_DATAGRAM as u64);
+    let mut buffer = vec![0u8; UDP_MAX_DATAGRAM];
+    let mut header = None;
+    let mut incoming: Option<(UdpSendTarget, Vec<u8>)> = None;
+    let mut sequence = 0u64;
+    loop {
         let (progress, sent, received) = tokio::select! {
-            _ = cancel.cancelled() => break,
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
             event = std::future::poll_fn(|cx| {
-                let progress = remote_exec_mux::duplex::poll_duplex(
-                    &mut stream, cx, !peer_fin && incoming.is_none(),
-                );
-                let sent = match &incoming {
-                    Some((peer, body)) => match peers.get(peer).expect("pending UDP peer").socket.poll_send_to(cx, body, destination) {
-                        Poll::Ready(result) => Some(result), Poll::Pending => None,
-                    },
-                    None => None,
+                let progress = remote_exec_mux::duplex::poll_duplex(stream, cx, incoming.is_none());
+                let sent = incoming.as_ref().map_or(Poll::Pending, |(target, body)| {
+                    endpoint.poll_send(target, body, cx)
+                });
+                // Leave at most one newly received datagram above the target.
+                let received = if stream.pending_write_bytes() < UDP_SEND_TARGET {
+                    endpoint.poll_recv(&mut buffer, cx)
+                } else {
+                    Poll::Pending
                 };
-                let received = if !peer_fin && outgoing.is_none() {
-                    match poll_udp_reply(&peers, &mut peer_order, &mut buffer, cx) {
-                        Poll::Ready(value) => Some(value), Poll::Pending => None,
-                    }
-                } else { None };
-                let progress = match progress { Poll::Ready(value) => Some(value), Poll::Pending => None };
-                if progress.is_some() || sent.is_some() || received.is_some() {
-                    Poll::Ready((progress, sent, received))
-                } else { Poll::Pending }
+                match (progress, sent, received) {
+                    (Poll::Pending, Poll::Pending, Poll::Pending) => Poll::Pending,
+                    results => Poll::Ready(results),
+                }
             }) => event,
         };
         sequence = sequence.saturating_add(1);
-        if let Some(result) = sent {
-            let (peer, _) = incoming.take().unwrap();
+        if let Poll::Ready(result) = sent {
+            let (target, _) = incoming.take().unwrap();
             if let Err(error) = result {
-                let domain = system_error::write_error(&destination.to_string(), &error);
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
-                ) {
-                    tracing::debug!(forward_id = %diagnostics.forward_id, system = ?domain.system, message = %domain.message, "UDP forward peer send failed");
-                } else {
-                    diagnostics.failed("UDP peer send", &anyhow::Error::new(domain));
-                }
-                peers.remove(&peer);
-                peer_order.retain(|candidate| candidate != &peer);
+                let peer = match &target {
+                    UdpSendTarget::Address(_) => None,
+                    UdpSendTarget::Peer(peer) => Some(peer.as_str()),
+                };
+                endpoint.socket_error(peer, error, true, diagnostics)?;
             }
         }
-        if let Some(progress) = progress {
+        if let Poll::Ready(progress) = progress {
             if let Some(result) = progress.flushed {
-                result?;
-                advance_datagram(&mut stream, &mut outgoing)?;
+                result.context("writing UDP lane")?;
             }
             if let Some(frame) = progress.frame {
                 if matches!(frame, Err(remote_exec_mux::FrameError::Eof))
-                    && pending_header.is_none()
+                    && header.is_none()
                     && !stream.get_ref().get_ref().is_closed()
                 {
-                    peer_fin = true;
-                } else {
-                    let (kind, body) = datagram_frame(frame, pending_header.as_ref())?;
-                    let datagram = decode_datagram_frame(&mut pending_header, kind, body, minor)?;
-                    if let Some((peer, body)) = datagram {
-                        if !peers.contains_key(&peer) {
-                            if peers.len() >= max_udp_peers {
-                                let oldest = peers
-                                    .iter()
-                                    .min_by_key(|(_, state)| state.last_used)
-                                    .map(|(peer, _)| peer.clone());
-                                if let Some(oldest) = oldest {
-                                    peers.remove(&oldest);
-                                    peer_order.retain(|candidate| candidate != &oldest);
-                                }
-                            }
-                            let family = if destination.is_ipv6() {
-                                "[::]:0"
-                            } else {
-                                "0.0.0.0:0"
-                            };
-                            let socket = tokio::select! {
-                                biased;
-                                _ = cancel.cancelled() => break,
-                                socket = bind_udp_peer(family) => socket.map_err(|error| anyhow::Error::new(system_error::bind_error(family, &error)))?,
-                            };
-                            peers.insert(
-                                peer.clone(),
-                                UdpPeer {
-                                    socket,
-                                    last_used: sequence,
-                                    #[cfg(test)]
-                                    _lifetime: UDP_PEER_LIFETIME.try_with(Arc::clone).ok(),
-                                },
-                            );
-                            peer_order.push_back(peer.clone());
-                        }
-                        peers.get_mut(&peer).unwrap().last_used = sequence;
-                        incoming = Some((peer, body));
-                    }
+                    // Shutdown flushes the frames already admitted to the writer.
+                    return tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Ok(()),
+                        result = guard.finish_ref(stream) => result.context("closing UDP lane"),
+                    };
+                }
+                let (kind, body) = datagram_frame(frame, header.as_ref())?;
+                if let Some((peer, body)) = decode_datagram_frame(&mut header, kind, body, minor)? {
+                    let target = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Ok(()),
+                        target = endpoint.send_target(peer, sequence) => target?,
+                    };
+                    incoming = Some((target, body));
                 }
             }
         }
-        if let Some((peer, received)) = received {
-            let length = match received {
-                Ok(length) => length,
-                Err(error) => {
-                    let domain = system_error::read_error(&peer, &error);
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
-                    ) {
-                        tracing::debug!(forward_id = %diagnostics.forward_id, system = ?domain.system, message = %domain.message, "UDP forward peer read failed");
-                    } else {
-                        diagnostics.failed("UDP peer receive", &anyhow::Error::new(domain));
+        if let Poll::Ready((peer, received)) = received {
+            match received {
+                Ok(length) => {
+                    if let UdpEndpoint::Connect { peers, .. } = &mut endpoint {
+                        if let Some(state) = peers.get_mut(&peer) {
+                            state.last_used = sequence;
+                        }
                     }
-                    peers.remove(&peer);
-                    peer_order.retain(|candidate| candidate != &peer);
-                    if incoming
-                        .as_ref()
-                        .is_some_and(|(pending, _)| pending == &peer)
+                    queue_datagram(stream, peer, &buffer[..length])?;
+                }
+                Err(error) => {
+                    endpoint.socket_error(Some(&peer), error, false, diagnostics)?;
+                    if matches!(&incoming, Some((UdpSendTarget::Peer(pending), _)) if pending == &peer)
                     {
                         incoming = None;
                     }
-                    continue;
                 }
-            };
-            if let Some(state) = peers.get_mut(&peer) {
-                state.last_used = sequence;
             }
-            queue_datagram(&mut stream, &mut outgoing, &peer, &buffer[..length])?;
         }
     }
-    Ok(())
 }
 
 /// Headers and payloads form one datagram; a new header cannot replace an
@@ -2379,6 +2364,36 @@ mod lifecycle_tests {
                 tokio::join!(client.wait_closed(), server.wait_closed());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn udp_writer_accepts_another_datagram_before_flushing() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, _, _) = remote_exec_mux::start_client(Box::new(client_io), Default::default());
+        let (server, mut inbound, _) =
+            remote_exec_mux::start_server(Box::new(server_io), Default::default());
+        let mut sender = client.open_stream().await.unwrap();
+        queue_datagram(&mut sender, "first".into(), b"hello").unwrap();
+        let first = sender.pending_write_bytes();
+        assert!(first > 0);
+        queue_datagram(&mut sender, "second".into(), b"").unwrap();
+        assert!(sender.pending_write_bytes() > first);
+        remote_exec_mux::flush_frame(&mut sender).await.unwrap();
+        assert_eq!(sender.pending_write_bytes(), 0);
+
+        let mut receiver = inbound.recv().await.unwrap();
+        for (peer, payload) in [("first", &b"hello"[..]), ("second", &b""[..])] {
+            let (kind, body) = read_frame(&mut receiver).await.unwrap();
+            assert_eq!(kind, MessageKind::DatagramHeader);
+            let header = message_codec::decode::<msg::DatagramHeader>(&body, 0).unwrap();
+            assert_eq!(header.peer, peer);
+            assert_eq!(header.length as usize, payload.len());
+            let (kind, body) = read_frame(&mut receiver).await.unwrap();
+            assert_eq!(kind, MessageKind::RawData);
+            assert_eq!(body, payload);
+        }
+        client.close();
+        server.close();
     }
 
     #[tokio::test]

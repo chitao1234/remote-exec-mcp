@@ -431,13 +431,16 @@ fn write_borrowed<W: AsyncWrite + Unpin>(
 enum SendState {
     #[default]
     Idle,
-    Pending(VecDeque<Bytes>),
+    Pending {
+        chunks: VecDeque<Bytes>,
+        bytes: usize,
+    },
     Failed,
 }
 
 impl SendState {
     fn pending(&self) -> bool {
-        matches!(self, Self::Pending(_))
+        matches!(self, Self::Pending { .. })
     }
     fn failed(&self) -> bool {
         matches!(self, Self::Failed)
@@ -445,13 +448,15 @@ impl SendState {
     fn enqueue(&mut self, kind: MessageKind, body: &mut MessageBody) -> Result<(), FrameError> {
         match self {
             Self::Failed => return Err(FrameError::Unusable),
-            Self::Pending(_) => return Err(FrameError::WritePending),
+            Self::Pending { .. } => return Err(FrameError::WritePending),
             Self::Idle => {}
         }
-        let prefix = encode_header(kind, body.len()).map_err(FrameError::Encode)?;
+        let body_bytes = body.len();
+        let prefix = encode_header(kind, body_bytes).map_err(FrameError::Encode)?;
+        let bytes = prefix.len() + body_bytes;
         let mut chunks = std::mem::take(body).into_chunks();
         chunks.push_front(prefix.into());
-        *self = Self::Pending(chunks);
+        *self = Self::Pending { chunks, bytes };
         Ok(())
     }
     fn poll<W: AsyncWrite + Unpin>(
@@ -478,10 +483,10 @@ impl SendState {
         cx: &mut Context<'_>,
         progressed: &mut bool,
     ) -> Poll<Result<(), FrameError>> {
-        let chunks = match self {
+        let (chunks, bytes) = match self {
             Self::Idle => return Poll::Ready(Ok(())),
             Self::Failed => return Poll::Ready(Err(FrameError::Unusable)),
-            Self::Pending(chunks) => chunks,
+            Self::Pending { chunks, bytes } => (chunks, bytes),
         };
         let mut budget = 64;
         let mut byte_budget = 256 * 1024;
@@ -498,6 +503,7 @@ impl SendState {
                 ));
             }
             *progressed = true;
+            *bytes -= written;
             byte_budget -= written;
         }
         ready!(Pin::new(io).poll_flush(cx))?;
@@ -603,6 +609,43 @@ impl<S> Framed<S> {
 
     pub fn protocol_minor(&self) -> u16 {
         self.protocol_minor.get()
+    }
+
+    /// Bytes still owned by the frame writer and waiting for transport admission.
+    pub fn pending_write_bytes(&self) -> usize {
+        match &self.send {
+            SendState::Pending { bytes, .. } => *bytes,
+            _ => 0,
+        }
+    }
+
+    /// Append a metadata frame and its RawData frame as one ordered unit.
+    /// Callers bound the queue using `pending_write_bytes` before reading data.
+    pub fn append_data_message(
+        &mut self,
+        message: EncodedMessage,
+        data: Bytes,
+    ) -> Result<(), FrameError> {
+        check_message_minor(message.kind(), self.protocol_minor())?;
+        check_message_minor(MessageKind::RawData, self.protocol_minor())?;
+        let mut prefix = remote_exec_proto::envelope::encode_frame(message.kind(), message.body())
+            .map_err(FrameError::Encode)?;
+        prefix.extend(encode_header(MessageKind::RawData, data.len()).map_err(FrameError::Encode)?);
+        if matches!(self.send, SendState::Idle) {
+            self.send = SendState::Pending {
+                chunks: VecDeque::new(),
+                bytes: 0,
+            };
+        }
+        let SendState::Pending { chunks, bytes } = &mut self.send else {
+            return Err(FrameError::Unusable);
+        };
+        *bytes += prefix.len() + data.len();
+        chunks.push_back(prefix.into());
+        if !data.is_empty() {
+            chunks.push_back(data);
+        }
+        Ok(())
     }
 
     pub(crate) fn with_protocol_minor_context(mut self, minor: ProtocolMinor) -> Self {
