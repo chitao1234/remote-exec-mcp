@@ -158,9 +158,10 @@ impl ReverseListenerConfig {
             "reverse listener `{name}`: registration_timeout_ms must be greater than zero"
         );
         anyhow::ensure!(
-            (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.max_connections),
+            (1..=tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize))
+                .contains(&self.max_connections),
             "reverse listener `{name}`: max_connections must be between 1 and {}",
-            tokio::sync::Semaphore::MAX_PERMITS
+            tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize)
         );
         match self.transport {
             ReverseTransport::Tls => anyhow::ensure!(

@@ -9,16 +9,14 @@ use remote_exec_proto::reverse::{
     MAX_REVERSE_REGISTRATION_BYTES, ReverseRegistration, ReverseRegistrationAck,
 };
 use remote_exec_util::reconnect_log::ReconnectLog;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 use crate::config::{DaemonConfig, DaemonTransport, ReverseConnectionConfig};
 
-trait ReverseIo: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T> ReverseIo for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
-type BoxIo = Box<dyn ReverseIo>;
+type BoxIo = remote_exec_mux::BoxedIo;
 
 pub(crate) async fn serve<F>(
     state: AppState,
@@ -107,47 +105,54 @@ async fn run_mux_lane(
     cancel: &CancellationToken,
     diagnostics: &mut ReconnectLog,
 ) -> anyhow::Result<()> {
+    let prepared_transport = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        result = prepare_reverse_transport(
+            reverse,
+            daemon_config.expected_broker_id.as_deref(),
+            daemon_config.allowed_brokers.as_deref(),
+        ) => match result {
+        Ok(transport) => transport,
+        Err(error) => {
+            log_candidate_failure(
+                diagnostics,
+                &daemon_config.target,
+                0,
+                &reverse.broker_addr,
+                &error,
+                false,
+            );
+            return Err(error);
+        }
+        },
+    };
     let mut last_error = None;
     for (index, address) in std::iter::once(reverse.broker_addr.as_str())
         .chain(reverse.alternative_addresses.iter().map(String::as_str))
         .enumerate()
     {
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(
-                reverse
-                    .connect_timeout_ms
-                    .saturating_add(reverse.registration_timeout_ms),
-            );
         let candidate = async {
-            let (mut io, authenticated_broker_id) = connect_reverse_candidate(
-                address,
-                reverse,
-                daemon_config.expected_broker_id.as_deref(),
-                daemon_config.allowed_brokers.as_deref(),
-            )
-            .await?;
+            let (mut io, authenticated_broker_id) =
+                connect_reverse_candidate(address, reverse, &prepared_transport).await?;
             register_lane(&mut io, &daemon_config, state.daemon_instance_id(), reverse).await?;
             Ok::<_, anyhow::Error>((io, authenticated_broker_id))
         };
         let result = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
-            result = tokio::time::timeout_at(deadline, candidate) => match result {
-                Ok(result) => result,
-                Err(error) => Err(anyhow::Error::new(error).context("reverse candidate admission timed out")),
-            },
+            result = candidate => result,
         };
         match result {
             Ok((io, authenticated_broker_id)) => {
                 tracing::debug!(target = %daemon_config.target, "reverse mux lane registered");
                 let result = crate::mux::serve_stream(
-                    Box::new(io),
+                    io,
                     state.clone(),
                     registry.clone(),
                     cancel.clone(),
                     daemon_config.daemon_id.clone(),
                     daemon_config.request_timeout(),
                     authenticated_broker_id,
-                    Some(deadline),
+                    None,
                     || {
                         let report = diagnostics.connected(index);
                         if report.recovered || report.changed_address {
@@ -169,13 +174,14 @@ async fn run_mux_lane(
                 let Err(error) = result else {
                     return Ok(());
                 };
+                let rejected = is_peer_rejection(&error);
                 log_candidate_failure(
                     diagnostics,
                     &daemon_config.target,
                     index,
                     address,
                     &error,
-                    true,
+                    rejected,
                 );
                 last_error = Some(error);
             }
@@ -210,7 +216,7 @@ fn log_candidate_failure(
             error = %format_args!("{error:#}"), suppressed_attempts = report.suppressed_attempts,
             "reverse broker candidate rejected; retry remains enabled");
     } else if report.visible {
-        tracing::warn!(target, candidate = address, candidate_index = index,
+        tracing::error!(target, candidate = address, candidate_index = index,
             error = %format_args!("{error:#}"), suppressed_attempts = report.suppressed_attempts,
             "reverse broker candidate failed; retry remains enabled");
     } else {
@@ -222,28 +228,32 @@ fn log_candidate_failure(
 async fn connect_reverse_candidate(
     address: &str,
     reverse: &ReverseConnectionConfig,
-    expected_broker_id: Option<&str>,
-    allowed_brokers: Option<&[String]>,
+    prepared_transport: &PreparedReverseTransport,
 ) -> anyhow::Result<(BoxIo, Option<String>)> {
-    let connect_timeout = Duration::from_millis(reverse.connect_timeout_ms);
-    let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(address))
+    let connect = async {
+        let stream = TcpStream::connect(address)
+            .await
+            .with_context(|| format!("connecting to reverse broker `{address}`"))?;
+        stream.set_nodelay(true)?;
+        connect_transport(stream, prepared_transport).await
+    };
+    tokio::time::timeout(Duration::from_millis(reverse.connect_timeout_ms), connect)
         .await
-        .with_context(|| format!("connecting to reverse broker `{address}` timed out"))??;
-    stream.set_nodelay(true)?;
-    let transport = tokio::time::timeout(
-        connect_timeout,
-        connect_transport(stream, reverse, expected_broker_id, allowed_brokers),
-    )
-    .await
-    .with_context(|| format!("reverse broker TLS handshake for `{address}` timed out"))??;
-    Ok(transport)
+        .with_context(|| format!("establishing reverse transport with `{address}` timed out"))?
 }
 
 fn is_peer_rejection(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::InvalidData)
+        cause.downcast_ref::<RegistrationRejected>().is_some()
+            || cause
+                .downcast_ref::<remote_exec_mux::MuxError>()
+                .is_some_and(|error| {
+                    matches!(
+                        error,
+                        remote_exec_mux::MuxError::Protocol(_)
+                            | remote_exec_mux::MuxError::PeerRejected { .. }
+                    )
+                })
     })
 }
 
@@ -297,31 +307,52 @@ async fn register_lane(
 }
 
 fn rejected_registration(message: impl Into<String>) -> anyhow::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into()).into()
+    anyhow::Error::new(RegistrationRejected(message.into()))
 }
 
-async fn connect_transport(
-    stream: TcpStream,
+#[derive(Debug)]
+struct RegistrationRejected(String);
+
+impl std::fmt::Display for RegistrationRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RegistrationRejected {}
+
+enum PreparedReverseTransport {
+    Http,
+    #[cfg(feature = "tls")]
+    Tls(PreparedReverseTls),
+}
+
+#[cfg(feature = "tls")]
+struct PreparedReverseTls {
+    connector: tokio_rustls::TlsConnector,
+    server_name: rustls::pki_types::ServerName<'static>,
+    require_principal: bool,
+}
+
+async fn prepare_reverse_transport(
     reverse: &ReverseConnectionConfig,
     expected_broker_id: Option<&str>,
     allowed_brokers: Option<&[String]>,
-) -> anyhow::Result<(BoxIo, Option<String>)> {
+) -> anyhow::Result<PreparedReverseTransport> {
     match reverse.transport {
-        DaemonTransport::Http => Ok((Box::new(stream), None)),
+        DaemonTransport::Http => Ok(PreparedReverseTransport::Http),
         DaemonTransport::Tls => {
-            connect_tls(stream, reverse, expected_broker_id, allowed_brokers).await
+            prepare_reverse_tls(reverse, expected_broker_id, allowed_brokers).await
         }
     }
 }
 
 #[cfg(feature = "tls")]
-async fn connect_tls(
-    stream: TcpStream,
+async fn prepare_reverse_tls(
     reverse: &ReverseConnectionConfig,
     expected_broker_id: Option<&str>,
     allowed_brokers: Option<&[String]>,
-) -> anyhow::Result<(BoxIo, Option<String>)> {
-    use rustls::RootCertStore;
+) -> anyhow::Result<PreparedReverseTransport> {
     use rustls::pki_types::ServerName;
 
     let tls = reverse
@@ -333,15 +364,9 @@ async fn connect_tls(
         tokio::fs::read(&tls.key_pem),
         tokio::fs::read(&tls.ca_pem),
     )?;
-    let mut cert_reader = cert_pem.as_slice();
-    let certs = rustls_pemfile::certs(&mut cert_reader).collect::<Result<Vec<_>, _>>()?;
-    let mut key_reader = key_pem.as_slice();
-    let key = rustls_pemfile::private_key(&mut key_reader)?.context("missing reverse TLS key")?;
-    let mut roots = RootCertStore::empty();
-    let mut ca_reader = ca_pem.as_slice();
-    for cert in rustls_pemfile::certs(&mut ca_reader) {
-        roots.add(cert?)?;
-    }
+    let certs = crate::tls::load_certs(&cert_pem)?;
+    let key = crate::tls::load_key(&key_pem)?;
+    let roots = crate::tls::load_roots(&ca_pem)?;
     let require_principal =
         expected_broker_id.is_some() || allowed_brokers.is_some_and(|allowed| !allowed.is_empty());
     let builder = if require_principal {
@@ -361,8 +386,43 @@ async fn connect_tls(
     };
     let server_name = ServerName::try_from(tls.server_name.clone())?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(builder));
-    let stream = connector.connect(server_name, stream).await?;
-    let authenticated_broker_id = if require_principal {
+    Ok(PreparedReverseTransport::Tls(PreparedReverseTls {
+        connector,
+        server_name,
+        require_principal,
+    }))
+}
+
+#[cfg(not(feature = "tls"))]
+async fn prepare_reverse_tls(
+    _: &ReverseConnectionConfig,
+    _: Option<&str>,
+    _: Option<&[String]>,
+) -> anyhow::Result<PreparedReverseTransport> {
+    anyhow::bail!("TLS reverse transport requires the remote-exec-daemon `tls` feature")
+}
+
+async fn connect_transport(
+    stream: TcpStream,
+    prepared: &PreparedReverseTransport,
+) -> anyhow::Result<(BoxIo, Option<String>)> {
+    match prepared {
+        PreparedReverseTransport::Http => Ok((Box::new(stream), None)),
+        #[cfg(feature = "tls")]
+        PreparedReverseTransport::Tls(tls) => connect_tls(stream, tls).await,
+    }
+}
+
+#[cfg(feature = "tls")]
+async fn connect_tls(
+    stream: TcpStream,
+    tls: &PreparedReverseTls,
+) -> anyhow::Result<(BoxIo, Option<String>)> {
+    let stream = tls
+        .connector
+        .connect(tls.server_name.clone(), stream)
+        .await?;
+    let authenticated_broker_id = if tls.require_principal {
         let certificate = stream
             .get_ref()
             .1
@@ -474,16 +534,6 @@ impl rustls::client::danger::ServerCertVerifier for ExpectedBrokerPrincipalVerif
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.algorithms.supported_schemes()
     }
-}
-
-#[cfg(not(feature = "tls"))]
-async fn connect_tls(
-    _: TcpStream,
-    _: &ReverseConnectionConfig,
-    _: Option<&str>,
-    _: Option<&[String]>,
-) -> anyhow::Result<(BoxIo, Option<String>)> {
-    anyhow::bail!("TLS reverse transport requires the remote-exec-daemon `tls` feature")
 }
 
 #[cfg(test)]
@@ -643,6 +693,23 @@ mod tests {
         register_lane(&mut io, &daemon, "daemon-instance", &reverse)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn rejection_logging_uses_protocol_errors_instead_of_io_error_kinds() {
+        assert!(is_peer_rejection(&rejected_registration("malformed ACK")));
+        assert!(is_peer_rejection(&anyhow::Error::new(
+            remote_exec_mux::MuxError::Protocol("invalid Hello".into())
+        )));
+        assert!(!is_peer_rejection(&anyhow::Error::new(
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "transport supplied this error kind",
+            )
+        )));
+        assert!(!is_peer_rejection(&anyhow::Error::new(
+            remote_exec_mux::MuxError::Closed
+        )));
     }
 
     #[tokio::test]
