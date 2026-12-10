@@ -48,7 +48,7 @@ pub(crate) struct ForwardManager {
 
 /// Forward records outlive the individual registration/removal waiter.
 pub(crate) struct ForwardRegistry {
-    entries: Mutex<HashMap<(String, String, bool), Arc<RetainedForward>>>,
+    entries: StdMutex<HashMap<(String, String, bool), Arc<RetainedForward>>>,
     detached_retention: std::time::Duration,
     jobs: StdMutex<JoinSet<()>>,
     maintenance_changed: Arc<Notify>,
@@ -193,8 +193,6 @@ enum ForwardState {
 struct PreparingForward {
     connection_id: String,
     cancel: CancellationToken,
-    accepted: CancellationToken,
-    prepared: StdMutex<Option<Result<PreparedListener, DomainError>>>,
 }
 
 struct OpenForward {
@@ -267,16 +265,16 @@ enum RetainedListener {
 
 type PreparedListener = (Option<String>, Option<RetainedListener>);
 
-/// A cancelled registration waiter abandons only its own provisional entry.
-struct RegistrationInterest {
-    cancel: CancellationToken,
-    accepted: bool,
+/// The registration future is the sole owner of its uncommitted socket.
+struct PendingRegistration {
+    registry: Arc<ForwardRegistry>,
+    entry: Option<Arc<RetainedForward>>,
 }
 
-impl Drop for RegistrationInterest {
+impl Drop for PendingRegistration {
     fn drop(&mut self) {
-        if !self.accepted {
-            self.cancel.cancel();
+        if let Some(entry) = self.entry.take() {
+            self.registry.finish(&entry);
         }
     }
 }
@@ -300,7 +298,7 @@ impl RetainedForward {
 impl ForwardRegistry {
     pub(crate) fn new(detached_retention: std::time::Duration) -> Arc<Self> {
         let registry = Arc::new(Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: StdMutex::new(HashMap::new()),
             detached_retention,
             jobs: StdMutex::new(JoinSet::new()),
             maintenance_changed: Arc::new(Notify::new()),
@@ -316,7 +314,7 @@ impl ForwardRegistry {
                     let Some(registry) = weak.upgrade() else {
                         break;
                     };
-                    let deadline = registry.sweep_expired().await;
+                    let deadline = registry.sweep_expired();
                     drop(registry);
                     // Poll the JoinSet itself: a notification sent from a job's
                     // final instruction can precede its actual task completion.
@@ -370,8 +368,8 @@ impl ForwardRegistry {
         self.maintenance_changed.notify_one();
     }
 
-    async fn finish(&self, entry: &Arc<RetainedForward>) {
-        let mut entries = self.entries.lock().await;
+    fn finish(&self, entry: &Arc<RetainedForward>) {
+        let mut entries = self.entries.lock().expect("forward registry poisoned");
         if entries
             .get(&entry.key())
             .is_some_and(|current| Arc::ptr_eq(current, entry))
@@ -400,13 +398,13 @@ impl ForwardRegistry {
                 workers.listener.take();
             }
             drop(open);
-            registry.finish(&entry).await;
+            registry.finish(&entry);
         });
     }
 
     pub(crate) async fn evict_owner(self: &Arc<Self>, owner_token: &str) {
         let closing = {
-            let entries = self.entries.lock().await;
+            let entries = self.entries.lock().expect("forward registry poisoned");
             let mut closing = Vec::new();
             for ((broker, _, _), entry) in entries.iter() {
                 if broker != owner_token {
@@ -431,8 +429,8 @@ impl ForwardRegistry {
         futures_util::future::join_all(closing.iter().map(|entry| entry.closed.cancelled())).await;
     }
 
-    async fn sweep_expired(self: &Arc<Self>) -> Option<std::time::Instant> {
-        let entries = self.entries.lock().await;
+    fn sweep_expired(self: &Arc<Self>) -> Option<std::time::Instant> {
+        let entries = self.entries.lock().expect("forward registry poisoned");
         let expired_at = std::time::Instant::now()
             .checked_sub(self.detached_retention)
             .unwrap_or_else(std::time::Instant::now);
@@ -512,258 +510,198 @@ impl ForwardManager {
             registration.forward_id.clone(),
             registration.role == ForwardRole::Connect,
         );
-        let mut prepare = Some(prepare);
-        loop {
-            let mut entries = self.registry.entries.lock().await;
-            if self.shutdown.is_cancelled() {
-                return Err(cancelled_registration());
+        let (entry, pending) = loop {
+            let entry = {
+                let mut entries = self
+                    .registry
+                    .entries
+                    .lock()
+                    .expect("forward registry poisoned");
+                if self.shutdown.is_cancelled() {
+                    return Err(cancelled_registration());
+                }
+                if let Some(entry) = entries.get(&key) {
+                    entry.clone()
+                } else {
+                    self.ownership.reserve_forward(&self.broker_id)?;
+                    let pending = Arc::new(PreparingForward {
+                        connection_id: self.connection_id.clone(),
+                        cancel: self.shutdown.child_token(),
+                    });
+                    let entry = Arc::new(RetainedForward {
+                        broker_id: self.broker_id.clone(),
+                        forward_id: registration.forward_id.clone(),
+                        role: registration.role,
+                        protocol: registration.protocol,
+                        connect_endpoint: registration.connect_endpoint.clone(),
+                        active_tcp_streams: Arc::new(AtomicUsize::new(0)),
+                        state: StdMutex::new(ForwardState::Opening(pending.clone())),
+                        changed: Notify::new(),
+                        closed: CancellationToken::new(),
+                        diagnostics: Arc::new(RelayDiagnostics::new(
+                            registration.forward_id.clone(),
+                            registration.role,
+                        )),
+                        reservation: StdMutex::new(Some(ForwardReservation {
+                            ownership: self.ownership.clone(),
+                            broker_id: self.broker_id.clone(),
+                        })),
+                    });
+                    entries.insert(key.clone(), entry.clone());
+                    break (entry, pending);
+                }
+            };
+            if entry.role != registration.role
+                || entry.protocol != registration.protocol
+                || entry.connect_endpoint != registration.connect_endpoint
+            {
+                return Err(DomainError::new(
+                    RpcErrorCode::ForwardAlreadyAttached,
+                    "forward role is already registered with different settings",
+                ));
             }
-            if let Some(entry) = entries.get(&key).cloned() {
-                if entry.role != registration.role
-                    || entry.protocol != registration.protocol
-                    || entry.connect_endpoint != registration.connect_endpoint
-                {
-                    return Err(DomainError::new(
-                        RpcErrorCode::ForwardAlreadyAttached,
-                        "forward role is already registered with different settings",
-                    ));
-                }
-                let notified = entry.changed.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                let resources = match &*entry.state() {
-                    ForwardState::Open(open) => Some(open.resources.clone()),
-                    _ => None,
-                };
-                drop(entries);
-                if let Some(resources) = resources {
-                    // Adoption takes workers before registry/state. Keep this
-                    // worker ownership through retirement, but release the
-                    // registry/state locks before waiting for those workers.
-                    let mut workers = tokio::select! {
-                        _ = self.shutdown.cancelled() => return Err(cancelled_registration()),
-                        workers = resources.workers.lock() => workers,
-                    };
-                    let retire = {
-                        let entries = self.registry.entries.lock().await;
-                        if self.shutdown.is_cancelled() {
-                            return Err(cancelled_registration());
-                        }
-                        let mut state = entry.state();
-                        match &mut *state {
-                            ForwardState::Open(open)
-                                if entries
-                                    .get(&key)
-                                    .is_some_and(|current| Arc::ptr_eq(current, &entry)) =>
-                            {
-                                if open.is_attached_to(&self.connection_id)
-                                    && !workers.listener_stopped()
-                                {
-                                    return Ok(resources.bound_endpoint.clone());
-                                }
-                                open.cancel.cancel();
-                                true
-                            }
-                            _ => false,
-                        }
-                    };
-                    if retire {
-                        workers.retire(&entry.forward_id).await;
-                        // Remove/sweep can enter Closing while retirement waits.
-                        // Revalidate the exact registry entry and Open state
-                        // before installing a new attachment under both locks.
-                        let entries = self.registry.entries.lock().await;
-                        if self.shutdown.is_cancelled() {
-                            return Err(cancelled_registration());
-                        }
-                        let mut state = entry.state();
-                        if let ForwardState::Open(open) = &mut *state {
-                            if entries
-                                .get(&key)
-                                .is_some_and(|current| Arc::ptr_eq(current, &entry))
-                            {
-                                open.connection_id = self.connection_id.clone();
-                                open.detached_at = None;
-                                self.registry.maintenance_changed.notify_one();
-                                open.cancel = self.shutdown.child_token();
-                                workers.listener_task = workers.listener.as_ref().map(|listener| {
-                                    spawn_listener_task(
-                                        self.handle.clone(),
-                                        entry.diagnostics.clone(),
-                                        listener,
-                                        entry.active_tcp_streams.clone(),
-                                        open.cancel.clone(),
-                                        self.max_active_tcp_streams,
-                                    )
-                                });
-                                return Ok(resources.bound_endpoint.clone());
-                            }
-                        }
-                    }
-                    continue;
-                }
-                tokio::select! {
-                    _ = self.shutdown.cancelled() => return Err(cancelled_registration()),
-                    _ = notified => {},
-                }
+            let notified = entry.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if entry.closed.is_cancelled() {
                 continue;
             }
-            self.ownership.reserve_forward(&self.broker_id)?;
-            let pending = Arc::new(PreparingForward {
-                connection_id: self.connection_id.clone(),
-                cancel: self.shutdown.child_token(),
-                accepted: CancellationToken::new(),
-                prepared: StdMutex::new(None),
-            });
-            let entry = Arc::new(RetainedForward {
-                broker_id: self.broker_id.clone(),
-                forward_id: registration.forward_id.clone(),
-                role: registration.role,
-                protocol: registration.protocol,
-                connect_endpoint: registration.connect_endpoint.clone(),
-                active_tcp_streams: Arc::new(AtomicUsize::new(0)),
-                state: StdMutex::new(ForwardState::Opening(pending.clone())),
-                changed: Notify::new(),
-                closed: CancellationToken::new(),
-                diagnostics: Arc::new(RelayDiagnostics::new(
-                    registration.forward_id.clone(),
-                    registration.role,
-                )),
-                reservation: StdMutex::new(Some(ForwardReservation {
-                    ownership: self.ownership.clone(),
-                    broker_id: self.broker_id.clone(),
-                })),
-            });
-            entries.insert(key.clone(), entry.clone());
-            let mut interest = RegistrationInterest {
-                cancel: pending.cancel.clone(),
-                accepted: false,
+            let resources = match &*entry.state() {
+                ForwardState::Open(open) => Some(open.resources.clone()),
+                _ => None,
             };
-            let registry = self.registry.clone();
-            let owner_entry = entry.clone();
-            let owner_pending = pending.clone();
-            let prepare = prepare.take().expect("one preparation per registration");
-            self.registry.spawn_job(async move {
-                let prepared = tokio::select! {
-                    _ = owner_pending.cancel.cancelled() => Err(cancelled_registration()),
-                    prepared = AssertUnwindSafe(prepare).catch_unwind() => match prepared {
-                        Ok(prepared) => prepared,
-                        Err(payload) => Err(DomainError::internal(RpcErrorCode::Internal,
-                            format!("forward preparation panicked: {}", remote_exec_util::panic_message(payload.as_ref())))),
-                    },
+            if let Some(resources) = resources {
+                // Adoption takes workers before registry/state. Keep this
+                // worker ownership through retirement, but release the
+                // registry/state locks before waiting for those workers.
+                let mut workers = tokio::select! {
+                    _ = self.shutdown.cancelled() => return Err(cancelled_registration()),
+                    workers = resources.workers.lock() => workers,
                 };
-                let mut prepared = Some(prepared);
-                {
-                    let entries = registry.entries.lock().await;
-                    let state = owner_entry.state();
-                    let current_record = entries
-                        .get(&owner_entry.key())
-                        .is_some_and(|current| Arc::ptr_eq(current, &owner_entry));
-                    let current_prepare = matches!(
-                        &*state,
-                        ForwardState::Opening(current) if Arc::ptr_eq(current, &owner_pending)
-                    );
-                    if current_record && current_prepare && !owner_pending.cancel.is_cancelled() {
-                        *owner_pending
-                            .prepared
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner()) = prepared.take();
-                    }
-                }
-                drop(prepared);
-                owner_entry.changed.notify_waiters();
-                loop {
-                    let notified = owner_entry.changed.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if owner_pending.accepted.is_cancelled() {
-                        return;
-                    }
-                    if owner_pending.cancel.is_cancelled() {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = owner_pending.cancel.cancelled() => break,
-                        _ = notified => {}
-                    }
-                }
-                // Remove may follow acceptance before this job is polled.
-                // The accepted listener's close job then owns final cleanup.
-                if owner_pending.accepted.is_cancelled() {
-                    return;
-                }
-                owner_pending
-                    .prepared
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .take();
-                registry.finish(&owner_entry).await;
-            });
-            drop(entries);
-            loop {
-                let notified = entry.changed.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                {
-                    let entries = self.registry.entries.lock().await;
-                    if pending.cancel.is_cancelled() {
+                let retire = {
+                    let entries = self
+                        .registry
+                        .entries
+                        .lock()
+                        .expect("forward registry poisoned");
+                    if self.shutdown.is_cancelled() {
                         return Err(cancelled_registration());
                     }
                     let mut state = entry.state();
-                    if !entries
-                        .get(&key)
-                        .is_some_and(|current| Arc::ptr_eq(current, &entry))
-                        || !matches!(&*state, ForwardState::Opening(current) if Arc::ptr_eq(current, &pending))
-                    {
+                    match &mut *state {
+                        ForwardState::Open(open)
+                            if entries
+                                .get(&key)
+                                .is_some_and(|current| Arc::ptr_eq(current, &entry)) =>
+                        {
+                            if open.is_attached_to(&self.connection_id)
+                                && !workers.listener_stopped()
+                            {
+                                return Ok(resources.bound_endpoint.clone());
+                            }
+                            open.cancel.cancel();
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if retire {
+                    workers.retire(&entry.forward_id).await;
+                    // Remove/sweep can enter Closing while retirement waits.
+                    // Revalidate the exact registry entry and Open state
+                    // before installing a new attachment under both locks.
+                    let entries = self
+                        .registry
+                        .entries
+                        .lock()
+                        .expect("forward registry poisoned");
+                    if self.shutdown.is_cancelled() {
                         return Err(cancelled_registration());
                     }
-                    let prepared = pending
-                        .prepared
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .take();
-                    if let Some(prepared) = prepared {
-                        let (bound_endpoint, listener) = prepared?;
-                        let cancel = pending.cancel.clone();
-                        let task = listener.as_ref().map(|listener| {
-                            spawn_listener_task(
-                                self.handle.clone(),
-                                entry.diagnostics.clone(),
-                                listener,
-                                entry.active_tcp_streams.clone(),
-                                cancel.clone(),
-                                self.max_active_tcp_streams,
-                            )
-                        });
-                        *state = ForwardState::Open(OpenForward {
-                            connection_id: self.connection_id.clone(),
-                            resources: Arc::new(ForwardResources {
-                                bound_endpoint: bound_endpoint.clone(),
-                                workers: Mutex::new(ForwardWorkers {
+                    let mut state = entry.state();
+                    if let ForwardState::Open(open) = &mut *state {
+                        if entries
+                            .get(&key)
+                            .is_some_and(|current| Arc::ptr_eq(current, &entry))
+                        {
+                            open.connection_id = self.connection_id.clone();
+                            open.detached_at = None;
+                            self.registry.maintenance_changed.notify_one();
+                            open.cancel = self.shutdown.child_token();
+                            workers.listener_task = workers.listener.as_ref().map(|listener| {
+                                spawn_listener_task(
+                                    self.handle.clone(),
+                                    entry.diagnostics.clone(),
                                     listener,
-                                    listener_task: task,
-                                    children: JoinSet::new(),
-                                }),
-                            }),
-                            cancel,
-                            detached_at: None,
-                        });
-                        interest.accepted = true;
-                        pending.accepted.cancel();
-                        entry.changed.notify_waiters();
-                        return Ok(bound_endpoint);
+                                    entry.active_tcp_streams.clone(),
+                                    open.cancel.clone(),
+                                    self.max_active_tcp_streams,
+                                )
+                            });
+                            return Ok(resources.bound_endpoint.clone());
+                        }
                     }
-                    drop(state);
-                    drop(entries);
                 }
-                tokio::select! { _ = pending.cancel.cancelled() => return Err(cancelled_registration()), _ = notified => {} }
+                continue;
             }
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return Err(cancelled_registration()),
+                _ = notified => {},
+            }
+            continue;
+        };
+        let mut registration = PendingRegistration {
+            registry: self.registry.clone(),
+            entry: Some(entry.clone()),
+        };
+        let (bound_endpoint, listener) = tokio::select! {
+            biased;
+            _ = pending.cancel.cancelled() => return Err(cancelled_registration()),
+            prepared = AssertUnwindSafe(prepare).catch_unwind() => match prepared {
+                Ok(result) => result?,
+                Err(payload) => return Err(DomainError::internal(RpcErrorCode::Internal,
+                    format!("forward preparation panicked: {}", remote_exec_util::panic_message(payload.as_ref())))),
+            },
+        };
+        let mut state = entry.state();
+        if pending.cancel.is_cancelled() || !matches!(&*state, ForwardState::Opening(_)) {
+            return Err(cancelled_registration());
         }
+        let task = listener.as_ref().map(|listener| {
+            spawn_listener_task(
+                self.handle.clone(),
+                entry.diagnostics.clone(),
+                listener,
+                entry.active_tcp_streams.clone(),
+                pending.cancel.clone(),
+                self.max_active_tcp_streams,
+            )
+        });
+        *state = ForwardState::Open(OpenForward {
+            connection_id: self.connection_id.clone(),
+            resources: Arc::new(ForwardResources {
+                bound_endpoint: bound_endpoint.clone(),
+                workers: Mutex::new(ForwardWorkers {
+                    listener,
+                    listener_task: task,
+                    children: JoinSet::new(),
+                }),
+            }),
+            cancel: pending.cancel.clone(),
+            detached_at: None,
+        });
+        registration.entry.take();
+        entry.changed.notify_waiters();
+        Ok(bound_endpoint)
     }
 
     pub(crate) async fn remove(self: &Arc<Self>, forward_id: &str) {
         let closing = {
-            let entries = self.registry.entries.lock().await;
+            let entries = self
+                .registry
+                .entries
+                .lock()
+                .expect("forward registry poisoned");
             if self.shutdown.is_cancelled() {
                 return;
             }
@@ -805,7 +743,11 @@ impl ForwardManager {
     /// registrations were never accepted and are cancelled instead.
     pub(crate) async fn release_all(&self) {
         let retiring = {
-            let entries = self.registry.entries.lock().await;
+            let entries = self
+                .registry
+                .entries
+                .lock()
+                .expect("forward registry poisoned");
             let now = std::time::Instant::now();
             let mut retiring = Vec::new();
             for entry in entries.values() {
@@ -850,7 +792,11 @@ impl ForwardManager {
             return;
         }
         let entry = {
-            let entries = self.registry.entries.lock().await;
+            let entries = self
+                .registry
+                .entries
+                .lock()
+                .expect("forward registry poisoned");
             entries
                 .get(&(self.broker_id.clone(), dial.forward_id.clone(), true))
                 .cloned()
@@ -1860,7 +1806,7 @@ mod lifecycle_tests {
             .registry
             .entries
             .lock()
-            .await
+            .expect("forward registry poisoned")
             .get(&(
                 manager.broker_id.clone(),
                 id.to_string(),
@@ -1941,7 +1887,7 @@ mod lifecycle_tests {
         } else {
             panic!("accepted listener must remain retained after detach");
         }
-        manager.registry.sweep_expired().await;
+        manager.registry.sweep_expired();
         assert!(!entry.closed.is_cancelled());
         assert!(
             listener.upgrade().is_some(),
@@ -2024,7 +1970,14 @@ mod lifecycle_tests {
         tokio::time::timeout(Duration::from_secs(1), entry.closed.cancelled())
             .await
             .unwrap();
-        assert!(manager.registry.entries.lock().await.is_empty());
+        assert!(
+            manager
+                .registry
+                .entries
+                .lock()
+                .expect("forward registry poisoned")
+                .is_empty()
+        );
         manager
             .register(registration("next", ForwardRole::Connect))
             .await
@@ -2075,7 +2028,13 @@ mod lifecycle_tests {
             entry.closed.cancelled().await;
             assert!(weak_listener.upgrade().is_none());
             assert!(release_tx.send(()).is_err());
-            assert!(old.registry.entries.lock().await.is_empty());
+            assert!(
+                old.registry
+                    .entries
+                    .lock()
+                    .expect("forward registry poisoned")
+                    .is_empty()
+            );
             old.shutdown.cancel();
 
             let replacement = ForwardManager::new(
@@ -2195,7 +2154,7 @@ mod lifecycle_tests {
             .registry
             .entries
             .lock()
-            .await
+            .expect("forward registry poisoned")
             .values()
             .next()
             .cloned();
@@ -2229,7 +2188,7 @@ mod lifecycle_tests {
             .registry
             .entries
             .lock()
-            .await
+            .expect("forward registry poisoned")
             .values()
             .next()
             .cloned();
