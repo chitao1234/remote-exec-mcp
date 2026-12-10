@@ -418,8 +418,10 @@ async fn unconfirmed_cleanup_finishes_once_and_preserves_original_failure() {
     for original in [
         None,
         Some(
-            DomainError::new(RpcErrorCode::PortReadFailed, "relay failed")
-                .with_details(serde_json::json!({"source":"relay"})),
+            DomainError::new(RpcErrorCode::PortReadFailed, "relay failed").with_extension(
+                "source",
+                remote_exec_proto::id_tlv::extensions::ExtensionValue::string("relay"),
+            ),
         ),
     ] {
         let store = PortForwardStore::default();

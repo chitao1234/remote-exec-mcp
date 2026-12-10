@@ -106,7 +106,7 @@ async fn stdin_rejects_unexpected_and_truncated_frames_after_admitting_the_write
         } else {
             "unexpected_stdin_frame"
         };
-        assert_eq!(error.details.to_json()["reason"], expected);
+        assert_eq!(error.details.to_mcp_json()["reason"], expected);
         let (_, exit) = tokio::time::timeout(Duration::from_secs(5), collect_to_exit(&mut output))
             .await
             .unwrap();
@@ -529,7 +529,7 @@ async fn stdin_rejects_excess_bytes_and_invalid_utf8_after_a_written_prefix() {
             panic!("expected a typed stdin rejection, got {error}");
         };
         assert_eq!(error.code.as_str(), "bad_request");
-        assert_eq!(error.details.to_json()["reason"], reason);
+        assert_eq!(error.details.to_mcp_json()["reason"], reason);
         assert_stdin_probe_stopped(&mux, &id, &mut output).await;
     }
     assert_exec_capacity_reusable(&mux).await;

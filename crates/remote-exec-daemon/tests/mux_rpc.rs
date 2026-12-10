@@ -483,7 +483,7 @@ async fn rejected_write_frames_leave_only_the_accepted_prefix_and_allow_a_retry(
         };
         assert_eq!(error.code.as_str(), code);
         assert_eq!(error.operation.as_deref(), Some("file_write"));
-        assert_eq!(error.details.to_json()[detail], value);
+        assert_eq!(error.details.to_mcp_json()[detail], value);
         assert_eq!(std::fs::read(fixture.workdir.join(path)).unwrap(), b"ab");
 
         let mut retry = mux

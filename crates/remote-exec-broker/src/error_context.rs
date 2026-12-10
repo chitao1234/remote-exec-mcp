@@ -123,16 +123,16 @@ pub(crate) fn render(mut error: Error) -> Error {
             error.system.as_ref(),
             &error.message,
         );
-        if let Some(serde_json::Value::Array(paths)) = error
+        if let Some(paths) = error
             .details
             .get("updated_paths")
-            .map(ExtensionValue::to_json)
+            .and_then(ExtensionValue::as_array)
         {
             if !paths.is_empty() {
                 error
                     .message
                     .push_str("\nPartial success. Updated the following files:\n");
-                for path in paths.iter().filter_map(serde_json::Value::as_str) {
+                for path in paths.iter().filter_map(ExtensionValue::as_str) {
                     error.message.push_str(path);
                     error.message.push('\n');
                 }

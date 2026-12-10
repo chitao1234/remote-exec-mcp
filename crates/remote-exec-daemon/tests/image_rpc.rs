@@ -174,7 +174,7 @@ async fn image_read_rejects_one_byte_above_image_limit_and_stays_usable() {
             .await,
     );
     assert_eq!(error.wire_code(), "image_limit_exceeded");
-    assert_eq!(error.details.to_json()["limit_bytes"], 20 * 1024 * 1024);
+    assert_eq!(error.details.to_mcp_json()["limit_bytes"], 20 * 1024 * 1024);
     tokio::fs::write(&path, blank_png(2, 2)).await.unwrap();
     let response = fixture
         .image_read(&ImageReadRequest {
@@ -232,7 +232,7 @@ async fn image_conversion_has_a_separate_source_byte_budget() {
             .await,
     );
     assert_eq!(error.wire_code(), "image_limit_exceeded");
-    assert_eq!(error.details.to_json()["limit_bytes"], 16 * 1024 * 1024);
+    assert_eq!(error.details.to_mcp_json()["limit_bytes"], 16 * 1024 * 1024);
 }
 
 #[tokio::test]
@@ -276,8 +276,8 @@ async fn image_conversion_reports_a_png_that_exceeds_the_output_budget() {
             .await,
     );
     assert_eq!(error.wire_code(), "image_limit_exceeded");
-    assert_eq!(error.details.to_json()["phase"], "encode");
-    assert_eq!(error.details.to_json()["limit_bytes"], 20 * 1024 * 1024);
+    assert_eq!(error.details.to_mcp_json()["phase"], "encode");
+    assert_eq!(error.details.to_mcp_json()["limit_bytes"], 20 * 1024 * 1024);
 }
 
 #[tokio::test]
@@ -408,7 +408,7 @@ async fn image_read_reports_missing_file_with_path_context() {
 
     assert_eq!(err.wire_code(), "image_missing");
     assert!(
-        err.details.to_json()["path"]
+        err.details.to_mcp_json()["path"]
             .as_str()
             .unwrap()
             .ends_with("missing.png")
@@ -491,7 +491,7 @@ async fn image_read_rejects_directory_paths_with_path_context() {
 
     assert_eq!(err.wire_code(), "image_not_file");
     assert_eq!(
-        err.details.to_json()["path"],
+        err.details.to_mcp_json()["path"],
         dir.to_string_lossy().as_ref()
     );
 }
@@ -514,7 +514,7 @@ async fn image_read_wraps_invalid_image_failures_with_path_context() {
 
     assert_eq!(err.wire_code(), "image_decode_failed");
     assert!(
-        err.details.to_json()["path"]
+        err.details.to_mcp_json()["path"]
             .as_str()
             .unwrap()
             .ends_with("broken.png")

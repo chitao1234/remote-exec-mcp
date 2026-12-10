@@ -202,7 +202,7 @@ mod tests {
         let err = apply_hunks(current, &hunks, "\n").unwrap_err();
 
         let error: crate::HostRpcError = err.into();
-        assert_eq!(error.details.to_json()["reason"], "hunk_not_found");
+        assert_eq!(error.details.to_mcp_json()["reason"], "hunk_not_found");
     }
 
     #[test]
@@ -257,7 +257,7 @@ mod tests {
         let err = apply_hunks(current, &hunks, "\n").unwrap_err();
 
         let error: crate::HostRpcError = err.into();
-        assert_eq!(error.details.to_json()["reason"], "hunk_not_found");
+        assert_eq!(error.details.to_mcp_json()["reason"], "hunk_not_found");
     }
     #[test]
     fn pure_append_can_reexpose_a_previously_inserted_terminal_empty_row() {

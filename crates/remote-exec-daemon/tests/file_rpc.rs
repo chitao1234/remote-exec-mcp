@@ -308,7 +308,7 @@ async fn edit_rejects_empty_old_string() {
     );
 
     assert_eq!(err.wire_code(), "bad_request");
-    assert_eq!(err.details.to_json()["field"], "old_string");
+    assert_eq!(err.details.to_mcp_json()["field"], "old_string");
 }
 
 #[tokio::test]
@@ -413,7 +413,7 @@ async fn malformed_utf16_is_rejected_in_both_byte_orders() {
             let error = crate::support::rpc_codec::remote_error(fixture.file_read(&request).await);
             assert_eq!(error.wire_code(), "file_decode_failed");
             assert!(
-                error.details.to_json()["path"]
+                error.details.to_mcp_json()["path"]
                     .as_str()
                     .unwrap()
                     .ends_with("malformed.txt")
@@ -509,7 +509,7 @@ async fn write_and_edit_report_write_failure_for_unencodable_detected_text() {
             .await,
     );
     assert_eq!(write.wire_code(), "file_write_failed");
-    assert_eq!(write.details.to_json()["phase"], "encode");
+    assert_eq!(write.details.to_mcp_json()["phase"], "encode");
 
     // Streaming writes may leave an accepted prefix on conversion failure.
     // Seed the independent edit check with a fresh encoded source.
@@ -530,7 +530,7 @@ async fn write_and_edit_report_write_failure_for_unencodable_detected_text() {
             .await,
     );
     assert_eq!(edit.wire_code(), "file_write_failed");
-    assert_eq!(edit.details.to_json()["phase"], "encode");
+    assert_eq!(edit.details.to_mcp_json()["phase"], "encode");
     assert_eq!(
         tokio::fs::read(&path).await.unwrap(),
         encoded_bytes(SHIFT_JIS, "価格\n")

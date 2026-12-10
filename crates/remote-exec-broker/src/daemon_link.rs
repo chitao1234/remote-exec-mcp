@@ -3000,7 +3000,10 @@ mod error_delivery_tests {
                     "backend_paused",
                     "specific remote cause",
                 )
-                .with_details(serde_json::json!({"unknown_context": 17}));
+                .with_extension(
+                    "unknown_context",
+                    remote_exec_proto::id_tlv::extensions::ExtensionValue::uint(17),
+                );
                 let confirmed = if remote_failure {
                     Err(DaemonClientError::Rpc {
                         error: original.clone(),
@@ -3081,7 +3084,10 @@ mod error_delivery_tests {
             .unwrap();
             let remote =
                 remote_exec_proto::error::Error::unknown("output_backend_paused", "leaf cause")
-                    .with_details(serde_json::json!({"future": "retained"}));
+                    .with_extension(
+                        "future",
+                        remote_exec_proto::id_tlv::extensions::ExtensionValue::string("retained"),
+                    );
             match failure {
                 0 => remote_exec_mux::write_frame(&mut peer, MessageKind::ExecOutputChunk, &[])
                     .await

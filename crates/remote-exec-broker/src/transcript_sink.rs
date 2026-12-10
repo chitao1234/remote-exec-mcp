@@ -1164,7 +1164,15 @@ pub(crate) mod tests {
     fn append_failure_fanout_keeps_domain_fields_and_non_domain_causes() {
         let domain =
             remote_exec_proto::error::Error::unknown("archive_offline", "native storage failure")
-                .with_details(serde_json::json!({"future_field": [1, 2, 3]}));
+                .with_extension(
+                    "future_field",
+                    ExtensionValue::array(&[
+                        ExtensionValue::uint(1),
+                        ExtensionValue::uint(2),
+                        ExtensionValue::uint(3),
+                    ])
+                    .unwrap(),
+                );
         let cause = anyhow::Error::new(domain.clone());
         for _ in 0..3 {
             assert_eq!(

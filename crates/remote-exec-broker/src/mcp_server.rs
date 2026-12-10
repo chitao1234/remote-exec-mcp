@@ -781,8 +781,15 @@ mod tests {
     #[test]
     fn contextual_domain_projection_preserves_unknown_fields_and_classification() {
         use remote_exec_proto::error::Error;
-        let mut original = Error::unknown("backend_paused", "native leaf cause")
-            .with_details(serde_json::json!({"future_extension": {"value": 17}}));
+        let mut future_extension = remote_exec_proto::id_tlv::extensions::Extensions::new();
+        future_extension.insert(
+            "value",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::uint(17),
+        );
+        let mut original = Error::unknown("backend_paused", "native leaf cause").with_extension(
+            "future_extension",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::map(&future_extension).unwrap(),
+        );
         original.retryable = true;
         original.retry_after_ms = Some(123);
         original.operation = Some("exec_write".into());

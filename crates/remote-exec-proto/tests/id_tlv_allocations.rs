@@ -105,13 +105,13 @@ fn malformed_extension_map_does_not_reserve_all_declared_entries() {
 }
 
 #[test]
-fn extension_map_canonicalization_keeps_large_valid_maps() {
+fn extension_map_decoding_keeps_large_valid_maps() {
     let mut expected = Extensions::new();
     for index in 0..8192 {
         expected.insert(format!("key-{index:05}"), ExtensionValue::null());
     }
     let bytes = encode(&expected, 0).unwrap();
     let canonical = ExtensionValue::from_raw(MAP, &bytes).unwrap();
-    assert_eq!(canonical.payload(), bytes);
+    assert_eq!(canonical, ExtensionValue::map(&expected).unwrap());
     assert_eq!(decode::<Extensions>(&bytes, 0).unwrap(), expected);
 }

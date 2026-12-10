@@ -130,7 +130,7 @@ async fn malformed_file_text_after_streamed_data_returns_a_typed_error() {
     assert_eq!(error.code, "file_decode_failed");
     assert_eq!(error.operation.as_deref(), Some("file_read"));
     assert!(
-        error.details.to_json()["path"]
+        error.details.to_mcp_json()["path"]
             .as_str()
             .unwrap()
             .ends_with(path)

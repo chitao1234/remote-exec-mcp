@@ -609,7 +609,16 @@ async fn view_image_does_not_publish_data_before_success_terminal() {
     fixture
         .set_image_read_response(support::stub_daemon::StubImageReadResponse::PartialError(
             DomainError::new(RpcErrorCode::FileReadFailed, "")
-                .with_details(serde_json::json!({"reason": "source_truncated", "offset": 65536})),
+                .with_extension(
+                    "reason",
+                    remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
+                        "source_truncated",
+                    ),
+                )
+                .with_extension(
+                    "offset",
+                    remote_exec_proto::id_tlv::extensions::ExtensionValue::uint(65536),
+                ),
         ))
         .await;
     let result = fixture
@@ -644,7 +653,10 @@ async fn view_image_invalid_detail_matches_daemon_message() {
         .set_image_read_response(support::stub_daemon::StubImageReadResponse::Error(DomainError::new(
                 RpcErrorCode::InvalidDetail,
                 "view_image.detail only supports `original`; omit `detail` for default resized behavior, got `low`",
-            ).with_details(serde_json::json!({"accepted_detail": "original"})))
+            ).with_extension(
+                "accepted_detail",
+                remote_exec_proto::id_tlv::extensions::ExtensionValue::string("original"),
+            ))
         )
         .await;
 
