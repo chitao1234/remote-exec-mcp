@@ -717,14 +717,17 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
             if (entry_phase_ == EntryPhase::File) {
                 const std::uint64_t remaining_hint =
                     entry_size_hint_ > entry_bytes_ ? entry_size_hint_ - entry_bytes_ : 0U;
-                const auto wanted =
-                    remaining_hint ? static_cast<std::size_t>(
-                                         std::min<std::uint64_t>(remaining_hint, EXPORT_CHUNK_BYTES)
-                                     )
-                                   : EXPORT_CHUNK_BYTES;
-                std::vector<std::uint8_t> buffer(wanted);
-                const std::size_t received =
-                    stdio_retry::fread_some(file_, reinterpret_cast<char*>(buffer.data()), wanted);
+                // Give the last hinted block room to reach EOF in the same
+                // read. Any further data uses the normal chunk size.
+                const auto wanted = remaining_hint && remaining_hint < EXPORT_CHUNK_BYTES
+                                        ? static_cast<std::size_t>(remaining_hint) + 1U
+                                        : EXPORT_CHUNK_BYTES;
+                std::vector<std::uint8_t> buffer(std::feof(file_) ? 0U : wanted);
+                const auto received = stdio_retry::fread_some(
+                    file_,
+                    reinterpret_cast<char*>(buffer.data()),
+                    buffer.size()
+                );
                 if (received == 0U) {
                     if (std::ferror(file_)) {
                         const int native_code = errno;
