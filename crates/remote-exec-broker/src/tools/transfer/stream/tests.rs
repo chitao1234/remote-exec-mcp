@@ -639,6 +639,30 @@ async fn malformed_source_entries_abort_the_relay_and_keep_the_destination_snaps
     }
 }
 
+#[test]
+fn same_minor_transcode_preserves_unknown_fields() {
+    let root = remote_exec_proto::wire_contract::RootStart {
+        root_index: 1,
+        name: "root".into(),
+    };
+    let mut body = message_codec::encode::<msg::RootStart>(&root, 1)
+        .unwrap()
+        .into_parts()
+        .1;
+    body.extend_from_slice(&[3, 2, 0xaa, 0x55]);
+
+    let (kind, forwarded) = transcode::<msg::RootStart>(body.clone(), 1, 1).unwrap();
+    assert_eq!(kind, MessageKind::RootStart);
+    assert_eq!(forwarded, body);
+
+    let (_, downgraded) = transcode::<msg::RootStart>(body, 1, 0).unwrap();
+    let canonical = message_codec::encode::<msg::RootStart>(&root, 0)
+        .unwrap()
+        .into_parts()
+        .1;
+    assert_eq!(downgraded, canonical);
+}
+
 #[tokio::test]
 async fn setup_deadline_drops_only_that_stream_and_later_transfer_recovers() {
     let (link, _handle, mut inbound, _gate) = crate::daemon_link::health_tests::peer_link().await;

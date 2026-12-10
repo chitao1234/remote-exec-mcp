@@ -369,13 +369,13 @@ async fn relay<
             Event::Source(Ok((kind, body))) => {
                 let validated = match kind {
                     MessageKind::RootStart => {
-                        transcode::<msg::RootStart>(&body, source_minor, destination_minor)
+                        transcode::<msg::RootStart>(body, source_minor, destination_minor)
                     }
                     MessageKind::EntryStart => {
-                        transcode::<msg::EntryStart>(&body, source_minor, destination_minor)
+                        transcode::<msg::EntryStart>(body, source_minor, destination_minor)
                     }
                     MessageKind::EntryEnd => {
-                        transcode::<msg::EntryEnd>(&body, source_minor, destination_minor)
+                        transcode::<msg::EntryEnd>(body, source_minor, destination_minor)
                     }
                     MessageKind::RawData => Ok((MessageKind::RawData, body)),
                     MessageKind::TransferComplete => {
@@ -444,13 +444,16 @@ async fn relay<
 }
 
 fn transcode<M: TlvMessage>(
-    body: &[u8],
+    body: Vec<u8>,
     source_minor: u16,
     destination_minor: u16,
 ) -> Result<(MessageKind, Vec<u8>), DomainError> {
-    let value = message_codec::decode::<M>(body, source_minor).map_err(|error| {
+    let value = message_codec::decode::<M>(&body, source_minor).map_err(|error| {
         invalid_transfer_frame("invalid_transfer_source_message", M::KIND, error)
     })?;
+    if source_minor == destination_minor {
+        return Ok((M::KIND, body));
+    }
     message_codec::encode::<M>(&value, destination_minor)
         .map(message_codec::EncodedMessage::into_parts)
         .map_err(|_| {
