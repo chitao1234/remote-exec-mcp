@@ -391,10 +391,7 @@ async fn seal_archive(
 
 async fn record_gap(manager: &mut Manager, gap: &GapInfo) -> anyhow::Result<TranscriptLocation> {
     open_with_mode(manager, TranscriptOpenMode::Continue, gap.from_offset).await?;
-    let stream = manager
-        .stream
-        .as_mut()
-        .ok_or_else(|| anyhow::anyhow!("transcript sink stream is missing"))?;
+    let stream = manager.stream.as_mut().unwrap();
     let minor = stream.protocol_minor();
     write_message::<msg::ExecGap>(stream, gap)
         .await
@@ -455,10 +452,7 @@ async fn read(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> SinkRe
 }
 
 async fn read_once(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> SinkReadResult {
-    let stream = manager
-        .stream
-        .as_mut()
-        .ok_or_else(|| anyhow::anyhow!("transcript sink stream is missing"))?;
+    let stream = manager.stream.as_mut().unwrap();
     let minor = stream.protocol_minor();
     write_message::<msg::TranscriptRead>(
         stream,

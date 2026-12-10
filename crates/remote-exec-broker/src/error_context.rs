@@ -279,15 +279,6 @@ fn message(
         {
             "The image source ended before its declared size."
         }
-        Some(Internal) if operation == Some("transcript_open") => "Could not open the transcript.",
-        Some(Internal) if operation == Some("transcript_append") => {
-            "Could not append transcript output."
-        }
-        Some(Internal) if operation == Some("transcript_gap") => {
-            "Could not record a gap in the transcript."
-        }
-        Some(Internal) if operation == Some("transcript_read") => "Could not read the transcript.",
-        Some(Internal) if operation == Some("transcript_seal") => "Could not seal the transcript.",
         Some(Internal) if reason == Some("transfer_root_plan_mismatch") => {
             "The destination root plan does not match the source roots."
         }

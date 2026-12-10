@@ -756,12 +756,9 @@ async fn run_admin(connection: Connection, args: AdminCommandArgs, json: bool) -
         },
     };
     let password = std::env::var(PASSWORD_ENV).ok();
-    let response = RemoteExecClient::admin(connection.clone(), password.as_deref(), command)
+    let response = RemoteExecClient::admin(connection, password.as_deref(), command)
         .await
-        .map_err(|error| match connection {
-            Connection::Config { .. } => CliError::config(error),
-            Connection::StreamableHttp { .. } => CliError::connection(error),
-        })?;
+        .map_err(CliError::connection)?;
     emit_admin_response(&response, json).map_err(CliError::usage)?;
     Ok(EXIT_SUCCESS)
 }

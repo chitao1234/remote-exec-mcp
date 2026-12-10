@@ -217,9 +217,6 @@ async fn insert_local_target(
 
     let mut info = client.target_info().await?;
     if !local_enabled {
-        info.capabilities.supports_exec = false;
-        info.capabilities.supports_apply_patch = false;
-        info.capabilities.supports_pty = false;
         info.supports_image_read = false;
         info.capabilities.supports_file_tools = false;
     }

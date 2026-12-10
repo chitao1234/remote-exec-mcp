@@ -297,11 +297,6 @@ pub(crate) async fn finish_scoped_tool_call_named(
     let context = RequestContext::new(tool_name);
     crate::request_context::scope(context.clone(), async {
         let started = Instant::now();
-        tracing::debug!(
-            request_id = %context.request_id(),
-            tool = context.tool(),
-            "broker tool request context created"
-        );
         tracing::info!(
             request_id = %context.request_id(),
             tool = context.tool(),
