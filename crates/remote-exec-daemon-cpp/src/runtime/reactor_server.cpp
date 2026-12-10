@@ -40,6 +40,22 @@ const std::size_t REVERSE_HEADER_BYTES = REVERSE_PREFACE_BYTES + 4U;
 const std::size_t MAX_REVERSE_REGISTRATION_BYTES =
     remote_exec::contract::limits::kMaxReverseRegistrationBytes;
 
+std::string encode_reverse_registration(const std::string& target, const std::string& instance) {
+    remote_exec::wire::ReverseRegistration registration;
+    registration.target = target;
+    registration.daemon_instance_id = instance;
+    const auto payload = remote_exec::id_tlv::encode(registration, 0U);
+    if (payload.size() > MAX_REVERSE_REGISTRATION_BYTES)
+        throw std::runtime_error("reverse registration exceeds size limit");
+    const auto length = static_cast<std::uint32_t>(payload.size());
+    const auto prefix = remote_exec::mux::handshake_codec::with_preface({});
+    std::string request(prefix.begin(), prefix.end());
+    for (int shift = 24; shift >= 0; shift -= 8)
+        request.push_back(static_cast<char>((length >> shift) & 0xffU));
+    request.append(payload.begin(), payload.end());
+    return request;
+}
+
 bool prepare_mux_socket(SOCKET socket) {
     // Bulk fragments share the connection with short control/result frames.
     // Sending a message tail must not wait for an ACK of the preceding data.
@@ -154,8 +170,8 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         Done,
     };
 
-    ReverseConn(ReactorServer* server_value, std::uint64_t id_value)
-        : server(server_value), id(id_value), socket(), stream(), state(Connecting), candidates(),
+    explicit ReverseConn(ReactorServer* server_value)
+        : server(server_value), socket(), stream(), state(Connecting), candidates(),
           next_candidate(0U), addresses(), next_address(0U), generation(0U),
           registration_offset(0U), finished(false) {}
 
@@ -422,6 +438,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
     }
 
     void on_write() {
+        const auto& registration = server->reverse_registration_;
         while (registration_offset < registration.size()) {
             const WriteResult result = stream->write(
                 registration.data() + registration_offset,
@@ -454,17 +471,10 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         for (;;) {
             std::size_t wanted = REVERSE_HEADER_BYTES;
             if (ack.size() >= REVERSE_HEADER_BYTES) {
-                const std::vector<std::uint8_t> prefix(
-                    ack.begin(),
-                    ack.begin() + REVERSE_PREFACE_BYTES
-                );
-                const std::uint8_t* unused_body = nullptr;
-                std::size_t unused_size = 0U;
                 std::string error;
-                if (!remote_exec::mux::handshake_codec::prefaced_body(
-                        prefix,
-                        &unused_body,
-                        &unused_size,
+                if (!remote_exec::mux::handshake_codec::validate_preface(
+                        reinterpret_cast<const std::uint8_t*>(ack.data()),
+                        ack.size(),
                         &error
                     )) {
                     fail("invalid reverse acknowledgement: " + error, true);
@@ -540,20 +550,15 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         const std::shared_ptr<Stream> handed = stream;
         stream.reset();
         state = Done;
-        server->reverse_attempt_finished(true);
         const std::uint64_t mux_id = server->next_connection_id_++;
         std::shared_ptr<ReverseConn> self = shared_from_this();
         server->mux_->adopt_reverse(
             mux_id,
             handed,
             [self](bool hello_complete, const std::string& failure) {
-                self->server->reverse_mux_active_ = false;
-                if (self->server->shutting_down_.load()) {
-                    self->finished = true;
+                if (self->finished || self->server->shutting_down_.load())
                     return;
-                }
                 if (!hello_complete) {
-                    self->server->reverse_mux_connect_in_progress_ = true;
                     self->fail(failure.empty() ? "broker rejected mux Hello" : failure, true);
                     return;
                 }
@@ -608,7 +613,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             "server",
             "reverse broker candidate scan ended; reconnect scheduled"
         );
-        server->reverse_attempt_finished(false);
+        server->reverse_attempt_finished(this);
     }
 
     void arm_timer(unsigned long timeout_ms, const char* failure) {
@@ -628,7 +633,6 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
     void cancel_timer() { timer.cancel(); }
 
     ReactorServer* server;
-    std::uint64_t id;
     UniqueSocket socket;
     std::shared_ptr<Stream> stream;
     State state;
@@ -638,7 +642,6 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
     std::string address_failure;
     std::size_t next_address;
     std::uint64_t generation;
-    std::string registration;
     std::size_t registration_offset;
     std::string ack;
     EventLoop::Timer timer;
@@ -650,7 +653,6 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
       pool_(new BlockingPool(config.blocking_workers, config.blocking_workers * 8U + 8U)), exec_(),
       mux_rpc_(), mux_(), listener_(), connections_mutex_(), shard_connections_(), next_shard_(0U),
       next_connection_id_(1U), bound_port_(0U), listener_paused_(false), finalized_(false),
-      reverse_mux_active_(false), reverse_mux_connect_in_progress_(false), next_reverse_id_(1U),
       reverse_diagnostics_(config.reverse_broker_alternative_addresses.size() + 1U),
       selected_reverse_candidate_(std::numeric_limits<std::size_t>::max()) {
     if (config_.transport == Transport::Tls && config_.connection_mode == ConnectionMode::Listen) {
@@ -800,6 +802,14 @@ bool ReactorServer::start(std::string* error) {
     schedule_transcript_maintenance();
 #endif
     if (config_.connection_mode == ConnectionMode::Reverse) {
+        try {
+            reverse_registration_ =
+                encode_reverse_registration(config_.target, metadata_.daemon_instance_id);
+        } catch (...) {
+            if (error)
+                *error = exception_message(std::current_exception());
+            return false;
+        }
         schedule_reverse_connect();
         return true;
     }
@@ -948,8 +958,8 @@ void ReactorServer::schedule_transcript_maintenance() {
 #endif
 
 void ReactorServer::schedule_reverse_connect() {
-    if (config_.connection_mode != ConnectionMode::Reverse || shutting_down_.load()
-        || reverse_mux_active_ || reverse_mux_connect_in_progress_ || reverse_retry_timer_) {
+    if (config_.connection_mode != ConnectionMode::Reverse || shutting_down_.load() || reverse_
+        || reverse_retry_timer_) {
         return;
     }
     reverse_retry_timer_ = loops_[0]->add_timer(
@@ -957,58 +967,21 @@ void ReactorServer::schedule_reverse_connect() {
         [this](const EventLoop::TimerKey& fired) {
             if (!reverse_retry_timer_.consume(fired))
                 return;
-            if (!shutting_down_.load() && !reverse_mux_active_
-                && !reverse_mux_connect_in_progress_) {
+            if (!shutting_down_.load() && !reverse_)
                 start_reverse_connect();
-            }
         }
     );
 }
 
 void ReactorServer::start_reverse_connect() {
-    reverse_mux_connect_in_progress_ = true;
-    std::shared_ptr<ReverseConn> conn = std::make_shared<ReverseConn>(this, next_reverse_id_++);
-    remote_exec::wire::ReverseRegistration registration;
-    registration.target = config_.target;
-    registration.daemon_instance_id = metadata_.daemon_instance_id;
-    const auto payload = remote_exec::id_tlv::encode(registration, 0U);
-    if (payload.size() > MAX_REVERSE_REGISTRATION_BYTES) {
-        reverse_candidate_failed(
-            0U,
-            config_.reverse_broker_host + ":" + std::to_string(config_.reverse_broker_port),
-            "reverse registration exceeds size limit",
-            true
-        );
-        conn->finish_failed();
-        return;
-    }
-    const std::uint32_t payload_size = static_cast<std::uint32_t>(payload.size());
-    const auto prefix = remote_exec::mux::handshake_codec::with_preface({});
-    conn->registration.assign(prefix.begin(), prefix.end());
-    conn->registration.push_back(static_cast<char>((payload_size >> 24U) & 0xffU));
-    conn->registration.push_back(static_cast<char>((payload_size >> 16U) & 0xffU));
-    conn->registration.push_back(static_cast<char>((payload_size >> 8U) & 0xffU));
-    conn->registration.push_back(static_cast<char>(payload_size & 0xffU));
-    conn->registration.append(payload.begin(), payload.end());
-    {
-        std::lock_guard<std::mutex> lock(connections_mutex_);
-        for (std::vector<std::weak_ptr<ReverseConn>>::iterator it = reverse_connections_.begin();
-             it != reverse_connections_.end();) {
-            if (it->expired()) {
-                it = reverse_connections_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        reverse_connections_.push_back(conn);
-    }
-    conn->start();
+    const auto attempt = std::make_shared<ReverseConn>(this);
+    reverse_ = attempt;
+    attempt->start();
 }
 
-void ReactorServer::reverse_attempt_finished(bool success) {
-    reverse_mux_connect_in_progress_ = false;
-    reverse_mux_active_ = success;
-    if (!success) {
+void ReactorServer::reverse_attempt_finished(const ReverseConn* attempt) {
+    if (reverse_.get() == attempt) {
+        reverse_.reset();
         schedule_reverse_connect();
     }
 }
@@ -1073,6 +1046,8 @@ void ReactorServer::stop_shard(std::size_t shard) {
         transcript_maintenance_timer_.cancel();
 #endif
         reverse_retry_timer_.cancel();
+        if (auto attempt = std::move(reverse_))
+            attempt->cancel();
     }
     if (mux_)
         mux_->close_shard(shard);
@@ -1096,7 +1071,7 @@ const AppMetadata& ReactorServer::metadata() const {
 }
 
 void ReactorServer::accept_ready() {
-    if (shutting_down_.load() || !listener_.valid()) {
+    if (!listener_.valid()) {
         return;
     }
 
@@ -1200,6 +1175,8 @@ void ReactorServer::finalize() {
         finalized_ = true;
     }
     shutting_down_.store(true);
+    if (auto attempt = std::move(reverse_))
+        attempt->cancel();
     if (exec_) {
         exec_->cancel_all();
     }
@@ -1208,24 +1185,6 @@ void ReactorServer::finalize() {
     }
     if (pool_) {
         pool_->stop();
-    }
-
-    std::vector<std::shared_ptr<ReverseConn>> reverse_connections;
-    {
-        std::lock_guard<std::mutex> lock(connections_mutex_);
-        for (std::vector<std::weak_ptr<ReverseConn>>::const_iterator it =
-                 reverse_connections_.begin();
-             it != reverse_connections_.end();
-             ++it) {
-            std::shared_ptr<ReverseConn> conn = it->lock();
-            if (conn) {
-                reverse_connections.push_back(conn);
-            }
-        }
-        reverse_connections_.clear();
-    }
-    for (std::size_t i = 0; i < reverse_connections.size(); ++i) {
-        reverse_connections[i]->cancel();
     }
 
     {
