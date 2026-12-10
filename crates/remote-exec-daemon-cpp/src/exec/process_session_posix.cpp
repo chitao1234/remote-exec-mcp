@@ -39,7 +39,6 @@ namespace {
 const unsigned short DEFAULT_PTY_ROWS = 24;
 const unsigned short DEFAULT_PTY_COLS = 120;
 
-const unsigned long PTY_READ_POLL_INTERVAL_MS = 25UL;
 const std::size_t PROCESS_OUTPUT_READ_BUFFER_SIZE = 16U * 1024U;
 using posix_fd::UniqueFd;
 
@@ -147,12 +146,6 @@ bool readable_now(int fd) {
     return readable;
 }
 
-void wait_until_readable(int fd) {
-    if (posix_fd::wait_until_readable_or_hangup(fd) != 0) {
-        throw std::runtime_error(errno_error::operation_failed("poll", errno));
-    }
-}
-
 struct ExecEnvironment {
     std::vector<std::string> values;
     std::vector<char*> pointers;
@@ -184,17 +177,6 @@ void upsert_env_value(std::vector<std::string>* values, const std::string& assig
     values->push_back(assignment);
 }
 
-void remove_env_key(std::vector<std::string>* values, const char* key) {
-    std::vector<std::string> filtered;
-    filtered.reserve(values->size());
-    for (std::size_t i = 0; i < values->size(); ++i) {
-        if (!env_key_matches((*values)[i], key)) {
-            filtered.push_back((*values)[i]);
-        }
-    }
-    values->swap(filtered);
-}
-
 ExecEnvironment build_exec_environment_values(
     const std::string& shell,
     const std::string& windows_posix_root
@@ -203,12 +185,11 @@ ExecEnvironment build_exec_environment_values(
     for (char** current = environ; current != nullptr && *current != nullptr; ++current) {
         // LC_ALL and the LC_* category variables outrank LANG and LC_CTYPE, so
         // an inherited override would defeat the locale plan applied below.
-        if (std::strncmp(*current, "LC_", 3U) == 0) {
+        if (std::strncmp(*current, "LC_", 3U) == 0 || std::strncmp(*current, "LANG=", 5U) == 0) {
             continue;
         }
         env.values.push_back(*current);
     }
-    remove_env_key(&env.values, "LANG");
     const std::vector<ProcessEnvironmentPair> normalized_pairs =
         normalized_process_environment_pairs(resolved_locale_env_plan().as_pairs());
     for (std::size_t i = 0; i < normalized_pairs.size(); ++i) {
@@ -290,15 +271,9 @@ void exec_shell_child(
 
 class PosixProcessSession : public ProcessSession {
 public:
-    PosixProcessSession(
-        PosixChild child,
-        bool tty,
-        UniqueFd input_write,
-        UniqueFd output_read,
-        unsigned long timeout_ms
-    )
+    PosixProcessSession(PosixChild child, bool tty, UniqueFd input_write, UniqueFd output_read)
         : child_(std::move(child)), tty_(tty), input_write_(std::move(input_write)),
-          output_read_(std::move(output_read)), stdin_timeout_ms_(timeout_ms) {}
+          output_read_(std::move(output_read)) {}
 
     ~PosixProcessSession() override = default;
 
@@ -315,26 +290,6 @@ public:
         if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
             return 0U;
         throw ProcessStdinClosedError("stdin is closed");
-    }
-    void write_stdin(const std::string& chars) override {
-        platform::MonotonicDeadline deadline(stdin_timeout_ms_);
-        std::size_t offset = 0U;
-        while (offset < chars.size()) {
-            offset += write_stdin_some(chars.data() + offset, chars.size() - offset);
-            if (offset == chars.size())
-                return;
-            if (deadline.expired()) {
-                terminate();
-                throw ProcessStdinWriteTimeoutError("stdin write timed out");
-            }
-            struct pollfd fd = {input_write_.get(), POLLOUT, 0};
-            // The retry wrapper preserves -1 for errors other than EINTR.
-            if (posix_eintr::poll_for_ms(&fd, 1U, deadline.remaining_ms())
-                < 0) // NOLINT(bugprone-posix-return)
-                throw ProcessStdinClosedError("stdin poll failed");
-            if (fd.revents & (POLLHUP | POLLERR | POLLNVAL))
-                throw ProcessStdinClosedError("stdin is closed");
-        }
     }
 
     void resize_pty(unsigned short rows, unsigned short cols) override {
@@ -397,7 +352,7 @@ public:
         output_remaining_ = std::max(available, 0);
     }
 
-    std::string read_output(bool block, bool* eof, std::string* carry) override {
+    std::string read_output(bool, bool* eof, std::string* carry) override {
         if (tty_) {
             flush_terminal_response();
         }
@@ -405,39 +360,19 @@ public:
         std::string raw;
         char buffer[PROCESS_OUTPUT_READ_BUFFER_SIZE];
         const int read_fd = output_read_.valid() ? output_read_.get() : input_write_.get();
-        bool drain_pty_after_exit = false;
         if (output_remaining_ == 0) {
             *eof = true;
             return {};
         }
-        if (block && output_remaining_ < 0) {
-            drain_pty_after_exit = wait_for_output_readable(read_fd);
-        }
-        // When a tty session's output may resume after a stall, either poll
-        // and retry (blocking mode) or stop without EOF (non-blocking mode).
-        // Returns true when the caller should continue reading; otherwise
-        // sets *eof as appropriate and returns false.
-        const auto continue_after_pty_output_stall = [this, &block, eof]() -> bool {
-            if (!tty_ || !output_may_resume()) {
-                *eof = true;
-                return false;
-            }
-            if (block) {
-                platform::sleep_ms(1UL);
-                return true;
-            }
-            return false;
-        };
-        while (raw.size() < 256U * 1024U
-               && (output_remaining_ > 0 || block || drain_pty_after_exit
-                   || readable_now(read_fd))) {
+        // Pipe reads are preceded by readiness checks. A selected finite
+        // tail may also be read from the snapshot of bytes already pending.
+        while (raw.size() < 256U * 1024U && (output_remaining_ > 0 || readable_now(read_fd))) {
             const auto limit = output_remaining_ >= 0
                                    ? std::min<std::size_t>(sizeof(buffer), output_remaining_)
                                    : sizeof(buffer);
             const ssize_t read_count = posix_fd::read_retry(read_fd, buffer, limit);
             if (read_count > 0) {
                 raw.append(buffer, static_cast<std::size_t>(read_count));
-                block = false;
                 if (output_remaining_ >= 0) {
                     output_remaining_ -= read_count;
                     if (!output_remaining_) {
@@ -447,12 +382,8 @@ public:
                 }
                 continue;
             }
-            if (read_count == 0) {
-                if (output_remaining_ < 0 && continue_after_pty_output_stall()) {
-                    continue;
-                }
-                if (output_remaining_ >= 0)
-                    *eof = true;
+            if (read_count == 0 || errno == EIO) {
+                *eof = output_remaining_ >= 0 || !tty_ || !output_may_resume();
                 break;
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -463,14 +394,6 @@ public:
                     *eof = true;
                 // A root exit does not prove the PTY's other writers ended.
                 // The capture owner applies its finite post-exit drain window.
-                break;
-            }
-            if (errno == EIO) {
-                if (output_remaining_ < 0 && continue_after_pty_output_stall()) {
-                    continue;
-                }
-                if (output_remaining_ >= 0)
-                    *eof = true;
                 break;
             }
             throw std::runtime_error(errno_error::operation_failed("read(stdout)", errno));
@@ -534,29 +457,6 @@ public:
     }
 
 private:
-    bool wait_for_output_readable(int read_fd) {
-        if (!tty_) {
-            if (!readable_now(read_fd)) {
-                wait_until_readable(read_fd);
-            }
-            return false;
-        }
-
-        for (;;) {
-            bool readable = false;
-            if (posix_fd::poll_readable_or_hangup(read_fd, PTY_READ_POLL_INTERVAL_MS, &readable)
-                != 0) {
-                throw std::runtime_error(errno_error::operation_failed("poll", errno));
-            }
-            if (readable) {
-                return false;
-            }
-            if (!output_may_resume()) {
-                return true;
-            }
-        }
-    }
-
     bool output_may_resume() {
         ProcessExitResult result;
         return !poll_posix_child_exit(child_, &result);
@@ -579,15 +479,13 @@ private:
     CanonicalTextFilter canonical_filter_;
     ControlSequenceFilter terminal_filter_;
     std::string pending_terminal_response_;
-    unsigned long stdin_timeout_ms_;
 };
 
 std::unique_ptr<ProcessSession> adopt_posix_process(
     pid_t pid,
     bool tty,
     UniqueFd input_write,
-    UniqueFd output_read,
-    unsigned long timeout_ms
+    UniqueFd output_read
 ) {
     // This guard exists only between a successful fork and ownership handoff.
     // Ordinary ProcessSession destruction never implies abnormal termination.
@@ -624,13 +522,9 @@ std::unique_ptr<ProcessSession> adopt_posix_process(
         PosixChild child;
     } guard(pid);
     guard.child = register_posix_child(pid);
-    std::unique_ptr<ProcessSession> session(new PosixProcessSession(
-        guard.child,
-        tty,
-        std::move(input_write),
-        std::move(output_read),
-        timeout_ms
-    ));
+    std::unique_ptr<ProcessSession> session(
+        new PosixProcessSession(guard.child, tty, std::move(input_write), std::move(output_read))
+    );
     guard.pid = 0;
     return session;
 }
@@ -662,7 +556,7 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
     const std::string& windows_posix_root,
     bool login,
     bool tty,
-    unsigned long stdin_write_timeout_ms
+    unsigned long
 ) {
     prepare_posix_child_reaper();
     const std::vector<std::string> argv = platform::shell_argv(shell, login, command);
@@ -708,13 +602,7 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
             exec_shell_child(exec_argv, executable_path, exec_environment, workdir);
         }
 
-        return adopt_posix_process(
-            pid,
-            true,
-            std::move(pty.master),
-            UniqueFd(),
-            stdin_write_timeout_ms
-        );
+        return adopt_posix_process(pid, true, std::move(pty.master), UniqueFd());
     }
 
     PosixPipePair stdout_pipe = create_posix_pipe("pipe(stdout)");
@@ -748,13 +636,7 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
     stdin_null.reset();
     stdout_pipe.write_end.reset();
 
-    return adopt_posix_process(
-        pid,
-        false,
-        UniqueFd(),
-        std::move(stdout_pipe.read_end),
-        stdin_write_timeout_ms
-    );
+    return adopt_posix_process(pid, false, UniqueFd(), std::move(stdout_pipe.read_end));
 }
 
 #endif

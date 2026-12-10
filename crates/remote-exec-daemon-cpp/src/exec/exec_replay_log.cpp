@@ -22,15 +22,11 @@
 
 namespace {
 
-bool seek_file(FILE* file, std::uint64_t offset) {
-    if (offset > MAX_FILE_OFFSET) {
-        errno = EOVERFLOW;
-        return false;
-    }
+bool seek_file(FILE* file, FileOffset offset) {
 #if defined(REMOTE_EXEC_CPP_PLATFORM_POSIX) && REMOTE_EXEC_CPP_HAVE_FSEEKO
-    return fseeko(file, static_cast<FileOffset>(offset), SEEK_SET) == 0;
+    return fseeko(file, offset, SEEK_SET) == 0;
 #else
-    return std::fseek(file, static_cast<FileOffset>(offset), SEEK_SET) == 0;
+    return std::fseek(file, offset, SEEK_SET) == 0;
 #endif
 }
 
@@ -114,10 +110,6 @@ void ExecReplayLog::close_file() {
     (void)file_.close();
 }
 
-bool ExecReplayLog::seek_to(std::uint64_t offset) {
-    return file_.valid() && seek_file(file_.get(), offset);
-}
-
 bool ExecReplayLog::append(const std::string& text) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (terminal_ || discard_)
@@ -161,7 +153,7 @@ bool ExecReplayLog::append_file_locked(const std::string& text) {
         const auto physical = position % capacity_;
         const auto count =
             static_cast<std::size_t>(std::min<std::uint64_t>(remaining, capacity_ - physical));
-        if (!seek_to(physical)) {
+        if (!seek_file(file_.get(), static_cast<FileOffset>(physical))) {
             const int error = errno;
             const auto failure = replay_io_failure("fseek", output_path_, error) + " at offset "
                                  + std::to_string(position);
@@ -536,7 +528,7 @@ void ExecReplayLog::read_at(std::uint64_t offset, char* bytes, std::size_t size)
             static_cast<std::size_t>(std::min<std::uint64_t>(size, capacity_ - physical));
         if (!file_.valid())
             throw std::runtime_error("cannot read closed exec replay `" + output_path_ + "`");
-        if (!seek_file(file_.get(), physical)) {
+        if (!seek_file(file_.get(), static_cast<FileOffset>(physical))) {
             const int error = errno;
             throw std::runtime_error(
                 replay_io_failure("fseek", output_path_, error) + " at offset "

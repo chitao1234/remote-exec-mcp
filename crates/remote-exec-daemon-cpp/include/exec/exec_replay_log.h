@@ -97,7 +97,6 @@ private:
     void changed_locked();
     void close_file();
     bool trim_to_locked(std::uint64_t through_offset);
-    bool seek_to(std::uint64_t offset);
     bool append_file_locked(const std::string& text);
     bool append_memory_locked(std::string text);
     bool utf8_boundary_at_or_before(std::uint64_t target, std::uint64_t* aligned);

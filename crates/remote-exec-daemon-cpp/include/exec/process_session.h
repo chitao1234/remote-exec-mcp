@@ -51,7 +51,9 @@ public:
     // Owns OS-specific process handles, stdio/PTY handles, process waiting,
     // and termination mechanics. Callers own daemon session identity and
     // output-drain policy; backends should not mutate the session map.
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     virtual void write_stdin(const std::string& chars) = 0;
+#endif
     // Nonblocking input used by the POSIX session loop. Zero means WouldBlock.
     virtual std::size_t write_stdin_some(const char*, std::size_t) { return 0U; }
     virtual int input_fd() const { return -1; }

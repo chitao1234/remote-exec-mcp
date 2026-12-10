@@ -77,7 +77,6 @@ ExecReplayRoot::ExecReplayRoot(const ExecReplayConfig& config, const std::string
 }
 
 std::shared_ptr<ExecReplayLog> ExecReplayRoot::open() {
-    ExecReplayLog::validate_window(config_.window_bytes);
     if (config_.storage == ExecReplayStorage::Memory)
         return std::make_shared<ExecReplayLog>(config_.window_bytes);
     std::lock_guard<std::mutex> lock(mutex_);
@@ -136,6 +135,7 @@ void ExecReplayRoot::cleanup_legacy() {
 void ExecReplayRoot::prepare() {
     if (!run_dir_.empty())
         return;
+    ExecReplayLog::validate_window(config_.window_bytes);
     path_utils::create_parent_directories(path_utils::join_path(daemon_dir_, "prepare"));
     path_utils::set_path_mode(daemon_dir_, 0700U);
     const auto candidate = static_cast<std::uint32_t>(

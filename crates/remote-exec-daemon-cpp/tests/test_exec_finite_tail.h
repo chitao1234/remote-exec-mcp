@@ -56,7 +56,9 @@ public:
             readable();
 #endif
     }
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     void write_stdin(const std::string&) override {}
+#endif
     void resize_pty(unsigned short, unsigned short) override {}
     std::string flush_carry(std::string*) override { return {}; }
     bool has_exited(int* code, int* signal) override {
