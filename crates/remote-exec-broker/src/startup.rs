@@ -189,34 +189,28 @@ async fn insert_local_target(
         return Ok(());
     }
 
-    let (client, local_enabled) = match &config.local {
-        Some(config::LocalConfig::Embedded(local_config)) => (
-            LocalDaemonClient::new(
-                local_daemon_id,
-                local_config,
-                config.host_sandbox.clone(),
-                config.enable_transfer_compression,
-            )
-            .await?,
-            true,
-        ),
-        Some(config::LocalConfig::Remote(_)) => unreachable!("local relay handled above"),
-        None => (
-            LocalDaemonClient::new_with_capabilities(
-                local_daemon_id,
-                &default_local_target_config(config),
-                config.host_sandbox.clone(),
-                config.enable_transfer_compression,
-                false,
-                false,
-            )
-            .await?,
+    let client = if let Some(config::LocalConfig::Embedded(local_config)) = &config.local {
+        LocalDaemonClient::new(
+            local_daemon_id,
+            local_config,
+            config.host_sandbox.clone(),
+            config.enable_transfer_compression,
+        )
+        .await?
+    } else {
+        LocalDaemonClient::new_with_capabilities(
+            local_daemon_id,
+            &default_local_target_config(config),
+            config.host_sandbox.clone(),
+            config.enable_transfer_compression,
             false,
-        ),
+            false,
+        )
+        .await?
     };
 
     let mut info = client.target_info().await?;
-    if !local_enabled {
+    if config.local.is_none() {
         info.supports_image_read = false;
         info.capabilities.supports_file_tools = false;
     }
