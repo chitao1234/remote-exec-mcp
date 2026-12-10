@@ -1,8 +1,9 @@
 use remote_exec_host::transfer::stream::{ImportWriter, TransferContext, prepare_import};
 use remote_exec_proto::generated::contract::ErrorKind;
+#[cfg(unix)]
+use remote_exec_proto::transfer::TransferDestinationSymlinkMode;
 use remote_exec_proto::transfer::{
-    TransferCompression, TransferDestinationSymlinkMode, TransferFailure, TransferLimits,
-    TransferOverwrite,
+    TransferCompression, TransferFailure, TransferLimits, TransferOverwrite,
 };
 use remote_exec_proto::wire_contract::{
     DestinationState, EntryKind, EntryStart, ImportOpen, Root, RootKind, TransferComplete,
@@ -1189,6 +1190,39 @@ async fn root_start_remains_unique_when_no_entry_has_been_written() {
     );
     assert_eq!(writer.completed().await.unwrap_err(), error);
     assert!(!destination.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn root_alias_created_after_prepare_is_rejected_before_overwriting_an_earlier_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("destination");
+    let (accept, writer) = prepare_import(&context(), request(&destination, 2))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(4)).await.unwrap();
+    writer.write_data(b"done".to_vec()).await.unwrap();
+    writer.end_entry().await.unwrap();
+    let first = destination.join("root-0");
+    let second = destination.join("root-1");
+    std::fs::hard_link(&first, &second).unwrap();
+    let cause = writer
+        .begin_root(1, accept.root_plan[1].clone())
+        .await
+        .unwrap_err();
+    let error = completed_failure(&writer, cause).await;
+    assert_eq!(error.cause.code.as_str(), "transfer_destination_exists");
+    assert_eq!(partial(&error).bytes, 4);
+    assert_eq!(partial(&error).files, 1);
+    assert_eq!(partial(&error).destination_state, DestinationState::Partial);
+    assert_eq!(partial(&error).committed_roots, Vec::<String>::new());
+    assert_eq!(writer.completed().await.unwrap_err(), error);
+    assert_eq!(std::fs::read(first).unwrap(), b"done");
+    assert_eq!(std::fs::read(second).unwrap(), b"done");
 }
 
 #[tokio::test]

@@ -25,6 +25,14 @@ pub(super) fn same_entry(left: &Path, right: &Path) -> bool {
     left == right
 }
 
+pub(in crate::transfer::stream) type RootEntryKey = PathBuf;
+
+pub(in crate::transfer::stream) fn root_entry_key(path: &Path) -> Option<RootEntryKey> {
+    windows_entry_name(path)
+        .ok()
+        .map(|name| path.with_file_name(name))
+}
+
 pub(super) fn resolve_spelling(path: &mut PathBuf) -> io::Result<()> {
     if path.file_name().is_some() && fs::symlink_metadata(&*path).is_ok() {
         let name = windows_entry_name(path)?;

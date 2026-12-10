@@ -112,9 +112,17 @@ impl EntryNames {
     }
 }
 
+pub(in crate::transfer::stream) type RootEntryKey = (u64, u64);
+
+pub(in crate::transfer::stream) fn root_entry_key(path: &Path) -> Option<RootEntryKey> {
+    fs::symlink_metadata(path)
+        .ok()
+        .map(|info| (info.dev(), info.ino()))
+}
+
 pub(super) fn same_entry(left: &Path, right: &Path) -> bool {
-    if let (Ok(left), Ok(right)) = (fs::symlink_metadata(left), fs::symlink_metadata(right)) {
-        return left.dev() == right.dev() && left.ino() == right.ino();
+    if let (Some(left), Some(right)) = (root_entry_key(left), root_entry_key(right)) {
+        return left == right;
     }
     left == right
 }

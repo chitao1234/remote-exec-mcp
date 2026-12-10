@@ -15,6 +15,8 @@ mod native;
 #[path = "destination_path/windows.rs"]
 mod native;
 
+pub(super) use native::{RootEntryKey, root_entry_key};
+
 #[derive(Default)]
 pub(super) struct DestinationPaths {
     names: native::EntryNames,

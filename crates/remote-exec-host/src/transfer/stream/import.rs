@@ -24,7 +24,8 @@ use crate::{error::TransferError, sandbox::SandboxAccess};
 
 use super::TransferContext;
 use super::destination_path::{
-    DestinationPaths, destination_path_error_at, overlap, root_location,
+    DestinationPaths, RootEntryKey, destination_path_error_at, overlap, root_entry_key,
+    root_location,
 };
 
 use crate::path_authority::{PathAuthority, PathAuthorizationCache};
@@ -621,6 +622,7 @@ struct Writer {
     current: Option<CurrentEntry>,
     written: Vec<BTreeSet<PathBuf>>,
     started_roots: Vec<bool>,
+    placed_roots: BTreeSet<RootEntryKey>,
     entries: u64,
     files: u64,
     directories: u64,
@@ -759,6 +761,7 @@ impl Writer {
             current: None,
             written: vec![BTreeSet::new(); root_count],
             started_roots: vec![false; root_count],
+            placed_roots: BTreeSet::new(),
             entries: 0,
             files: 0,
             directories: 0,
@@ -845,6 +848,20 @@ impl Writer {
             ));
         }
         check_cancel(&self.stop)?;
+        if let Some(previous) = self.current_root {
+            // Roots that were absent during preparation can resolve to the
+            // same entry once an earlier root creates it on this filesystem.
+            if let Some(key) = root_entry_key(&self.plan.root_paths[previous]) {
+                self.placed_roots.insert(key);
+            }
+            if root_entry_key(&self.plan.root_paths[index])
+                .is_some_and(|key| self.placed_roots.contains(&key))
+            {
+                return Err(TransferError::destination_exists(
+                    "transfer destination roots alias an earlier root",
+                ));
+            }
+        }
         if self.plan.overwrite != TransferOverwrite::Replace {
             self.commit_current_root()?;
         }
