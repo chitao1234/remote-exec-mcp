@@ -215,17 +215,3 @@ prevent enabled command execution from modifying files.
 
 Forwarding can expose services beyond loopback addresses. Choose bind addresses
 and network access accordingly. Path sandbox rules do not restrict forwarding.
-
-## Development
-
-Basic workspace checks:
-
-```bash
-cargo test --workspace
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-```
-
-See [AGENTS.md](AGENTS.md) for repository conventions and focused checks, and the
-[C++ daemon guide](crates/remote-exec-daemon-cpp/README.md) for its build and test
-commands. Files under `docs/` are historical planning and audit context.

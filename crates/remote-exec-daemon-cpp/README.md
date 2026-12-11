@@ -373,16 +373,6 @@ boundaries, see the [main usage notes](../../README.md#behavior-to-know).
 
 ## Testing
 
-Use the `check-*` command for the selected build path. It builds and runs local
-tests and stages the test bundle. A focused native mux check is:
-
-```sh
-make test-host-mux-connection
-```
-
-Set `TEST_RUNNER` to prefix test invocations with a runner. GNU Windows tests
-default to Wine on non-Windows hosts. For cross-tests that launch other target
-executables, run the bundle on the target or use an environment that can also
-run those child executables. See [AGENTS.md](../../AGENTS.md) for
-repository-wide checks and cross-crate tests. The Makefiles are the reference
-for available targets; the example config is the reference for daemon settings.
+Use the `check-*` command for the selected build path. GNU Windows checks use
+Wine by default on non-Windows hosts. To test on a separate machine, build a
+test bundle as described above and run it on the matching OS and architecture.
