@@ -201,11 +201,12 @@ rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms, rex_bo
         return REX_OK;
     if (timeout_ms > 2147483647U)
         timeout_ms = 2147483647U;
-    /* Legacy LinuxThreads cannot wait for a child from a different thread.
-       Poll promptly on the fork owner while it owns live children. */
-    if (loop->pending_children && timeout_ms > 10U)
-        timeout_ms = 10U;
     stop_fd = rex_posix_stop_fd();
+    /* Legacy LinuxThreads reaps on the fork owner. The installed SIGCHLD
+       handler wakes the stop pipe; callers that never install it still need
+       a short poll while they own live children. */
+    if (loop->pending_children && stop_fd < 0 && timeout_ms > 10U)
+        timeout_ms = 10U;
     pfds[0].fd = loop->wake_read;
     pfds[0].events = POLLIN;
     pfds[0].revents = 0;

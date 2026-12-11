@@ -26,6 +26,20 @@ static void stop_handler(int signal_number)
     }
 }
 
+/* Child exit is a loop fact, not a stop request. The pipe write is the only
+   async-signal-safe work needed to wake the owner. */
+static void child_handler(int signal_number)
+{
+    char byte = 1;
+    ssize_t ignored;
+
+    REX_UNUSED(signal_number);
+    if (rex_stop_pipe[1] >= 0) {
+        ignored = write(rex_stop_pipe[1], &byte, 1U);
+        (void)ignored;
+    }
+}
+
 static rex_result ensure_stop_pipe(rex_error *err)
 {
     int fds[2];
@@ -86,7 +100,7 @@ rex_result rex_stop_install(rex_error *err)
         return REX_ERR_IO;
     }
     memset(&action, 0, sizeof(action));
-    action.sa_handler = SIG_DFL;
+    action.sa_handler = child_handler;
     sigemptyset(&action.sa_mask);
     action.sa_flags = 0;
     if (sigaction(SIGCHLD, &action, NULL) != 0) {

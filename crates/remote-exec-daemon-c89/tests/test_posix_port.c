@@ -407,7 +407,7 @@ int main(void)
     CHECK(action.sa_handler != SIG_DFL && action.sa_handler != SIG_IGN);
     memset(&action, 0, sizeof(action));
     CHECK(sigaction(SIGCHLD, NULL, &action) == 0);
-    CHECK(action.sa_handler == SIG_DFL);
+    CHECK(action.sa_handler != SIG_DFL && action.sa_handler != SIG_IGN);
     memset(&action, 0, sizeof(action));
     CHECK(sigaction(SIGPIPE, NULL, &action) == 0);
     CHECK(action.sa_handler == SIG_IGN);
