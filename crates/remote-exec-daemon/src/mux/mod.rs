@@ -187,9 +187,6 @@ pub(crate) async fn serve_stream(
         if shutdown.is_cancelled() {
             return Ok(());
         }
-        if tokio::time::Instant::now() >= deadline {
-            anyhow::bail!("mux candidate activation timed out");
-        }
         let connection_cancel = CancellationToken::new();
         let ownership = match registry
             .install(

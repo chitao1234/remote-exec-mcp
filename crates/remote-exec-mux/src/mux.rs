@@ -224,7 +224,7 @@ impl MuxHandle {
         let (reply, response) = oneshot::channel();
         tokio::time::timeout_at(deadline, async {
             self.probe_tx
-                .send(Probe { deadline, reply })
+                .send(Probe { reply })
                 .await
                 .map_err(|_| MuxError::Closed)?;
             response.await.map_err(|_| MuxError::Closed)?
@@ -266,7 +266,6 @@ enum Command {
 }
 
 struct Probe {
-    deadline: tokio::time::Instant,
     reply: oneshot::Sender<Result<(), MuxError>>,
 }
 
@@ -415,7 +414,6 @@ async fn run_connection(
     let mut pending_open: Option<oneshot::Sender<Result<MuxStream, MuxError>>> = None;
     let mut pending_probe: Option<PendingProbe> = None;
     let reason = loop {
-        let probe_deadline = pending_probe.as_ref().map(|pending| pending.probe.deadline);
         let can_accept_probe = pending_probe.is_none();
         let has_pending_open = pending_open.is_some();
         tokio::select! {
@@ -434,25 +432,11 @@ async fn run_connection(
             } => {
                 pending_probe = None;
             }
-            _ = async {
-                match probe_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if let Some(pending) = pending_probe.take() {
-                    let _ = pending.probe.reply.send(Err(probe_timeout()));
-                }
-            }
             probe = probe_rx.recv(), if can_accept_probe => {
                 let Some(probe) = probe else {
                     break Some("mux handle dropped".to_string());
                 };
                 if probe.reply.is_closed() {
-                    continue;
-                }
-                if probe.deadline <= tokio::time::Instant::now() {
-                    let _ = probe.reply.send(Err(probe_timeout()));
                     continue;
                 }
                 match connection.request_ping() {
@@ -502,12 +486,7 @@ async fn run_connection(
                 if let Some((id, _)) = pong {
                     if pending_probe.as_ref().is_some_and(|pending| pending.id == id) {
                         let pending = pending_probe.take().expect("matching probe exists");
-                        let result = if pending.probe.deadline <= tokio::time::Instant::now() {
-                            Err(probe_timeout())
-                        } else {
-                            Ok(())
-                        };
-                        let _ = pending.probe.reply.send(result);
+                        let _ = pending.probe.reply.send(Ok(()));
                     }
                 }
                 match inbound {

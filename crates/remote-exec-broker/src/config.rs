@@ -6,9 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
-use remote_exec_host::config::{
-    DEFAULT_MAX_OPEN_SESSIONS, HostRuntimeConfigSource, HostRuntimeConfigValidation,
-};
+use remote_exec_host::config::DEFAULT_MAX_OPEN_SESSIONS;
 use remote_exec_host::{
     HostPortForwardLimits, HostRuntimeConfig, ProcessEnvironment, PtyMode, YieldTimeConfig,
 };
@@ -559,19 +557,19 @@ impl TargetConfig {
 }
 
 impl LocalTargetConfig {
-    fn host_runtime_config_source<'a>(
-        &'a self,
-        broker_id: &'a str,
-        sandbox: Option<&'a FilesystemSandbox>,
+    fn build_host_runtime_config(
+        &self,
+        broker_id: &str,
+        sandbox: Option<&FilesystemSandbox>,
         enable_transfer_compression: bool,
-        process_environment: &'a ProcessEnvironment,
-    ) -> HostRuntimeConfigSource<'a> {
-        HostRuntimeConfigSource {
-            target: local::TARGET_NAME,
-            daemon_id: broker_id,
-            default_workdir: &self.default_workdir,
-            windows_posix_root: self.windows_posix_root.as_deref(),
-            sandbox,
+        process_environment: &ProcessEnvironment,
+    ) -> HostRuntimeConfig {
+        HostRuntimeConfig {
+            target: local::TARGET_NAME.to_string(),
+            daemon_id: broker_id.to_string(),
+            default_workdir: self.default_workdir.clone(),
+            windows_posix_root: self.windows_posix_root.clone(),
+            sandbox: sandbox.cloned(),
             enable_transfer_compression,
             transfer_limits: self.transfer_limits,
             max_open_sessions: DEFAULT_MAX_OPEN_SESSIONS,
@@ -579,13 +577,13 @@ impl LocalTargetConfig {
             allow_exec: true,
             allow_apply_patch: true,
             pty: self.pty,
-            default_shell: self.default_shell.as_deref(),
+            default_shell: self.default_shell.clone(),
             yield_time: self.yield_time,
-            exec_replay: &self.exec_replay,
+            exec_replay: self.exec_replay.clone(),
             port_forward_limits: self.port_forward_limits,
             experimental_apply_patch_target_encoding_autodetect: self
                 .experimental_apply_patch_target_encoding_autodetect,
-            process_environment,
+            process_environment: process_environment.clone(),
         }
     }
 
@@ -596,12 +594,12 @@ impl LocalTargetConfig {
         enable_transfer_compression: bool,
     ) -> HostRuntimeConfig {
         let process_environment = ProcessEnvironment::capture_current();
-        HostRuntimeConfig::from_source(self.host_runtime_config_source(
+        self.build_host_runtime_config(
             broker_id,
             sandbox.as_ref(),
             enable_transfer_compression,
             &process_environment,
-        ))
+        )
     }
 
     fn validate_host_runtime_config(
@@ -611,13 +609,13 @@ impl LocalTargetConfig {
         enable_transfer_compression: bool,
     ) -> anyhow::Result<()> {
         let process_environment = ProcessEnvironment::capture_current();
-        self.host_runtime_config_source(
+        self.build_host_runtime_config(
             broker_id,
             sandbox,
             enable_transfer_compression,
             &process_environment,
         )
-        .validate_with(HostRuntimeConfigValidation::new("local.default_workdir"))
+        .validate_with_default_workdir_field("local.default_workdir")
     }
 }
 
