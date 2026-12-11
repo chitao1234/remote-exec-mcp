@@ -114,6 +114,8 @@ void file_read_step(rex_file_op *op, rex_size *budget)
             rex_size got = 0U, capacity = REX_MIN(*budget, (rex_size)REX_FILE_OP_INPUT_BYTES);
             rex_fs_error error;
             rex_result result = rex_fs_read(op->file, op->input, capacity, &got, &error);
+            if (result == REX_ERR_INTERRUPTED)
+                return;
             *budget -= capacity;
             ++op->progress;
             if (result != REX_OK) {

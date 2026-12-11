@@ -53,8 +53,10 @@ SYS_STAMP =
 SYS_LIBS =
 FS_SRCS = src/port/posix/fs_posix.c
 NET_SRCS = src/net/net_posix.c
+STOP_SRCS = src/port/posix/stop_posix.c
+NATIVE_SRCS = src/port/posix/native_posix.c
 PORT_SRCS = src/port/posix/port_posix.c src/port/posix/loop_posix.c \
-	src/port/posix/native_posix.c src/core/mutex_posix.c
+	$(NATIVE_SRCS) src/core/mutex_posix.c $(STOP_SRCS)
 ENC_SRCS =
 PEER_PROFILE = port-test
 PEER_HOOK_SRCS = $(PEER_SRCS)
@@ -81,8 +83,10 @@ SYS_STAMP = $(OS2TK_INCLUDE)/.stamp
 SYS_LIBS = $(OS2TK)/lib/so32dll.lib $(OS2TK)/lib/tcp32dll.lib $(OS2TK)/lib/libconv.lib
 FS_SRCS = src/port/os2/fs_os2.c
 NET_SRCS = src/net/net_os2.c
+STOP_SRCS = src/port/os2/stop_os2.c
+NATIVE_SRCS = src/port/os2/native_os2.c
 PORT_SRCS = src/port/os2/port_os2.c src/port/os2/helper_os2.c \
-	src/port/os2/native_os2.c src/core/mutex_os2.c
+	$(NATIVE_SRCS) src/core/mutex_os2.c $(STOP_SRCS)
 ENC_SRCS = src/port/os2/encoding_os2.c
 PEER_PROFILE = os2-test
 PEER_HOOK_SRCS = tests/peer.c $(PORT_SRCS)
@@ -158,24 +162,24 @@ RUNTIME_TEST_SRCS = tests/test_runtime.c tests/support/test_case.c \
 	tests/runtime/link.c \
 	tests/runtime/transport.c tests/runtime/transfer.c tests/runtime/file.c \
 	$(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) $(RUNTIME_SRCS) \
-	src/core/mutex_fake.c $(FS_SRCS) $(ENC_SRCS)
+	src/core/mutex_fake.c $(FS_SRCS) $(ENC_SRCS) $(STOP_SRCS) $(NATIVE_SRCS)
 
 TRANSFER_TEST_SRCS = tests/test_transfer.c tests/support/test_case.c \
 	tests/support/transfer_fixture.c tests/transfer/export.c tests/transfer/import.c \
 	tests/transfer/delivery.c tests/transfer/rules.c src/runtime/transfer.c \
 	src/core/error.c src/core/buf.c src/core/text.c src/core/log.c src/core/time.c \
-	$(WIRE_SRCS) $(FS_SRCS) $(ENC_SRCS)
+	$(WIRE_SRCS) $(FS_SRCS) $(ENC_SRCS) $(STOP_SRCS) $(NATIVE_SRCS)
 
 FILE_TEST_SRCS = tests/test_file_tools.c tests/file/read.c tests/file/write.c \
 	tests/file/edit.c tests/support/file_fixture.c tests/support/test_case.c \
 	$(FILE_OP_SRCS) src/core/error.c src/core/buf.c src/core/text.c src/core/utf8.c \
-	src/core/log.c src/core/time.c $(FS_SRCS) $(ENC_SRCS)
+	src/core/log.c src/core/time.c $(FS_SRCS) $(ENC_SRCS) $(STOP_SRCS) $(NATIVE_SRCS)
 
 WIRE_TEST_SRCS = tests/test_wire.c tests/test_wire_generated.c src/core/error.c \
 	src/core/buf.c $(WIRE_SRCS)
 YAMUX_TEST_SRCS = tests/test_yamux.c src/core/error.c src/core/buf.c $(MUX_SRCS)
 NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c \
-	src/core/text.c src/core/log.c $(NET_SRCS)
+	src/core/text.c src/core/log.c $(NET_SRCS) $(STOP_SRCS) $(NATIVE_SRCS)
 
 PEER_COMMON_SRCS = \
 	src/core/source.c \
@@ -214,7 +218,8 @@ POSIX_PORT_TEST_SRCS = \
 	src/core/log.c \
 	src/core/text.c \
 	src/core/utf8.c \
-	src/port/posix/port_posix.c src/port/posix/loop_posix.c src/port/posix/native_posix.c
+	src/port/posix/port_posix.c src/port/posix/loop_posix.c src/port/posix/native_posix.c \
+	$(STOP_SRCS)
 
 MAIN_CLI_TEST_SRCS = tests/test_main_cli.c src/core/source.c src/core/time.c \
 	src/core/error.c src/core/buf.c src/core/text.c src/core/block.c src/core/log.c src/core/crash.c \

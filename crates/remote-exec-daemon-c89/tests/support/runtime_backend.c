@@ -23,14 +23,13 @@ struct rex_proc {
 runtime_test_state runtime_test;
 static rex_proc *processes;
 static rex_time test_now;
-static int test_stop;
 
 void runtime_test_begin(void)
 {
     assert(processes == NULL);
     memset(&runtime_test, 0, sizeof(runtime_test));
     test_now = rex_time_from_ms(1U);
-    test_stop = 0;
+    rex_stop_reset();
 }
 
 void runtime_test_end(void)
@@ -142,23 +141,6 @@ rex_result rex_platform_self_path(char *path, rex_size cap, rex_error *err)
     REX_UNUSED(cap);
     rex_error_set(err, REX_ERR_UNSUPPORTED, "test backend has no executable path");
     return REX_ERR_UNSUPPORTED;
-}
-rex_result rex_stop_install(rex_error *err)
-{
-    REX_UNUSED(err);
-    return REX_OK;
-}
-void rex_stop_reset(void)
-{
-    test_stop = 0;
-}
-void rex_stop_request(void)
-{
-    test_stop = 1;
-}
-int rex_stop_requested(void)
-{
-    return test_stop;
 }
 int rex_spawn_helper(int argc, char **argv)
 {

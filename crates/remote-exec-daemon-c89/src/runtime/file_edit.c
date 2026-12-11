@@ -32,6 +32,8 @@ static void load_source(rex_file_op *op, rex_size *budget)
         &got,
         &error
     );
+    if (result == REX_ERR_INTERRUPTED)
+        return;
     *budget -= capacity;
     ++op->progress;
     if (result != REX_OK) {
@@ -153,6 +155,8 @@ write_piece(rex_file_op *op, const rex_u8 *bytes, rex_size len, rex_size *budget
     if (count == 0U)
         return;
     result = rex_fs_write(op->file, bytes, count, &written, &error);
+    if (result == REX_ERR_INTERRUPTED)
+        return;
     *budget -= count;
     ++op->progress;
     if (result != REX_OK || written == 0U) {

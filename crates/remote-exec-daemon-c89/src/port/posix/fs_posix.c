@@ -1,6 +1,7 @@
 #include "rex/rex_fs.h"
 #include "rex/rex_fs_test.h"
 #include "rex/rex_log.h"
+#include "rex/rex_stop.h"
 #include "rex/rex_text.h"
 
 #include <dirent.h>
@@ -424,7 +425,9 @@ rex_fs_read(rex_fs_file *file, void *data, rex_size capacity, rex_size *got, rex
 #endif
     do {
         result = read(file->fd, data, capacity);
-    } while (result < 0 && errno == EINTR);
+    } while (result < 0 && errno == EINTR && !rex_stop_requested());
+    if (result < 0 && errno == EINTR)
+        return REX_ERR_INTERRUPTED;
     if (result < 0)
         return fail_errno(err, errno);
     *got = (rex_size)result;
@@ -460,7 +463,9 @@ rex_result rex_fs_write(
 #endif
     do {
         result = write(file->fd, data, len);
-    } while (result < 0 && errno == EINTR);
+    } while (result < 0 && errno == EINTR && !rex_stop_requested());
+    if (result < 0 && errno == EINTR)
+        return REX_ERR_INTERRUPTED;
     if (result < 0)
         return fail_errno(err, errno);
     *written = (rex_size)result;

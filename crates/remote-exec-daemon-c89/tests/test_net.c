@@ -13,6 +13,7 @@
 #include "rex/rex_net.h"
 #include "rex/rex_net_test.h"
 #include "rex/rex_platform.h"
+#include "rex/rex_stop.h"
 
 #if defined(REX_PLATFORM_POSIX)
 #include <arpa/inet.h>
@@ -30,22 +31,14 @@
 #include <process.h>
 #endif
 
-/* The net test links only the network backend, not a full port. */
-static volatile int net_stop_flag;
-
-int rex_stop_requested(void)
-{
-    return net_stop_flag;
-}
-
 static void reset_stop(void)
 {
-    net_stop_flag = 0;
+    rex_stop_reset();
 }
 
 static void request_stop(void)
 {
-    net_stop_flag = 1;
+    rex_stop_request();
 }
 
 static unsigned checks;
@@ -705,7 +698,7 @@ static void alarm_handler(int signal_number)
 {
     (void)signal_number;
     ++alarm_count;
-    net_stop_flag = 1;
+    rex_stop_request();
 }
 
 static void start_alarm(unsigned milliseconds)
@@ -942,7 +935,7 @@ static void os2_stop_thread(void *argument)
 {
     REX_UNUSED(argument);
     DosSleep(50U);
-    net_stop_flag = 1;
+    rex_stop_request();
     _endthread();
 }
 
