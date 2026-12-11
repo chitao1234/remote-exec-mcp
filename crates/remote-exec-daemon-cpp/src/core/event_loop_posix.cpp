@@ -17,7 +17,6 @@
 
 #include <poll.h>
 
-#include "core/logging.h"
 #include "platform/platform.h"
 #include "platform/posix_eintr.h"
 #include "platform/posix_fd.h"
@@ -71,7 +70,6 @@ struct EventLoop::Impl {
     bool wake_armed = false;
     const char* wake_failure = nullptr;
     int wake_failure_error = 0;
-    int deferred_wake_error = 0;
     std::size_t capacity;
     bool watchers_dirty = true;
     std::vector<struct pollfd> poll_fds;
@@ -86,12 +84,10 @@ struct EventLoop::Impl {
         const auto sent = posix_fd::write_retry(wake_write, &byte, 1);
         if (sent == 1) {
             wake_armed = false;
-            deferred_wake_error = 0;
             return;
         }
         const int error = sent < 0 ? errno : 0;
         if (error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS || error == ENOMEM) {
-            deferred_wake_error = error;
             return;
         }
         wake_failure = "event loop wake write failed or made no progress";
@@ -120,15 +116,14 @@ struct EventLoop::Impl {
         }
     }
 
-    bool stopping(int* reported_deferred) {
+    bool stopping() {
         const char* operation;
-        int error, deferred;
+        int error;
         bool stop;
         {
             std::lock_guard<std::mutex> lock(mutex);
             operation = wake_failure;
             error = wake_failure_error;
-            deferred = deferred_wake_error;
             stop = state != State::Open;
         }
         // Producers may include Timer destructors. Report failures here on the
@@ -138,18 +133,6 @@ struct EventLoop::Impl {
                 error ? std::string(operation) + ": " + errno_error::message_from_errno(error)
                       : std::string(operation)
             );
-        if (deferred != *reported_deferred) {
-            if (deferred)
-                REMOTE_EXEC_CPP_LOG(
-                    LOG_WARN,
-                    "event_loop",
-                    std::string("event loop wake write deferred: ")
-                        + errno_error::message_from_errno(deferred)
-                );
-            else if (*reported_deferred)
-                REMOTE_EXEC_CPP_LOG(LOG_DEBUG, "event_loop", "event loop wake writes recovered");
-            *reported_deferred = deferred;
-        }
         return stop;
     }
 
@@ -309,12 +292,11 @@ void EventLoop::run() {
         ~FinishRun() { impl->finish_run(); }
     } finish{impl_.get()};
     std::vector<TimerKey> due_timers;
-    int reported_deferred = 0;
     std::vector<std::function<void()>> posted;
     posted.reserve(64U);
 
     for (;;) {
-        if (impl_->stopping(&reported_deferred))
+        if (impl_->stopping())
             return;
 
         impl_->timers->collect_due(platform::monotonic_ms(), &due_timers);
@@ -402,7 +384,7 @@ void EventLoop::run() {
         }
         const struct pollfd& wakeup_result = poll_fds.back();
         impl_->finish_wait(wakeup_result.revents != 0);
-        if (impl_->stopping(&reported_deferred))
+        if (impl_->stopping())
             return;
         if (ready == 0)
             continue;

@@ -5,6 +5,8 @@ pub struct PatchApplyRequest {
     pub patch: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -27,6 +29,7 @@ mod tests {
         let request = PatchApplyRequest {
             patch: "*** Begin Patch\n*** End Patch\n".to_string(),
             workdir: None,
+            encoding: None,
         };
 
         assert_eq!(

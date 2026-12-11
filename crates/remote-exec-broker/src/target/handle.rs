@@ -7,9 +7,9 @@ use remote_exec_proto::rpc::{
     TargetInfoResponse,
 };
 
-use crate::daemon_client::DaemonClientError;
+use crate::daemon_client::{DaemonClientError, DaemonInstance};
 
-use super::TargetBackend;
+use super::{InstanceConnection, TargetBackend};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CachedTargetHealthStatus {
@@ -60,7 +60,7 @@ impl TargetHandle {
             .as_deref()
             .is_none_or(|expected| expected == daemon_id)
     }
-    pub(crate) async fn cached_daemon_info(&self) -> Option<Arc<TargetInfoResponse>> {
+    pub(crate) fn cached_daemon_info(&self) -> Option<Arc<TargetInfoResponse>> {
         if let Some(client) = self.backend.remote_client() {
             return client.connection_snapshot().last_info;
         }
@@ -85,7 +85,7 @@ impl TargetHandle {
             daemon_info: self.local_info.clone(),
         }
     }
-    fn request_timeout(&self) -> Duration {
+    pub(crate) fn request_timeout(&self) -> Duration {
         self.backend.remote_client().map_or_else(
             || Duration::from_millis(remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS),
             crate::daemon_client::DaemonClient::request_timeout,
@@ -94,6 +94,31 @@ impl TargetHandle {
 
     pub(crate) fn request_deadline(&self) -> tokio::time::Instant {
         tokio::time::Instant::now() + self.request_timeout()
+    }
+
+    pub(crate) fn admission_budget(&self) -> Duration {
+        self.backend.remote_client().map_or_else(
+            || self.request_timeout(),
+            |client| client.admission_timeout().min(self.request_timeout()),
+        )
+    }
+
+    pub(crate) fn instance_connection(&self, instance: &DaemonInstance) -> InstanceConnection {
+        let (info, link) = if let Some(client) = self.backend.remote_client() {
+            let snapshot = client.connection_snapshot();
+            (snapshot.last_info, snapshot.link)
+        } else {
+            (self.local_info.clone(), self.daemon_link())
+        };
+        match info.as_deref() {
+            Some(info) if instance.matches(info) => match link {
+                Some(link) => InstanceConnection::Connected(link, self.request_timeout()),
+                None => InstanceConnection::Unavailable,
+            },
+            Some(info) if info.daemon_id == instance.daemon_id => InstanceConnection::Restarted,
+            Some(_) => InstanceConnection::Rebound,
+            None => InstanceConnection::Unavailable,
+        }
     }
 
     pub(crate) async fn resolve_ready(&self) -> anyhow::Result<VerifiedTarget<'_>> {
@@ -125,10 +150,6 @@ impl TargetHandle {
             link,
             deadline,
         })
-    }
-
-    pub(crate) fn rotate_connection_if_idle(&self, min_age: Duration) -> bool {
-        self.backend.rotate_connection_if_idle(min_age)
     }
 
     pub(crate) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {

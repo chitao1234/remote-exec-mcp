@@ -13,6 +13,75 @@ async fn fixture(request_ms: u64) -> support::fixture::BrokerFixture {
 }
 
 #[tokio::test]
+async fn failed_session_checkpoint_does_not_take_over_a_process_or_leak_admission() {
+    use super::support::test_helpers::{ReadinessWaitOutcome, poll_until_ready};
+
+    let fixture = fixture(2000).await;
+    let config =
+        remote_exec_broker::BrokerConfig::load(fixture._tempdir.path().join("broker.toml"))
+            .await
+            .unwrap();
+    let path = config.state_dir().join("sessions.tlv");
+    // A directory at the destination makes atomic replacement fail on every
+    // supported host, including tests running with elevated filesystem access.
+    match tokio::fs::remove_file(&path).await {
+        Ok(()) => {}
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+    }
+    tokio::fs::create_dir_all(&path).await.unwrap();
+
+    let failed = tokio::time::timeout(
+        Duration::from_secs(4),
+        fixture.raw_call_tool(
+            "exec_command",
+            serde_json::json!({"target": "local", "cmd": "uncheckpointed start"}),
+        ),
+    )
+    .await
+    .expect("failed mapping checkpoint must finish the start request");
+    assert!(failed.is_error, "{}", failed.text_output());
+    assert_eq!(fixture.exec_start_calls().await, 1);
+    assert_eq!(fixture.exec_initial_ack_count(), 0);
+    assert_eq!(
+        poll_until_ready(
+            Duration::from_secs(2),
+            Duration::from_millis(10),
+            || async { !fixture.exec_session_active() },
+            || false,
+        )
+        .await,
+        ReadinessWaitOutcome::Ready,
+        "the daemon must reclaim the start that never received ExecTakeover"
+    );
+
+    tokio::fs::remove_dir(&path).await.unwrap();
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(4),
+        fixture.call_tool(
+            "exec_command",
+            serde_json::json!({"target": "local", "cmd": "next", "yield_time_ms": 300}),
+        ),
+    )
+    .await
+    .expect("failed creation must release the only admission slot");
+    assert_eq!(recovered.structured_content["output"], "ready");
+    assert_eq!(fixture.exec_start_calls().await, 2);
+    assert_eq!(fixture.exec_initial_ack_count(), 1);
+    let (_, state) =
+        remote_exec_proto::generated::store_layouts::broker_sessions::Root::decode_file(
+            &tokio::fs::read(&path).await.unwrap(),
+        )
+        .unwrap();
+    assert_eq!(state.sessions.len(), 1);
+    assert_eq!(
+        state.sessions[0].session_id,
+        recovered.structured_content["session_id"].as_str().unwrap()
+    );
+    fixture.finish_exec_session();
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn polling_captured_output_does_not_require_a_session_metadata_write() {
     let fixture = fixture(1000).await;
     let started = fixture

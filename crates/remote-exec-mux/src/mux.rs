@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use yamux::{Config, Connection, Mode};
 
 use crate::error::MuxError;
+use crate::frame::ProtocolMinor;
 
 /// A transport stream after TLS or plain TCP setup.
 pub trait BoxedIoStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -74,6 +75,11 @@ impl StreamAbortHandle {
     /// Wait for reset/full closure independently of stream reads.
     pub async fn closed(&self) {
         std::future::poll_fn(|cx| self.0.poll_closed(cx)).await
+    }
+
+    /// Wait for a reset or connection loss while normal FINs can still drain.
+    pub async fn aborted(&self) {
+        std::future::poll_fn(|cx| self.0.poll_aborted(cx)).await
     }
 }
 
@@ -144,10 +150,12 @@ impl Drop for StreamAbortGuard {
 }
 
 impl MuxStream {
-    fn owned_yamux(inner: yamux::Stream) -> Self {
-        crate::frame::Framed::new(YamuxIo(inner)).with_owned_writer(|io, cx, chunks, limit| {
-            Pin::new(io.get_mut()).poll_write_chunks(cx, chunks, limit)
-        })
+    fn owned_yamux(inner: yamux::Stream, protocol_minor: ProtocolMinor) -> Self {
+        crate::frame::Framed::new(YamuxIo(inner))
+            .with_owned_writer(|io, cx, chunks, limit| {
+                Pin::new(io.get_mut()).poll_write_chunks(cx, chunks, limit)
+            })
+            .with_protocol_minor_context(protocol_minor)
     }
     pub fn abort_handle(&self) -> StreamAbortHandle {
         StreamAbortHandle(self.get_ref().get_ref().abort_handle())
@@ -174,11 +182,25 @@ pub struct MuxHandle {
     probe_tx: mpsc::Sender<Probe>,
     state: watch::Receiver<MuxState>,
     read_bytes: Arc<AtomicU64>,
+    protocol_minor: ProtocolMinor,
     close: tokio_util::sync::CancellationToken,
     stopped: tokio_util::sync::CancellationToken,
 }
 
 impl MuxHandle {
+    /// Read the negotiated protocol minor shared by every stream on this link.
+    pub fn protocol_minor(&self) -> u16 {
+        self.protocol_minor.get()
+    }
+
+    /// Bind the version selected during the link handshake.
+    ///
+    /// Rebinding the same value is harmless; `Err(previous)` reports an
+    /// attempt to assign a different version to this link.
+    pub fn bind_protocol_minor(&self, minor: u16) -> Result<(), u16> {
+        self.protocol_minor.set(minor)
+    }
+
     /// Open one outbound stream.
     pub async fn open_stream(&self) -> Result<MuxStream, MuxError> {
         if self.is_closed() {
@@ -202,7 +224,7 @@ impl MuxHandle {
         let (reply, response) = oneshot::channel();
         tokio::time::timeout_at(deadline, async {
             self.probe_tx
-                .send(Probe { deadline, reply })
+                .send(Probe { reply })
                 .await
                 .map_err(|_| MuxError::Closed)?;
             response.await.map_err(|_| MuxError::Closed)?
@@ -244,7 +266,6 @@ enum Command {
 }
 
 struct Probe {
-    deadline: tokio::time::Instant,
     reply: oneshot::Sender<Result<(), MuxError>>,
 }
 
@@ -295,6 +316,7 @@ fn start(
     let (inbound_tx, inbound_rx) = mpsc::channel(64);
     let (state_tx, state_rx) = watch::channel(MuxState::Open);
     let read_bytes = Arc::new(AtomicU64::new(0));
+    let protocol_minor = ProtocolMinor::default();
     let close = tokio_util::sync::CancellationToken::new();
     let stopped = tokio_util::sync::CancellationToken::new();
     let finished = stopped.clone().drop_guard();
@@ -310,6 +332,7 @@ fn start(
         inbound_tx,
         state_tx,
         close.clone(),
+        protocol_minor.clone(),
     );
     tokio::spawn(async move {
         driver.await;
@@ -321,6 +344,7 @@ fn start(
             probe_tx,
             state: state_rx.clone(),
             read_bytes,
+            protocol_minor,
             close,
             stopped,
         },
@@ -384,12 +408,12 @@ async fn run_connection(
     inbound_tx: mpsc::Sender<MuxStream>,
     state_tx: watch::Sender<MuxState>,
     close: tokio_util::sync::CancellationToken,
+    protocol_minor: ProtocolMinor,
 ) {
     let mut connection = Connection::new(socket, config, mode);
     let mut pending_open: Option<oneshot::Sender<Result<MuxStream, MuxError>>> = None;
     let mut pending_probe: Option<PendingProbe> = None;
     let reason = loop {
-        let probe_deadline = pending_probe.as_ref().map(|pending| pending.probe.deadline);
         let can_accept_probe = pending_probe.is_none();
         let has_pending_open = pending_open.is_some();
         tokio::select! {
@@ -408,25 +432,11 @@ async fn run_connection(
             } => {
                 pending_probe = None;
             }
-            _ = async {
-                match probe_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if let Some(pending) = pending_probe.take() {
-                    let _ = pending.probe.reply.send(Err(probe_timeout()));
-                }
-            }
             probe = probe_rx.recv(), if can_accept_probe => {
                 let Some(probe) = probe else {
                     break Some("mux handle dropped".to_string());
                 };
                 if probe.reply.is_closed() {
-                    continue;
-                }
-                if probe.deadline <= tokio::time::Instant::now() {
-                    let _ = probe.reply.send(Err(probe_timeout()));
                     continue;
                 }
                 match connection.request_ping() {
@@ -462,7 +472,7 @@ async fn run_connection(
                     let reply = pending_open.take().expect("polled an open interest");
                     match result {
                         Ok(stream) => {
-                            let stream = MuxStream::owned_yamux(stream);
+                            let stream = MuxStream::owned_yamux(stream, protocol_minor.clone());
                             if let Err(Ok(stream)) = reply.send(Ok(stream)) { stream.abort_handle().abort(); }
                         }
                         Err(error @ yamux::ConnectionError::TooManyStreams) => { let _ = reply.send(Err(error.into())); }
@@ -476,12 +486,7 @@ async fn run_connection(
                 if let Some((id, _)) = pong {
                     if pending_probe.as_ref().is_some_and(|pending| pending.id == id) {
                         let pending = pending_probe.take().expect("matching probe exists");
-                        let result = if pending.probe.deadline <= tokio::time::Instant::now() {
-                            Err(probe_timeout())
-                        } else {
-                            Ok(())
-                        };
-                        let _ = pending.probe.reply.send(result);
+                        let _ = pending.probe.reply.send(Ok(()));
                     }
                 }
                 match inbound {
@@ -489,7 +494,7 @@ async fn run_connection(
                         // The socket driver must keep polling every stream and
                         // local shutdown even when an application stops accepting.
                         // Dropping only this stream makes yamux reset it.
-                        match inbound_tx.try_send(MuxStream::owned_yamux(stream)) {
+                        match inbound_tx.try_send(MuxStream::owned_yamux(stream, protocol_minor.clone())) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(stream)) => {
                                 drop(stream);
@@ -519,7 +524,7 @@ async fn run_connection(
 
 #[cfg(test)]
 mod tests {
-    use super::ActivityIo;
+    use super::{ActivityIo, start_client, start_server};
     use crate::mux::BoxedIo;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -542,5 +547,52 @@ mod tests {
         io.read_exact(&mut buffer).await.unwrap();
         assert_eq!(&buffer, b"inbound");
         assert_eq!(read_bytes.load(Ordering::Relaxed), 7);
+    }
+
+    #[tokio::test]
+    async fn negotiated_minor_is_shared_by_every_stream_on_its_link() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (client, _client_inbound, _) = start_client(Box::new(client_io), Default::default());
+        let (server, mut server_inbound, _) = start_server(Box::new(server_io), Default::default());
+
+        let outbound =
+            tokio::time::timeout(std::time::Duration::from_secs(2), client.open_stream())
+                .await
+                .expect("first outbound stream must open")
+                .unwrap();
+        let mut outbound = outbound;
+        outbound.write_all(b"first").await.unwrap();
+        let inbound =
+            tokio::time::timeout(std::time::Duration::from_secs(2), server_inbound.recv())
+                .await
+                .expect("first inbound stream must arrive")
+                .unwrap();
+        assert_eq!(outbound.protocol_minor(), 0);
+        assert_eq!(inbound.protocol_minor(), 0);
+
+        // The handshake updates one link-owned value. Streams already open,
+        // streams accepted later, and streams opened later all see it.
+        client.bind_protocol_minor(3).unwrap();
+        server.bind_protocol_minor(3).unwrap();
+        assert_eq!(client.bind_protocol_minor(4), Err(3));
+        assert_eq!(outbound.protocol_minor(), 3);
+        assert_eq!(inbound.protocol_minor(), 3);
+
+        let mut later_outbound =
+            tokio::time::timeout(std::time::Duration::from_secs(2), client.open_stream())
+                .await
+                .expect("later outbound stream must open")
+                .unwrap();
+        later_outbound.write_all(b"later").await.unwrap();
+        let later_inbound =
+            tokio::time::timeout(std::time::Duration::from_secs(2), server_inbound.recv())
+                .await
+                .expect("later inbound stream must arrive")
+                .unwrap();
+        assert_eq!(later_outbound.protocol_minor(), 3);
+        assert_eq!(later_inbound.protocol_minor(), 3);
+
+        client.close();
+        server.close();
     }
 }

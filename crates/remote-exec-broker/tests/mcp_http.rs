@@ -85,21 +85,14 @@ async fn broker_http_admin_requires_bearer_password() {
         "stateful = false\n[admin]\npassword = \"admin-secret\"\n",
     )
     .await;
-    let connection = Connection::StreamableHttp {
-        url: fixture.url.clone(),
-    };
-
-    let denied = RemoteExecClient::admin(
-        connection.clone(),
-        Some("wrong-secret"),
-        AdminCommand::Status,
-    )
-    .await;
+    let denied =
+        RemoteExecClient::admin(&fixture.url, Some("wrong-secret"), AdminCommand::Status).await;
     assert!(denied.is_err(), "incorrect admin password was accepted");
 
-    let response = RemoteExecClient::admin(connection, Some("admin-secret"), AdminCommand::Status)
-        .await
-        .unwrap();
+    let response =
+        RemoteExecClient::admin(&fixture.url, Some("admin-secret"), AdminCommand::Status)
+            .await
+            .unwrap();
     let AdminResponse::Status(status) = response else {
         panic!("expected admin status response");
     };
@@ -133,7 +126,7 @@ async fn broker_http_admin_requires_bearer_password() {
         .to_string();
 
     let sessions = RemoteExecClient::admin(
-        connection.clone(),
+        &fixture.url,
         Some("admin-secret"),
         AdminCommand::SessionsList { target: None },
     )
@@ -146,7 +139,7 @@ async fn broker_http_admin_requires_bearer_password() {
     assert_eq!(sessions[0].session_id, session_id);
 
     let stopped = RemoteExecClient::admin(
-        connection,
+        &fixture.url,
         Some("admin-secret"),
         AdminCommand::SessionsStop { session_id },
     )
@@ -170,27 +163,14 @@ async fn broker_http_admin_without_password_is_open_only_when_enabled() {
         "stateful = false\n[admin]\n",
     )
     .await;
-    let response = RemoteExecClient::admin(
-        Connection::StreamableHttp {
-            url: open.url.clone(),
-        },
-        None,
-        AdminCommand::Status,
-    )
-    .await
-    .unwrap();
+    let response = RemoteExecClient::admin(&open.url, None, AdminCommand::Status)
+        .await
+        .unwrap();
     assert!(matches!(response, AdminResponse::Status(_)));
     open.shutdown().await;
 
     let disabled = support::spawners::spawn_streamable_http_broker_with_stub_daemon().await;
-    let response = RemoteExecClient::admin(
-        Connection::StreamableHttp {
-            url: disabled.url.clone(),
-        },
-        None,
-        AdminCommand::Status,
-    )
-    .await;
+    let response = RemoteExecClient::admin(&disabled.url, None, AdminCommand::Status).await;
     assert!(response.is_err(), "admin requests worked without [admin]");
     disabled.shutdown().await;
 }

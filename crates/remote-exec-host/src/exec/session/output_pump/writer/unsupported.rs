@@ -46,7 +46,7 @@ impl Input {
                 });
             let _ = done.send(result);
         })?;
-        output.inner.workers.lock().await.push(worker);
+        output.inner.io_workers.lock().await.push(worker);
         tokio::pin!(result);
         let interrupted = tokio::select! {
             biased;

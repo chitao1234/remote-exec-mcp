@@ -1,3 +1,5 @@
+use remote_exec_proto::generated::contract::PatchFailureReason;
+
 use super::{
     lines::{LineRange, LineSequence, Position, Selection},
     matcher,
@@ -18,9 +20,10 @@ pub(super) fn apply_sequence<'a>(
                 lines.len() - frontier.index(),
                 std::iter::once(context),
                 1,
-                false,
             )
-            .ok_or_else(|| PatchError::hunk_mismatch("context_not_found", hunk_index + 1))?
+            .ok_or_else(|| {
+                PatchError::hunk_mismatch(PatchFailureReason::ContextNotFound, hunk_index + 1)
+            })?
             .begin
             .position(),
             None => frontier.clone(),
@@ -59,7 +62,9 @@ pub(super) fn apply_sequence<'a>(
             };
             (begin.clone(), begin)
         } else {
-            found.ok_or_else(|| PatchError::hunk_mismatch("hunk_not_found", hunk_index + 1))?
+            found.ok_or_else(|| {
+                PatchError::hunk_mismatch(PatchFailureReason::HunkNotFound, hunk_index + 1)
+            })?
         };
         frontier = lines.replace_span(begin, end, new);
         if old.is_empty() && hunk.change_context.is_some() && !hunk.is_end_of_file {
@@ -83,7 +88,6 @@ fn seek<'a>(
             lines.len() - start.index(),
             pattern.iter(),
             pattern.len(),
-            false,
         )?;
         return Some((found.begin.position(), found.end.position()));
     }
@@ -106,7 +110,6 @@ fn seek<'a>(
             pattern.len(),
             pattern.iter(),
             pattern.len(),
-            false,
         ) {
             return Some((found.begin.position(), found.end.position()));
         }
@@ -196,7 +199,7 @@ mod tests {
         let err = apply_hunks(current, &hunks, "\n").unwrap_err();
 
         let error: crate::HostRpcError = err.into();
-        assert_eq!(error.details.to_json()["reason"], "hunk_not_found");
+        assert_eq!(error.details.to_mcp_json()["reason"], "hunk_not_found");
     }
 
     #[test]
@@ -251,7 +254,7 @@ mod tests {
         let err = apply_hunks(current, &hunks, "\n").unwrap_err();
 
         let error: crate::HostRpcError = err.into();
-        assert_eq!(error.details.to_json()["reason"], "hunk_not_found");
+        assert_eq!(error.details.to_mcp_json()["reason"], "hunk_not_found");
     }
     #[test]
     fn pure_append_can_reexpose_a_previously_inserted_terminal_empty_row() {
@@ -302,7 +305,6 @@ mod tests {
                             lines.len() - frontier,
                             std::iter::once(*context),
                             1,
-                            false,
                         )?
                         .index
                 }
@@ -317,7 +319,6 @@ mod tests {
                         lines.len() - start,
                         pattern.iter().map(String::as_str),
                         pattern.len(),
-                        false,
                     )
                     .map(|found| start + found.index);
                 }
@@ -341,7 +342,6 @@ mod tests {
                         pattern.len(),
                         pattern.iter().map(String::as_str),
                         pattern.len(),
-                        false,
                     )
                     .is_some()
                     {

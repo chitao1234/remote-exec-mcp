@@ -19,6 +19,8 @@ async fn patch_input_limit_accepts_an_exact_fit_and_rejects_before_actions() {
         .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
             patch,
             workdir: None,
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -39,11 +41,61 @@ async fn patch_input_limit_accepts_an_exact_fit_and_rejects_before_actions() {
             .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch,
                 workdir: None,
+
+                encoding: None,
             })
             .await,
     );
     assert_eq!(error.wire_code(), "patch_limit_exceeded");
     assert!(!fixture.workdir.join("rejected.txt").exists());
+}
+
+#[tokio::test]
+async fn explicit_encoding_controls_patch_source_and_output_encoding() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    tokio::fs::write(
+        fixture.workdir.join("encoded.txt"),
+        encoded_bytes(SHIFT_JIS, "日本語\n"),
+    )
+    .await
+    .unwrap();
+    let response = fixture
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch:
+                "*** Begin Patch\n*** Update File: encoded.txt\n@@\n-日本語\n+漢字\n*** End Patch\n"
+                    .into(),
+            workdir: None,
+            encoding: Some("Shift_JIS".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.updated_paths, ["M encoded.txt"]);
+    assert_eq!(
+        tokio::fs::read(fixture.workdir.join("encoded.txt"))
+            .await
+            .unwrap(),
+        encoded_bytes(SHIFT_JIS, "漢字\n")
+    );
+
+    let unsupported = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+                patch: "*** Begin Patch\n*** Add File: unsupported.txt\n+test\n*** End Patch\n"
+                    .into(),
+                workdir: None,
+                encoding: Some("UTF-32".into()),
+            })
+            .await,
+    );
+    assert_eq!(unsupported.wire_code(), "bad_request");
+    assert_eq!(
+        unsupported
+            .details
+            .get("reason")
+            .and_then(|value| value.as_str()),
+        Some("unsupported_text_encoding")
+    );
+    assert!(!fixture.workdir.join("unsupported.txt").exists());
 }
 
 #[tokio::test]
@@ -59,6 +111,8 @@ async fn patch_file_limit_checks_encoded_output_before_truncating_an_exact_fit_s
                 "*** Begin Patch\n*** Update File: exact.txt\n@@\n-header\n+HEADER\n*** End Patch\n"
                     .into(),
             workdir: None,
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -69,6 +123,8 @@ async fn patch_file_limit_checks_encoded_output_before_truncating_an_exact_fit_s
     let error = crate::support::rpc_codec::remote_error(fixture.rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch: "*** Begin Patch\n*** Update File: exact.txt\n@@\n-HEADER\n+HEADER grows\n*** End Patch\n".into(),
                 workdir: None,
+
+                encoding: None,
             }).await);
     assert_eq!(error.wire_code(), "patch_limit_exceeded");
     assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), expected);
@@ -94,6 +150,8 @@ async fn disabled_apply_patch_rejects_before_touching_the_filesystem() {
                 )
                 .to_string(),
                 workdir: Some(".".to_string()),
+
+                encoding: None,
             })
             .await,
     );
@@ -114,6 +172,8 @@ async fn assert_update_file_outcome(initial_content: &str, patch: &str, expected
         .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
             patch: patch.to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -147,6 +207,8 @@ async fn assert_later_action_preserves_earlier_updates(
                     later_action = later_action
                 ),
                 workdir: Some(".".to_string()),
+
+                encoding: None,
             })
             .await,
     );
@@ -170,6 +232,8 @@ async fn add_file_overwrites_existing_content() {
         .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
             patch: "*** Begin Patch\n*** Add File: demo.txt\n+new\n*** End Patch\n".to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -195,6 +259,8 @@ async fn add_file_ignores_old_bytes_without_autodetect_but_keeps_target_checks()
         .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
             patch: patch.into(),
             workdir: None,
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -208,6 +274,8 @@ async fn add_file_ignores_old_bytes_without_autodetect_but_keeps_target_checks()
             .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch: patch.into(),
                 workdir: None,
+
+                encoding: None,
             })
             .await,
     );
@@ -239,6 +307,8 @@ async fn add_file_preserves_encoding_when_the_old_file_exceeds_the_patch_limit()
             patch: "*** Begin Patch\n*** Add File: oversized.txt\n+replacement\n*** End Patch\n"
                 .into(),
             workdir: None,
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -264,6 +334,8 @@ async fn patch_writes_follow_symlinks_and_preserve_the_link() {
         .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
             patch: "*** Begin Patch\n*** Add File: link.txt\n+new\n*** End Patch\n".to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -288,6 +360,8 @@ async fn patch_writes_follow_symlinks_and_preserve_the_link() {
             )
             .to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -318,6 +392,8 @@ async fn malformed_patch_does_not_apply_earlier_actions() {
                 )
                 .to_string(),
                 workdir: Some(".".to_string()),
+
+                encoding: None,
             })
             .await,
     );
@@ -334,6 +410,8 @@ async fn apply_patch_accepts_codex_parser_tolerances() {
         .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
             patch: "*** Begin Patch\n*** End Patch\n".to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -356,6 +434,8 @@ async fn apply_patch_accepts_codex_parser_tolerances() {
             )
             .to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -384,6 +464,8 @@ async fn apply_patch_accepts_codex_parser_tolerances() {
             )
             .to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -402,6 +484,8 @@ async fn apply_patch_accepts_codex_parser_tolerances() {
             )
             .to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -431,6 +515,8 @@ async fn apply_patch_exposes_environment_id_without_routing() {
             )
             .to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -468,6 +554,8 @@ async fn update_file_preserves_crlf_line_endings() {
             )
             .to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -490,6 +578,8 @@ async fn apply_patch_accepts_msys_style_workdir_on_windows() {
         .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
             patch: "*** Begin Patch\n*** Add File: demo.txt\n+new\n*** End Patch\n".to_string(),
             workdir: Some(support::msys_style_path(&workdir)),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -516,6 +606,8 @@ async fn apply_patch_accepts_cygwin_style_absolute_paths_on_windows() {
                 support::cygwin_style_path(&path)
             ),
             workdir: None,
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -546,6 +638,8 @@ async fn apply_patch_accepts_windows_posix_root_paths_on_windows() {
         .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
             patch: "*** Begin Patch\n*** Add File: demo.txt\n+new\n*** End Patch\n".to_string(),
             workdir: Some("/usr/src".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -681,6 +775,8 @@ async fn update_file_rejects_singleton_empty_eof_hunk_without_trailing_newline()
                 )
                 .to_string(),
                 workdir: Some(".".to_string()),
+
+                encoding: None,
             })
             .await,
     );
@@ -710,6 +806,8 @@ async fn update_move_accepts_horizontal_whitespace_on_control_lines() {
             )
             .to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -744,6 +842,8 @@ async fn update_file_rejects_non_eof_match_for_end_of_file_marker() {
                 )
                 .to_string(),
                 workdir: Some(".".to_string()),
+
+                encoding: None,
             })
             .await,
     );
@@ -791,6 +891,8 @@ async fn update_file_rejects_eof_pure_addition_when_context_is_missing() {
                 )
                 .to_string(),
                 workdir: Some(".".to_string()),
+
+                encoding: None,
             })
             .await,
     );
@@ -865,6 +967,8 @@ async fn later_binary_delete_runs_after_earlier_updates() {
             )
             .to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -905,6 +1009,8 @@ async fn utf16le_update_source_still_fails_when_autodetect_is_disabled() {
                 )
                 .to_string(),
                 workdir: Some(".".to_string()),
+
+                encoding: None,
             })
             .await,
     );
@@ -940,6 +1046,8 @@ async fn update_file_autodetects_utf16le_target_encoding_when_enabled() {
             )
             .to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -967,6 +1075,8 @@ async fn delete_file_autodetects_utf16le_target_encoding_when_enabled() {
         .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
             patch: "*** Begin Patch\n*** Delete File: utf16.txt\n*** End Patch\n".to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -1040,6 +1150,8 @@ async fn update_file_autodetects_common_east_asian_encodings_when_enabled() {
                     new_line = new_line,
                 ),
                 workdir: Some(".".to_string()),
+
+                encoding: None,
             })
             .await
             .unwrap();
@@ -1070,6 +1182,8 @@ async fn add_file_overwrite_preserves_utf16le_target_encoding_when_enabled() {
         .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
             patch: "*** Begin Patch\n*** Add File: utf16.txt\n+after\n*** End Patch\n".to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -1106,6 +1220,8 @@ async fn later_parent_file_conflict_preserves_earlier_updates() {
                 )
                 .to_string(),
                 workdir: Some(".".to_string()),
+
+                encoding: None,
             })
             .await,
     );
@@ -1138,6 +1254,8 @@ async fn add_then_update_same_file_uses_planned_content() {
             )
             .to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -1172,6 +1290,8 @@ async fn update_then_delete_same_file_runs_sequentially() {
             )
             .to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -1210,6 +1330,8 @@ async fn move_only_update_renames_source_to_destination() {
             )
             .to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -1254,6 +1376,8 @@ async fn move_then_update_destination_uses_planned_destination_content() {
             )
             .to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -1287,6 +1411,8 @@ async fn add_then_delete_same_file_leaves_no_file() {
             )
             .to_string(),
             workdir: Some(".".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -1337,6 +1463,8 @@ async fn apply_patch_uses_resolved_paths_not_workdir_for_sandbox_checks() {
             patch: "*** Begin Patch\n*** Add File: ../visible/demo.txt\n+ok\n*** End Patch\n"
                 .to_string(),
             workdir: Some("blocked".to_string()),
+
+            encoding: None,
         })
         .await
         .unwrap();
@@ -1367,6 +1495,8 @@ async fn apply_patch_rejects_writes_outside_sandbox() {
                 patch: "*** Begin Patch\n*** Add File: blocked/nope.txt\n+nope\n*** End Patch\n"
                     .to_string(),
                 workdir: None,
+
+                encoding: None,
             })
             .await,
     );
@@ -1403,6 +1533,8 @@ async fn apply_patch_denies_a_denied_child_inside_an_allowed_root() {
                 patch: "*** Begin Patch\n*** Add File: visible/.git/config\n+x\n*** End Patch\n"
                     .to_string(),
                 workdir: None,
+
+                encoding: None,
             })
             .await,
     );
@@ -1436,6 +1568,8 @@ async fn later_sandbox_denial_preserves_earlier_updates() {
                 patch: "*** Begin Patch\n*** Update File: visible/first.txt\n@@\n-before\n+after\n*** Add File: blocked/nope.txt\n+nope\n*** End Patch\n"
                     .to_string(),
                 workdir: None,
+
+                encoding: None,
             }).await);
 
     assert_eq!(err.wire_code(), "sandbox_denied");
@@ -1465,6 +1599,8 @@ async fn patch_preflights_only_introduced_text_before_modifying_a_legacy_target(
     let error = crate::support::rpc_codec::remote_error(fixture.rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
         patch: "*** Begin Patch\n*** Update File: preflight.txt\n@@\n-価格を更新します。\n+価格🙂\n*** End Patch\n".into(),
         workdir: None,
+
+        encoding: None,
     }).await);
     assert_eq!(error.wire_code(), "patch_failed");
     assert_eq!(tokio::fs::read(&path).await.unwrap(), source);
@@ -1484,6 +1620,8 @@ async fn non_utf8_patch_size_failure_may_leave_the_actual_written_prefix() {
     let error = crate::support::rpc_codec::remote_error(fixture.rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
         patch: "*** Begin Patch\n*** Update File: encoded-limit.txt\n@@\n-head\n+HEAD\n+extra\n*** End Patch\n".into(),
         workdir: None,
+
+        encoding: None,
     }).await);
     assert_eq!(error.wire_code(), "patch_limit_exceeded");
     let actual = tokio::fs::read(&path).await.unwrap();

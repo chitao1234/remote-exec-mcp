@@ -1,4 +1,5 @@
 use remote_exec_proto::error::Error;
+use remote_exec_proto::generated::contract::{ExecFailurePhase, PatchFailureReason};
 use remote_exec_proto::id_tlv::extensions::{ExtensionValue, Extensions};
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::SystemContext;
@@ -122,16 +123,16 @@ pub(crate) fn render(mut error: Error) -> Error {
             error.system.as_ref(),
             &error.message,
         );
-        if let Some(serde_json::Value::Array(paths)) = error
+        if let Some(paths) = error
             .details
             .get("updated_paths")
-            .map(ExtensionValue::to_json)
+            .and_then(ExtensionValue::as_array)
         {
             if !paths.is_empty() {
                 error
                     .message
                     .push_str("\nPartial success. Updated the following files:\n");
-                for path in paths.iter().filter_map(serde_json::Value::as_str) {
+                for path in paths.iter().filter_map(ExtensionValue::as_str) {
                     error.message.push_str(path);
                     error.message.push('\n');
                 }
@@ -203,15 +204,19 @@ fn message(
             "Could not read the saved exec output."
         }
         Some(Internal | FileReadFailed | FileWriteFailed) if operation == Some("exec_capture") => {
-            match details.get("phase").and_then(ExtensionValue::as_str) {
-                Some("output_read") => "Could not read process output.",
-                Some("output_pump") => "Exec output processing failed.",
-                Some("output_reader_panic") => "Exec output reader failed.",
-                Some("worker_join") => "Could not finish exec capture work.",
-                Some("replay_append") => "Could not save exec output.",
-                Some("replay_finalize") => "Could not finish saving exec output.",
-                Some("output_finish") => "Could not finish reading process output.",
-                _ => "Could not capture the exec output.",
+            match details
+                .get("phase")
+                .and_then(ExtensionValue::as_str)
+                .and_then(ExecFailurePhase::from_wire_value)
+            {
+                Some(ExecFailurePhase::OutputRead) => "Could not read process output.",
+                Some(ExecFailurePhase::OutputPump) => "Exec output processing failed.",
+                Some(ExecFailurePhase::OutputReaderPanic) => "Exec output reader failed.",
+                Some(ExecFailurePhase::WorkerJoin) => "Could not finish exec capture work.",
+                Some(ExecFailurePhase::ReplayAppend) => "Could not save exec output.",
+                Some(ExecFailurePhase::ReplayFinalize) => "Could not finish saving exec output.",
+                Some(ExecFailurePhase::OutputFinish) => "Could not finish reading process output.",
+                Some(ExecFailurePhase::ProcessWait) | None => "Could not capture the exec output.",
             }
         }
         Some(Internal) if operation == Some("exec_wait") => {
@@ -269,22 +274,17 @@ fn message(
             }
             _ => "The transfer stream was invalid.",
         },
-        Some(Internal) if operation == Some("image_read") && reason == Some("source_truncated") => {
+        Some(Internal | FileReadFailed)
+            if operation == Some("image_read") && reason == Some("source_truncated") =>
+        {
             "The image source ended before its declared size."
         }
-        Some(Internal) if operation == Some("transcript_open") => "Could not open the transcript.",
-        Some(Internal) if operation == Some("transcript_append") => {
-            "Could not append transcript output."
-        }
-        Some(Internal) if operation == Some("transcript_gap") => {
-            "Could not record a gap in the transcript."
-        }
-        Some(Internal) if operation == Some("transcript_read") => "Could not read the transcript.",
-        Some(Internal) if operation == Some("transcript_seal") => "Could not seal the transcript.",
         Some(Internal) if reason == Some("transfer_root_plan_mismatch") => {
             "The destination root plan does not match the source roots."
         }
+        Some(FileReadFailed) if operation == Some("image_read") => "Could not read the image.",
         Some(FileReadFailed) => "Could not read the file.",
+        Some(FilePermissionDenied) => "The operating system denied filesystem access.",
         Some(FileWriteFailed)
             if details.get("phase").and_then(ExtensionValue::as_str) == Some("encode") =>
         {
@@ -393,19 +393,23 @@ fn message(
             _ if operation == Some("transfer") => "The transfer stream was invalid.",
             _ => "The request is invalid.",
         },
-        Some(PatchFailed) => match reason {
-            Some("invalid_header") => "The patch has an invalid patch header.",
-            Some("invalid_footer") => "The patch has an invalid patch footer.",
-            Some("empty_environment_id") => "The patch environment ID is empty.",
-            Some("invalid_action") => "The patch contains an unsupported action.",
-            Some("invalid_add_line") => "An added file line must start with `+`.",
-            Some("invalid_hunk_header") => "The patch has an invalid update hunk header.",
-            Some("invalid_hunk_line") => "The patch has an invalid update hunk line.",
-            Some("hunk_no_changes") => "A patch hunk has no changes.",
-            Some("empty_update") => "A patch update has no hunks.",
-            Some("context_not_found") => "The patch context was not found.",
-            Some("hunk_not_found") => "The patch hunk did not match the file.",
-            _ => "The patch could not be applied.",
+        Some(PatchFailed) => match reason.and_then(PatchFailureReason::from_wire_value) {
+            Some(PatchFailureReason::InvalidHeader) => "The patch has an invalid patch header.",
+            Some(PatchFailureReason::InvalidFooter) => "The patch has an invalid patch footer.",
+            Some(PatchFailureReason::EmptyEnvironmentId) => "The patch environment ID is empty.",
+            Some(PatchFailureReason::InvalidAction) => "The patch contains an unsupported action.",
+            Some(PatchFailureReason::InvalidAddLine) => "An added file line must start with `+`.",
+            Some(PatchFailureReason::InvalidHunkHeader) => {
+                "The patch has an invalid update hunk header."
+            }
+            Some(PatchFailureReason::InvalidHunkLine) => {
+                "The patch has an invalid update hunk line."
+            }
+            Some(PatchFailureReason::HunkNoChanges) => "A patch hunk has no changes.",
+            Some(PatchFailureReason::EmptyUpdate) => "A patch update has no hunks.",
+            Some(PatchFailureReason::ContextNotFound) => "The patch context was not found.",
+            Some(PatchFailureReason::HunkNotFound) => "The patch hunk did not match the file.",
+            None => "The patch could not be applied.",
         },
         Some(PatchLimitExceeded) => "The patch exceeds a size limit.",
         Some(PatchDisabled) => "apply_patch is disabled by daemon config.",

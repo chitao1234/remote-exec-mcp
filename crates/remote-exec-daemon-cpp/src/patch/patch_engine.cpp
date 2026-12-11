@@ -16,6 +16,7 @@
 #include "core/exception_message.h"
 #include "core/stdio_retry.h"
 #include "core/text_file.h"
+#include "core/utf8_text.h"
 #include "patch/patch_engine.h"
 #include "platform/host_path.h"
 #include "platform/path_utils.h"
@@ -23,6 +24,8 @@
 #include "platform/scoped_file.h"
 #include "policy/filesystem_sandbox.h"
 #include "policy/path_authority.h"
+
+using remote_exec::contract::PatchFailureReason;
 
 namespace {
 
@@ -210,7 +213,7 @@ NormalizedPathPrefix normalized_path_prefix(const std::string& raw, NormalizedPa
     }
 
     path_utils::AbsolutePathPrefix parsed_prefix;
-    if (!path_utils::parse_absolute_path_prefix(raw, &parsed_prefix)) {
+    if (!path_utils::parse_absolute_path_prefix(raw, parsed_prefix)) {
         throw std::runtime_error("absolute patch path is not supported");
     }
     prefix.value = parsed_prefix.value;
@@ -326,7 +329,8 @@ TextFile read_patch_source(
     const PathAuthority& authority,
     const std::string& path,
     const path_utils::PathMetadata& metadata,
-    bool allow_autodetect
+    bool allow_autodetect,
+    const DetectedTextEncoding* explicit_encoding
 ) {
     enforce_patch_file_size(path, metadata.size);
     ScopedFile input = authority.open_read(path);
@@ -339,7 +343,8 @@ TextFile read_patch_source(
             input.get(),
             allow_autodetect,
             PATCH_MAX_FILE_BYTES,
-            static_cast<std::size_t>(metadata.size)
+            static_cast<std::size_t>(metadata.size),
+            explicit_encoding
         );
     } catch (const TextFileError& error) {
         if (error.kind() == TextFileError::TOO_LARGE)
@@ -388,55 +393,6 @@ static std::string owned_text(TextView text) {
     return std::string(text.data(), text.size());
 }
 
-static bool decode_utf8_code_point(
-    TextView value,
-    std::size_t offset,
-    std::uint32_t* code_point,
-    std::size_t* width
-) {
-    const unsigned char first = static_cast<unsigned char>(value[offset]);
-    if (first < 0x80U) {
-        *code_point = first;
-        *width = 1;
-        return true;
-    }
-
-    std::size_t expected_width = 0;
-    std::uint32_t decoded = 0;
-    if (first >= 0xC2U && first <= 0xDFU) {
-        expected_width = 2;
-        decoded = first & 0x1FU;
-    } else if (first >= 0xE0U && first <= 0xEFU) {
-        expected_width = 3;
-        decoded = first & 0x0FU;
-    } else if (first >= 0xF0U && first <= 0xF4U) {
-        expected_width = 4;
-        decoded = first & 0x07U;
-    } else {
-        return false;
-    }
-    if (offset + expected_width > value.size()) {
-        return false;
-    }
-
-    for (std::size_t index = 1; index < expected_width; ++index) {
-        const unsigned char next = static_cast<unsigned char>(value[offset + index]);
-        if ((next & 0xC0U) != 0x80U) {
-            return false;
-        }
-        decoded = (decoded << 6U) | (next & 0x3FU);
-    }
-
-    if ((expected_width == 3 && decoded < 0x800U) || (expected_width == 4 && decoded < 0x10000U)
-        || (decoded >= 0xD800U && decoded <= 0xDFFFU)) {
-        return false;
-    }
-
-    *code_point = decoded;
-    *width = expected_width;
-    return true;
-}
-
 static bool is_unicode_whitespace(std::uint32_t code_point) {
     return (code_point >= 0x09U && code_point <= 0x0DU) || code_point == 0x20U
            || code_point == 0x85U || code_point == 0xA0U || code_point == 0x1680U
@@ -448,15 +404,13 @@ static bool is_unicode_whitespace(std::uint32_t code_point) {
 static TextView trim_patch_start(TextView value) {
     std::size_t offset = 0;
     while (offset < value.size()) {
-        std::uint32_t code_point = 0;
-        std::size_t width = 0;
-        if (!decode_utf8_code_point(value, offset, &code_point, &width)
-            || !is_unicode_whitespace(code_point)) {
+        auto next = offset;
+        std::uint32_t code_point;
+        if (!utf8_text::next_code_point(value.data(), value.size(), &next, &code_point)
+            || !is_unicode_whitespace(code_point))
             break;
-        }
-        offset += width;
+        offset = next;
     }
-
     return suffix(value, offset);
 }
 
@@ -465,16 +419,11 @@ static TextView trim_patch_whitespace(TextView value) {
     std::size_t offset = 0U;
     std::size_t end = 0U;
     while (offset < value.size()) {
-        std::uint32_t code_point = 0;
-        std::size_t width = 0;
-        if (!decode_utf8_code_point(value, offset, &code_point, &width)) {
-            width = 1;
-            code_point = 0;
-        }
-        offset += width;
-        if (!is_unicode_whitespace(code_point)) {
+        std::uint32_t code_point = 0U;
+        if (!utf8_text::next_code_point(value.data(), value.size(), &offset, &code_point))
+            ++offset;
+        if (!is_unicode_whitespace(code_point))
             end = offset;
-        }
     }
     return TextView(value.data(), end);
 }
@@ -494,7 +443,7 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
     LineView current;
     bool present = input.next(&current);
     if (!present || !equals(trim_patch_whitespace(current.view()), "*** Begin Patch"))
-        throw PatchDiagnostic("invalid_header", "invalid patch header");
+        throw PatchDiagnostic(PatchFailureReason::InvalidHeader, "invalid patch header");
     const auto advance = [&]() { present = input.next(&current); };
     const auto position = [&]() { return present ? current.begin : patch_text.size(); };
     advance();
@@ -505,7 +454,10 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
         parsed.environment_id =
             owned_text(trim_patch_whitespace(suffix(environment, std::strlen(environment_marker))));
         if (parsed.environment_id.empty())
-            throw PatchDiagnostic("empty_environment_id", "patch environment ID cannot be empty");
+            throw PatchDiagnostic(
+                PatchFailureReason::EmptyEnvironmentId,
+                "patch environment ID cannot be empty"
+            );
         advance();
     }
     while (present) {
@@ -515,7 +467,7 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
             // advance() updates present by reference, including when it reaches EOF.
             // cppcheck-suppress identicalInnerCondition
             if (present)
-                throw PatchDiagnostic("invalid_footer", "invalid patch footer");
+                throw PatchDiagnostic(PatchFailureReason::InvalidFooter, "invalid patch footer");
             return parsed;
         }
         PatchAction action;
@@ -529,7 +481,7 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
             while (present && !is_structural_line(current.view())) {
                 if (!current.size || current.data[0] != '+')
                     throw PatchDiagnostic(
-                        "invalid_add_line",
+                        PatchFailureReason::InvalidAddLine,
                         "add file lines must start with +",
                         action.path
                     );
@@ -563,7 +515,7 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
                     if (!equals(header, "@@")) {
                         if (!starts_with(header, "@@ "))
                             throw PatchDiagnostic(
-                                "invalid_hunk_header",
+                                PatchFailureReason::InvalidHunkHeader,
                                 "invalid update hunk header",
                                 action.path
                             );
@@ -573,7 +525,7 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
                     advance();
                 } else if (!action.chunks.empty()) {
                     throw PatchDiagnostic(
-                        "invalid_hunk_header",
+                        PatchFailureReason::InvalidHunkHeader,
                         "invalid update hunk header",
                         action.path
                     );
@@ -608,20 +560,24 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
                 }
                 if (!chunk.old_lines.count && !chunk.new_lines.count)
                     throw PatchDiagnostic(
-                        "hunk_no_changes",
+                        PatchFailureReason::HunkNoChanges,
                         "update hunk with no changes",
                         action.path
                     );
                 action.chunks.push_back(chunk);
             }
             if (action.chunks.empty())
-                throw PatchDiagnostic("empty_update", "update file hunk is empty", action.path);
+                throw PatchDiagnostic(
+                    PatchFailureReason::EmptyUpdate,
+                    "update file hunk is empty",
+                    action.path
+                );
         } else {
-            throw PatchDiagnostic("invalid_action", "unsupported patch line");
+            throw PatchDiagnostic(PatchFailureReason::InvalidAction, "unsupported patch line");
         }
         parsed.actions.push_back(std::move(action));
     }
-    throw PatchDiagnostic("invalid_footer", "invalid patch footer");
+    throw PatchDiagnostic(PatchFailureReason::InvalidFooter, "invalid patch footer");
 }
 
 // Ranges borrow the immutable source/request. Positions are values, never
@@ -885,11 +841,11 @@ void apply_update_chunk(
     auto search_start = *frontier;
     if (chunk.has_change_context
         && !lines->find_context(chunk.change_context, search_start, &search_start))
-        throw PatchDiagnostic("context_not_found", "patch context not found");
+        throw PatchDiagnostic(PatchFailureReason::ContextNotFound, "patch context not found");
     LineSequence::Match match;
     if (chunk.old_lines.count) {
         if (!lines->find(chunk.old_lines, search_start, chunk.is_end_of_file, &match))
-            throw PatchDiagnostic("hunk_not_found", "patch removal not found");
+            throw PatchDiagnostic(PatchFailureReason::HunkNotFound, "patch removal not found");
     } else {
         match.begin =
             chunk.has_change_context && !chunk.is_end_of_file ? search_start : lines->end();
@@ -925,27 +881,18 @@ void write_sequence(
             throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
     };
     TextEncoder encoder(encoding);
-    // Original ranges came from validated source text; patch context matched
-    // that source exactly, and added ranges passed introduced-text preflight.
-    lines.chunks(ending, [&](const char* data, std::size_t size) {
-        // Conversion and byte checks happen on each bounded chunk. Opening is
-        // deferred until the first encoded chunk is ready, without retaining
-        // a second whole file or encoding the output twice.
-        encoder.feed_validated(data, size, [&](const char* bytes, std::size_t count) {
-            enforce_patch_file_size(path, written + count);
-            open_output();
-            if (!stdio_retry::fwrite_all(output.get(), bytes, count))
-                throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
-            written += count;
-        });
-    });
-    encoder.finish([&](const char* bytes, std::size_t count) {
+    const auto write = [&](const char* bytes, std::size_t count) {
         enforce_patch_file_size(path, written + count);
         open_output();
         if (!stdio_retry::fwrite_all(output.get(), bytes, count))
             throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
         written += count;
+    };
+    // Source ranges and introduced patch text were checked before this write.
+    lines.chunks(ending, [&](const char* data, std::size_t size) {
+        encoder.feed_validated(data, size, write);
     });
+    encoder.finish(write);
     open_output();
     if (output.close() != 0)
         throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
@@ -958,40 +905,17 @@ void validate_introduced(const LineRange& range, NewTextValidator* validator) {
         validator->feed(line.data, line.size);
 }
 
-void require_metadata_or_missing(
-    const PathAuthority& authority,
-    const std::string& path,
-    path_utils::PathMetadata* metadata,
-    bool* exists
-) {
-    errno = 0;
-    if (authority.stat(path, metadata)) {
-        *exists = true;
-        return;
-    }
-    if (errno == ENOENT) {
-        *exists = false;
-        return;
-    }
-    const auto cause = system_error_detail();
-    throw std::runtime_error("unable to stat " + path + ": " + cause);
-}
-
-void ensure_writable_file_target(const PathAuthority& authority, const std::string& path) {
-    auto parent = path_utils::parent_directory(path);
-    while (!parent.empty()) {
-        path_utils::PathMetadata metadata;
-        bool exists = false;
-        require_metadata_or_missing(authority, parent, &metadata, &exists);
-        if (exists && !metadata.is_directory)
-            throw std::runtime_error("parent path is not a directory: " + parent);
-        parent = path_utils::parent_directory(parent);
-    }
+bool check_patch_target(const PathAuthority& authority, const std::string& path) {
     path_utils::PathMetadata metadata;
-    bool exists = false;
-    require_metadata_or_missing(authority, path, &metadata, &exists);
-    if (exists && !metadata.is_regular_file)
+    errno = 0;
+    if (!authority.stat(path, &metadata)) {
+        if (errno == ENOENT)
+            return false;
+        throw std::runtime_error("unable to stat " + path + ": " + system_error_detail());
+    }
+    if (!metadata.is_regular_file)
         throw std::runtime_error("patch target is not a file: " + path);
+    return true;
 }
 
 void execute_action(
@@ -1014,13 +938,15 @@ void execute_action(
         return;
     }
     if (action.kind == PatchKind::Add) {
-        ensure_writable_file_target(authority, source);
+        const bool exists = check_patch_target(authority, source);
         DetectedTextEncoding encoding;
-        if (options.allow_encoding_autodetect && file_exists(authority, source)) {
+        if (options.encoding) {
+            encoding = *options.encoding;
+        } else if (options.allow_encoding_autodetect && exists) {
             ScopedFile existing = authority.open_read(source);
             if (!existing.valid())
                 throw std::runtime_error("unable to read " + source + ": " + system_error_detail());
-            encoding = probe_file_encoding(existing.get(), true, PATCH_MAX_FILE_BYTES);
+            encoding = probe_file_encoding(existing.get());
         }
         NewTextValidator validator(encoding);
         validate_introduced(action.lines, &validator);
@@ -1035,15 +961,20 @@ void execute_action(
     }
     if (!metadata.is_regular_file)
         throw std::runtime_error("patch target is not a file: " + source);
-    auto current =
-        read_patch_source(authority, source, metadata, options.allow_encoding_autodetect);
+    auto current = read_patch_source(
+        authority,
+        source,
+        metadata,
+        options.allow_encoding_autodetect,
+        options.encoding
+    );
     const auto destination =
         action.move_to.empty()
             ? source
             : authority.resolve_cached_from(root, action.move_to, SANDBOX_WRITE, auth_cache);
     const bool remove_source = !action.move_to.empty() && !paths_equal(source, destination);
     if (remove_source)
-        ensure_writable_file_target(authority, destination);
+        check_patch_target(authority, destination);
     LineSequence lines(LineRange(current.text(), 0U, current.text().size()));
     auto cursor = lines.start();
     for (std::size_t i = 0U; i < action.chunks.size(); ++i) {

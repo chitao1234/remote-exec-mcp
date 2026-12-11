@@ -15,6 +15,8 @@ mod native;
 #[path = "destination_path/windows.rs"]
 mod native;
 
+pub(super) use native::{RootEntryKey, root_entry_key};
+
 #[derive(Default)]
 pub(super) struct DestinationPaths {
     names: native::EntryNames,
@@ -25,7 +27,7 @@ impl DestinationPaths {
         &mut self,
         root: &Path,
         relative: &Path,
-        metadata_limit: u64,
+        resolve_existing_spelling: bool,
     ) -> Result<PathBuf, TransferError> {
         let mut path = root.to_path_buf();
         if !relative.as_os_str().is_empty()
@@ -55,10 +57,11 @@ impl DestinationPaths {
                             ExtensionValue::string(crate::host_path::display_path(&candidate)),
                         ));
                     }
-                    path.push(
-                        self.names
-                            .existing_name(&candidate, &metadata, metadata_limit)?,
-                    );
+                    path.push(self.names.existing_name(
+                        &candidate,
+                        &metadata,
+                        resolve_existing_spelling,
+                    )?);
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => path.push(name),
                 Err(error) => return Err(destination_path_error_at(&candidate, error)),
@@ -76,6 +79,10 @@ pub(super) fn destination_path_error(error: io::Error) -> TransferError {
     let failure = match error.kind() {
         io::ErrorKind::AlreadyExists => TransferError::destination_exists(""),
         io::ErrorKind::InvalidInput => TransferError::invalid_sequence(""),
+        io::ErrorKind::PermissionDenied => TransferError::new(
+            remote_exec_proto::rpc::RpcErrorCode::FilePermissionDenied,
+            "",
+        ),
         _ => TransferError::internal(""),
     };
     failure

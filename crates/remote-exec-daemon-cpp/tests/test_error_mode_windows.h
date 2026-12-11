@@ -65,8 +65,7 @@ inline int worker() {
             executable.string(),
             "",
             false,
-            false,
-            1000U
+            false
         );
         bool eof = false, exited = false;
         int code = 0, signal = 0;

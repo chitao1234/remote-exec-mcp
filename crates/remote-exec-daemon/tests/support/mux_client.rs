@@ -50,18 +50,32 @@ pub async fn try_candidate_io(
         &Hello {
             min_minor: MIN_PROTOCOL_MINOR,
             max_minor: MAX_PROTOCOL_MINOR,
-            broker_id: broker_id.to_string(),
+            broker_id: canonical_test_broker_id(broker_id),
         },
     )
     .await?;
     let welcome = read_welcome(&mut control).await?;
-    let control = control.with_protocol_minor(welcome.protocol_minor);
+    client
+        .bind_protocol_minor(welcome.protocol_minor)
+        .map_err(|previous| {
+            remote_exec_mux::MuxError::Protocol(format!(
+                "test mux was already bound to protocol minor {previous}"
+            ))
+        })?;
     Ok(TestMux {
         client,
         control,
         inbound,
         welcome,
     })
+}
+
+pub(crate) fn canonical_test_broker_id(value: &str) -> String {
+    if remote_exec_proto::identity::is_canonical_uuid(value) {
+        value.to_owned()
+    } else {
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, value.as_bytes()).to_string()
+    }
 }
 
 impl TestMux {
@@ -90,11 +104,7 @@ impl TestMux {
     }
 
     pub async fn open_stream(&self) -> Result<MuxStream, remote_exec_mux::MuxError> {
-        Ok(self
-            .client
-            .open_stream()
-            .await?
-            .with_protocol_minor(self.welcome.protocol_minor))
+        self.client.open_stream().await
     }
 
     pub async fn try_write_request<M: TlvMessage>(
@@ -135,12 +145,7 @@ impl TestMux {
     }
 
     pub async fn write_raw(&self, kind: MessageKind, body: &[u8]) -> MuxStream {
-        let mut stream = self
-            .client
-            .open_stream()
-            .await
-            .unwrap()
-            .with_protocol_minor(self.welcome.protocol_minor);
+        let mut stream = self.client.open_stream().await.unwrap();
         write_frame(&mut stream, kind, body).await.unwrap();
         stream
     }

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <string>
 
+#include "core/utf8_text.h"
 #include "whatwg-encoding/encoding_tables.h"
 
 namespace {
@@ -21,27 +22,16 @@ struct EncodedBytes {
 
 const std::uint32_t REPLACEMENT_LIMIT = 0x10FFFFU;
 
-void append_utf8(std::uint32_t code_point, std::string* out) {
-    if (code_point <= 0x7FU) {
-        out->push_back(static_cast<char>(code_point));
-        return;
-    }
-    if (code_point <= 0x7FFU) {
-        out->push_back(static_cast<char>(0xC0U | (code_point >> 6)));
-        out->push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
-        return;
-    }
-    if (code_point <= 0xFFFFU) {
-        out->push_back(static_cast<char>(0xE0U | (code_point >> 12)));
-        out->push_back(static_cast<char>(0x80U | ((code_point >> 6) & 0x3FU)));
-        out->push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
-        return;
-    }
-    out->push_back(static_cast<char>(0xF0U | (code_point >> 18)));
-    out->push_back(static_cast<char>(0x80U | ((code_point >> 12) & 0x3FU)));
-    out->push_back(static_cast<char>(0x80U | ((code_point >> 6) & 0x3FU)));
-    out->push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
-}
+static const char* const SINGLE_BYTE_LABELS[] = {
+    "windows-1250", "windows-1251", "windows-1252", "windows-1253", "windows-1254", "windows-1255",
+    "windows-1256", "windows-1257", "windows-1258", "windows-874",  "iso-8859-2",   "iso-8859-3",
+    "iso-8859-4",   "iso-8859-5",   "iso-8859-6",   "iso-8859-7",   "iso-8859-8",   "iso-8859-10",
+    "iso-8859-13",  "iso-8859-14",  "iso-8859-15",  "iso-8859-16",  "koi8-r",       "koi8-u",
+    "macintosh",    "ibm866",
+};
+constexpr std::size_t SINGLE_BYTE_LABEL_COUNT =
+    sizeof(SINGLE_BYTE_LABELS) / sizeof(SINGLE_BYTE_LABELS[0]);
+static_assert(SINGLE_BYTE_LABEL_COUNT == wt::SINGLE_BYTE_ENCODING_COUNT, "single-byte labels");
 
 bool single_byte_index_for_label(const std::string& label, std::uint32_t* out) {
     for (std::size_t i = 0;
@@ -55,20 +45,12 @@ bool single_byte_index_for_label(const std::string& label, std::uint32_t* out) {
 
     // The canonical table names are accepted directly as well, so a config
     // value or detector report does not need to go through an alias.
-    static const char* const CANONICAL[] = {
-        "WINDOWS-1250", "WINDOWS-1251", "WINDOWS-1252", "WINDOWS-1253", "WINDOWS-1254",
-        "WINDOWS-1255", "WINDOWS-1256", "WINDOWS-1257", "WINDOWS-1258", "WINDOWS-874",
-        "ISO-8859-2",   "ISO-8859-3",   "ISO-8859-4",   "ISO-8859-5",   "ISO-8859-6",
-        "ISO-8859-7",   "ISO-8859-8",   "ISO-8859-10",  "ISO-8859-13",  "ISO-8859-14",
-        "ISO-8859-15",  "ISO-8859-16",  "KOI8-R",       "KOI8-U",       "MACINTOSH",
-        "IBM866",
-    };
-    const std::size_t canonical_count = sizeof(CANONICAL) / sizeof(CANONICAL[0]);
-    if (canonical_count != wt::SINGLE_BYTE_ENCODING_COUNT) {
-        return false;
-    }
-    for (std::size_t i = 0; i < canonical_count; ++i) {
-        if (label == CANONICAL[i]) {
+    std::string lower = label;
+    for (auto& byte : lower)
+        if (byte >= 'A' && byte <= 'Z')
+            byte += 'a' - 'A';
+    for (std::size_t i = 0; i < SINGLE_BYTE_LABEL_COUNT; ++i) {
+        if (lower == SINGLE_BYTE_LABELS[i]) {
             *out = static_cast<std::uint32_t>(i);
             return true;
         }
@@ -125,13 +107,13 @@ bool decode_shift_jis(EncodedBytes bytes, std::string* out) {
             continue;
         }
         if (byte >= 0xA1U && byte <= 0xDFU) {
-            append_utf8(0xFF61U - 0xA1U + byte, out);
+            utf8_text::append_code_point(0xFF61U - 0xA1U + byte, out);
             continue;
         }
         if (byte == 0x80U || (byte >= 0xA0U && byte <= 0xA0U)) {
             // 0x80 passes through unchanged; 0xA0 is unmapped.
             if (byte == 0x80U) {
-                append_utf8(0x80U, out);
+                utf8_text::append_code_point(0x80U, out);
                 continue;
             }
             return false;
@@ -154,7 +136,7 @@ bool decode_shift_jis(EncodedBytes bytes, std::string* out) {
         const std::uint32_t trail_offset = trail < 0x7FU ? 0x40U : 0x41U;
         const std::uint32_t pointer = (byte - lead_offset) * 188U + (trail - trail_offset);
         if (pointer >= 8836U && pointer <= 10715U) {
-            append_utf8(0xE000U - 8836U + pointer, out);
+            utf8_text::append_code_point(0xE000U - 8836U + pointer, out);
             i += 1U;
             continue;
         }
@@ -165,7 +147,7 @@ bool decode_shift_jis(EncodedBytes bytes, std::string* out) {
         if (point == 0U) {
             return false;
         }
-        append_utf8(point, out);
+        utf8_text::append_code_point(point, out);
         i += 1U;
     }
     return true;
@@ -185,7 +167,7 @@ bool decode_euc_jp(EncodedBytes bytes, std::string* out) {
             if (trail < 0xA1U || trail > 0xDFU) {
                 return false;
             }
-            append_utf8(0xFF61U - 0xA1U + trail, out);
+            utf8_text::append_code_point(0xFF61U - 0xA1U + trail, out);
             i += 1U;
             continue;
         }
@@ -203,7 +185,7 @@ bool decode_euc_jp(EncodedBytes bytes, std::string* out) {
             if (point == 0U) {
                 return false;
             }
-            append_utf8(point, out);
+            utf8_text::append_code_point(point, out);
             i += 2U;
             continue;
         }
@@ -220,7 +202,7 @@ bool decode_euc_jp(EncodedBytes bytes, std::string* out) {
             if (point == 0U) {
                 return false;
             }
-            append_utf8(point, out);
+            utf8_text::append_code_point(point, out);
             i += 1U;
             continue;
         }
@@ -251,9 +233,9 @@ bool decode_iso_2022_jp_byte(
             if (byte >= 0x80U)
                 return false;
             if (*state == 1 && byte == 0x5cU)
-                append_utf8(0x00a5U, out);
+                utf8_text::append_code_point(0x00a5U, out);
             else if (*state == 1 && byte == 0x7eU)
-                append_utf8(0x203eU, out);
+                utf8_text::append_code_point(0x203eU, out);
             else
                 out->push_back(static_cast<char>(byte));
             return true;
@@ -261,7 +243,7 @@ bool decode_iso_2022_jp_byte(
         if (*state == 2) {
             if (byte < 0x21U || byte > 0x5fU)
                 return false;
-            append_utf8(0xff61U + (byte - 0x21U), out);
+            utf8_text::append_code_point(0xff61U + (byte - 0x21U), out);
             return true;
         }
         if (byte < 0x21U || byte > 0x7eU)
@@ -300,7 +282,7 @@ bool decode_iso_2022_jp_byte(
         const std::uint16_t point = wt::INDEX_JIS0208[pointer];
         if (!point)
             return false;
-        append_utf8(point, out);
+        utf8_text::append_code_point(point, out);
         *state = 3;
         return true;
     }
@@ -333,7 +315,7 @@ bool decode_big5(EncodedBytes bytes, std::string* out) {
             return false;
         }
         const bool astral = (wt::BIG5_ASTRAL[rebased >> 3U] >> (rebased & 7U)) & 1U;
-        append_utf8(astral ? (wt::BIG5_ASTRAL_PLANE | low) : low, out);
+        utf8_text::append_code_point(astral ? (wt::BIG5_ASTRAL_PLANE | low) : low, out);
         i += 1U;
     }
     return true;
@@ -357,7 +339,7 @@ bool decode_euc_kr(EncodedBytes bytes, std::string* out) {
         if (point == 0U) {
             return false;
         }
-        append_utf8(point, out);
+        utf8_text::append_code_point(point, out);
         i += 1U;
     }
     return true;
@@ -371,7 +353,7 @@ bool decode_gb18030(EncodedBytes bytes, std::string* out) {
         }
         if (byte == 0x80U) {
             // The spec maps a lone 0x80 to the euro sign in its decode path.
-            append_utf8(0x20ACU, out);
+            utf8_text::append_code_point(0x20ACU, out);
             continue;
         }
         if (byte < 0x81U || byte > 0xFEU || i + 1U >= bytes.size()) {
@@ -411,7 +393,7 @@ bool decode_gb18030(EncodedBytes bytes, std::string* out) {
             if (point > REPLACEMENT_LIMIT) {
                 return false;
             }
-            append_utf8(point, out);
+            utf8_text::append_code_point(point, out);
             i += 3U;
             continue;
         }
@@ -425,48 +407,9 @@ bool decode_gb18030(EncodedBytes bytes, std::string* out) {
         if (point == 0U) {
             return false;
         }
-        append_utf8(point, out);
+        utf8_text::append_code_point(point, out);
         i += 1U;
     }
-    return true;
-}
-
-// Reads one UTF-8 code point. Returns false on malformed input so the encoder
-// never emits bytes for text it cannot represent.
-bool next_utf8_code_point(EncodedBytes text, std::size_t* offset, std::uint32_t* out) {
-    const unsigned char first = static_cast<unsigned char>(text[*offset]);
-    if (first < 0x80U) {
-        *out = first;
-        *offset += 1U;
-        return true;
-    }
-
-    std::size_t width = 0U;
-    std::uint32_t code_point = 0U;
-    if ((first & 0xE0U) == 0xC0U) {
-        width = 2U;
-        code_point = first & 0x1FU;
-    } else if ((first & 0xF0U) == 0xE0U) {
-        width = 3U;
-        code_point = first & 0x0FU;
-    } else if ((first & 0xF8U) == 0xF0U) {
-        width = 4U;
-        code_point = first & 0x07U;
-    } else {
-        return false;
-    }
-    if (*offset + width > text.size()) {
-        return false;
-    }
-    for (std::size_t k = 1U; k < width; ++k) {
-        const unsigned char continuation = static_cast<unsigned char>(text[*offset + k]);
-        if ((continuation & 0xC0U) != 0x80U) {
-            return false;
-        }
-        code_point = (code_point << 6) | (continuation & 0x3FU);
-    }
-    *out = code_point;
-    *offset += width;
     return true;
 }
 
@@ -474,7 +417,7 @@ bool encode_single_byte(const LegacyEncoding& encoding, EncodedBytes utf8, std::
     std::size_t offset = 0U;
     while (offset < utf8.size()) {
         std::uint32_t code_point = 0U;
-        if (!next_utf8_code_point(utf8, &offset, &code_point)) {
+        if (!utf8_text::next_code_point(utf8.data, utf8.size(), &offset, &code_point)) {
             return false;
         }
         if (code_point < 0x80U) {
@@ -554,7 +497,7 @@ bool encode_multi_byte(const LegacyEncoding& encoding, EncodedBytes utf8, std::s
     std::size_t offset = 0U;
     while (offset < utf8.size()) {
         std::uint32_t code_point = 0U;
-        if (!next_utf8_code_point(utf8, &offset, &code_point)) {
+        if (!utf8_text::next_code_point(utf8.data, utf8.size(), &offset, &code_point)) {
             return false;
         }
         if (code_point < 0x80U) {
@@ -745,7 +688,7 @@ bool Iso2022JpEncoder::feed(
     const EncodedBytes input{utf8, size};
     while (offset < size) {
         std::uint32_t code_point = 0U;
-        if (!next_utf8_code_point(input, &offset, &code_point)
+        if (!utf8_text::next_code_point(input.data, input.size(), &offset, &code_point)
             || !encode_iso_2022_jp_code_point(&state_, code_point, bytes_out))
             return false;
     }
@@ -816,15 +759,7 @@ const char* legacy_encoding_name(const LegacyEncoding& encoding) {
     }
     if (encoding.id >= LEGACY_ENCODING_SINGLE_BYTE_BASE
         && encoding.single_byte_index < wt::SINGLE_BYTE_ENCODING_COUNT) {
-        static const char* const CANONICAL[] = {
-            "windows-1250", "windows-1251", "windows-1252", "windows-1253", "windows-1254",
-            "windows-1255", "windows-1256", "windows-1257", "windows-1258", "windows-874",
-            "iso-8859-2",   "iso-8859-3",   "iso-8859-4",   "iso-8859-5",   "iso-8859-6",
-            "iso-8859-7",   "iso-8859-8",   "iso-8859-10",  "iso-8859-13",  "iso-8859-14",
-            "iso-8859-15",  "iso-8859-16",  "koi8-r",       "koi8-u",       "macintosh",
-            "ibm866",
-        };
-        return CANONICAL[encoding.single_byte_index];
+        return SINGLE_BYTE_LABELS[encoding.single_byte_index];
     }
     return "unknown";
 }
@@ -857,7 +792,7 @@ bool legacy_encoding_decode(
             if (point == 0U && byte != 0U) {
                 return false;
             }
-            append_utf8(point, utf8_out);
+            utf8_text::append_code_point(point, utf8_out);
         }
         return true;
     }

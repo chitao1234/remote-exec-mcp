@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "core/text_utils.h"
+#include "core/uuid.h"
 
 namespace {
 
@@ -87,21 +88,6 @@ struct SubjectAlternativeNames {
     std::vector<std::vector<unsigned char>> ip_addresses;
 };
 
-bool valid_principal_id(const std::string& id) {
-    if (id.size() != 36U)
-        return false;
-    for (std::size_t i = 0U; i < id.size(); ++i) {
-        const char byte = id[i];
-        if (i == 8U || i == 13U || i == 18U || i == 23U) {
-            if (byte != '-')
-                return false;
-        } else if (!((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f'))) {
-            return false;
-        }
-    }
-    return true;
-}
-
 void append_names(DerReader extensions, SubjectAlternativeNames& result) {
     DerReader sequence = extensions.expect(0x30U);
     extensions.end();
@@ -141,7 +127,7 @@ void append_names(DerReader extensions, SubjectAlternativeNames& result) {
             const bool broker = uri.compare(0U, broker_prefix.size(), broker_prefix) == 0;
             if (broker || uri.compare(0U, daemon_prefix.size(), daemon_prefix) == 0) {
                 const auto id = uri.substr(broker ? broker_prefix.size() : daemon_prefix.size());
-                if (!valid_principal_id(id))
+                if (!is_canonical_uuid(id))
                     throw std::runtime_error("invalid TLS principal id");
                 if (broker)
                     result.principals.push_back(id);

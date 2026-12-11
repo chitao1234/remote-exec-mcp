@@ -152,7 +152,7 @@ impl<'de> Deserialize<'de> for YieldTimeConfig {
 }
 
 const fn default_exec_command_yield_time() -> YieldTimeOperationConfig {
-    YieldTimeOperationConfig::new(10_000, 30_000, 250)
+    YieldTimeOperationConfig::new(10_000, 300_000, 250)
 }
 
 const fn default_write_stdin_poll_yield_time() -> YieldTimeOperationConfig {
@@ -160,7 +160,7 @@ const fn default_write_stdin_poll_yield_time() -> YieldTimeOperationConfig {
 }
 
 const fn default_write_stdin_input_yield_time() -> YieldTimeOperationConfig {
-    YieldTimeOperationConfig::new(250, 30_000, 250)
+    YieldTimeOperationConfig::new(250, 300_000, 250)
 }
 
 impl From<YieldTimeConfig> for remote_exec_proto::wire_contract::ExecYieldPolicy {

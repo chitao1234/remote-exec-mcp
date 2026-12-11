@@ -160,15 +160,13 @@ fn validate(schema: &Schema, model: &Model, max_minor: u16) -> Result<()> {
                 );
             }
         }
-        let mut last = ids.last().copied().unwrap_or_default();
         for field in &spec.legacy_u64 {
-            if item.newtype || field.id <= last {
+            if item.newtype || field.id == 0 || !ids.insert(field.id) {
                 bail!(
-                    "{}: legacy field IDs must follow active IDs in order",
+                    "{}: legacy field IDs must be positive and unique",
                     item.name
                 );
             }
-            last = field.id;
         }
     }
     for item in &model.enums {
@@ -250,7 +248,6 @@ pub(super) fn generate_minor_fixture(root: &Path, check: bool) -> Result<bool> {
                 owned_payload: Some("text"),
                 rust_view: true,
                 cpp_view: true,
-                ..Default::default()
             },
             _ => Default::default(),
         },

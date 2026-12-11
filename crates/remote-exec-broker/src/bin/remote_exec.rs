@@ -355,6 +355,9 @@ struct ApplyPatchArgs {
         help = "Read patch text from a file, or use `-` to read from stdin."
     )]
     input_file: Option<PathBuf>,
+
+    #[arg(long, help = "Explicit encoding for files modified by this patch.")]
+    encoding: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -404,6 +407,9 @@ struct ReadArgs {
 
     #[arg(short = 'l', long, help = "Maximum number of lines to return.")]
     limit: Option<u64>,
+
+    #[arg(long, help = "Explicit source text encoding.")]
+    encoding: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -426,6 +432,9 @@ struct WriteArgs {
         help = "Read content from a file, or use `-` to read from stdin."
     )]
     content_file: Option<PathBuf>,
+
+    #[arg(long, help = "Explicit output text encoding.")]
+    encoding: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -472,6 +481,9 @@ struct EditArgs {
         help = "Replace every match instead of requiring a unique match."
     )]
     replace_all: bool,
+
+    #[arg(long, help = "Explicit source and output text encoding.")]
+    encoding: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -725,11 +737,11 @@ async fn run_command(client: &RemoteExecClient, command: Command, json: bool) ->
 async fn run_admin(connection: Connection, args: AdminCommandArgs, json: bool) -> CliResult<u8> {
     use remote_exec_broker::admin::{AdminCommand, PASSWORD_ENV};
 
-    if matches!(&connection, Connection::Config { .. }) {
+    let Connection::StreamableHttp { url } = connection else {
         return Err(CliError::usage(anyhow::anyhow!(
             "admin commands over the CLI require --broker-url; send the admin custom request through an active stdio MCP session"
         )));
-    }
+    };
 
     let command = match args {
         AdminCommandArgs::Status => AdminCommand::Status,
@@ -744,12 +756,9 @@ async fn run_admin(connection: Connection, args: AdminCommandArgs, json: bool) -
         },
     };
     let password = std::env::var(PASSWORD_ENV).ok();
-    let response = RemoteExecClient::admin(connection.clone(), password.as_deref(), command)
+    let response = RemoteExecClient::admin(&url, password.as_deref(), command)
         .await
-        .map_err(|error| match connection {
-            Connection::Config { .. } => CliError::config(error),
-            Connection::StreamableHttp { .. } => CliError::connection(error),
-        })?;
+        .map_err(CliError::connection)?;
     emit_admin_response(&response, json).map_err(CliError::usage)?;
     Ok(EXIT_SUCCESS)
 }
@@ -855,9 +864,15 @@ async fn run_apply_patch(
     args: ApplyPatchArgs,
     json: bool,
 ) -> CliResult<u8> {
-    let input = build_apply_patch_input(args.target, args.input, args.input_file, args.workdir)
-        .await
-        .map_err(CliError::usage)?;
+    let input = build_apply_patch_input(
+        args.target,
+        args.input,
+        args.input_file,
+        args.workdir,
+        args.encoding,
+    )
+    .await
+    .map_err(CliError::usage)?;
     call_and_emit(client, "apply_patch", &input, json).await
 }
 
@@ -887,14 +902,26 @@ async fn run_view_image(
 }
 
 async fn run_read(client: &RemoteExecClient, args: ReadArgs, json: bool) -> CliResult<u8> {
-    let input = build_read_input(args.target, args.path, args.offset, args.limit);
+    let input = build_read_input(
+        args.target,
+        args.path,
+        args.offset,
+        args.limit,
+        args.encoding,
+    );
     call_and_emit(client, "read", &input, json).await
 }
 
 async fn run_write(client: &RemoteExecClient, args: WriteArgs, json: bool) -> CliResult<u8> {
-    let input = build_write_input(args.target, args.path, args.content, args.content_file)
-        .await
-        .map_err(CliError::usage)?;
+    let input = build_write_input(
+        args.target,
+        args.path,
+        args.content,
+        args.content_file,
+        args.encoding,
+    )
+    .await
+    .map_err(CliError::usage)?;
     call_and_emit(client, "write", &input, json).await
 }
 
@@ -907,6 +934,7 @@ async fn run_edit(client: &RemoteExecClient, args: EditArgs, json: bool) -> CliR
         args.new_string,
         args.new_string_file,
         args.replace_all,
+        args.encoding,
     )
     .await
     .map_err(CliError::usage)?;
@@ -932,7 +960,11 @@ async fn run_transfer_files(
         .context("resolving the current directory for local transfer paths")
         .map_err(CliError::usage)?;
     let input = transfer_files_input(args, &targets, Some(&local_cwd)).map_err(CliError::usage)?;
-    call_and_emit(client, "transfer_files", &input, json).await
+    let response = client
+        .call_tool("transfer_files", &input)
+        .await
+        .map_err(CliError::connection)?;
+    emit_and_status(&response, json)
 }
 
 async fn run_forward_ports(

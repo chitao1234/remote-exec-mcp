@@ -30,6 +30,10 @@ presence = "optional"
 [struct.FileReadRequest.fields.limit]
 id = 3
 presence = "required"
+[struct.FileReadRequest.fields.encoding]
+id = 5
+presence = "optional"
+since_minor = 3
 
 [struct.FileWriteResponse]
 [struct.FileWriteResponse.fields.created]
@@ -53,6 +57,10 @@ presence = "required"
 [struct.FileEditRequest.fields.replace_all]
 id = 4
 presence = "required"
+[struct.FileEditRequest.fields.encoding]
+id = 6
+presence = "optional"
+since_minor = 3
 
 [struct.FileEditResponse]
 [struct.FileEditResponse.fields.replacements]
@@ -80,6 +88,10 @@ presence = "required"
 [struct.PatchApplyRequest.fields.workdir]
 id = 2
 presence = "optional"
+[struct.PatchApplyRequest.fields.encoding]
+id = 3
+presence = "optional"
+since_minor = 3
 
 [struct.PatchApplyResponse]
 [struct.PatchApplyResponse.fields.output]
@@ -193,6 +205,11 @@ presence = "required"
 [struct.ExecWriteStart.fields.pty_size]
 id = 3
 presence = "optional"
+
+[struct.ExecInterruptRequest]
+[struct.ExecInterruptRequest.fields.daemon_session_id]
+id = 1
+presence = "required"
 
 [struct.ExecWarning]
 [struct.ExecWarning.fields.code]
@@ -954,6 +971,10 @@ presence = "required"
 [struct.FileWriteStart.fields.content_bytes]
 id = 2
 presence = "required"
+[struct.FileWriteStart.fields.encoding]
+id = 4
+presence = "optional"
+since_minor = 3
 
 [struct.ImageReadComplete]
 [struct.ImageReadComplete.fields.mime_type]

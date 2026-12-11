@@ -20,12 +20,6 @@ pub(crate) fn render_dev_init_output(manifest: &DevInitManifest) -> String {
                 SubjectAltName::Ip(ip) => Some(ip.to_string()),
                 SubjectAltName::Dns(_) => None,
             })
-        })
-        .or_else(|| {
-            manifest
-                .broker_sans
-                .is_empty()
-                .then(|| manifest.broker_common_name.clone())
         });
     let broker_server_name_comment = if broker_server_name.is_none() {
         "# Replace this placeholder with a concrete broker hostname matching its wildcard SAN.\n"
@@ -312,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn reverse_server_name_uses_certificate_sans_and_old_manifest_fallback() {
+    fn reverse_server_name_uses_certificate_sans_and_wildcard_placeholder() {
         let mut manifest = sample_manifest();
         manifest.broker_sans = vec![
             SubjectAltName::Ip("192.0.2.7".parse().unwrap()),
@@ -329,10 +323,9 @@ mod tests {
         assert!(output.contains("# server_name = \"<broker-hostname-matching-SAN>\""));
         assert!(output.contains("concrete broker hostname matching its wildcard SAN"));
         assert!(!output.contains("# server_name = \"*.example.net\""));
-        assert!(!output.contains("# server_name = \"remote-exec-broker\""));
         manifest.broker_sans.clear();
         let output = render_dev_init_output(&manifest);
-        assert!(output.contains("# server_name = \"remote-exec-broker\""));
+        assert!(output.contains("# server_name = \"<broker-hostname-matching-SAN>\""));
     }
 
     fn uncomment_placeholder_lines(input: &str) -> String {

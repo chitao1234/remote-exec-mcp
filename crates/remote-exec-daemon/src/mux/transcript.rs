@@ -178,10 +178,7 @@ pub(crate) async fn serve(
                 if !check_active(&ownership, &broker_id, &cancel, &mut guard, &mut stream).await {
                     break;
                 }
-                let appended = match store
-                    .append(&session_id, header.from_offset, &payload)
-                    .await
-                {
+                let appended = match store.append(&session_id, header.from_offset, payload).await {
                     Ok(appended) => appended,
                     Err(error) => {
                         reject_store(&mut guard, &mut stream, "transcript_append", error).await;
@@ -411,7 +408,7 @@ mod tests {
         let state = Arc::new(remote_exec_host::build_runtime_state((&config).into()).unwrap());
         state.set_transcript_config(config.exec_output);
         let ownership = Ownership::default();
-        let owner = BrokerOwner::new("broker-a");
+        let owner = BrokerOwner::new("00000000-0000-4000-8000-000000000001");
         let stale = ownership.bind(owner.clone());
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (client, _, _) = remote_exec_mux::start_client(Box::new(client_io), Default::default());
@@ -438,7 +435,7 @@ mod tests {
             state.clone(),
             CancellationToken::new(),
             stale,
-            "broker-a".into(),
+            "00000000-0000-4000-8000-000000000001".into(),
         ));
         assert_eq!(
             read_frame(&mut request).await.unwrap().0,
@@ -458,13 +455,17 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let restored = ownership.bind(BrokerOwner::new("broker-a"));
-        assert!(restored.owner_token("broker-a").is_ok());
+        let restored = ownership.bind(BrokerOwner::new("00000000-0000-4000-8000-000000000001"));
+        assert!(
+            restored
+                .owner_token("00000000-0000-4000-8000-000000000001")
+                .is_ok()
+        );
         let store = state
             .transcript_store()
             .await
             .unwrap()
-            .for_broker("broker-a")
+            .for_broker("00000000-0000-4000-8000-000000000001")
             .unwrap();
         assert_eq!(store.offsets("same-session").await.unwrap(), (0, 0));
         store.append("same-session", 0, b"fresh").await.unwrap();

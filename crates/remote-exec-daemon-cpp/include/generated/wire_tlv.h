@@ -2459,6 +2459,64 @@ template <> struct Codec<wire::ExecControlResponse> {
         return true;
     }
 };
+template <> struct Codec<wire::ExecInterruptRequest> {
+    using Type = wire::ExecInterruptRequest;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        if (!Codec<std::string>::check(value.daemon_session_id, minor, error))
+            return false;
+        return true;
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        std::size_t length = 0U;
+        length += field_size(1U, value.daemon_session_id, minor);
+        return length;
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        field(out, 1U, value.daemon_session_id, minor);
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Type value;
+        bool seen[1] = {};
+        Reader reader(bytes.data, bytes.size);
+        Field item;
+        for (;;) {
+            const auto result = reader.next(&item);
+            if (result == Result::End)
+                break;
+            if (result == Result::Invalid)
+                return invalid(error, "invalid field framing");
+            switch (item.id) {
+            case 1U:
+                if (seen[0])
+                    return invalid(error, "duplicate ExecInterruptRequest.daemon_session_id");
+                seen[0] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.daemon_session_id,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!seen[0])
+            return invalid(error, "missing ExecInterruptRequest.daemon_session_id");
+        *out = std::move(value);
+        return true;
+    }
+};
 template <> struct Codec<wire::ExecStartRequest> {
     using Type = wire::ExecStartRequest;
     static bool check(const Type& value, std::uint16_t minor, std::string* error) {
@@ -4010,6 +4068,12 @@ template <> struct Codec<wire::FileEditRequest> {
             return false;
         if (!Codec<bool>::check(value.replace_all, minor, error))
             return false;
+        if (minor >= 3U) {
+            if (value.encoding.has) {
+                if (!Codec<std::string>::check(value.encoding.value, minor, error))
+                    return false;
+            }
+        }
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
@@ -4020,6 +4084,11 @@ template <> struct Codec<wire::FileEditRequest> {
         length += field_size(2U, value.old_string, minor);
         length += field_size(3U, value.new_string, minor);
         length += field_size(4U, value.replace_all, minor);
+        if (minor >= 3U) {
+            if (value.encoding.has) {
+                length += field_size(6U, value.encoding.value, minor);
+            }
+        }
         length += field_size(5U, std::uint64_t(4194304ULL), minor);
         return length;
     }
@@ -4031,12 +4100,17 @@ template <> struct Codec<wire::FileEditRequest> {
         field(out, 2U, value.old_string, minor);
         field(out, 3U, value.new_string, minor);
         field(out, 4U, value.replace_all, minor);
+        if (minor >= 3U) {
+            if (value.encoding.has) {
+                field(out, 6U, value.encoding.value, minor);
+            }
+        }
         field(out, 5U, std::uint64_t(4194304ULL), minor);
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[4] = {};
+        bool seen[5] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -4094,6 +4168,21 @@ template <> struct Codec<wire::FileEditRequest> {
                     ))
                     return false;
                 break;
+            case 6U:
+                if (minor < 3U)
+                    break;
+                if (seen[4])
+                    return invalid(error, "duplicate FileEditRequest.encoding");
+                seen[4] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.encoding.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.encoding.has = true;
+                break;
             default:
                 break;
             }
@@ -4116,6 +4205,7 @@ struct FileEditRequestView {
     ByteView old_string{};
     ByteView new_string{};
     bool replace_all{};
+    wire::Optional<ByteView> encoding{};
 };
 inline bool decode_view(
     ByteView bytes,
@@ -4126,7 +4216,7 @@ inline bool decode_view(
     using Type = FileEditRequestView;
     (void)minor;
     Type value;
-    bool seen[4] = {};
+    bool seen[5] = {};
     Reader reader(bytes.data, bytes.size);
     Field item;
     for (;;) {
@@ -4171,6 +4261,17 @@ inline bool decode_view(
                     error
                 ))
                 return false;
+            break;
+        case 6U:
+            if (minor < 3U)
+                break;
+            if (seen[4])
+                return invalid(error, "duplicate FileEditRequest.encoding");
+            seen[4] = true;
+            if (!utf8_text::valid(item.payload, item.length))
+                return invalid(error, "invalid UTF-8 string");
+            value.encoding.value = ByteView(item.payload, item.length);
+            value.encoding.has = true;
             break;
         default:
             break;
@@ -4371,6 +4472,12 @@ template <> struct Codec<wire::FileReadRequest> {
         }
         if (!Codec<std::uint64_t>::check(value.limit, minor, error))
             return false;
+        if (minor >= 3U) {
+            if (value.encoding.has) {
+                if (!Codec<std::string>::check(value.encoding.value, minor, error))
+                    return false;
+            }
+        }
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
@@ -4382,6 +4489,11 @@ template <> struct Codec<wire::FileReadRequest> {
             length += field_size(2U, value.offset.value, minor);
         }
         length += field_size(3U, value.limit, minor);
+        if (minor >= 3U) {
+            if (value.encoding.has) {
+                length += field_size(5U, value.encoding.value, minor);
+            }
+        }
         length += field_size(4U, std::uint64_t(4194304ULL), minor);
         return length;
     }
@@ -4394,12 +4506,17 @@ template <> struct Codec<wire::FileReadRequest> {
             field(out, 2U, value.offset.value, minor);
         }
         field(out, 3U, value.limit, minor);
+        if (minor >= 3U) {
+            if (value.encoding.has) {
+                field(out, 5U, value.encoding.value, minor);
+            }
+        }
         field(out, 4U, std::uint64_t(4194304ULL), minor);
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[3] = {};
+        bool seen[4] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -4445,6 +4562,21 @@ template <> struct Codec<wire::FileReadRequest> {
                         error
                     ))
                     return false;
+                break;
+            case 5U:
+                if (minor < 3U)
+                    break;
+                if (seen[3])
+                    return invalid(error, "duplicate FileReadRequest.encoding");
+                seen[3] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.encoding.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.encoding.has = true;
                 break;
             default:
                 break;
@@ -4544,6 +4676,12 @@ template <> struct Codec<wire::FileWriteStart> {
             return false;
         if (!Codec<std::uint64_t>::check(value.content_bytes, minor, error))
             return false;
+        if (minor >= 3U) {
+            if (value.encoding.has) {
+                if (!Codec<std::string>::check(value.encoding.value, minor, error))
+                    return false;
+            }
+        }
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
@@ -4552,6 +4690,11 @@ template <> struct Codec<wire::FileWriteStart> {
         std::size_t length = 0U;
         length += field_size(1U, value.path, minor);
         length += field_size(2U, value.content_bytes, minor);
+        if (minor >= 3U) {
+            if (value.encoding.has) {
+                length += field_size(4U, value.encoding.value, minor);
+            }
+        }
         length += field_size(3U, std::uint64_t(4194304ULL), minor);
         return length;
     }
@@ -4561,12 +4704,17 @@ template <> struct Codec<wire::FileWriteStart> {
         (void)out;
         field(out, 1U, value.path, minor);
         field(out, 2U, value.content_bytes, minor);
+        if (minor >= 3U) {
+            if (value.encoding.has) {
+                field(out, 4U, value.encoding.value, minor);
+            }
+        }
         field(out, 3U, std::uint64_t(4194304ULL), minor);
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[2] = {};
+        bool seen[3] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -4599,6 +4747,21 @@ template <> struct Codec<wire::FileWriteStart> {
                         error
                     ))
                     return false;
+                break;
+            case 4U:
+                if (minor < 3U)
+                    break;
+                if (seen[2])
+                    return invalid(error, "duplicate FileWriteStart.encoding");
+                seen[2] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.encoding.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.encoding.has = true;
                 break;
             default:
                 break;
@@ -6342,6 +6505,12 @@ template <> struct Codec<wire::PatchApplyRequest> {
             if (!Codec<std::string>::check(value.workdir.value, minor, error))
                 return false;
         }
+        if (minor >= 3U) {
+            if (value.encoding.has) {
+                if (!Codec<std::string>::check(value.encoding.value, minor, error))
+                    return false;
+            }
+        }
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
@@ -6351,6 +6520,11 @@ template <> struct Codec<wire::PatchApplyRequest> {
         length += field_size(1U, value.patch, minor);
         if (value.workdir.has) {
             length += field_size(2U, value.workdir.value, minor);
+        }
+        if (minor >= 3U) {
+            if (value.encoding.has) {
+                length += field_size(3U, value.encoding.value, minor);
+            }
         }
         return length;
     }
@@ -6362,11 +6536,16 @@ template <> struct Codec<wire::PatchApplyRequest> {
         if (value.workdir.has) {
             field(out, 2U, value.workdir.value, minor);
         }
+        if (minor >= 3U) {
+            if (value.encoding.has) {
+                field(out, 3U, value.encoding.value, minor);
+            }
+        }
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[2] = {};
+        bool seen[3] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -6401,6 +6580,21 @@ template <> struct Codec<wire::PatchApplyRequest> {
                     return false;
                 value.workdir.has = true;
                 break;
+            case 3U:
+                if (minor < 3U)
+                    break;
+                if (seen[2])
+                    return invalid(error, "duplicate PatchApplyRequest.encoding");
+                seen[2] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.encoding.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.encoding.has = true;
+                break;
             default:
                 break;
             }
@@ -6415,6 +6609,7 @@ template <> struct Codec<wire::PatchApplyRequest> {
 struct PatchApplyRequestView {
     ByteView patch{};
     wire::Optional<ByteView> workdir{};
+    wire::Optional<ByteView> encoding{};
 };
 inline bool decode_view(
     ByteView bytes,
@@ -6425,7 +6620,7 @@ inline bool decode_view(
     using Type = PatchApplyRequestView;
     (void)minor;
     Type value;
-    bool seen[2] = {};
+    bool seen[3] = {};
     Reader reader(bytes.data, bytes.size);
     Field item;
     for (;;) {
@@ -6451,6 +6646,17 @@ inline bool decode_view(
                 return invalid(error, "invalid UTF-8 string");
             value.workdir.value = ByteView(item.payload, item.length);
             value.workdir.has = true;
+            break;
+        case 3U:
+            if (minor < 3U)
+                break;
+            if (seen[2])
+                return invalid(error, "duplicate PatchApplyRequest.encoding");
+            seen[2] = true;
+            if (!utf8_text::valid(item.payload, item.length))
+                return invalid(error, "invalid UTF-8 string");
+            value.encoding.value = ByteView(item.payload, item.length);
+            value.encoding.has = true;
             break;
         default:
             break;

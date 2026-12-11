@@ -79,8 +79,7 @@ void ExecService::finish_native_output(
     } catch (...) {
         record_capture_failure(
             session,
-            "exec_capture",
-            "output_finish",
+            remote_exec::contract::ExecFailurePhase::OutputFinish,
             exception_message(std::current_exception())
         );
     }

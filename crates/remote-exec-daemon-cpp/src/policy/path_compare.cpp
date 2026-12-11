@@ -22,7 +22,7 @@ ParsedPath parse_host_path(const std::string& path) {
     std::size_t start = 0;
 
     path_utils::AbsolutePathPrefix parsed_prefix;
-    if (path_utils::parse_absolute_path_prefix(path, &parsed_prefix)) {
+    if (path_utils::parse_absolute_path_prefix(path, parsed_prefix)) {
         parsed.prefix = parsed_prefix.value;
         start = parsed_prefix.start;
     }

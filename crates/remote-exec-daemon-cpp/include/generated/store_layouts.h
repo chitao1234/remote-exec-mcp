@@ -5,7 +5,6 @@
 namespace remote_exec {
 namespace store_layouts {
 namespace cpp_transcript {
-using id_tlv::store::Record;
 const char MAGIC[8] = {82, 69, 88, 84, 82, 83, 67, 0};
 const std::uint16_t MAJOR = 1;
 const std::uint16_t CURRENT_MINOR = 2U;
@@ -15,29 +14,10 @@ struct Gap {
     std::uint64_t to_offset{};
     std::string reason{};
     std::uint64_t marker_bytes{};
-    // Unknown fields plus immutable raw payloads, not a second known record.
-    Record persistent_fields;
     static const std::uint32_t FROM_OFFSET = 1U;
     static const std::uint32_t TO_OFFSET = 2U;
     static const std::uint32_t REASON = 3U;
     static const std::uint32_t MARKER_BYTES = 4U;
-    static bool known_field(std::uint32_t id) {
-        switch (id) {
-        case 1U:
-        case 2U:
-        case 3U:
-        case 4U:
-            return true;
-        default:
-            return false;
-        }
-    }
-    static bool preserves_raw(std::uint32_t id) {
-        switch (id) {
-        default:
-            return false;
-        }
-    }
     static bool decode(id_tlv::View bytes, Gap* out, std::string* error);
     GapRef as_ref() const;
     std::vector<std::uint8_t> encode() const;
@@ -47,45 +27,108 @@ struct GapRef {
     std::uint64_t to_offset;
     const std::string& reason;
     std::uint64_t marker_bytes;
-    const Record& persistent_fields;
     std::vector<std::uint8_t> encode() const;
 };
 inline bool Gap::decode(id_tlv::View bytes, Gap* out, std::string* error) {
-    Record fields;
-    if (!fields.read(bytes, error))
-        return false;
+    id_tlv::Reader reader(bytes.data, bytes.size);
     Gap value;
-    if (!fields.get(1U, &value.from_offset, error))
-        return false;
-    if (!fields.get(2U, &value.to_offset, error))
-        return false;
-    if (!fields.get(3U, &value.reason, error))
-        return false;
-    if (fields.has(4U)) {
-        if (!fields.get(4U, &value.marker_bytes, error))
-            return false;
+    bool found_from_offset = false;
+    bool found_to_offset = false;
+    bool found_reason = false;
+    bool found_marker_bytes = false;
+    id_tlv::Field field;
+    for (;;) {
+        const auto result = reader.next(&field);
+        if (result == id_tlv::Result::End)
+            break;
+        if (result != id_tlv::Result::Field)
+            return id_tlv::invalid(error, "invalid metadata TLV framing");
+        switch (field.id) {
+        case 1U: {
+            if (found_from_offset)
+                return id_tlv::invalid(error, "duplicate metadata field 1");
+            found_from_offset = true;
+            if (!id_tlv::Codec<decltype(value.from_offset)>::read(
+                    id_tlv::View{field.payload, field.length},
+                    &value.from_offset,
+                    std::numeric_limits<std::uint16_t>::max(),
+                    error
+                ))
+                return false;
+            break;
+        }
+        case 2U: {
+            if (found_to_offset)
+                return id_tlv::invalid(error, "duplicate metadata field 2");
+            found_to_offset = true;
+            if (!id_tlv::Codec<decltype(value.to_offset)>::read(
+                    id_tlv::View{field.payload, field.length},
+                    &value.to_offset,
+                    std::numeric_limits<std::uint16_t>::max(),
+                    error
+                ))
+                return false;
+            break;
+        }
+        case 3U: {
+            if (found_reason)
+                return id_tlv::invalid(error, "duplicate metadata field 3");
+            found_reason = true;
+            if (!id_tlv::Codec<decltype(value.reason)>::read(
+                    id_tlv::View{field.payload, field.length},
+                    &value.reason,
+                    std::numeric_limits<std::uint16_t>::max(),
+                    error
+                ))
+                return false;
+            break;
+        }
+        case 4U: {
+            if (found_marker_bytes)
+                return id_tlv::invalid(error, "duplicate metadata field 4");
+            found_marker_bytes = true;
+            if (!id_tlv::Codec<decltype(value.marker_bytes)>::read(
+                    id_tlv::View{field.payload, field.length},
+                    &value.marker_bytes,
+                    std::numeric_limits<std::uint16_t>::max(),
+                    error
+                ))
+                return false;
+            break;
+        }
+        default:
+            break;
+        }
     }
-    fields.remove(1U);
-    fields.remove(2U);
-    fields.remove(3U);
-    fields.remove(4U);
-    value.persistent_fields = std::move(fields);
+    if (!found_from_offset)
+        return id_tlv::invalid(error, "missing metadata field 1");
+    if (!found_to_offset)
+        return id_tlv::invalid(error, "missing metadata field 2");
+    if (!found_reason)
+        return id_tlv::invalid(error, "missing metadata field 3");
+    if (!found_marker_bytes)
+        return id_tlv::invalid(error, "missing metadata field 4");
     *out = std::move(value);
     return true;
 }
 inline GapRef Gap::as_ref() const {
-    return GapRef{from_offset, to_offset, reason, marker_bytes, persistent_fields};
+    return GapRef{
+        from_offset,
+        to_offset,
+        reason,
+        marker_bytes,
+    };
 }
 inline std::vector<std::uint8_t> Gap::encode() const {
     return as_ref().encode();
 }
 inline std::vector<std::uint8_t> GapRef::encode() const {
-    auto fields = persistent_fields;
-    fields.set(1U, from_offset);
-    fields.set(2U, to_offset);
-    fields.set(3U, reason);
-    fields.set(4U, marker_bytes);
-    return fields.bytes();
+    std::vector<std::uint8_t> body;
+    id_tlv::store::write_field(&body, 1U, from_offset);
+    id_tlv::store::write_field(&body, 2U, to_offset);
+    id_tlv::store::write_field(&body, 3U, reason);
+    id_tlv::store::write_field(&body, 4U, marker_bytes);
+    return body;
 }
 struct RootRef;
 struct Root {
@@ -95,35 +138,12 @@ struct Root {
     wire::Optional<wire::TranscriptSeal> seal{};
     std::vector<Gap> gaps{};
     std::uint8_t gap_markers{};
-    // Unknown fields plus immutable raw payloads, not a second known record.
-    Record persistent_fields;
     static const std::uint32_t ID = 1U;
     static const std::uint32_t TOTAL_BYTES = 2U;
     static const std::uint32_t EARLIEST_OFFSET = 3U;
     static const std::uint32_t SEAL = 4U;
     static const std::uint32_t GAPS = 7U;
     static const std::uint32_t GAP_MARKERS = 8U;
-    static bool known_field(std::uint32_t id) {
-        switch (id) {
-        case 1U:
-        case 2U:
-        case 3U:
-        case 4U:
-        case 7U:
-        case 8U:
-            return true;
-        default:
-            return false;
-        }
-    }
-    static bool preserves_raw(std::uint32_t id) {
-        switch (id) {
-        case 4U:
-            return true;
-        default:
-            return false;
-        }
-    }
     static bool decode(id_tlv::View bytes, Root* out, std::string* error);
     RootRef as_ref(const std::vector<GapRef>& gaps) const;
     std::vector<std::uint8_t> encode() const;
@@ -133,7 +153,7 @@ struct Root {
         Root* out,
         std::string* error
     );
-    std::string encode_file(std::uint16_t minor) const;
+    std::string encode_file() const;
 };
 struct RootRef {
     const std::string& id;
@@ -142,45 +162,126 @@ struct RootRef {
     const wire::TranscriptSeal* seal;
     const std::vector<GapRef>& gaps;
     std::uint8_t gap_markers;
-    const Record& persistent_fields;
     std::vector<std::uint8_t> encode() const;
-    std::string encode_file(std::uint16_t minor) const;
+    std::string encode_file() const;
 };
 inline bool Root::decode(id_tlv::View bytes, Root* out, std::string* error) {
-    Record fields;
-    if (!fields.read(bytes, error))
-        return false;
+    id_tlv::Reader reader(bytes.data, bytes.size);
     Root value;
-    if (!fields.get(1U, &value.id, error))
-        return false;
-    if (!fields.get(2U, &value.total_bytes, error))
-        return false;
-    if (!fields.get(3U, &value.earliest_offset, error))
-        return false;
-    if (fields.has(4U)) {
-        if (!fields.get(4U, &value.seal.value, error))
-            return false;
-        value.seal.has = true;
+    bool found_id = false;
+    bool found_total_bytes = false;
+    bool found_earliest_offset = false;
+    bool found_seal = false;
+    bool found_gaps = false;
+    bool found_gap_markers = false;
+    id_tlv::Field field;
+    for (;;) {
+        const auto result = reader.next(&field);
+        if (result == id_tlv::Result::End)
+            break;
+        if (result != id_tlv::Result::Field)
+            return id_tlv::invalid(error, "invalid metadata TLV framing");
+        switch (field.id) {
+        case 1U: {
+            if (found_id)
+                return id_tlv::invalid(error, "duplicate metadata field 1");
+            found_id = true;
+            if (!id_tlv::Codec<decltype(value.id)>::read(
+                    id_tlv::View{field.payload, field.length},
+                    &value.id,
+                    std::numeric_limits<std::uint16_t>::max(),
+                    error
+                ))
+                return false;
+            break;
+        }
+        case 2U: {
+            if (found_total_bytes)
+                return id_tlv::invalid(error, "duplicate metadata field 2");
+            found_total_bytes = true;
+            if (!id_tlv::Codec<decltype(value.total_bytes)>::read(
+                    id_tlv::View{field.payload, field.length},
+                    &value.total_bytes,
+                    std::numeric_limits<std::uint16_t>::max(),
+                    error
+                ))
+                return false;
+            break;
+        }
+        case 3U: {
+            if (found_earliest_offset)
+                return id_tlv::invalid(error, "duplicate metadata field 3");
+            found_earliest_offset = true;
+            if (!id_tlv::Codec<decltype(value.earliest_offset)>::read(
+                    id_tlv::View{field.payload, field.length},
+                    &value.earliest_offset,
+                    std::numeric_limits<std::uint16_t>::max(),
+                    error
+                ))
+                return false;
+            break;
+        }
+        case 4U: {
+            if (found_seal)
+                return id_tlv::invalid(error, "duplicate metadata field 4");
+            found_seal = true;
+            if (!id_tlv::Codec<decltype(value.seal.value)>::read(
+                    id_tlv::View{field.payload, field.length},
+                    &value.seal.value,
+                    std::numeric_limits<std::uint16_t>::max(),
+                    error
+                ))
+                return false;
+            value.seal.has = true;
+            break;
+        }
+        case 7U: {
+            if (found_gaps)
+                return id_tlv::invalid(error, "duplicate metadata field 7");
+            found_gaps = true;
+            std::vector<std::vector<std::uint8_t>> records;
+            if (!id_tlv::Codec<decltype(records)>::read(
+                    id_tlv::View{field.payload, field.length},
+                    &records,
+                    0U,
+                    error
+                ))
+                return false;
+            for (const auto& record : records) {
+                Gap decoded;
+                if (!Gap::decode(id_tlv::View{record.data(), record.size()}, &decoded, error))
+                    return false;
+                value.gaps.push_back(std::move(decoded));
+            }
+            break;
+        }
+        case 8U: {
+            if (found_gap_markers)
+                return id_tlv::invalid(error, "duplicate metadata field 8");
+            found_gap_markers = true;
+            if (!id_tlv::Codec<decltype(value.gap_markers)>::read(
+                    id_tlv::View{field.payload, field.length},
+                    &value.gap_markers,
+                    std::numeric_limits<std::uint16_t>::max(),
+                    error
+                ))
+                return false;
+            break;
+        }
+        default:
+            break;
+        }
     }
-    std::vector<std::vector<std::uint8_t>> gaps_bytes;
-    if (!fields.get(7U, &gaps_bytes, error))
-        return false;
-    for (const auto& bytes : gaps_bytes) {
-        Gap decoded;
-        if (!Gap::decode(id_tlv::View{bytes.data(), bytes.size()}, &decoded, error))
-            return false;
-        value.gaps.push_back(std::move(decoded));
-    }
-    if (fields.has(8U)) {
-        if (!fields.get(8U, &value.gap_markers, error))
-            return false;
-    }
-    fields.remove(1U);
-    fields.remove(2U);
-    fields.remove(3U);
-    fields.remove(7U);
-    fields.remove(8U);
-    value.persistent_fields = std::move(fields);
+    if (!found_id)
+        return id_tlv::invalid(error, "missing metadata field 1");
+    if (!found_total_bytes)
+        return id_tlv::invalid(error, "missing metadata field 2");
+    if (!found_earliest_offset)
+        return id_tlv::invalid(error, "missing metadata field 3");
+    if (!found_gaps)
+        return id_tlv::invalid(error, "missing metadata field 7");
+    if (!found_gap_markers)
+        return id_tlv::invalid(error, "missing metadata field 8");
     *out = std::move(value);
     return true;
 }
@@ -192,7 +293,6 @@ inline RootRef Root::as_ref(const std::vector<GapRef>& gaps) const {
         seal.has ? &seal.value : nullptr,
         gaps,
         gap_markers,
-        persistent_fields
     };
 }
 inline std::vector<std::uint8_t> Root::encode() const {
@@ -203,24 +303,20 @@ inline std::vector<std::uint8_t> Root::encode() const {
     return as_ref(gaps_refs).encode();
 }
 inline std::vector<std::uint8_t> RootRef::encode() const {
-    auto fields = persistent_fields;
-    fields.set(1U, id);
-    fields.set(2U, total_bytes);
-    fields.set(3U, earliest_offset);
+    std::vector<std::uint8_t> body;
+    id_tlv::store::write_field(&body, 1U, id);
+    id_tlv::store::write_field(&body, 2U, total_bytes);
+    id_tlv::store::write_field(&body, 3U, earliest_offset);
     if (seal) {
-        fields.set(4U, *seal);
-    } else {
-        if (fields.has(4U))
-            throw std::runtime_error("cannot remove immutable stored payload");
-        fields.remove(4U);
+        id_tlv::store::write_field(&body, 4U, *seal);
     }
-    std::vector<std::vector<std::uint8_t>> gaps_bytes;
-    gaps_bytes.reserve(gaps.size());
+    std::vector<std::vector<std::uint8_t>> gaps_records;
+    gaps_records.reserve(gaps.size());
     for (const auto& value : gaps)
-        gaps_bytes.push_back(value.encode());
-    fields.set_raw(7U, id_tlv::encode(gaps_bytes, 0U));
-    fields.set(8U, gap_markers);
-    return fields.bytes();
+        gaps_records.push_back(value.encode());
+    id_tlv::field(&body, 7U, gaps_records, 0U);
+    id_tlv::store::write_field(&body, 8U, gap_markers);
+    return body;
 }
 inline bool Root::decode_file(
     const std::string& bytes,
@@ -233,35 +329,15 @@ inline bool Root::decode_file(
         return false;
     if (!decode(body, out, error))
         return false;
-    if (*minor < 1U) {
-        out->gap_markers = std::uint8_t{};
-        out->persistent_fields.remove(8U);
-    }
     return true;
 }
-inline std::string Root::encode_file(std::uint16_t minor) const {
+inline std::string Root::encode_file() const {
     auto body = encode();
-    if (minor < 1U) {
-        Record fields;
-        std::string error;
-        if (!fields.read(id_tlv::View{body.data(), body.size()}, &error))
-            throw std::runtime_error(error);
-        fields.remove(8U);
-        body = fields.bytes();
-    }
-    return id_tlv::store::encode_file(MAGIC, MAJOR, minor, body);
+    return id_tlv::store::encode_file(MAGIC, MAJOR, CURRENT_MINOR, body);
 }
-inline std::string RootRef::encode_file(std::uint16_t minor) const {
+inline std::string RootRef::encode_file() const {
     auto body = encode();
-    if (minor < 1U) {
-        Record fields;
-        std::string error;
-        if (!fields.read(id_tlv::View{body.data(), body.size()}, &error))
-            throw std::runtime_error(error);
-        fields.remove(8U);
-        body = fields.bytes();
-    }
-    return id_tlv::store::encode_file(MAGIC, MAJOR, minor, body);
+    return id_tlv::store::encode_file(MAGIC, MAJOR, CURRENT_MINOR, body);
 }
 } // namespace cpp_transcript
 } // namespace store_layouts

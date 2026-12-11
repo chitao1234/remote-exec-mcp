@@ -90,6 +90,7 @@ fn write_start(request: &FileWriteRequest) -> FileWriteStart {
     FileWriteStart {
         path: request.path.clone(),
         content_bytes: request.content.len() as u64,
+        encoding: request.encoding.clone(),
     }
 }
 

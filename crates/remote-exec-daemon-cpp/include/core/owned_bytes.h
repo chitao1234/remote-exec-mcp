@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <new>
@@ -93,9 +94,12 @@ public:
     ~OwnedBytes() { destroy_storage(); }
 
     static OwnedBytes copy(ByteView bytes) {
-        return bytes.size
-                   ? OwnedBytes(std::vector<std::uint8_t>(bytes.data, bytes.data + bytes.size))
-                   : OwnedBytes();
+        if (!bytes.size)
+            return OwnedBytes();
+        assert(bytes.data != nullptr);
+        std::vector<std::uint8_t> copy(bytes.size);
+        std::memcpy(copy.data(), bytes.data, bytes.size);
+        return OwnedBytes(std::move(copy));
     }
     // A short read does not hand its whole reusable socket allocation to a
     // delayed consumer. Full blocks still move without copying their payload.
@@ -137,15 +141,11 @@ public:
             *this = OwnedBytes(flatten());
     }
     std::size_t retained_size() const {
+        // Contiguous slices of one backing are already joined by append_part().
+        // Counting the remaining parts separately keeps this estimate cheap.
         std::size_t total = 0U;
-        for (std::size_t i = 0U; i < part_count(); ++i) {
-            bool seen = false;
-            for (std::size_t j = 0; j < i; ++j)
-                if (part_at(i).owner == part_at(j).owner)
-                    seen = true;
-            if (!seen)
-                total += part_at(i).retained;
-        }
+        for (std::size_t i = 0U; i < part_count(); ++i)
+            total += part_at(i).retained;
         return total;
     }
     // Apply only at ingress queue handoff. Already retained output has a

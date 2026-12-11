@@ -778,6 +778,7 @@ async fn transfer_files_preserves_readonly_directory_modes_in_both_cpp_direction
     fixture.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn transfer_files_cpp_default_destination_symlink_mode_follows_file_and_directory_targets() {

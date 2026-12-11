@@ -9,7 +9,7 @@ use remote_exec_proto::public::{CommandToolResult, ExecCommandInput, WriteStdinI
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::rpc::{ExecStartRequest, ExecWarning};
 
-use crate::exec_transcripts::{ExecFetch, ExecViewStatus};
+use crate::exec_transcripts::{ExecFetch, ExecFetchHandoff, ExecViewStatus};
 use crate::mcp_server::ToolCallOutput;
 use format::{format_exec_text, prepend_warning_text};
 
@@ -44,7 +44,7 @@ pub async fn exec_command(
         "exec command requested"
     );
 
-    let creation = crate::exec_transcripts::ExecCreationInterest::new();
+    let handoff = ExecFetchHandoff::for_creation();
     let request = ExecStartRequest {
         cmd: input.cmd,
         workdir: input.workdir,
@@ -53,7 +53,7 @@ pub async fn exec_command(
         login: input.login,
     };
     let started = state
-        .start_exec_command(input.target.clone(), request, creation.cancellation())
+        .start_exec_command(input.target.clone(), request, handoff.cancellation())
         .await?;
     let deadline = started.acknowledged_at
         + std::time::Duration::from_millis(
@@ -66,8 +66,11 @@ pub async fn exec_command(
         .view
         .wait_until_finished(deadline.saturating_duration_since(Instant::now()))
         .await;
-    let handoff = started.view.prepare_fetch(input.max_output_tokens).await?;
-    let (fetch, receipt) = handoff.with_creation(creation).into_parts();
+    let mut handoff = started
+        .view
+        .prepare_fetch(input.max_output_tokens, handoff)
+        .await?;
+    let fetch = handoff.take_fetch();
     let output = push_output(
         input.target,
         Some(&started.public_session_id),
@@ -76,7 +79,7 @@ pub async fn exec_command(
         !state.disable_structured_content,
         ExecOutputEntryPoint::ExecCommand,
     )?
-    .with_exec_handoff(receipt);
+    .with_exec_handoff(handoff);
     Ok(output)
 }
 
@@ -154,7 +157,7 @@ async fn write_stdin_inner(
     }
     let acknowledged_at = Instant::now();
     if view.is_running() {
-        let policy = state.exec_yield_policy(&view.target).await?;
+        let policy = state.exec_yield_policy(&record);
         let bucket = if had_input {
             policy.write_stdin_input
         } else {
@@ -165,19 +168,21 @@ async fn write_stdin_inner(
         view.wait_until_finished(deadline.saturating_duration_since(Instant::now()))
             .await;
     }
-    let handoff = view.prepare_fetch(input.max_output_tokens).await?;
-    let (fetch, receipt) = handoff.into_parts();
+    let mut handoff = view
+        .prepare_fetch(input.max_output_tokens, ExecFetchHandoff::for_poll())
+        .await?;
+    let fetch = handoff.take_fetch();
     let running = fetch.running;
     let exit_code = fetch.exit_code;
     let output = push_output(
-        view.target.clone(),
+        state.session_target_name(&record).to_string(),
         Some(&record.session_id),
         fetch,
         warnings,
         !state.disable_structured_content,
         ExecOutputEntryPoint::WriteStdin,
     )?
-    .with_exec_handoff(receipt);
+    .with_exec_handoff(handoff);
     Ok(WriteStdinCompletion {
         output,
         running,

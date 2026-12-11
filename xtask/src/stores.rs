@@ -59,10 +59,6 @@ struct Field {
     #[serde(rename = "type")]
     ty: String,
     presence: Presence,
-    #[serde(default)]
-    since_minor: Option<u16>,
-    #[serde(default)]
-    preserve_raw: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -70,7 +66,6 @@ struct Field {
 enum Presence {
     Required,
     Optional,
-    Defaulted,
 }
 
 pub fn generate(root: &Path, check: bool) -> Result<bool> {
@@ -99,13 +94,6 @@ fn load(root: &Path) -> Result<Schema> {
 }
 
 fn validate(schema: &mut Schema) -> Result<()> {
-    // The small external type vocabulary must exist in the real generated wire
-    // model and implement exactly the codec/equality traits store preservation
-    // uses. A renamed/removed wire type fails to compile this generator.
-    fn wire_value<T: remote_exec_proto::id_tlv::value::Value + PartialEq>() {}
-    wire_value::<remote_exec_proto::wire_contract::BrokerCompletion>();
-    wire_value::<remote_exec_proto::wire_contract::ExecCloseCause>();
-    wire_value::<remote_exec_proto::wire_contract::TranscriptSeal>();
     if schema.store.is_empty() {
         bail!("private-store schema has no stores");
     }
@@ -158,7 +146,6 @@ fn validate(schema: &mut Schema) -> Result<()> {
             let mut names = BTreeSet::new();
             for field in &record.fields {
                 if !ident(&field.name)
-                    || field.name == "persistent_fields"
                     || field.id == 0
                     || !ids.insert(field.id)
                     || !names.insert(field.name.as_str())
@@ -185,29 +172,6 @@ fn validate(schema: &mut Schema) -> Result<()> {
                     && !types.contains(base)
                 {
                     bail!("{name}.{}: unknown field type {base}", field.name);
-                }
-                if field.preserve_raw && (!external(base) || array) {
-                    bail!(
-                        "{name}.{}: preserve_raw is for typed immutable messages",
-                        field.name
-                    );
-                }
-                if let Some(since_minor) = field.since_minor {
-                    if since_minor == 0
-                        || since_minor > store.minor
-                        || field.presence != Presence::Defaulted
-                        || record.name != store.root
-                    {
-                        bail!(
-                            "{name}.{}: since_minor requires a defaulted root field introduced by this store minor",
-                            field.name
-                        );
-                    }
-                }
-                if field.presence == Presence::Defaulted
-                    && !(array || matches!(base, "string" | "u64" | "u8"))
-                {
-                    bail!("{name}.{}: unsupported defaulted type", field.name);
                 }
             }
             record.fields.sort_by_key(|field| field.id);
@@ -277,16 +241,6 @@ fn is_enum(store: &Store, name: &str) -> bool {
     store.enums.iter().any(|item| item.name == name)
 }
 
-fn ids(record: &Record, raw_only: bool) -> String {
-    record
-        .fields
-        .iter()
-        .filter(|field| !raw_only || field.preserve_raw)
-        .map(|field| field.id.to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,12 +255,6 @@ mod tests {
         validate(&mut schema).unwrap();
         let broker = &schema.store["BrokerSessions"];
         assert_eq!(broker.magic.as_bytes(), b"REXSESS\0");
-        let session = broker
-            .records
-            .iter()
-            .find(|record| record.name == "Session")
-            .unwrap();
-        assert_eq!(ids(session, true), "8");
         assert_eq!(
             schema.store["RustTranscript"].magic.as_bytes(),
             b"REXTRSR\0"
@@ -331,9 +279,5 @@ mod tests {
         recursive.store.get_mut("BrokerSessions").unwrap().records[0].fields[0].ty =
             "Root[]".into();
         assert!(validate(&mut recursive).is_err());
-        let mut raw_scalar = schema();
-        raw_scalar.store.get_mut("BrokerSessions").unwrap().records[0].fields[0].preserve_raw =
-            true;
-        assert!(validate(&mut raw_scalar).is_err());
     }
 }

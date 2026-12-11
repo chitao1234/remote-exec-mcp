@@ -3,7 +3,7 @@
 pub const PROTOCOL_MAGIC: &[u8; 8] = b"REXIDTLV";
 pub const PROTOCOL_MAJOR: u16 = 7;
 pub const MIN_PROTOCOL_MINOR: u16 = 0;
-pub const MAX_PROTOCOL_MINOR: u16 = 2;
+pub const MAX_PROTOCOL_MINOR: u16 = 3;
 
 pub const PROTOCOL_PREFACE_LEN: usize = PROTOCOL_MAGIC.len() + std::mem::size_of::<u16>();
 
@@ -60,6 +60,8 @@ pub enum MessageKind {
     ExecOpened,
     ExecWriteStart,
     ExecWriteResponse,
+    ExecInterruptRequest,
+    ExecInterruptResponse,
     PatchApplyRequest,
     PatchApplyResponse,
     ImageReadRequest,
@@ -123,6 +125,8 @@ impl MessageKind {
             Self::ExecOpened => 35,
             Self::ExecWriteStart => 36,
             Self::ExecWriteResponse => 37,
+            Self::ExecInterruptRequest => 67,
+            Self::ExecInterruptResponse => 68,
             Self::PatchApplyRequest => 38,
             Self::PatchApplyResponse => 39,
             Self::ImageReadRequest => 40,
@@ -182,6 +186,8 @@ impl MessageKind {
             Self::ExecOpened => 0,
             Self::ExecWriteStart => 0,
             Self::ExecWriteResponse => 0,
+            Self::ExecInterruptRequest => 3,
+            Self::ExecInterruptResponse => 3,
             Self::PatchApplyRequest => 0,
             Self::PatchApplyResponse => 0,
             Self::ImageReadRequest => 0,
@@ -241,6 +247,8 @@ impl MessageKind {
             Self::ExecOpened => "ExecOpened",
             Self::ExecWriteStart => "ExecWriteStart",
             Self::ExecWriteResponse => "ExecWriteResponse",
+            Self::ExecInterruptRequest => "ExecInterruptRequest",
+            Self::ExecInterruptResponse => "ExecInterruptResponse",
             Self::PatchApplyRequest => "PatchApplyRequest",
             Self::PatchApplyResponse => "PatchApplyResponse",
             Self::ImageReadRequest => "ImageReadRequest",
@@ -300,6 +308,8 @@ impl MessageKind {
             35 => Some(Self::ExecOpened),
             36 => Some(Self::ExecWriteStart),
             37 => Some(Self::ExecWriteResponse),
+            67 => Some(Self::ExecInterruptRequest),
+            68 => Some(Self::ExecInterruptResponse),
             38 => Some(Self::PatchApplyRequest),
             39 => Some(Self::PatchApplyResponse),
             40 => Some(Self::ImageReadRequest),
@@ -772,6 +782,12 @@ pub const ERROR_SPECS: &[ErrorSpec] = &[
         retryable: false,
     },
     ErrorSpec {
+        variant: "FilePermissionDenied",
+        wire: "file_permission_denied",
+        kind: ErrorKind::PermissionDenied,
+        retryable: false,
+    },
+    ErrorSpec {
         variant: "TranscriptNotFound",
         wire: "transcript_not_found",
         kind: ErrorKind::NotFound,
@@ -862,6 +878,7 @@ pub enum RpcErrorCode {
     FileOldStringAmbiguous,
     FileReadFailed,
     FileWriteFailed,
+    FilePermissionDenied,
     TranscriptNotFound,
     TranscriptExists,
     Internal,
@@ -934,6 +951,7 @@ impl RpcErrorCode {
         Self::FileOldStringAmbiguous,
         Self::FileReadFailed,
         Self::FileWriteFailed,
+        Self::FilePermissionDenied,
         Self::TranscriptNotFound,
         Self::TranscriptExists,
         Self::Internal,
@@ -1006,9 +1024,10 @@ impl RpcErrorCode {
             Self::FileOldStringAmbiguous => &ERROR_SPECS[62],
             Self::FileReadFailed => &ERROR_SPECS[63],
             Self::FileWriteFailed => &ERROR_SPECS[64],
-            Self::TranscriptNotFound => &ERROR_SPECS[65],
-            Self::TranscriptExists => &ERROR_SPECS[66],
-            Self::Internal => &ERROR_SPECS[67],
+            Self::FilePermissionDenied => &ERROR_SPECS[65],
+            Self::TranscriptNotFound => &ERROR_SPECS[66],
+            Self::TranscriptExists => &ERROR_SPECS[67],
+            Self::Internal => &ERROR_SPECS[68],
         }
     }
 
@@ -1091,9 +1110,144 @@ impl RpcErrorCode {
             "file_old_string_ambiguous" => Some(Self::FileOldStringAmbiguous),
             "file_read_failed" => Some(Self::FileReadFailed),
             "file_write_failed" => Some(Self::FileWriteFailed),
+            "file_permission_denied" => Some(Self::FilePermissionDenied),
             "transcript_not_found" => Some(Self::TranscriptNotFound),
             "transcript_exists" => Some(Self::TranscriptExists),
             "internal_error" => Some(Self::Internal),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarningCode {
+    ApplyPatchViaExecCommand,
+    ExecSessionEvicted,
+    ExecSessionLimitApproaching,
+    TransferDirectoryModeCleanupFailed,
+    TransferSkippedSymlink,
+    TransferSkippedUnsupportedEntry,
+    TransferSourceSizeChanged,
+    TransferWarningsOmitted,
+}
+
+impl WarningCode {
+    pub const fn wire_value(self) -> &'static str {
+        match self {
+            Self::ApplyPatchViaExecCommand => "apply_patch_via_exec_command",
+            Self::ExecSessionEvicted => "exec_session_evicted",
+            Self::ExecSessionLimitApproaching => "exec_session_limit_approaching",
+            Self::TransferDirectoryModeCleanupFailed => "transfer_directory_mode_cleanup_failed",
+            Self::TransferSkippedSymlink => "transfer_skipped_symlink",
+            Self::TransferSkippedUnsupportedEntry => "transfer_skipped_unsupported_entry",
+            Self::TransferSourceSizeChanged => "transfer_source_size_changed",
+            Self::TransferWarningsOmitted => "transfer_warnings_omitted",
+        }
+    }
+
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "apply_patch_via_exec_command" => Some(Self::ApplyPatchViaExecCommand),
+            "exec_session_evicted" => Some(Self::ExecSessionEvicted),
+            "exec_session_limit_approaching" => Some(Self::ExecSessionLimitApproaching),
+            "transfer_directory_mode_cleanup_failed" => {
+                Some(Self::TransferDirectoryModeCleanupFailed)
+            }
+            "transfer_skipped_symlink" => Some(Self::TransferSkippedSymlink),
+            "transfer_skipped_unsupported_entry" => Some(Self::TransferSkippedUnsupportedEntry),
+            "transfer_source_size_changed" => Some(Self::TransferSourceSizeChanged),
+            "transfer_warnings_omitted" => Some(Self::TransferWarningsOmitted),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchFailureReason {
+    ContextNotFound,
+    EmptyEnvironmentId,
+    EmptyUpdate,
+    HunkNoChanges,
+    HunkNotFound,
+    InvalidAction,
+    InvalidAddLine,
+    InvalidFooter,
+    InvalidHeader,
+    InvalidHunkHeader,
+    InvalidHunkLine,
+}
+
+impl PatchFailureReason {
+    pub const fn wire_value(self) -> &'static str {
+        match self {
+            Self::ContextNotFound => "context_not_found",
+            Self::EmptyEnvironmentId => "empty_environment_id",
+            Self::EmptyUpdate => "empty_update",
+            Self::HunkNoChanges => "hunk_no_changes",
+            Self::HunkNotFound => "hunk_not_found",
+            Self::InvalidAction => "invalid_action",
+            Self::InvalidAddLine => "invalid_add_line",
+            Self::InvalidFooter => "invalid_footer",
+            Self::InvalidHeader => "invalid_header",
+            Self::InvalidHunkHeader => "invalid_hunk_header",
+            Self::InvalidHunkLine => "invalid_hunk_line",
+        }
+    }
+
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "context_not_found" => Some(Self::ContextNotFound),
+            "empty_environment_id" => Some(Self::EmptyEnvironmentId),
+            "empty_update" => Some(Self::EmptyUpdate),
+            "hunk_no_changes" => Some(Self::HunkNoChanges),
+            "hunk_not_found" => Some(Self::HunkNotFound),
+            "invalid_action" => Some(Self::InvalidAction),
+            "invalid_add_line" => Some(Self::InvalidAddLine),
+            "invalid_footer" => Some(Self::InvalidFooter),
+            "invalid_header" => Some(Self::InvalidHeader),
+            "invalid_hunk_header" => Some(Self::InvalidHunkHeader),
+            "invalid_hunk_line" => Some(Self::InvalidHunkLine),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecFailurePhase {
+    OutputFinish,
+    OutputPump,
+    OutputRead,
+    OutputReaderPanic,
+    ProcessWait,
+    ReplayAppend,
+    ReplayFinalize,
+    WorkerJoin,
+}
+
+impl ExecFailurePhase {
+    pub const fn wire_value(self) -> &'static str {
+        match self {
+            Self::OutputFinish => "output_finish",
+            Self::OutputPump => "output_pump",
+            Self::OutputRead => "output_read",
+            Self::OutputReaderPanic => "output_reader_panic",
+            Self::ProcessWait => "process_wait",
+            Self::ReplayAppend => "replay_append",
+            Self::ReplayFinalize => "replay_finalize",
+            Self::WorkerJoin => "worker_join",
+        }
+    }
+
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "output_finish" => Some(Self::OutputFinish),
+            "output_pump" => Some(Self::OutputPump),
+            "output_read" => Some(Self::OutputRead),
+            "output_reader_panic" => Some(Self::OutputReaderPanic),
+            "process_wait" => Some(Self::ProcessWait),
+            "replay_append" => Some(Self::ReplayAppend),
+            "replay_finalize" => Some(Self::ReplayFinalize),
+            "worker_join" => Some(Self::WorkerJoin),
             _ => None,
         }
     }

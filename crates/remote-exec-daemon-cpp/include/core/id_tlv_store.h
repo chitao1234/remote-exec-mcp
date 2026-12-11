@@ -29,8 +29,6 @@ inline bool decode_file(
     const auto found = std::uint16_t(data[8]) | (std::uint16_t(data[9]) << 8U);
     if (found != major)
         return invalid(error, "unsupported transcript metadata major; explicit migration required");
-    if (bytes.size() > MAX_METADATA_BYTES)
-        return invalid(error, "transcript metadata exceeds the file size limit");
     *minor = std::uint16_t(data[10]) | (std::uint16_t(data[11]) << 8U);
     *body = View{data + 12U, bytes.size() - 12U};
     return true;
@@ -53,8 +51,16 @@ inline std::string encode_file(
     return out;
 }
 
-// Original payloads belong to their record, preserving unknown minor fields.
-// Immutable typed submessages keep their exact bytes through normal rewrites.
+template <typename T>
+inline void write_field(std::vector<std::uint8_t>* body, std::uint32_t id, const T& value) {
+    const auto minor = std::numeric_limits<std::uint16_t>::max();
+    std::string error;
+    if (!Codec<T>::check(value, minor, &error))
+        throw std::invalid_argument(error);
+    field(body, id, value, minor);
+}
+
+// Read and edit raw TLV fields in private-store fixtures.
 class Record {
 public:
     bool read(View bytes, std::string* error) {
@@ -89,27 +95,7 @@ public:
     }
 
     template <typename T> void set(std::uint32_t id, const T& value) {
-        const auto bytes = encode(value, std::numeric_limits<std::uint16_t>::max());
-        const auto found = fields_.find(id);
-        if (found != fields_.end()) {
-            T previous;
-            std::string error;
-            if (!decode(
-                    found->second,
-                    &previous,
-                    std::numeric_limits<std::uint16_t>::max(),
-                    &error
-                ))
-                throw std::runtime_error(error);
-            const auto known = encode(previous, std::numeric_limits<std::uint16_t>::max());
-            if (known == bytes)
-                return;
-            if (known != found->second)
-                throw std::runtime_error(
-                    "cannot rewrite metadata field containing unsupported information"
-                );
-        }
-        fields_[id] = bytes;
+        fields_[id] = encode(value, std::numeric_limits<std::uint16_t>::max());
     }
 
     void set_raw(std::uint32_t id, const std::vector<std::uint8_t>& bytes) { fields_[id] = bytes; }

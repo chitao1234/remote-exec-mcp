@@ -12,7 +12,6 @@
 #include "rpc/rpc_failure.h"
 
 struct ExecCloseRequest;
-struct ExecFinalizeWork;
 struct ExecReaderWork;
 struct ExecRetirementWork;
 
@@ -32,6 +31,7 @@ struct ExecControlWork {
     std::string carry;
     bool last_was_cr = false;
     bool input_finished = false;
+    bool allow_legacy_interrupt_candidate = false;
     Kind kind = Kind::Write;
     std::uint64_t deadline = 0U;
     std::atomic<bool> input_started{false};
@@ -72,15 +72,13 @@ struct ExecSession {
     bool accepts_stdin = false; // Immutable launch capability, not a lifecycle mirror.
     bool output_finished = false;
     std::atomic<bool> process_exited{false};
-    std::atomic<bool> closing{false};
     std::atomic<bool> retiring{false};
-    std::atomic<bool> eviction_claimed{false};
     std::shared_ptr<const ProcessExitResult> process_exit;
     std::shared_ptr<ExecCloseRequest> close;
     std::shared_ptr<ExecCaptureBatch> capture;
     std::shared_ptr<ExecCleanupWork> cleanup;
     std::shared_ptr<ExecCleanupWork> output_finish;
-    std::shared_ptr<ExecFinalizeWork> finalize;
+    bool finalizing = false;
     std::shared_ptr<ExecRetirementWork> retirement;
     std::shared_ptr<ExecReaderWork> reader;
     std::shared_ptr<const remote_exec::wire::ErrorReply> capture_failure;

@@ -18,16 +18,11 @@ namespace {
 
 std::string daemon_directory(const std::string& root, const std::string& id) {
     std::string hex;
-    bool uuid = id.size() == 36U;
-    for (std::size_t i = 0U; uuid && i < id.size(); ++i) {
-        if (i == 8U || i == 13U || i == 18U || i == 23U) {
-            uuid = id[i] == '-';
-        } else {
-            const char byte = id[i];
-            uuid = (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f');
-            hex.push_back(byte);
-        }
-    }
+    const bool uuid = is_canonical_uuid(id);
+    if (uuid)
+        for (const char byte : id)
+            if (byte != '-')
+                hex.push_back(byte);
     if (!uuid) {
         const char digits[] = "0123456789abcdef";
         hex.clear();
@@ -82,7 +77,6 @@ ExecReplayRoot::ExecReplayRoot(const ExecReplayConfig& config, const std::string
 }
 
 std::shared_ptr<ExecReplayLog> ExecReplayRoot::open() {
-    ExecReplayLog::validate_window(config_.window_bytes);
     if (config_.storage == ExecReplayStorage::Memory)
         return std::make_shared<ExecReplayLog>(config_.window_bytes);
     std::lock_guard<std::mutex> lock(mutex_);
@@ -109,15 +103,8 @@ std::shared_ptr<ExecReplayLog> ExecReplayRoot::open() {
 
 void ExecReplayRoot::cleanup_legacy() {
     // Only exact canonical UUID spellings were injective in the old layout.
-    if (daemon_id_.size() != 36U)
+    if (!is_canonical_uuid(daemon_id_))
         return;
-    for (std::size_t i = 0U; i < daemon_id_.size(); ++i) {
-        const char byte = daemon_id_[i];
-        const bool separator = i == 8U || i == 13U || i == 18U || i == 23U;
-        if (separator ? byte != '-'
-                      : !((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')))
-            return;
-    }
     std::vector<std::string> roots(1U, config_.dir);
     if (config_.dir == default_exec_replay_config().dir)
         roots.push_back(
@@ -148,6 +135,7 @@ void ExecReplayRoot::cleanup_legacy() {
 void ExecReplayRoot::prepare() {
     if (!run_dir_.empty())
         return;
+    ExecReplayLog::validate_window(config_.window_bytes);
     path_utils::create_parent_directories(path_utils::join_path(daemon_dir_, "prepare"));
     path_utils::set_path_mode(daemon_dir_, 0700U);
     const auto candidate = static_cast<std::uint32_t>(

@@ -9,6 +9,8 @@ mod implementation;
 #[cfg(feature = "broker-tls")]
 pub(crate) use implementation::build_daemon_tls_connector;
 pub(crate) use implementation::{ensure_broker_url_supported, install_crypto_provider};
+#[cfg(feature = "broker-tls")]
+pub(crate) use implementation::{load_certs, load_key, load_roots};
 
 #[cfg(test)]
 mod tests {

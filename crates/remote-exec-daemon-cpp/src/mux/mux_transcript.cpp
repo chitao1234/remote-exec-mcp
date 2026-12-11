@@ -23,6 +23,7 @@ struct TranscriptJob {
     std::uint32_t stream_id = 0U;
     std::string archive;
     std::uint16_t minor;
+    remote_exec::wire::TranscriptOpen open;
     OwnedBytes body;
     std::uint64_t append_from = 0U;
     std::size_t input_bytes = 0U;
@@ -64,10 +65,19 @@ struct TranscriptSinkState {
     std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<TranscriptJob> job;
     Stage stage = Stage::Reading;
+
+    void queue(std::uint32_t stream_id, std::uint16_t minor, MessageKind kind) {
+        job = std::make_shared<TranscriptJob>();
+        job->stream_id = stream_id;
+        job->archive = session_id;
+        job->minor = minor;
+        job->kind = kind;
+        stage = Stage::Queued;
+    }
 };
 
 void MuxSession::dispatch_transcript_open(std::uint32_t stream_id, OwnedBytes body) {
-    const auto input = std::move(streams_[stream_id].input);
+    auto input = std::move(streams_.at(stream_id).input);
     streams_.erase(stream_id);
     if (!options_.transcript_store || !options_.pool || !options_.loop) {
         send_error(
@@ -77,48 +87,31 @@ void MuxSession::dispatch_transcript_open(std::uint32_t stream_id, OwnedBytes bo
         );
         return;
     }
-    const auto state = std::make_shared<TranscriptSinkState>();
-    transcript_sinks_[stream_id] = state;
     remote_exec::wire::TranscriptOpen open;
     std::string error;
     if (!decode_message<MessageKind::TranscriptOpen>(body, &open, protocol_minor_, &error)
         || open.public_session_id.empty()) {
-        fail_transcript(
+        send_error(
             stream_id,
             remote_exec::contract::RpcErrorCode::BadRequest,
             "invalid TranscriptOpen body"
         );
         return;
     }
-    state->input = input;
+    const auto state = std::make_shared<TranscriptSinkState>();
+    state->input = std::move(input);
     state->session_id = open.public_session_id;
-    submit_transcript(stream_id, MessageKind::TranscriptOpen, std::move(body));
+    state->queue(stream_id, protocol_minor_, MessageKind::TranscriptOpen);
+    state->job->open = std::move(open);
+    transcript_sinks_.emplace(stream_id, state);
+    submit_transcript(stream_id);
 }
 
-void MuxSession::submit_transcript(
-    std::uint32_t stream_id,
-    MessageKind kind,
-    OwnedBytes body,
-    std::size_t input_bytes
-) {
+void MuxSession::submit_transcript(std::uint32_t stream_id) {
     const auto found = transcript_sinks_.find(stream_id);
     if (found == transcript_sinks_.end())
         return;
     const auto state = found->second;
-    if (state->stage == TranscriptSinkState::Stage::Reading) {
-        state->job = std::make_shared<TranscriptJob>();
-        state->job->stream_id = stream_id;
-        state->job->archive = state->session_id;
-        state->job->kind = kind;
-        state->job->minor = protocol_minor_;
-        state->job->body = std::move(body);
-        state->job->input_bytes = input_bytes;
-        if (state->append) {
-            state->job->append_from = state->append->from_offset;
-            state->append.reset();
-        }
-        state->stage = TranscriptSinkState::Stage::Queued;
-    }
     if (state->stage != TranscriptSinkState::Stage::Queued)
         return;
     const auto lease = options_.connection_lease;
@@ -141,50 +134,31 @@ void MuxSession::submit_transcript(
     const auto job = state->job;
     const auto store = options_.transcript_store;
     const auto broker = lease->owner;
-    const auto id = state->session_id;
     EventLoop* const loop = options_.loop;
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     state->stage = TranscriptSinkState::Stage::Running;
-    const bool posted = options_.pool->post([job,
-                                             store,
-                                             broker,
-                                             id,
-                                             active,
-                                             loop,
-                                             weak,
-                                             stream_id]() {
+    const bool posted = options_.pool->post([job, store, broker, active, loop, weak, stream_id]() {
         try {
-            std::string store_error;
             const bool ran = store->perform(
                 broker->principal,
-                id,
+                job->archive,
                 active,
                 [&](TranscriptStore::Locked& locked) {
                     std::string error;
                     if (job->kind == MessageKind::TranscriptOpen) {
-                        remote_exec::wire::TranscriptOpen open;
-                        if (!decode_message<MessageKind::TranscriptOpen>(
-                                job->body,
-                                &open,
-                                job->minor,
-                                &error
-                            )) {
-                            job->error(remote_exec::contract::RpcErrorCode::BadRequest, error);
-                            return;
-                        }
+                        const auto& open = job->open;
                         TranscriptOpenResult opened;
                         bool occupied = false;
                         bool success = false;
                         switch (open.mode) {
                         case remote_exec::wire::TranscriptOpenMode::CreateNew:
-                            success = locked.create_session(id, &opened, &error, &occupied);
+                            success = locked.create_session(&opened, &error, &occupied);
                             break;
                         case remote_exec::wire::TranscriptOpenMode::Resume:
-                            success = locked.open_session(id, &opened, &error);
+                            success = locked.open_session(&opened, &error);
                             break;
                         case remote_exec::wire::TranscriptOpenMode::Continue:
-                            success =
-                                locked.continue_session(id, open.from_offset, &opened, &error);
+                            success = locked.continue_session(open.from_offset, &opened, &error);
                             break;
                         }
                         if (!success) {
@@ -224,7 +198,7 @@ void MuxSession::submit_transcript(
                         return;
                     }
                     if (job->kind == MessageKind::RawData) {
-                        if (!locked.append(id, job->append_from, job->body, &error)) {
+                        if (!locked.append(job->append_from, job->body, &error)) {
                             job->error(remote_exec::contract::RpcErrorCode::Internal, error);
                             return;
                         }
@@ -246,7 +220,6 @@ void MuxSession::submit_transcript(
                             }
                             auto reason = TranscriptGapReason::from_wire(gap.reason);
                             if (!locked.record_gap(
-                                    id,
                                     gap.from_offset,
                                     gap.to_offset,
                                     std::move(reason),
@@ -273,7 +246,6 @@ void MuxSession::submit_transcript(
                             std::string bytes;
                             remote_exec::wire::TranscriptReadResult value;
                             if (!locked.read(
-                                    id,
                                     read.from_offset,
                                     static_cast<std::size_t>(
                                         std::min<std::uint64_t>(read.max_bytes, 64U * 1024U)
@@ -313,13 +285,13 @@ void MuxSession::submit_transcript(
                                 );
                                 return;
                             }
-                            if (!locked.seal(id, seal, &error)) {
+                            if (!locked.seal(seal, &error)) {
                                 job->error(remote_exec::contract::RpcErrorCode::Internal, error);
                                 return;
                             }
                             remote_exec::wire::TranscriptSealed value;
                             std::uint64_t through = 0U;
-                            if (!locked.offsets(id, &value.earliest_offset, &through, &error)) {
+                            if (!locked.offsets(&value.earliest_offset, &through, &error)) {
                                 job->error(remote_exec::contract::RpcErrorCode::Internal, error);
                                 return;
                             }
@@ -334,19 +306,15 @@ void MuxSession::submit_transcript(
                         }
                     }
                     remote_exec::wire::TranscriptAck ack;
-                    if (!locked.offsets(id, &ack.earliest_offset, &ack.through_offset, &error)) {
+                    if (!locked.offsets(&ack.earliest_offset, &ack.through_offset, &error)) {
                         job->error(remote_exec::contract::RpcErrorCode::Internal, error);
                         return;
                     }
                     job->typed<MessageKind::TranscriptAck>(ack);
-                },
-                &store_error
+                }
             );
-            if (!ran) {
-                if (store_error.empty())
-                    return;
-                job->error(remote_exec::contract::RpcErrorCode::Internal, store_error);
-            }
+            if (!ran)
+                return;
         } catch (...) {
             job->error(
                 remote_exec::contract::RpcErrorCode::Internal,
@@ -378,26 +346,14 @@ void MuxSession::submit_transcript(
             *options_.pool,
             *loop,
             pending,
-            [weak, active, stream_id](const std::shared_ptr<TranscriptJob>& job) {
+            [weak, stream_id](const std::shared_ptr<TranscriptJob>& job) {
                 const auto self = weak.lock();
-                if (!self || self->closed_)
+                if (!self)
                     return;
                 const auto found = self->transcript_sinks_.find(stream_id);
                 if (found == self->transcript_sinks_.end() || found->second->job != job)
                     return;
-                if (!active()) {
-                    self->drop_transcript_sink(stream_id);
-                    return;
-                }
-                if (!self->options_.pool->accepting()) {
-                    self->fail_transcript(
-                        stream_id,
-                        remote_exec::contract::RpcErrorCode::DaemonUnavailable,
-                        "transcript worker is shutting down"
-                    );
-                    return;
-                }
-                self->submit_transcript(stream_id, found->second->job->kind, OwnedBytes());
+                self->submit_transcript(stream_id);
             }
         );
     }
@@ -514,11 +470,16 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
                 );
                 return;
             }
-            submit_transcript(stream_id, kind, std::move(body), message.wire_bytes);
-            return;
         }
         if (kind != MessageKind::TranscriptAppendHeader) {
-            submit_transcript(stream_id, kind, std::move(body), message.wire_bytes);
+            state->queue(stream_id, protocol_minor_, kind);
+            state->job->body = std::move(body);
+            state->job->input_bytes = message.wire_bytes;
+            if (state->append) {
+                state->job->append_from = state->append->from_offset;
+                state->append.reset();
+            }
+            submit_transcript(stream_id);
             return;
         }
         auto header = std::make_shared<remote_exec::wire::TranscriptAppendHeader>();

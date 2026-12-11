@@ -68,7 +68,7 @@ bool MuxService::adopt(
     const std::shared_ptr<Stream>& stream,
     const std::string& initial_input
 ) {
-    return adopt_internal(id, shard, stream, initial_input, true);
+    return adopt_internal(id, shard, stream, initial_input, nullptr);
 }
 
 bool MuxService::adopt_internal(
@@ -76,33 +76,31 @@ bool MuxService::adopt_internal(
     std::size_t shard,
     const std::shared_ptr<Stream>& stream,
     const std::string& initial_input,
-    bool listener_connection
+    const ReverseCallbacks* reverse
 ) {
     if (!stream || shard >= loops_.size() || loops_[shard] == nullptr) {
         return false;
     }
 
-    std::shared_ptr<MuxConnection> connection(
-        new MuxConnection(id, shard, stream, loops_[shard], this, session_options_)
-    );
-
-    std::shared_ptr<MuxConnection> previous;
+    std::shared_ptr<MuxConnection> connection;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const std::map<std::uint64_t, std::shared_ptr<MuxConnection>>::iterator it =
-            active_.find(id);
-        if (it != active_.end()) {
-            previous = it->second;
-        } else if (active_.size() >= max_connections_) {
+        if (active_.size() >= max_connections_ || active_.count(id)) {
             return false;
         }
-        active_[id] = connection;
-        if (listener_connection) {
-            listener_connections_[id] = shard;
-        }
-    }
-    if (previous) {
-        previous->request_close();
+        connection = std::make_shared<MuxConnection>(
+            id,
+            shard,
+            stream,
+            *loops_[shard],
+            this,
+            session_options_
+        );
+        active_.emplace(id, connection);
+        if (reverse)
+            reverse_callbacks_.emplace(id, *reverse);
+        else
+            listener_connections_.emplace(id, shard);
     }
 
     connection->start(initial_input);
@@ -121,13 +119,11 @@ void MuxService::adopt_reverse(
         }
         return;
     }
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        reverse_callbacks_[id] = ReverseCallbacks{on_closed, on_activated};
-    }
-    if (!adopt_internal(id, 0U, stream, std::string(), false)) {
+    const ReverseCallbacks callbacks{on_closed, on_activated};
+    if (!adopt_internal(id, 0U, stream, std::string(), &callbacks)) {
         stream->close();
-        this->on_closed(id, "failed to adopt reverse mux connection");
+        if (on_closed)
+            on_closed(false, "failed to adopt reverse mux connection");
     }
 }
 
@@ -215,8 +211,7 @@ std::shared_ptr<MuxConnectionLease> MuxService::activate(
         auto& current = found == current_.end() ? current_[principal] : found->second;
         if (expired)
             ownership_->expire_owner(expired);
-        if (current.timer && !loops_.empty())
-            loops_[0]->cancel_timer(current.timer);
+        current.timer.cancel();
         if (current.lease)
             current.lease->revoke();
         if (current.connection_id && current.connection_id != id) {
@@ -253,9 +248,6 @@ void MuxService::expire_owner(
         if (fired.id && !found->second.timer.consume(fired))
             return;
         ownership_->expire_owner(owner);
-        if (found->second.timer && !loops_.empty()) {
-            loops_[0]->cancel_timer(found->second.timer);
-        }
         current_.erase(found);
     }
     evict_owner(owner);
@@ -288,7 +280,7 @@ void MuxService::evict_owner(const std::shared_ptr<MuxBrokerOwner>& owner) {
         "disconnected broker retention expired; evicting resources for `" + owner->principal + "`"
     );
     if (forward_registry_) {
-        forward_registry_->evict_owner(owner->token, std::function<void()>());
+        forward_registry_->evict_owner(owner->token);
     }
     if (exec_) {
         exec_->evict_owner_async(owner, std::function<void()>());

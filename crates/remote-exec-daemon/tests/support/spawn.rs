@@ -60,7 +60,7 @@ pub(crate) fn base_daemon_config(
 ) -> DaemonConfig {
     DaemonConfig {
         target: target.to_string(),
-        daemon_id: Some(target.to_string()),
+        daemon_id: Some(test_daemon_id(target)),
         state_dir: Some(
             default_workdir
                 .parent()
@@ -112,6 +112,10 @@ pub(crate) fn base_daemon_config(
         process_environment,
         tls: None,
     }
+}
+
+pub(crate) fn test_daemon_id(target: &str) -> String {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, target.as_bytes()).to_string()
 }
 
 pub(super) fn install_test_crypto_provider() {

@@ -144,8 +144,6 @@ async fn tcp_forward_relays_through_both_daemon_roles() {
     )
     .await;
 
-    let connect_minor = connect_mux.welcome.protocol_minor;
-    let listen_minor = listen_mux.welcome.protocol_minor;
     let support::mux_client::TestMux {
         client: connect_client,
         control: _connect_control,
@@ -159,21 +157,13 @@ async fn tcp_forward_relays_through_both_daemon_roles() {
         ..
     } = listen_mux;
     let relay = tokio::spawn(async move {
-        let mut accepted = inbound
-            .recv()
-            .await
-            .expect("forward accept stream")
-            .with_protocol_minor(listen_minor);
+        let mut accepted = inbound.recv().await.expect("forward accept stream");
         let (kind, body) = read_frame(&mut accepted).await.unwrap();
         assert_eq!(kind, MessageKind::ForwardAccept);
         let accept: ForwardAccept = wire::decode(&body, accepted.protocol_minor()).unwrap();
         assert_eq!(accept.forward_id, "fwd-test");
 
-        let mut dialed = connect_client
-            .open_stream()
-            .await
-            .unwrap()
-            .with_protocol_minor(connect_minor);
+        let mut dialed = connect_client.open_stream().await.unwrap();
         write_message::<msg::ForwardDial>(
             &mut dialed,
             &ForwardDial {
@@ -224,8 +214,6 @@ async fn udp_forward_relays_datagrams_and_replies() {
     )
     .await;
 
-    let connect_minor = connect_mux.welcome.protocol_minor;
-    let listen_minor = listen_mux.welcome.protocol_minor;
     let support::mux_client::TestMux {
         client: connect_client,
         control: _connect_control,
@@ -239,20 +227,12 @@ async fn udp_forward_relays_datagrams_and_replies() {
         ..
     } = listen_mux;
     let relay = tokio::spawn(async move {
-        let mut listen_stream = inbound
-            .recv()
-            .await
-            .expect("UDP forward stream")
-            .with_protocol_minor(listen_minor);
+        let mut listen_stream = inbound.recv().await.expect("UDP forward stream");
         let (kind, body) = read_frame(&mut listen_stream).await.unwrap();
         assert_eq!(kind, MessageKind::ForwardAccept);
         let _: ForwardAccept = wire::decode(&body, listen_stream.protocol_minor()).unwrap();
 
-        let mut connect_stream = connect_client
-            .open_stream()
-            .await
-            .unwrap()
-            .with_protocol_minor(connect_minor);
+        let mut connect_stream = connect_client.open_stream().await.unwrap();
         write_message::<msg::ForwardDial>(
             &mut connect_stream,
             &ForwardDial {
@@ -315,8 +295,6 @@ async fn tcp_forward_rejects_streams_at_the_daemon_limit() {
     )
     .await;
 
-    let connect_minor = connect_mux.welcome.protocol_minor;
-    let listen_minor = listen_mux.welcome.protocol_minor;
     let support::mux_client::TestMux {
         client: connect_client,
         control: _connect_control,
@@ -331,15 +309,11 @@ async fn tcp_forward_rejects_streams_at_the_daemon_limit() {
     } = listen_mux;
     let relay = tokio::spawn(async move {
         while let Some(accepted) = inbound.recv().await {
-            let mut accepted = accepted.with_protocol_minor(listen_minor);
+            let mut accepted = accepted;
             let (kind, body) = read_frame(&mut accepted).await.unwrap();
             assert_eq!(kind, MessageKind::ForwardAccept);
             let accept: ForwardAccept = wire::decode(&body, accepted.protocol_minor()).unwrap();
-            let mut dialed = connect_client
-                .open_stream()
-                .await
-                .unwrap()
-                .with_protocol_minor(connect_minor);
+            let mut dialed = connect_client.open_stream().await.unwrap();
             write_message::<msg::ForwardDial>(
                 &mut dialed,
                 &ForwardDial {
@@ -449,8 +423,6 @@ async fn udp_forward_reuses_bounded_peer_capacity_for_new_addresses() {
     )
     .await;
 
-    let connect_minor = connect_mux.welcome.protocol_minor;
-    let listen_minor = listen_mux.welcome.protocol_minor;
     let support::mux_client::TestMux {
         client: connect_client,
         control: _connect_control,
@@ -464,20 +436,12 @@ async fn udp_forward_reuses_bounded_peer_capacity_for_new_addresses() {
         ..
     } = listen_mux;
     let relay = tokio::spawn(async move {
-        let mut listen_stream = inbound
-            .recv()
-            .await
-            .expect("UDP forward stream")
-            .with_protocol_minor(listen_minor);
+        let mut listen_stream = inbound.recv().await.expect("UDP forward stream");
         let (kind, body) = read_frame(&mut listen_stream).await.unwrap();
         assert_eq!(kind, MessageKind::ForwardAccept);
         let _: ForwardAccept = wire::decode(&body, listen_stream.protocol_minor()).unwrap();
 
-        let mut connect_stream = connect_client
-            .open_stream()
-            .await
-            .unwrap()
-            .with_protocol_minor(connect_minor);
+        let mut connect_stream = connect_client.open_stream().await.unwrap();
         write_message::<msg::ForwardDial>(
             &mut connect_stream,
             &ForwardDial {
@@ -567,8 +531,6 @@ async fn tcp_forward_rejects_streams_at_the_connect_daemon_limit() {
     )
     .await;
 
-    let connect_minor = connect_mux.welcome.protocol_minor;
-    let listen_minor = listen_mux.welcome.protocol_minor;
     let support::mux_client::TestMux {
         client: connect_client,
         control: _connect_control,
@@ -583,15 +545,11 @@ async fn tcp_forward_rejects_streams_at_the_connect_daemon_limit() {
     } = listen_mux;
     let relay = tokio::spawn(async move {
         while let Some(accepted) = inbound.recv().await {
-            let mut accepted = accepted.with_protocol_minor(listen_minor);
+            let mut accepted = accepted;
             let (kind, body) = read_frame(&mut accepted).await.unwrap();
             assert_eq!(kind, MessageKind::ForwardAccept);
             let accept: ForwardAccept = wire::decode(&body, accepted.protocol_minor()).unwrap();
-            let mut dialed = connect_client
-                .open_stream()
-                .await
-                .unwrap()
-                .with_protocol_minor(connect_minor);
+            let mut dialed = connect_client.open_stream().await.unwrap();
             write_message::<msg::ForwardDial>(
                 &mut dialed,
                 &ForwardDial {

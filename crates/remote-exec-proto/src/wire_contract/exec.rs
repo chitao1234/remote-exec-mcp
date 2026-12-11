@@ -39,6 +39,13 @@ pub struct ExecWriteStart {
     pub pty_size: Option<ExecPtySize>,
 }
 
+/// An explicit process interrupt. PTY input bytes continue to use ExecWriteStart.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ExecInterruptRequest {
+    /// Daemon-local session identifier.
+    pub daemon_session_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ExecWarning {
     /// Stable warning code.

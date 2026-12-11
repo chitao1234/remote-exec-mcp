@@ -17,7 +17,6 @@
 #include "platform/win32_dynamic.h"
 #include "platform/win32_error.h"
 #include "platform/win32_utf8.h"
-#include "win32_pipe_io.h"
 
 namespace {
 
@@ -65,7 +64,12 @@ std::string utf8_from_wide(const std::wstring& wide) {
     return win32_utf8::utf8_from_wide(wide);
 }
 
-int code_page_wide_length(UINT code_page, const char* raw, int size, DWORD* flags) {
+int code_page_wide_length(UINT code_page, const char* raw, std::size_t bytes, DWORD* flags) {
+    if (bytes > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    const auto size = static_cast<int>(bytes);
     *flags = MB_ERR_INVALID_CHARS;
     int length = MultiByteToWideChar(code_page, *flags, raw, size, nullptr, 0);
     if (length <= 0) {
@@ -145,14 +149,18 @@ void carry_incomplete_dbcs_suffix(
     }
 }
 
-std::string utf8_from_code_page(UINT code_page, const std::string& raw) {
+std::string utf8_from_code_page(
+    UINT code_page,
+    const std::string& raw,
+    int wide_length = 0,
+    DWORD flags = 0U
+) {
     if (raw.empty()) {
         return "";
     }
 
-    DWORD flags = 0U;
-    const int wide_length =
-        code_page_wide_length(code_page, raw.data(), static_cast<int>(raw.size()), &flags);
+    if (wide_length == 0)
+        wide_length = code_page_wide_length(code_page, raw.data(), raw.size(), &flags);
     if (wide_length <= 0) {
         throw std::runtime_error(last_error_message("MultiByteToWideChar"));
     }
@@ -173,18 +181,6 @@ std::string utf8_from_code_page(UINT code_page, const std::string& raw) {
     return utf8_from_wide(wide);
 }
 
-bool code_page_decodes(UINT code_page, const char* raw, std::size_t raw_size) {
-    if (raw_size == 0U) {
-        return true;
-    }
-    if (raw_size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        return false;
-    }
-
-    DWORD flags = 0U;
-    return code_page_wide_length(code_page, raw, static_cast<int>(raw_size), &flags) > 0;
-}
-
 unsigned int max_code_page_char_size(UINT code_page) {
     CPINFO info = {};
     if (GetCPInfo(code_page, &info) == 0 || info.MaxCharSize <= 1U) {
@@ -193,42 +189,52 @@ unsigned int max_code_page_char_size(UINT code_page) {
     return info.MaxCharSize;
 }
 
-void carry_incomplete_code_page_suffix(UINT code_page, std::string* raw, std::string* carry) {
+int carry_incomplete_code_page_suffix(
+    UINT code_page,
+    std::string* raw,
+    std::string* carry,
+    DWORD* flags
+) {
     if (raw->empty()) {
-        return;
+        return 0;
     }
 
     if (uses_dbcs_byte_boundaries(code_page)) {
         // ASCII-only batches cannot end in a DBCS lead; avoid metadata lookup
         // and a full-buffer scan on the common command-output path.
         if (static_cast<unsigned char>(raw->back()) < 0x80U) {
-            return;
+            return 0;
         }
         CPINFO info = {};
         if (GetCPInfo(code_page, &info) == 0) {
-            return;
+            return 0;
         }
         carry_incomplete_dbcs_suffix(code_page, info, raw, carry);
-        return;
+        return 0;
     }
 
     // Preserve the prior native boundary handling for other legacy pages,
     // including GB18030 and stateful pages. The targeted workaround above
     // applies only to the common stateless DBCS code pages.
     const unsigned int max_char_size = max_code_page_char_size(code_page);
-    if (max_char_size <= 1U || code_page_decodes(code_page, raw->data(), raw->size())) {
-        return;
-    }
+    if (max_char_size <= 1U)
+        return 0;
+    const int length = code_page_wide_length(code_page, raw->data(), raw->size(), flags);
+    if (length)
+        return length;
     const std::size_t max_suffix =
         std::min<std::size_t>(raw->size(), static_cast<std::size_t>(max_char_size - 1U));
     for (std::size_t suffix_size = 1U; suffix_size <= max_suffix; ++suffix_size) {
         const std::size_t prefix_size = raw->size() - suffix_size;
-        if (prefix_size == 0U || code_page_decodes(code_page, raw->data(), prefix_size)) {
+        const int prefix_length =
+            prefix_size ? code_page_wide_length(code_page, raw->data(), prefix_size, flags) : 0;
+        if (!prefix_size || prefix_length) {
             carry->assign(*raw, prefix_size, suffix_size);
             raw->erase(prefix_size);
-            return;
+            return prefix_length;
         }
     }
+    return 0;
 }
 
 // Console/pipe output: decode with the active code page and the ANSI fallback.
@@ -253,15 +259,17 @@ std::string decode_console_output_with_code_pages(
         return "";
     }
 
+    int wide_length = 0;
+    DWORD flags = 0U;
     if (!flush) {
-        carry_incomplete_code_page_suffix(primary_code_page, &raw, carry);
+        wide_length = carry_incomplete_code_page_suffix(primary_code_page, &raw, carry, &flags);
         if (raw.empty()) {
             return "";
         }
     }
 
     try {
-        return utf8_from_code_page(primary_code_page, raw);
+        return utf8_from_code_page(primary_code_page, raw, wide_length, flags);
     } catch (const std::exception&) {
         log_console_decode_fallback_once("ANSI code page", std::current_exception(), true);
         try {
@@ -279,56 +287,7 @@ std::string decode_console_output_with_code_pages(
     }
 }
 
-std::string read_blocking_raw(HANDLE pipe, bool* eof) {
-    char buffer[4096];
-    DWORD read = 0;
-    if (ReadFile(pipe, buffer, sizeof(buffer), &read, nullptr) == 0) {
-        const DWORD error = GetLastError();
-        if (is_win32_pipe_closed_error(error)) {
-            *eof = true;
-            return "";
-        }
-        throw std::runtime_error(last_error_message("ReadFile"));
-    }
-    if (read == 0) {
-        *eof = true;
-        return "";
-    }
-    return std::string(buffer, static_cast<std::size_t>(read));
-}
-
 } // namespace
-
-std::string read_available_console_output(HANDLE pipe, std::string* carry) {
-    return decode_console_output_with_code_pages(
-        primary_console_output_code_page(),
-        CP_ACP,
-        carry,
-        read_pipe_available_raw(pipe, nullptr, false),
-        false
-    );
-}
-
-std::string read_console_output(HANDLE pipe, bool block, bool* eof, std::string* carry) {
-    *eof = false;
-    if (block) {
-        return decode_console_output_with_code_pages(
-            primary_console_output_code_page(),
-            CP_ACP,
-            carry,
-            read_blocking_raw(pipe, eof),
-            false
-        );
-    }
-
-    return decode_console_output_with_code_pages(
-        primary_console_output_code_page(),
-        CP_ACP,
-        carry,
-        read_pipe_available_raw(pipe, eof, false),
-        false
-    );
-}
 
 std::string decode_console_output_chunk(const std::string& raw, std::string* carry) {
     return decode_console_output_with_code_pages(

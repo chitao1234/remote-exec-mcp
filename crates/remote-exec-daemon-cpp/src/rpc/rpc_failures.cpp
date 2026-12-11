@@ -1,7 +1,7 @@
 #include "rpc/rpc_failures.h"
 
 TransferFailure::TransferFailure(
-    TransferRpcCode code,
+    remote_exec::contract::RpcErrorCode code,
     const std::string& message,
     const char* fact_key,
     const char* fact_value
@@ -37,7 +37,7 @@ TransferFailure TransferFailure::with_errno(int value) const {
 }
 
 ImageFailure::ImageFailure(
-    ImageRpcCode code,
+    remote_exec::contract::RpcErrorCode code,
     const std::string& message,
     const std::string& path_value,
     int native_code_value,
@@ -61,54 +61,4 @@ ImageFailure ImageFailure::with_fact(const std::string& key, std::uint64_t value
     result.details = details;
     result.details.set(key, remote_exec::id_tlv::ExtensionValue::uint(value));
     return result;
-}
-
-remote_exec::contract::RpcErrorCode transfer_error_code(TransferRpcCode code) {
-    switch (code) {
-    case TransferRpcCode::BadRequest:
-        return remote_exec::contract::RpcErrorCode::BadRequest;
-    case TransferRpcCode::SandboxDenied:
-        return remote_exec::contract::RpcErrorCode::SandboxDenied;
-    case TransferRpcCode::PathNotAbsolute:
-        return remote_exec::contract::RpcErrorCode::TransferPathNotAbsolute;
-    case TransferRpcCode::DestinationExists:
-        return remote_exec::contract::RpcErrorCode::TransferDestinationExists;
-    case TransferRpcCode::ParentMissing:
-        return remote_exec::contract::RpcErrorCode::TransferParentMissing;
-    case TransferRpcCode::DestinationUnsupported:
-        return remote_exec::contract::RpcErrorCode::TransferDestinationUnsupported;
-    case TransferRpcCode::CompressionUnsupported:
-        return remote_exec::contract::RpcErrorCode::TransferCompressionUnsupported;
-    case TransferRpcCode::SourceUnsupported:
-        return remote_exec::contract::RpcErrorCode::TransferSourceUnsupported;
-    case TransferRpcCode::SourceMissing:
-        return remote_exec::contract::RpcErrorCode::TransferSourceMissing;
-    case TransferRpcCode::Internal:
-        return remote_exec::contract::RpcErrorCode::Internal;
-    case TransferRpcCode::TransferFailed:
-        return remote_exec::contract::RpcErrorCode::TransferFailed;
-    case TransferRpcCode::LimitExceeded:
-        return remote_exec::contract::RpcErrorCode::TransferLimitExceeded;
-    }
-    return remote_exec::contract::RpcErrorCode::Internal;
-}
-
-remote_exec::contract::RpcErrorCode image_error_code(ImageRpcCode code) {
-    switch (code) {
-    case ImageRpcCode::SandboxDenied:
-        return remote_exec::contract::RpcErrorCode::SandboxDenied;
-    case ImageRpcCode::InvalidDetail:
-        return remote_exec::contract::RpcErrorCode::InvalidDetail;
-    case ImageRpcCode::Missing:
-        return remote_exec::contract::RpcErrorCode::ImageMissing;
-    case ImageRpcCode::NotFile:
-        return remote_exec::contract::RpcErrorCode::ImageNotFile;
-    case ImageRpcCode::DecodeFailed:
-        return remote_exec::contract::RpcErrorCode::ImageDecodeFailed;
-    case ImageRpcCode::LimitExceeded:
-        return remote_exec::contract::RpcErrorCode::ImageLimitExceeded;
-    case ImageRpcCode::Internal:
-        return remote_exec::contract::RpcErrorCode::Internal;
-    }
-    return remote_exec::contract::RpcErrorCode::Internal;
 }

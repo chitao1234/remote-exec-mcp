@@ -194,6 +194,10 @@ int test_event_loop_observes_failed_nonblocking_connect() {
     SocketReadyEvents completion_events;
     TEST_ASSERT(loop.add(socket.get(), IO_WRITE, [&](const SocketReadyEvents& events) {
         completion_events = events;
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
+        errno = EDOM;
+        TEST_ASSERT_EQ((wait_socket_readable(socket.get(), 0U)), (1));
+#endif
         const SocketConnectResult result = finish_socket_connect(socket.get(), events);
         if (result.status == SocketConnectStatus::Pending)
             return;
@@ -326,7 +330,7 @@ void test_connection_cleanup_failure_does_not_interrupt_teardown() {
     EventLoop loop;
     const auto source = std::make_shared<CloseFailureStream>(UniqueSocket(pair[0]));
     const auto connection =
-        std::make_shared<MuxConnection>(1U, 0U, source, &loop, nullptr, MuxSession::Options());
+        std::make_shared<MuxConnection>(1U, 0U, source, loop, nullptr, MuxSession::Options());
     connection->start("");
     TEST_ASSERT_EQ((loop.watched_socket_count()), (1U));
     connection->close();
@@ -762,7 +766,12 @@ int main(int argc, char** argv) {
         || (argc == 3 && std::string(argv[1]) == "/C"
             && std::string(argv[2]) == "--exec-cancel-worker"))
         return run_windows_output_cancel_worker();
+    if (argc == 2 && std::string(argv[1]) == "--exec-input-cancel") {
+        test_windows_stdin_pipe_cancel();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--exec-cancel") {
+        test_windows_stdin_pipe_cancel();
         test_windows_output_reader_cancel();
         return 0;
     }
@@ -837,6 +846,7 @@ int main(int argc, char** argv) {
         error_mode_testing::test_startup();
         test_windows_external_process_output();
         test_console_shutdown_waits_for_cleanup();
+        test_windows_stdin_pipe_cancel();
         test_windows_output_reader_cancel();
     }
 #endif

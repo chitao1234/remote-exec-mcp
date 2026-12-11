@@ -112,6 +112,7 @@ pub(super) async fn serve_write(
         state,
         request.path.clone(),
         request.content_bytes,
+        request.encoding.clone(),
         Some(&prepare_cancel),
     );
     tokio::pin!(prepare);
@@ -279,6 +280,7 @@ mod tests {
         let request = FileWriteStart {
             path: "stream.txt".into(),
             content_bytes: 4,
+            encoding: None,
         };
         let mut caller = client.open_stream().await.unwrap();
         remote_exec_mux::write_message::<message::FileWriteStart>(&mut caller, &request)
@@ -335,7 +337,7 @@ mod tests {
             let (client_io, server_io) = tokio::io::duplex(4096);
             let (client, _, _) = remote_exec_mux::start_client(Box::new(client_io), yamux::Config::default());
             let (server, mut inbound, _) = remote_exec_mux::start_server(Box::new(server_io), yamux::Config::default());
-            let request = FileWriteStart { path: "deadline.txt".into(), content_bytes: 1 };
+            let request = FileWriteStart { path: "deadline.txt".into(), content_bytes: 1, encoding: None };
             let mut caller = client.open_stream().await.unwrap();
             remote_exec_mux::write_message::<message::FileWriteStart>(&mut caller, &request).await.unwrap();
             let mut accepted = inbound.recv().await.unwrap();

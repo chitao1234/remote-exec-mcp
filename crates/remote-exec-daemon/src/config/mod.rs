@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use remote_exec_host::HostRuntimeConfig;
-use remote_exec_host::config::HostRuntimeConfigSource;
 use remote_exec_proto::sandbox::FilesystemSandbox;
 use remote_exec_proto::transfer::TransferLimits;
 use remote_exec_util::toml_config::set_top_level_string;
@@ -163,13 +162,17 @@ pub struct TlsConfig {
 }
 
 impl DaemonConfig {
-    fn host_runtime_config_source(&self) -> HostRuntimeConfigSource<'_> {
-        HostRuntimeConfigSource {
-            target: &self.target,
-            daemon_id: self.daemon_id.as_deref().unwrap_or(&self.target),
-            default_workdir: &self.default_workdir,
-            windows_posix_root: self.windows_posix_root.as_deref(),
-            sandbox: self.sandbox.as_ref(),
+    fn host_runtime_config(&self) -> HostRuntimeConfig {
+        HostRuntimeConfig {
+            target: self.target.clone(),
+            daemon_id: self
+                .daemon_id
+                .as_deref()
+                .unwrap_or(&self.target)
+                .to_string(),
+            default_workdir: self.default_workdir.clone(),
+            windows_posix_root: self.windows_posix_root.clone(),
+            sandbox: self.sandbox.clone(),
             enable_transfer_compression: self.enable_transfer_compression,
             transfer_limits: self.transfer_limits,
             max_open_sessions: self.max_open_sessions,
@@ -177,13 +180,13 @@ impl DaemonConfig {
             allow_exec: self.allow_exec,
             allow_apply_patch: self.allow_apply_patch,
             pty: self.pty,
-            default_shell: self.default_shell.as_deref(),
+            default_shell: self.default_shell.clone(),
             yield_time: self.yield_time,
-            exec_replay: &self.exec_replay,
+            exec_replay: self.exec_replay.clone(),
             port_forward_limits: self.port_forward_limits,
             experimental_apply_patch_target_encoding_autodetect: self
                 .experimental_apply_patch_target_encoding_autodetect,
-            process_environment: &self.process_environment,
+            process_environment: self.process_environment.clone(),
         }
     }
 
@@ -207,8 +210,7 @@ impl DaemonConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        self.host_runtime_config_source()
-            .validate_with(Default::default())?;
+        self.host_runtime_config().validate()?;
         anyhow::ensure!(
             cfg!(feature = "transcript-sink") || !self.exec_output.enabled,
             "exec_output.enabled requires a daemon built with the transcript-sink feature"
@@ -237,7 +239,7 @@ impl DaemonConfig {
             "max_connections must be greater than zero"
         );
         if let Some(daemon_id) = &self.daemon_id {
-            anyhow::ensure!(!daemon_id.is_empty(), "daemon_id must not be empty");
+            remote_exec_proto::identity::validate_canonical_uuid(daemon_id, "daemon_id")?;
         }
         anyhow::ensure!(
             self.max_sessions_per_broker > 0,
@@ -257,15 +259,14 @@ impl DaemonConfig {
                 "allowed_brokers must not be empty; omit it to allow all brokers"
             );
             for broker_id in allowed_brokers {
-                uuid::Uuid::parse_str(broker_id)
-                    .map_err(|_| anyhow::anyhow!("allowed_brokers entries must be UUIDs"))?;
+                remote_exec_proto::identity::validate_canonical_uuid(
+                    broker_id,
+                    "allowed_brokers entries",
+                )?;
             }
         }
         if let Some(broker_id) = &self.expected_broker_id {
-            anyhow::ensure!(
-                !broker_id.is_empty(),
-                "expected_broker_id must not be empty"
-            );
+            remote_exec_proto::identity::validate_canonical_uuid(broker_id, "expected_broker_id")?;
         }
         match self.connection_mode {
             DaemonConnectionMode::Listen => anyhow::ensure!(
@@ -463,7 +464,7 @@ impl From<DaemonConfig> for HostRuntimeConfig {
 
 impl From<&DaemonConfig> for HostRuntimeConfig {
     fn from(value: &DaemonConfig) -> Self {
-        Self::from_source(value.host_runtime_config_source())
+        value.host_runtime_config()
     }
 }
 

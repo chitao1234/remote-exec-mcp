@@ -111,8 +111,7 @@ void ExecService::finish_native_output(
             if (work->failure)
                 record_capture_failure(
                     session,
-                    "exec_capture",
-                    "output_finish",
+                    remote_exec::contract::ExecFailurePhase::OutputFinish,
                     exception_message(work->failure)
                 );
             maybe_complete(session);
@@ -149,6 +148,10 @@ void ExecService::write_native_input(
                 );
             if (!result.has_error) {
                 work->input_started.store(true);
+                // The deadline callback may have observed Running just before
+                // publication of input_started. Check again before issuing I/O.
+                if (work->interest->cancelled.load())
+                    throw ProcessStdinWriteTimeoutError("stdin write was cancelled");
                 session->process->write_stdin(work->prepared->chars);
                 result = acknowledgement(session);
             }

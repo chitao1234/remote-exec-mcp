@@ -16,13 +16,12 @@ pub(super) fn seek_lines<'a, 'b, I, P>(
     line_count: usize,
     pattern: P,
     pattern_count: usize,
-    eof: bool,
 ) -> Option<Match<I>>
 where
     I: Iterator<Item = &'a str> + Clone,
     P: Iterator<Item = &'b str> + Clone,
 {
-    seek_with_fingerprint(lines, line_count, pattern, pattern_count, eof, fingerprint)
+    seek_with_fingerprint(lines, line_count, pattern, pattern_count, fingerprint)
 }
 
 fn seek_with_fingerprint<'a, 'b, I, P>(
@@ -30,7 +29,6 @@ fn seek_with_fingerprint<'a, 'b, I, P>(
     line_count: usize,
     pattern: P,
     pattern_count: usize,
-    eof: bool,
     hash_line: impl Fn(&str, u8) -> u64,
 ) -> Option<Match<I>>
 where
@@ -48,36 +46,27 @@ where
     }
     for mode in 0..4 {
         let mut head = lines.clone();
-        let mut last = None;
         if pattern_count <= DIRECT_PATTERN_LINES || max_start == 0 {
             for _index in 0..=max_start {
                 if let Some(end) = match_at(head.clone(), pattern.clone(), pattern_count, mode) {
-                    let found = Match {
+                    return Some(Match {
                         begin: head.clone(),
                         end,
                         #[cfg(test)]
                         index: _index,
-                    };
-                    if !eof {
-                        return Some(found);
-                    }
-                    last = Some(found);
+                    });
                 }
                 head.next();
             }
         } else {
             // The common frontier match needs no fingerprint preprocessing.
             if let Some(end) = match_at(head.clone(), pattern.clone(), pattern_count, mode) {
-                let found = Match {
+                return Some(Match {
                     begin: head.clone(),
                     end,
                     #[cfg(test)]
                     index: 0,
-                };
-                if !eof {
-                    return Some(found);
-                }
-                last = Some(found);
+                });
             }
             let mut pattern_hash = 0u64;
             let mut window_hash = 0u64;
@@ -104,22 +93,15 @@ where
                 if window_hash == pattern_hash {
                     if let Some(end) = match_at(head.clone(), pattern.clone(), pattern_count, mode)
                     {
-                        let found = Match {
+                        return Some(Match {
                             begin: head.clone(),
                             end,
                             #[cfg(test)]
                             index: _index,
-                        };
-                        if !eof {
-                            return Some(found);
-                        }
-                        last = Some(found);
+                        });
                     }
                 }
             }
-        }
-        if last.is_some() {
-            return last;
         }
     }
     None
@@ -171,7 +153,7 @@ fn fingerprint(line: &str, mode: u8) -> u64 {
 }
 
 #[cfg(test)]
-fn seek_sequence(lines: &[String], pattern: &[String], start: usize, eof: bool) -> Option<usize> {
+fn seek_sequence(lines: &[String], pattern: &[String], start: usize) -> Option<usize> {
     if start > lines.len() {
         return if pattern.is_empty() {
             Some(lines.len())
@@ -184,7 +166,6 @@ fn seek_sequence(lines: &[String], pattern: &[String], start: usize, eof: bool) 
         lines.len() - start,
         pattern.iter().map(String::as_str),
         pattern.len(),
-        eof,
     )
     .map(|found| start + found.index)
 }
@@ -212,7 +193,7 @@ mod tests {
         let lines = strings(&["alpha", "beta", "gamma"]);
         let pattern = strings(&["beta", "gamma"]);
 
-        assert_eq!(seek_sequence(&lines, &pattern, 0, false), Some(1));
+        assert_eq!(seek_sequence(&lines, &pattern, 0), Some(1));
     }
 
     #[test]
@@ -220,7 +201,7 @@ mod tests {
         let lines = strings(&["alpha  ", "beta\t"]);
         let pattern = strings(&["alpha", "beta"]);
 
-        assert_eq!(seek_sequence(&lines, &pattern, 0, false), Some(0));
+        assert_eq!(seek_sequence(&lines, &pattern, 0), Some(0));
     }
 
     #[test]
@@ -228,7 +209,7 @@ mod tests {
         let lines = strings(&["  alpha  ", "\tbeta\t", "omega"]);
         let pattern = strings(&["alpha", "beta"]);
 
-        assert_eq!(seek_sequence(&lines, &pattern, 0, false), Some(0));
+        assert_eq!(seek_sequence(&lines, &pattern, 0), Some(0));
     }
 
     #[test]
@@ -236,15 +217,7 @@ mod tests {
         let lines = strings(&["alpha — “beta\u{00a0}gamma”"]);
         let pattern = strings(&["alpha - \"beta gamma\""]);
 
-        assert_eq!(seek_sequence(&lines, &pattern, 0, false), Some(0));
-    }
-
-    #[test]
-    fn prefers_match_nearest_eof() {
-        let lines = strings(&["match", "middle", "match", "tail"]);
-        let pattern = strings(&["match"]);
-
-        assert_eq!(seek_sequence(&lines, &pattern, 0, true), Some(2));
+        assert_eq!(seek_sequence(&lines, &pattern, 0), Some(0));
     }
 
     #[test]
@@ -252,7 +225,7 @@ mod tests {
         let lines = strings(&["alpha"]);
         let pattern = strings(&["alpha", "beta"]);
 
-        assert_eq!(seek_sequence(&lines, &pattern, 0, false), None);
+        assert_eq!(seek_sequence(&lines, &pattern, 0), None);
     }
 
     #[test]
@@ -260,7 +233,7 @@ mod tests {
         let lines = strings(&["alpha", "beta"]);
         let pattern = strings(&[]);
 
-        assert_eq!(seek_sequence(&lines, &pattern, 99, false), Some(2));
+        assert_eq!(seek_sequence(&lines, &pattern, 99), Some(2));
     }
 
     #[test]
@@ -268,9 +241,9 @@ mod tests {
         let lines = strings(&["alpha", "beta", "gamma"]);
         let pattern = strings(&["beta", "gamma"]);
 
-        assert_eq!(seek_sequence(&lines, &pattern, 2, false), None);
+        assert_eq!(seek_sequence(&lines, &pattern, 2), None);
     }
-    fn reference(lines: &[String], pattern: &[String], start: usize, eof: bool) -> Option<usize> {
+    fn reference(lines: &[String], pattern: &[String], start: usize) -> Option<usize> {
         if pattern.is_empty() {
             return Some(start.min(lines.len()));
         }
@@ -279,21 +252,14 @@ mod tests {
             return None;
         }
         for mode in 0..4 {
-            let mut found = None;
             for index in start..=max {
                 if lines[index..]
                     .iter()
                     .zip(pattern)
                     .all(|(left, right)| super::matches(left, right, mode))
                 {
-                    if !eof {
-                        return Some(index);
-                    }
-                    found = Some(index);
+                    return Some(index);
                 }
-            }
-            if found.is_some() {
-                return found;
             }
         }
         None
@@ -321,23 +287,18 @@ mod tests {
                 lines[at..at + count].clone_from_slice(&pattern);
             }
             let start = sample(length + 2);
-            for eof in [false, true] {
-                assert_eq!(
-                    seek_sequence(&lines, &pattern, start, eof),
-                    reference(&lines, &pattern, start, eof),
-                    "case={case} start={start} eof={eof}"
-                );
-            }
+            assert_eq!(
+                seek_sequence(&lines, &pattern, start),
+                reference(&lines, &pattern, start),
+                "case={case} start={start}"
+            );
         }
         let lines = strings(&["needle ", "padding", "needle"]);
-        assert_eq!(
-            seek_sequence(&lines, &strings(&["needle"]), 0, false),
-            Some(2)
-        );
+        assert_eq!(seek_sequence(&lines, &strings(&["needle"]), 0), Some(2));
         let mut lines = vec!["a ".to_string(); 20];
         lines[12..].fill("a".to_string());
         assert_eq!(
-            seek_sequence(&lines, &vec!["a".to_string(); 8], 0, false),
+            seek_sequence(&lines, &vec!["a".to_string(); 8], 0),
             Some(12)
         );
     }
@@ -353,7 +314,6 @@ mod tests {
             lines.len(),
             pattern.iter().map(String::as_str),
             pattern.len(),
-            false,
             |_, _| 0,
         )
         .unwrap();
@@ -365,7 +325,6 @@ mod tests {
                 lines.len(),
                 pattern.iter().map(String::as_str),
                 pattern.len(),
-                false,
                 |_, _| 0
             )
             .is_none()
@@ -403,7 +362,6 @@ mod tests {
                     source_count,
                     pattern.iter().map(String::as_str),
                     pattern_count,
-                    false
                 )
                 .is_none()
             );

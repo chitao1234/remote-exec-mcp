@@ -97,7 +97,6 @@ struct EventLoop::Impl {
     bool wake_armed = false;
     const char* wake_failure = nullptr;
     int wake_failure_error = 0;
-    int deferred_wake_error = 0;
     std::size_t capacity;
     bool watchers_dirty = true;
     std::vector<SOCKET> active;
@@ -112,12 +111,10 @@ struct EventLoop::Impl {
         const int sent = send(wake_write, &byte, 1, 0);
         if (sent == 1) {
             wake_armed = false;
-            deferred_wake_error = 0;
             return;
         }
         const int error = sent == SOCKET_ERROR ? WSAGetLastError() : 0;
         if (error == WSAEWOULDBLOCK || error == WSAENOBUFS || error == WSAEINTR) {
-            deferred_wake_error = error;
             return; // Work remains authoritative; this notification was not sent.
         }
         wake_failure = "event loop wake send failed or made no progress";
@@ -148,15 +145,14 @@ struct EventLoop::Impl {
         }
     }
 
-    bool stopping(int* reported_deferred) {
+    bool stopping() {
         const char* operation;
-        int error, deferred;
+        int error;
         bool stop;
         {
             std::lock_guard<std::mutex> lock(mutex);
             operation = wake_failure;
             error = wake_failure_error;
-            deferred = deferred_wake_error;
             stop = state != State::Open;
         }
         // Producers may include Timer destructors. Report failures here on the
@@ -165,17 +161,6 @@ struct EventLoop::Impl {
             throw std::runtime_error(
                 error ? socket_error_message(operation, error) : std::string(operation)
             );
-        if (deferred != *reported_deferred) {
-            if (deferred)
-                REMOTE_EXEC_CPP_LOG(
-                    LOG_WARN,
-                    "event_loop",
-                    socket_error_message("event loop wake send deferred", deferred)
-                );
-            else if (*reported_deferred)
-                REMOTE_EXEC_CPP_LOG(LOG_DEBUG, "event_loop", "event loop wake writes recovered");
-            *reported_deferred = deferred;
-        }
         return stop;
     }
 
@@ -389,12 +374,11 @@ void EventLoop::run() {
         ~FinishRun() { impl->finish_run(); }
     } finish{impl_.get()};
     std::vector<TimerKey> due_timers;
-    int reported_deferred = 0;
     std::vector<std::function<void()>> posted;
     posted.reserve(64U);
 
     for (;;) {
-        if (impl_->stopping(&reported_deferred))
+        if (impl_->stopping())
             return;
 
         impl_->timers->collect_due(platform::monotonic_ms(), &due_timers);
@@ -524,7 +508,7 @@ void EventLoop::run() {
         }
 
         impl_->finish_wait(wake_ready);
-        if (impl_->stopping(&reported_deferred))
+        if (impl_->stopping())
             return;
 
         auto& callbacks = impl_->ready_events;

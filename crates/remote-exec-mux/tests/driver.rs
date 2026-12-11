@@ -279,6 +279,37 @@ async fn abort_after_fin_wakes_a_peer_writer_with_no_credit() {
 }
 
 #[tokio::test]
+async fn both_fins_leave_buffered_data_available_without_aborting_the_stream() {
+    use futures_util::FutureExt as _;
+
+    let (left, right) = tokio::io::duplex(4096);
+    let (client, _, _) = start_client(Box::new(left), Config::default());
+    let (server, mut inbound, _) = start_server(Box::new(right), Config::default());
+    let mut local = client.open_stream().await.unwrap();
+    local.write_all(b"request").await.unwrap();
+    local.shutdown().await.unwrap();
+
+    let mut peer = inbound.recv().await.unwrap();
+    let mut request = Vec::new();
+    peer.read_to_end(&mut request).await.unwrap();
+    assert_eq!(request, b"request");
+    peer.write_all(b"complete").await.unwrap();
+    peer.shutdown().await.unwrap();
+
+    let abort = local.abort_handle();
+    tokio::time::timeout(Duration::from_secs(2), abort.closed())
+        .await
+        .expect("both FINs must close the stream before reading the response");
+    assert!(abort.aborted().now_or_never().is_none());
+    let mut response = Vec::new();
+    local.read_to_end(&mut response).await.unwrap();
+    assert_eq!(response, b"complete");
+
+    client.close();
+    server.close();
+}
+
+#[tokio::test]
 async fn reset_wakes_a_stream_reader_and_its_independent_closure_observer() {
     use std::pin::Pin;
     use std::task::Poll;
@@ -323,7 +354,7 @@ async fn reset_wakes_a_stream_reader_and_its_independent_closure_observer() {
     let (observer_registered, observer_ready) = tokio::sync::oneshot::channel();
     let observer_task = tokio::spawn(async move {
         let mut observer_registered = Some(observer_registered);
-        let mut closed = Box::pin(closed.closed());
+        let mut closed = Box::pin(async { tokio::join!(closed.closed(), closed.aborted()) });
         std::future::poll_fn(|cx| {
             let result = std::future::Future::poll(closed.as_mut(), cx);
             if result.is_pending() {

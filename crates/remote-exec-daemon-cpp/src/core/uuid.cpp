@@ -1,6 +1,7 @@
 #include "core/uuid.h"
 #include "platform/platform_macro.h"
 
+#include <cstddef>
 #include <cstdio>
 
 #include "uuid_random.h"
@@ -10,6 +11,21 @@ UuidWords uuid_random_words() {
     return standard_uuid_random_words();
 }
 #endif
+
+bool is_canonical_uuid(const std::string& value) {
+    if (value.size() != 36U)
+        return false;
+    for (std::size_t i = 0U; i < value.size(); ++i) {
+        const char byte = value[i];
+        if (i == 8U || i == 13U || i == 18U || i == 23U) {
+            if (byte != '-')
+                return false;
+        } else if (!((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
 
 std::string generate_uuid() {
     auto words = uuid_random_words();

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::request_context::RequestContext;
+use crate::request_context::{RequestContext, RequestContextSnapshot};
 use crate::tools::registry::BrokerTool;
 use remote_exec_proto::error::Error;
 use remote_exec_proto::rpc::RpcErrorCode;
@@ -25,7 +25,7 @@ use remote_exec_proto::rpc::RpcErrorCode;
 pub struct ToolCallOutput {
     pub content: Vec<ContentBlock>,
     pub structured: Option<serde_json::Value>,
-    exec_handoff: Option<crate::exec_transcripts::ExecDeliveryReceipt>,
+    exec_handoff: Option<crate::exec_transcripts::ExecFetchHandoff>,
     forward_handoff: Option<crate::port_forward::ForwardResultHandoff>,
 }
 
@@ -77,7 +77,7 @@ impl ToolCallOutput {
 
     pub(crate) fn with_exec_handoff(
         mut self,
-        handoff: crate::exec_transcripts::ExecDeliveryReceipt,
+        handoff: crate::exec_transcripts::ExecFetchHandoff,
     ) -> Self {
         self.exec_handoff = Some(handoff);
         self
@@ -97,7 +97,7 @@ impl ToolCallOutput {
             result.structured_content = self.structured;
         }
         if let Some(handoff) = self.exec_handoff {
-            handoff.accept();
+            handoff.publish();
         }
         if let Some(handoff) = self.forward_handoff {
             handoff.accept();
@@ -106,18 +106,28 @@ impl ToolCallOutput {
     }
 }
 
-pub fn tool_error(error: Error) -> CallToolResult {
-    let context = crate::request_context::current();
-    let error = render_tool_error(error, context.as_ref());
-    let mut result = error_content(error.render_text(), context.as_ref());
-    result.structured_content = Some(serde_json::json!({ "error": error }));
+pub fn tool_error(error: Error, include_structured_content: bool) -> CallToolResult {
+    format_domain_error(
+        error,
+        include_structured_content,
+        crate::request_context::current().as_ref(),
+    )
+}
+
+fn format_domain_error(
+    error: Error,
+    include_structured_content: bool,
+    context: Option<&RequestContextSnapshot>,
+) -> CallToolResult {
+    let error = render_tool_error(error, context);
+    let mut result = error_content(error.render_text(), context);
+    if include_structured_content {
+        result.structured_content = Some(serde_json::json!({ "error": error }));
+    }
     result
 }
 
-fn render_tool_error(
-    error: Error,
-    context: Option<&crate::request_context::RequestContextSnapshot>,
-) -> Error {
+fn render_tool_error(error: Error, context: Option<&RequestContextSnapshot>) -> Error {
     let mut error = crate::error_context::render(error);
     if let Some(context) = context {
         error.operation = Some(context.tool().to_string());
@@ -131,10 +141,7 @@ fn render_tool_error(
     error
 }
 
-fn error_content(
-    text: String,
-    context: Option<&crate::request_context::RequestContextSnapshot>,
-) -> CallToolResult {
+fn error_content(text: String, context: Option<&RequestContextSnapshot>) -> CallToolResult {
     let text = match context {
         Some(context) => format_correlated_error(&text, context),
         None => text,
@@ -145,23 +152,20 @@ fn error_content(
 fn format_tool_error_without_logging(
     err: anyhow::Error,
     include_structured_content: bool,
+    context: Option<&RequestContextSnapshot>,
 ) -> CallToolResult {
     if let Some(failure) = crate::error_context::transfer_failure(&err) {
-        return format_transfer_failure(failure, include_structured_content);
+        return format_transfer_failure(failure, include_structured_content, context);
     }
-    let mut result = tool_error(extract_error(&err));
-    if !include_structured_content {
-        result.structured_content = None;
-    }
-    result
+    format_domain_error(extract_error(&err), include_structured_content, context)
 }
 
 fn format_transfer_failure(
     failure: remote_exec_proto::transfer::TransferFailure,
     include_structured_content: bool,
+    context: Option<&RequestContextSnapshot>,
 ) -> CallToolResult {
-    let context = crate::request_context::current();
-    let error = render_tool_error(failure.cause, context.as_ref());
+    let error = render_tool_error(failure.cause, context);
     let cleanup_error = failure.cleanup_error.map(crate::error_context::render);
     tracing::warn!(
         code = error.code.as_str(),
@@ -189,7 +193,7 @@ fn format_transfer_failure(
         text.push_str("\nBroker cleanup failed: ");
         text.push_str(&cleanup.render_text());
     }
-    let mut result = error_content(text, context.as_ref());
+    let mut result = error_content(text, context);
     if include_structured_content {
         result.structured_content = Some(serde_json::json!({
             "error": error,
@@ -348,11 +352,6 @@ pub(crate) async fn finish_scoped_tool_call_named(
     let context = RequestContext::new(tool_name);
     crate::request_context::scope(context.clone(), async {
         let started = Instant::now();
-        tracing::debug!(
-            request_id = %context.request_id(),
-            tool = context.tool(),
-            "broker tool request context created"
-        );
         tracing::info!(
             request_id = %context.request_id(),
             tool = context.tool(),
@@ -387,7 +386,9 @@ pub(crate) async fn finish_scoped_tool_call_named(
 
         match result {
             Ok(output) => output.into_call_tool_result(include_structured_content),
-            Err(err) => format_tool_error_without_logging(err, include_structured_content),
+            Err(err) => {
+                format_tool_error_without_logging(err, include_structured_content, Some(&snapshot))
+            }
         }
     })
     .await
@@ -541,7 +542,7 @@ mod tool_router_contract_tests {
     #[tokio::test]
     async fn default_server_hides_hidden_file_tools() {
         let root = tempfile::tempdir().unwrap();
-        let sessions = crate::session_store::SessionStore::load(
+        let sessions = crate::session_store::SessionStore::load_unlocked_for_test(
             root.path().join(crate::session_store::STORE_FILE_NAME),
             "broker-test",
             64,
@@ -565,7 +566,7 @@ mod tool_router_contract_tests {
                 remote_exec_host::state_lock::StateLock::acquire(root.path()).unwrap(),
             ),
             port_forwards: Default::default(),
-            targets: Default::default(),
+            routes: Default::default(),
             reverse_transport: None,
         });
         let router = BrokerServer::shared_tool_router(&state);
@@ -583,7 +584,7 @@ mod tool_router_contract_tests {
     #[tokio::test]
     async fn broker_servers_share_the_prebuilt_tool_router() {
         let root = tempfile::tempdir().unwrap();
-        let sessions = crate::session_store::SessionStore::load(
+        let sessions = crate::session_store::SessionStore::load_unlocked_for_test(
             root.path().join(crate::session_store::STORE_FILE_NAME),
             "broker-test",
             64,
@@ -607,7 +608,7 @@ mod tool_router_contract_tests {
                 remote_exec_host::state_lock::StateLock::acquire(root.path()).unwrap(),
             ),
             port_forwards: Default::default(),
-            targets: Default::default(),
+            routes: Default::default(),
             reverse_transport: None,
         });
         let router = BrokerServer::shared_tool_router(&state);
@@ -806,6 +807,7 @@ mod tests {
             error_text(format_tool_error_without_logging(
                 anyhow::anyhow!("daemon unavailable"),
                 true,
+                crate::request_context::current().as_ref(),
             ))
         })
         .await;
@@ -827,6 +829,7 @@ mod tests {
             error_text(format_tool_error_without_logging(
                 anyhow::anyhow!("bad list"),
                 true,
+                crate::request_context::current().as_ref(),
             ))
         })
         .await;
@@ -844,7 +847,7 @@ mod tests {
 
         let context = RequestContext::new("read");
         let result = crate::request_context::scope(context, async {
-            super::tool_error(Error::new(RpcErrorCode::SandboxDenied, "no"))
+            super::tool_error(Error::new(RpcErrorCode::SandboxDenied, "no"), true)
         })
         .await;
 
@@ -864,8 +867,15 @@ mod tests {
     #[test]
     fn contextual_domain_projection_preserves_unknown_fields_and_classification() {
         use remote_exec_proto::error::Error;
-        let mut original = Error::unknown("backend_paused", "native leaf cause")
-            .with_details(serde_json::json!({"future_extension": {"value": 17}}));
+        let mut future_extension = remote_exec_proto::id_tlv::extensions::Extensions::new();
+        future_extension.insert(
+            "value",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::uint(17),
+        );
+        let mut original = Error::unknown("backend_paused", "native leaf cause").with_extension(
+            "future_extension",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::map(&future_extension).unwrap(),
+        );
         original.retryable = true;
         original.retry_after_ms = Some(123);
         original.operation = Some("exec_write".into());
@@ -886,6 +896,16 @@ mod tests {
         assert!(!projected.message.contains("write_stdin failed"));
     }
 
+    #[test]
+    fn tool_errors_skip_structured_serialization_when_disabled() {
+        use remote_exec_proto::error::Error;
+        use remote_exec_proto::rpc::RpcErrorCode;
+
+        let result = super::tool_error(Error::new(RpcErrorCode::SandboxDenied, "no"), false);
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+    }
+
     #[tokio::test]
     async fn write_stdin_operation_is_rendered_once_at_the_tool_boundary() {
         let context = RequestContext::new("write_stdin");
@@ -894,6 +914,7 @@ mod tests {
             format_tool_error_without_logging(
                 anyhow::Error::new(error).context("write_stdin failed"),
                 true,
+                crate::request_context::current().as_ref(),
             )
         })
         .await;

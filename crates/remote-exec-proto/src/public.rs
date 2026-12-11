@@ -29,7 +29,10 @@ mod tests {
             crate::rpc::RpcErrorCode::DaemonUnavailable,
             "connector is reconnecting",
         )
-        .with_details(serde_json::json!({"side": "builder-a"}));
+        .with_extension(
+            "side",
+            crate::id_tlv::extensions::ExtensionValue::string("builder-a"),
+        );
         let entry = ForwardPortEntry {
             forward_id: ForwardId::new("fwd_test"),
             listen_side: "local".to_string(),

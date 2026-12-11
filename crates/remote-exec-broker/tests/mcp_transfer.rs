@@ -71,6 +71,14 @@ async fn transfer_files_is_listed_for_mcp_clients() {
         .find(|tool| tool.name.as_ref() == "remote_transfer_files")
         .expect("transfer_files tool is listed");
     let schema = serde_json::to_value(&transfer.input_schema).unwrap();
+    assert_eq!(schema["properties"]["create_parent"]["default"], false);
+    assert!(
+        !schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field == "create_parent")
+    );
     assert_eq!(
         schema["properties"]["destination_symlink_mode"]["default"],
         "follow"
@@ -224,6 +232,35 @@ async fn transfer_files_defaults_to_merge_overwrite() {
     assert_eq!(std::fs::read_to_string(&destination).unwrap(), "new\n");
     assert_eq!(result.structured_content["replaced"], false);
     assert_eq!(result.structured_content["destination_state"], "merged");
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn transfer_files_requires_an_opt_in_to_create_missing_parents() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
+    let directory = local_dir(&fixture);
+    let source = directory.join("source.txt");
+    let parent = directory.join("missing");
+    let destination = parent.join("dest.txt");
+    std::fs::write(&source, "hello\n").unwrap();
+
+    let result = fixture
+        .call_tool_error_result(
+            "transfer_files",
+            serde_json::json!({
+                "source": { "target": "local", "path": authorized_path(&source) },
+                "destination": { "target": "local", "path": authorized_path(&destination) }
+            }),
+        )
+        .await;
+
+    assert_eq!(
+        result.structured_content["error"]["code"],
+        "transfer_parent_missing",
+        "{}",
+        result.text_output()
+    );
+    assert!(!parent.exists());
     fixture.shutdown().await;
 }
 
@@ -556,6 +593,39 @@ async fn transfer_files_rejects_same_local_path_before_mutation() {
         error.text_output()
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "same\n");
+    fixture.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transfer_source_io_failure_retains_the_native_cause() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
+    let dir = local_dir(&fixture);
+    let parent = dir.join("file");
+    std::fs::write(&parent, "not a directory").unwrap();
+    let source = parent.join("source");
+    let destination = dir.join("destination");
+    let native_code = std::fs::symlink_metadata(&source)
+        .unwrap_err()
+        .raw_os_error()
+        .unwrap();
+    let result = fixture
+        .call_tool_error_result(
+            "transfer_files",
+            transfer_payload(&source, &destination, None, false),
+        )
+        .await;
+
+    let error = &result.structured_content["error"];
+    assert_eq!(
+        error["code"],
+        "file_read_failed",
+        "{}",
+        result.text_output()
+    );
+    assert_eq!(error["details"]["phase"], "source_read");
+    assert_eq!(error["details"]["os_code"], native_code);
+    assert!(!destination.exists());
     fixture.shutdown().await;
 }
 

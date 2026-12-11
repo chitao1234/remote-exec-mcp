@@ -114,9 +114,12 @@ void test_typed_message_binding() {
         try {
             throw std::runtime_error("native read failed with errno 5");
         } catch (...) {
-            std::throw_with_nested(
-                FileFailure(FileRpcCode::ReadFailed, "reading selected range", "test.txt", EIO)
-            );
+            std::throw_with_nested(FileFailure(
+                remote_exec::contract::RpcErrorCode::FileReadFailed,
+                "reading selected range",
+                "test.txt",
+                EIO
+            ));
         }
     } catch (...) {
         const auto nested = rpc_failure(std::current_exception());
@@ -132,7 +135,11 @@ void test_typed_message_binding() {
         TEST_ASSERT_EQ((phase), (std::string("read")));
     }
     try {
-        throw ImageFailure(ImageRpcCode::LimitExceeded, "image exceeds pixel limit", "image.png")
+        throw ImageFailure(
+            remote_exec::contract::RpcErrorCode::ImageLimitExceeded,
+            "image exceeds pixel limit",
+            "image.png"
+        )
             .with_fact("phase", "decode")
             .with_fact("limit_resource", "max_dimension")
             .with_fact("limit", std::uint64_t(8000U))
@@ -165,7 +172,10 @@ void test_typed_message_binding() {
         TEST_ASSERT_NE((unknown.message.find("non-standard")), (std::string::npos));
     }
     try {
-        throw TransferFailure(TransferRpcCode::Internal, "destination write failed")
+        throw TransferFailure(
+            remote_exec::contract::RpcErrorCode::Internal,
+            "destination write failed"
+        )
             .with_path("/tmp/target.bin")
             .with_fact("phase", "destination_write")
             .with_errno(EIO);
@@ -197,7 +207,10 @@ void test_typed_message_binding() {
     // UTF-8. Keep errno and the domain code while escaping only display text.
     const std::string native_path = std::string("/tmp/raw-") + char(0xff);
     try {
-        throw TransferFailure(TransferRpcCode::SourceMissing, "missing `" + native_path + "`")
+        throw TransferFailure(
+            remote_exec::contract::RpcErrorCode::TransferSourceMissing,
+            "missing `" + native_path + "`"
+        )
             .with_path(native_path)
             .with_errno(ENOENT);
     } catch (...) {
@@ -314,13 +327,17 @@ bool mux_hello_is_accepted(
     MuxSession::Options options;
     options.config = &config;
     options.metadata = &metadata;
-    options.allowed_brokers = allowed_brokers;
+    for (const auto& allowed : allowed_brokers)
+        options.allowed_brokers.push_back(test_mux_peer::test_identity_id(allowed));
+    const std::string authenticated_id =
+        authenticated_broker_id.empty() ? std::string()
+                                        : test_mux_peer::test_identity_id(authenticated_broker_id);
     const auto authenticated_stream = std::make_shared<AuthenticatedPrincipalStream>(
         make_socket_stream(UniqueSocket(sockets[0])),
-        authenticated_broker_id
+        authenticated_id
     );
     const auto connection =
-        std::make_shared<MuxConnection>(1U, 0U, authenticated_stream, &loop, nullptr, options);
+        std::make_shared<MuxConnection>(1U, 0U, authenticated_stream, loop, nullptr, options);
     connection->start("");
     std::thread loop_thread([&loop]() { loop.run(); });
 
@@ -350,9 +367,10 @@ void test_mux_hello_enforces_authenticated_broker_policy() {
     TEST_ASSERT(!mux_hello_is_accepted(config, "broker-a", {}, "broker-b"));
     TEST_ASSERT(mux_hello_is_accepted(config, "broker-a", {"broker-a"}, "broker-a"));
     TEST_ASSERT(!mux_hello_is_accepted(config, "", {"broker-a"}, "broker-b"));
+    TEST_ASSERT(!mux_hello_is_accepted(config, "", {}, "00000000-0000-4000-8000-00000000000A"));
 
     config.connection_mode = ConnectionMode::Reverse;
-    config.expected_broker_id = "broker-a";
+    config.expected_broker_id = test_mux_peer::test_identity_id("broker-a");
     TEST_ASSERT(!mux_hello_is_accepted(config, "", {}, "broker-b"));
 }
 
@@ -585,7 +603,7 @@ void test_known_fatal_stops_business_dispatch_in_the_same_batch() {
         9U,
         0U,
         make_socket_stream(UniqueSocket(sockets[0])),
-        &loop,
+        loop,
         nullptr,
         options
     );
@@ -644,7 +662,7 @@ void test_consumed_source_chunks_release_real_storage() {
         3U,
         0U,
         make_socket_stream(UniqueSocket(sockets[0])),
-        &loop,
+        loop,
         nullptr,
         options
     );
@@ -779,7 +797,7 @@ void test_driver_retry_budget_and_fair_pump() {
     const auto transport =
         std::make_shared<RetryDirectionStream>(make_socket_stream(UniqueSocket(sockets[0])));
     const auto connection =
-        std::make_shared<MuxConnection>(1U, 0U, transport, &loop, nullptr, options);
+        std::make_shared<MuxConnection>(1U, 0U, transport, loop, nullptr, options);
     connection->start("");
     std::uint32_t first, second;
     TEST_ASSERT(connection->open_stream(&first));
@@ -825,7 +843,7 @@ void test_driver_retry_budget_and_fair_pump() {
     const auto eager =
         std::make_shared<EagerWriteStream>(make_socket_stream(UniqueSocket(sockets[0])));
     const auto budget_connection =
-        std::make_shared<MuxConnection>(2U, 0U, eager, &budget_loop, nullptr, options);
+        std::make_shared<MuxConnection>(2U, 0U, eager, budget_loop, nullptr, options);
     budget_connection->start("");
     unsigned accepted = 0U;
     bool backpressured = false;
@@ -934,9 +952,10 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     Connection old(Mode::Client);
     std::vector<std::uint8_t> welcome_old;
     const auto old_fd = candidate(1U, old, &welcome_old);
-    TEST_ASSERT(!service.observe("same-owner")); // Hello installed no owner.
+    const auto owner_id = test_mux_peer::test_identity_id("same-owner");
+    TEST_ASSERT(!service.observe(owner_id)); // Hello installed no owner.
     activate_candidate(old, old_fd, 1U, welcome_old);
-    const auto incumbent = service.observe("same-owner");
+    const auto incumbent = service.observe(owner_id);
     TEST_ASSERT(incumbent && incumbent->available());
     auto queue_write = [&](Connection& client, SOCKET fd, const std::string& path) {
         std::uint32_t stream;
@@ -985,14 +1004,14 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     std::vector<std::uint8_t> first_welcome, stale_welcome;
     const auto first_fd = candidate(2U, first, &first_welcome);
     const auto stale_fd = candidate(3U, stale, &stale_welcome);
-    TEST_ASSERT(service.observe("same-owner") == incumbent && incumbent->available());
+    TEST_ASSERT(service.observe(owner_id) == incumbent && incumbent->available());
     native_ping(old, old_fd, 883U); // Mere candidates did not fence the valid link.
     {
         PoolGate gate(pool, 1U);
         queue_write(old, old_fd, "fenced.txt");
         reset_pending_events();
         activate_candidate(first, first_fd, 1U, first_welcome);
-        const auto replacement = service.observe("same-owner");
+        const auto replacement = service.observe(owner_id);
         TEST_ASSERT(replacement && replacement != incumbent && !incumbent->available());
         TEST_ASSERT(replacement->owner == incumbent->owner && !incumbent->owner->is_expired());
         gate.release();
@@ -1023,7 +1042,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
             platform::sleep_ms(1U);
     }
     TEST_ASSERT(closed);
-    TEST_ASSERT_EQ((service.observe("same-owner")->id), (2U));
+    TEST_ASSERT_EQ((service.observe(owner_id)->id), (2U));
     reset_pending_events();
     native_ping(first, first_fd, 884U);
     Connection rejected(Mode::Client);
@@ -1033,7 +1052,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     pump(rejected, rejected_fd);
     reset_pending_events();
     native_ping(first, first_fd, 885U);
-    TEST_ASSERT_EQ((service.observe("same-owner")->id), (2U));
+    TEST_ASSERT_EQ((service.observe(owner_id)->id), (2U));
     on_loop(loop, [&]() {
         service.close_all();
         loop.stop();
@@ -1676,18 +1695,9 @@ void test_handshake_control_and_metadata() {
         const auto cancelled = dial_udp();
         send_datagram(cancelled, "cancel before UDP resolution");
         TEST_ASSERT(client.reset_stream(cancelled));
-        const auto over_limit = dial_udp();
-        // The payload alone fits the queue. Its peer and header also count.
-        send_datagram(over_limit, std::string(udp_queue_limit, 'x'));
-        Event reset_over_limit;
-        TEST_ASSERT(wait_event(
-            client,
-            client_fd,
-            EventType::StreamReset,
-            over_limit,
-            3000U,
-            &reset_over_limit
-        ));
+        const std::string second_payload = "another packet before UDP resolution";
+        send_datagram(queued, second_payload);
+        native_ping(client, client_fd, 13U);
         TEST_ASSERT_EQ((wait_socket_readable(udp_socket, 0U)), (0));
 
         gate.release();
@@ -1696,15 +1706,18 @@ void test_handshake_control_and_metadata() {
         char received[256];
         sockaddr_storage sender = {};
         socklen_t sender_size = sizeof(sender);
-        const int count = recv_port_forward_datagram(
-            udp_socket,
-            received,
-            sizeof(received),
-            reinterpret_cast<sockaddr*>(&sender),
-            &sender_size
-        );
-        TEST_ASSERT_EQ((count), (static_cast<int>(queued_payload.size())));
-        TEST_ASSERT_EQ((std::string(received, count)), (queued_payload));
+        for (const auto& payload : {queued_payload, second_payload}) {
+            TEST_ASSERT_SOCKET_READABLE((udp_socket), (test_assert::timeout_ms(3000UL)));
+            const int count = recv_port_forward_datagram(
+                udp_socket,
+                received,
+                sizeof(received),
+                reinterpret_cast<sockaddr*>(&sender),
+                &sender_size
+            );
+            TEST_ASSERT_EQ((count), (static_cast<int>(payload.size())));
+            TEST_ASSERT_EQ((std::string(received, count)), (payload));
+        }
         TEST_ASSERT_EQ((wait_socket_readable(udp_socket, 20U)), (0));
         TEST_ASSERT(client.reset_stream(queued));
         pump(client, client_fd);
@@ -2274,9 +2287,12 @@ void test_transcript_rotation_releases_quota_over_mux() {
         TranscriptStore reloaded(store_config);
         TranscriptOpenResult reopened;
         std::string reopen_error;
-        TEST_ASSERT(
-            reloaded.open_session("broker-a", "sess_cpp_rotation", &reopened, &reopen_error)
-        );
+        TEST_ASSERT(reloaded.open_session(
+            test_mux_peer::test_identity_id("broker-a"),
+            "sess_cpp_rotation",
+            &reopened,
+            &reopen_error
+        ));
         TEST_ASSERT_EQ((reopened.earliest_offset), (5UL));
         TEST_ASSERT_EQ((reopened.total_bytes), (8UL));
     }
@@ -2332,7 +2348,7 @@ void test_transfer_writer_terminal_ownership() {
     try {
         (void)writer.finish();
     } catch (const TransferFailure& failure) {
-        cancelled = failure.code == TransferRpcCode::TransferFailed;
+        cancelled = failure.code == remote_exec::contract::RpcErrorCode::TransferFailed;
     }
     TEST_ASSERT(cancellation_reached);
     TEST_ASSERT(cancelled);
@@ -2392,7 +2408,9 @@ void test_transfer_writer_terminal_ownership() {
     try {
         full.end_entry();
     } catch (const TransferFailure& failure) {
-        close_failed = failure.code == TransferRpcCode::Internal;
+        close_failed = failure.code == remote_exec::contract::RpcErrorCode::FileWriteFailed;
+        TEST_ASSERT_EQ((failure.native_code), (ENOSPC));
+        TEST_ASSERT_EQ((extension_string(failure.details, "phase")), ("destination_flush"));
     }
     TEST_ASSERT(close_failed);
     const auto failed = full.abort();
@@ -3848,11 +3866,10 @@ void test_exec_session_can_run_on_a_different_loop_than_its_mux_connection() {
         platform::sleep_ms(1UL);
     TEST_ASSERT_EQ((output->earliest_offset()), (through_offset));
 
-    ExecInputRequest interrupt;
+    remote_exec::wire::ExecInterruptRequest interrupt;
     interrupt.daemon_session_id = response.daemon_session_id;
-    interrupt.chars = "Ctrl+C";
     const auto input_response =
-        exec_control(client, client_fd, MessageKind::ExecWriteStart, interrupt);
+        exec_control(client, client_fd, MessageKind::ExecInterruptRequest, interrupt);
     TEST_ASSERT_EQ((input_response.daemon_session_id), (response.daemon_session_id));
     const std::uint64_t exit_deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
     while (!output->terminal() && platform::monotonic_ms() < exit_deadline)
@@ -4356,7 +4373,7 @@ int run_mux_client(
     remote_exec::wire::Hello hello;
     hello.min_minor = remote_exec::contract::kMinProtocolMinor;
     hello.max_minor = remote_exec::contract::kMaxProtocolMinor;
-    hello.broker_id = "cpp-mux-interop-client";
+    hello.broker_id = test_mux_peer::test_identity_id("cpp-mux-interop-client");
     send_tlv(client, fd, control, MessageKind::Hello, hello);
 
     MessageKind kind = MessageKind::Error;
@@ -4842,7 +4859,7 @@ void test_forward_listeners_follow_configured_retention() {
 
         Connection first(Mode::Client);
         const auto first_fd = connect_mux_service(service, loop, 1U, "same-owner", first);
-        const auto owner = service.observe("same-owner")->owner;
+        const auto owner = service.observe(test_mux_peer::test_identity_id("same-owner"))->owner;
         std::deque<Event> pending;
         std::string endpoint;
         TEST_ASSERT(register_forward(
@@ -4866,7 +4883,10 @@ void test_forward_listeners_follow_configured_retention() {
         expect_bound(endpoint);
         Connection resumed(Mode::Client);
         const auto resumed_fd = connect_mux_service(service, loop, 2U, "same-owner", resumed);
-        TEST_ASSERT_EQ((service.observe("same-owner")->owner), (owner));
+        TEST_ASSERT_EQ(
+            (service.observe(test_mux_peer::test_identity_id("same-owner"))->owner),
+            (owner)
+        );
         pending.clear();
         std::string recovered;
         TEST_ASSERT(register_forward(
@@ -4888,7 +4908,10 @@ void test_forward_listeners_follow_configured_retention() {
         const auto orphaned = platform::monotonic_ms();
         Connection unclaimed(Mode::Client);
         const auto unclaimed_fd = connect_mux_service(service, loop, 3U, "same-owner", unclaimed);
-        TEST_ASSERT_EQ((service.observe("same-owner")->owner), (owner));
+        TEST_ASSERT_EQ(
+            (service.observe(test_mux_peer::test_identity_id("same-owner"))->owner),
+            (owner)
+        );
         const auto ttl_ms = static_cast<std::uint64_t>(ttl_seconds) * 1000U;
         on_loop(loop, [&]() {
             service.expire_detached_forwards_for_testing(orphaned + ttl_ms - 1000U);
@@ -4946,7 +4969,9 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
     Connection blackhole(Mode::Client);
     const auto silent_fd = connect_mux_service(service, loop, 1U, "blackhole", blackhole);
     std::shared_ptr<MuxBrokerOwner> silent_owner;
-    on_loop(loop, [&]() { silent_owner = service.observe("blackhole")->owner; });
+    on_loop(loop, [&]() {
+        silent_owner = service.observe(test_mux_peer::test_identity_id("blackhole"))->owner;
+    });
     // Stop servicing the transport while it stays open: daemon probes must
     // produce a real close and only then begin the independent TTL.
     const auto deadline = platform::monotonic_ms() + test_assert::timeout_ms(8000UL);
@@ -4957,7 +4982,9 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
     Connection responsive(Mode::Client);
     const auto responsive_fd = connect_mux_service(service, loop, 2U, "responsive", responsive);
     std::shared_ptr<MuxBrokerOwner> responsive_owner;
-    on_loop(loop, [&]() { responsive_owner = service.observe("responsive")->owner; });
+    on_loop(loop, [&]() {
+        responsive_owner = service.observe(test_mux_peer::test_identity_id("responsive"))->owner;
+    });
     // Client processing answers native Ping even with no business output.
     const auto pong_until = platform::monotonic_ms() + 1100U;
     while (platform::monotonic_ms() < pong_until) {
@@ -5699,7 +5726,10 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
         TEST_ASSERT_EQ((kind), (MessageKind::TranscriptAck));
         const auto ack = decode_tlv<remote_exec::wire::TranscriptAck>(body);
         TEST_ASSERT_EQ((ack.through_offset), (5U));
-        TEST_ASSERT_EQ((store->retained_bytes_for_broker("broker-a")), (3U));
+        TEST_ASSERT_EQ(
+            (store->retained_bytes_for_broker(test_mux_peer::test_identity_id("broker-a"))),
+            (3U)
+        );
 
         loop.post([&service, &loop]() {
             service.close_all();
@@ -5716,6 +5746,7 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include "test_exec_abandon.h"
 #endif
+#include "test_exec_capacity.h"
 #include "test_exec_finite_tail.h"
 #include "test_exec_input_stream.h"
 #include "test_exec_start_ownership.h"
@@ -5835,8 +5866,13 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--exec-native") {
+        TEST_RUN(test_exec_capacity::run());
         TEST_RUN(test_exec_start_payload_ownership());
         TEST_RUN(test_exec_native_lifecycle_over_mux());
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--exec-capacity") {
+        TEST_RUN(test_exec_capacity::run());
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--exec-native-lifecycle") {
@@ -5950,6 +5986,7 @@ int main(int argc, char** argv) {
 #endif
     TEST_RUN(test_transfer_writer_terminal_ownership());
     TEST_RUN(test_transfer_roundtrip_over_mux());
+    TEST_RUN(test_exec_capacity::run());
     TEST_RUN(test_exec_start_payload_ownership());
 #ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     TEST_RUN(test_exec_output_finish_windows::run());

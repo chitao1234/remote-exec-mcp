@@ -77,6 +77,7 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
             .join(crate::session_store::STORE_FILE_NAME),
         &identity.broker_id,
         config.max_exec_sessions,
+        state_lock.clone(),
     )
     .await
     .context("failed to load broker session state")?;
@@ -88,10 +89,27 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
         insert_local_target(&config, &identity.local_daemon_id, &mut targets).await?;
     }
     let directory = crate::daemon_client::DaemonIdentityDirectory::default();
+    let local_binding = if let Some(local) = targets.get(local::TARGET_NAME) {
+        let binding = directory.target(local::TARGET_NAME);
+        binding.bind_local(
+            local
+                .daemon_link()
+                .context("embedded local connection is unavailable")?,
+        )?;
+        Some(binding)
+    } else {
+        None
+    };
     let bindings: BTreeMap<_, _> = config
         .targets
         .keys()
-        .map(|name| (name.clone(), directory.target(name)))
+        .map(|name| {
+            let public_name = match &config.local {
+                Some(config::LocalConfig::Remote(relay)) if relay == name => local::TARGET_NAME,
+                _ => name.as_str(),
+            };
+            (name.clone(), directory.target(public_name))
+        })
         .collect();
     let reverse_transport =
         ReverseTransportManager::start(&config, &identity.broker_id, &bindings).await?;
@@ -143,7 +161,11 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
         sessions,
         state_lock,
         port_forwards: port_forward::PortForwardStore::default(),
-        targets,
+        routes: crate::target::TargetRoutes {
+            targets,
+            identities: directory,
+            _local_binding: local_binding,
+        },
         reverse_transport,
     });
     Ok(state)
@@ -167,37 +189,28 @@ async fn insert_local_target(
         return Ok(());
     }
 
-    let (client, local_enabled) = match &config.local {
-        Some(config::LocalConfig::Embedded(local_config)) => (
-            LocalDaemonClient::new(
-                local_daemon_id,
-                local_config,
-                config.host_sandbox.clone(),
-                config.enable_transfer_compression,
-            )
-            .await?,
-            true,
-        ),
-        Some(config::LocalConfig::Remote(_)) => unreachable!("local relay handled above"),
-        None => (
-            LocalDaemonClient::new_with_capabilities(
-                local_daemon_id,
-                &default_local_target_config(config),
-                config.host_sandbox.clone(),
-                config.enable_transfer_compression,
-                false,
-                false,
-            )
-            .await?,
+    let client = if let Some(config::LocalConfig::Embedded(local_config)) = &config.local {
+        LocalDaemonClient::new(
+            local_daemon_id,
+            local_config,
+            config.host_sandbox.clone(),
+            config.enable_transfer_compression,
+        )
+        .await?
+    } else {
+        LocalDaemonClient::new_with_capabilities(
+            local_daemon_id,
+            &default_local_target_config(config),
+            config.host_sandbox.clone(),
+            config.enable_transfer_compression,
             false,
-        ),
+            false,
+        )
+        .await?
     };
 
     let mut info = client.target_info().await?;
-    if !local_enabled {
-        info.capabilities.supports_exec = false;
-        info.capabilities.supports_apply_patch = false;
-        info.capabilities.supports_pty = false;
+    if config.local.is_none() {
         info.supports_image_read = false;
         info.capabilities.supports_file_tools = false;
     }
@@ -261,7 +274,7 @@ fn build_remote_target_handle(
     let client = DaemonClient::new(
         name.to_string(),
         target_config,
-        reverse_transport.and_then(|transport| transport.target_connection(name)),
+        reverse_transport.is_some_and(|transport| transport.has_target(name)),
         broker_id,
         liveness,
         identity,
@@ -314,24 +327,6 @@ impl TargetMaintenanceTask {
 }
 
 async fn periodic_maintenance_loop(state: BrokerState, cancel: CancellationToken) {
-    let mut tasks = tokio::task::JoinSet::new();
-    for (name, mut changes) in state.connection_watchers() {
-        let state = state.clone();
-        let cancel = cancel.clone();
-        tasks.spawn(async move {
-            let mut previous: Option<String> = None;
-            loop {
-                let snapshot = changes.borrow_and_update().clone();
-                if let Some(info) = snapshot.last_info {
-                    if let Some(old) = previous.as_ref() {
-                        if old != &info.daemon_instance_id { state.retire_previous_instance(&name, old).await; }
-                    }
-                    previous = Some(info.daemon_instance_id.clone());
-                }
-                tokio::select! { _ = cancel.cancelled() => return, changed = changes.changed() => if changed.is_err() { return; } }
-            }
-        });
-    }
     let period = state
         .connection_rotate_after
         .map(|age| age.min(Duration::from_secs(1)))
@@ -357,8 +352,6 @@ async fn periodic_maintenance_loop(state: BrokerState, cancel: CancellationToken
             },
         }
     }
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
 }
 
 #[cfg(test)]

@@ -8,9 +8,17 @@ pub async fn forward_patch(
     target_name: &str,
     patch: String,
     workdir: Option<String>,
+    encoding: Option<String>,
 ) -> anyhow::Result<String> {
     let response = state
-        .patch_apply(target_name, PatchApplyRequest { patch, workdir })
+        .patch_apply(
+            target_name,
+            PatchApplyRequest {
+                patch,
+                workdir,
+                encoding,
+            },
+        )
         .await?;
     log_patch_audit(target_name, &response);
     Ok(response.output)
@@ -52,7 +60,14 @@ pub async fn apply_patch(
         has_workdir = input.workdir.is_some(),
         "patch apply requested"
     );
-    let output = forward_patch(state, &input.target, input.input, input.workdir).await?;
+    let output = forward_patch(
+        state,
+        &input.target,
+        input.input,
+        input.workdir,
+        input.encoding,
+    )
+    .await?;
 
     Ok(ToolCallOutput::text(output))
 }

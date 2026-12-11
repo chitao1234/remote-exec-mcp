@@ -28,6 +28,7 @@ struct ForwardBudgetHarness {
     std::set<std::uint32_t> awaiting_drain;
     std::uint64_t fill_elapsed_ms = 0U;
     std::size_t refused = 0U;
+    bool accepted_while_queued = false;
     std::size_t resets = 0U;
     std::mutex changed_mutex;
     std::condition_variable changed;
@@ -44,7 +45,7 @@ struct ForwardBudgetHarness {
             77U,
             0U,
             std::make_shared<EagerWriteStream>(make_socket_stream(UniqueSocket(pair[0]))),
-            &loop,
+            loop,
             nullptr,
             session
         );
@@ -64,11 +65,13 @@ struct ForwardBudgetHarness {
         options.send = [&](std::uint32_t id, OwnedBytes& bytes, bool finish) {
             const auto contents = bytes.flatten();
             const auto pointer = bytes.front().data;
+            const auto queued = connection->queued_stream_bytes(id);
             const auto result = connection->send_stream(id, bytes, finish);
             {
                 std::lock_guard<std::mutex> lock(changed_mutex);
                 if (result == MuxSendResult::Accepted) {
                     TEST_ASSERT(bytes.empty());
+                    accepted_while_queued |= queued != 0U;
                     sent.push_back({id, contents, finish});
                     awaiting_drain.insert(id);
                 } else if (result == MuxSendResult::Backpressured) {
@@ -137,9 +140,8 @@ struct ForwardBudgetHarness {
                 );
             }
         });
-        // Exhaust filler windows and drain their headers first, so subsequent
-        // socket writes cannot free incidental header capacity and hide pressure
-        // on a tiny ForwardAccept or FIN.
+        // Exhaust the filler windows before charging the budget with pending
+        // blocks, so socket writes cannot release those allocations.
         bool drained = false;
         const auto deadline = platform::monotonic_ms() + 3000U;
         while (!drained && platform::monotonic_ms() < deadline)
@@ -148,26 +150,20 @@ struct ForwardBudgetHarness {
         on_loop(loop, [&]() {
             const auto budget = MuxConnection::data_budget_for_testing();
             std::size_t lane = 0U;
-            for (;;) {
-                auto free = budget - connection->buffered_for_testing();
-                if (free < 13U)
-                    break;
+            while (connection->charged_for_testing() < budget) {
+                const auto free = budget - connection->charged_for_testing();
                 auto id = fillers[lane];
                 if (connection->queued_stream_bytes(id) > budget / 3U) {
                     TEST_ASSERT(++lane < fillers.size());
                     continue;
                 }
-                auto count = std::min<std::size_t>(512U * 1024U, free - 12U);
-                while (count + ((count + 16383U) / 16384U) * 12U > free)
-                    --count;
-                TEST_ASSERT(count);
+                const auto count = std::min<std::size_t>(512U * 1024U, free);
                 OwnedBytes block(std::vector<std::uint8_t>(count, 'f'));
                 TEST_ASSERT_EQ(
                     (connection->send_stream(id, block, false)),
                     (MuxSendResult::Accepted)
                 );
             }
-            TEST_ASSERT(budget - connection->buffered_for_testing() < 12U);
         });
         fill_elapsed_ms += platform::monotonic_ms() - started;
     }
@@ -302,23 +298,28 @@ void test_forward_connection_budget_preserves_udp_datagram() {
         (static_cast<int>(payload.size()))
     );
     fixture.wait_counts(1U, 1U);
-    // A second readable datagram must stay in the socket while the first owned
-    // header+payload message waits for writable, rather than being read and lost.
-    TEST_ASSERT_EQ(
-        (send_port_forward_datagram(
-            client.get(),
-            reinterpret_cast<const char*>(payload.data()),
-            payload.size(),
-            destination.sockaddr_ptr(),
-            destination.address_len
-        )),
-        (static_cast<int>(payload.size()))
-    );
+    // While the mux is full, the current datagram remains owned by the relay.
+    // The next readiness batch can submit multiple packets once credit returns.
+    on_loop(fixture.loop, [&]() {
+        for (int i = 0; i < 2; ++i) {
+            TEST_ASSERT_EQ(
+                (send_port_forward_datagram(
+                    client.get(),
+                    reinterpret_cast<const char*>(payload.data()),
+                    payload.size(),
+                    destination.sockaddr_ptr(),
+                    destination.address_len
+                )),
+                (static_cast<int>(payload.size()))
+            );
+        }
+    });
     on_loop(fixture.loop, [&]() { TEST_ASSERT_EQ((fixture.refused), (1U)); });
     fixture.release(relay);
-    fixture.wait_counts(3U, 1U);
+    fixture.wait_counts(4U, 1U);
     on_loop(fixture.loop, [&]() {
-        for (std::size_t i = 1U; i < 3U; ++i) {
+        TEST_ASSERT(fixture.accepted_while_queued);
+        for (std::size_t i = 1U; i < 4U; ++i) {
             remote_exec::mux::EnvelopeReader reader;
             TEST_ASSERT(reader.append(
                 OwnedBytes::copy(
@@ -334,4 +335,12 @@ void test_forward_connection_budget_preserves_udp_datagram() {
         }
         TEST_ASSERT_EQ((fixture.resets), (0U));
     });
+    on_loop(fixture.loop, [&]() {
+        fixture.manager->on_stream_reset(relay);
+        fixture.connection->reset_stream(relay);
+    });
+    const auto rebound = fixture.listen(true);
+    TEST_ASSERT_EQ((rebound.listen_endpoint.value), (ack.listen_endpoint.value));
+    fixture.wait_counts(5U, 1U);
+    on_loop(fixture.loop, [&]() { TEST_ASSERT(fixture.sent.back().stream != relay); });
 }

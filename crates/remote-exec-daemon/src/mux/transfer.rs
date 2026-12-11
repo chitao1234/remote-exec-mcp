@@ -376,8 +376,7 @@ pub(crate) async fn serve_import(
             }
         }
     }
-    writer.cancel();
-    let _ = writer.completed().await;
+    let _ = writer.cancel().await;
 }
 
 fn import_writer_ended(outcome: Result<TransferComplete, TransferFailure>) -> TransferFailure {
@@ -506,7 +505,7 @@ mod export_terminal_tests {
             MessageKind::RawData
         );
         let context = TransferContext {
-            daemon_id: "test".into(),
+            daemon_id: "00000000-0000-4000-8000-0000000000a1".into(),
             daemon_instance_id: "instance".into(),
             windows_posix_root: None,
             sandbox: None,

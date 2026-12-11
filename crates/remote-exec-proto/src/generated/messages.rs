@@ -257,6 +257,20 @@ pub mod message {
     }
     impl TlvMessage for ExecWriteResponse {}
     #[derive(Debug, Clone, Copy)]
+    pub struct ExecInterruptRequest;
+    impl Message for ExecInterruptRequest {
+        type Payload = crate::wire_contract::ExecInterruptRequest;
+        const KIND: MessageKind = MessageKind::ExecInterruptRequest;
+    }
+    impl TlvMessage for ExecInterruptRequest {}
+    #[derive(Debug, Clone, Copy)]
+    pub struct ExecInterruptResponse;
+    impl Message for ExecInterruptResponse {
+        type Payload = crate::wire_contract::ExecControlResponse;
+        const KIND: MessageKind = MessageKind::ExecInterruptResponse;
+    }
+    impl TlvMessage for ExecInterruptResponse {}
+    #[derive(Debug, Clone, Copy)]
     pub struct PatchApplyRequest;
     impl Message for PatchApplyRequest {
         type Payload = crate::rpc::PatchApplyRequest;
@@ -415,6 +429,7 @@ pub mod message {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcOperation {
     ExecStop,
+    ExecInterrupt,
     PatchApply,
     FileEdit,
 }
@@ -422,6 +437,7 @@ impl RpcOperation {
     pub const fn request_kind(self) -> MessageKind {
         match self {
             Self::ExecStop => MessageKind::ExecStop,
+            Self::ExecInterrupt => MessageKind::ExecInterruptRequest,
             Self::PatchApply => MessageKind::PatchApplyRequest,
             Self::FileEdit => MessageKind::FileEditRequest,
         }
@@ -429,6 +445,7 @@ impl RpcOperation {
     pub const fn response_kind(self) -> MessageKind {
         match self {
             Self::ExecStop => MessageKind::ExecStopped,
+            Self::ExecInterrupt => MessageKind::ExecInterruptResponse,
             Self::PatchApply => MessageKind::PatchApplyResponse,
             Self::FileEdit => MessageKind::FileEditResponse,
         }
@@ -436,6 +453,7 @@ impl RpcOperation {
     pub const fn from_request_kind(kind: MessageKind) -> Option<Self> {
         match kind {
             MessageKind::ExecStop => Some(Self::ExecStop),
+            MessageKind::ExecInterruptRequest => Some(Self::ExecInterrupt),
             MessageKind::PatchApplyRequest => Some(Self::PatchApply),
             MessageKind::FileEditRequest => Some(Self::FileEdit),
             _ => None,
@@ -451,6 +469,13 @@ pub mod rpc {
         type RequestMessage = message::ExecStop;
         type ResponseMessage = message::ExecStopped;
         const OPERATION: RpcOperation = RpcOperation::ExecStop;
+    }
+    #[derive(Debug, Clone, Copy)]
+    pub struct ExecInterrupt;
+    impl Rpc for ExecInterrupt {
+        type RequestMessage = message::ExecInterruptRequest;
+        type ResponseMessage = message::ExecInterruptResponse;
+        const OPERATION: RpcOperation = RpcOperation::ExecInterrupt;
     }
     #[derive(Debug, Clone, Copy)]
     pub struct PatchApply;

@@ -6,9 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
-use remote_exec_host::config::{
-    DEFAULT_MAX_OPEN_SESSIONS, HostRuntimeConfigSource, HostRuntimeConfigValidation,
-};
+use remote_exec_host::config::DEFAULT_MAX_OPEN_SESSIONS;
 use remote_exec_host::{
     HostPortForwardLimits, HostRuntimeConfig, ProcessEnvironment, PtyMode, YieldTimeConfig,
 };
@@ -158,9 +156,10 @@ impl ReverseListenerConfig {
             "reverse listener `{name}`: registration_timeout_ms must be greater than zero"
         );
         anyhow::ensure!(
-            (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.max_connections),
+            (1..=tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize))
+                .contains(&self.max_connections),
             "reverse listener `{name}`: max_connections must be between 1 and {}",
-            tokio::sync::Semaphore::MAX_PERMITS
+            tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize)
         );
         match self.transport {
             ReverseTransport::Tls => anyhow::ensure!(
@@ -558,19 +557,19 @@ impl TargetConfig {
 }
 
 impl LocalTargetConfig {
-    fn host_runtime_config_source<'a>(
-        &'a self,
-        broker_id: &'a str,
-        sandbox: Option<&'a FilesystemSandbox>,
+    fn build_host_runtime_config(
+        &self,
+        broker_id: &str,
+        sandbox: Option<&FilesystemSandbox>,
         enable_transfer_compression: bool,
-        process_environment: &'a ProcessEnvironment,
-    ) -> HostRuntimeConfigSource<'a> {
-        HostRuntimeConfigSource {
-            target: local::TARGET_NAME,
-            daemon_id: broker_id,
-            default_workdir: &self.default_workdir,
-            windows_posix_root: self.windows_posix_root.as_deref(),
-            sandbox,
+        process_environment: &ProcessEnvironment,
+    ) -> HostRuntimeConfig {
+        HostRuntimeConfig {
+            target: local::TARGET_NAME.to_string(),
+            daemon_id: broker_id.to_string(),
+            default_workdir: self.default_workdir.clone(),
+            windows_posix_root: self.windows_posix_root.clone(),
+            sandbox: sandbox.cloned(),
             enable_transfer_compression,
             transfer_limits: self.transfer_limits,
             max_open_sessions: DEFAULT_MAX_OPEN_SESSIONS,
@@ -578,13 +577,13 @@ impl LocalTargetConfig {
             allow_exec: true,
             allow_apply_patch: true,
             pty: self.pty,
-            default_shell: self.default_shell.as_deref(),
+            default_shell: self.default_shell.clone(),
             yield_time: self.yield_time,
-            exec_replay: &self.exec_replay,
+            exec_replay: self.exec_replay.clone(),
             port_forward_limits: self.port_forward_limits,
             experimental_apply_patch_target_encoding_autodetect: self
                 .experimental_apply_patch_target_encoding_autodetect,
-            process_environment,
+            process_environment: process_environment.clone(),
         }
     }
 
@@ -595,12 +594,12 @@ impl LocalTargetConfig {
         enable_transfer_compression: bool,
     ) -> HostRuntimeConfig {
         let process_environment = ProcessEnvironment::capture_current();
-        HostRuntimeConfig::from_source(self.host_runtime_config_source(
+        self.build_host_runtime_config(
             broker_id,
             sandbox.as_ref(),
             enable_transfer_compression,
             &process_environment,
-        ))
+        )
     }
 
     fn validate_host_runtime_config(
@@ -610,13 +609,13 @@ impl LocalTargetConfig {
         enable_transfer_compression: bool,
     ) -> anyhow::Result<()> {
         let process_environment = ProcessEnvironment::capture_current();
-        self.host_runtime_config_source(
+        self.build_host_runtime_config(
             broker_id,
             sandbox,
             enable_transfer_compression,
             &process_environment,
         )
-        .validate_with(HostRuntimeConfigValidation::new("local.default_workdir"))
+        .validate_with_default_workdir_field("local.default_workdir")
     }
 }
 
@@ -750,8 +749,7 @@ impl BrokerConfig {
 
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         if !self.broker_id.is_empty() {
-            uuid::Uuid::parse_str(&self.broker_id)
-                .map_err(|_| anyhow::anyhow!("broker_id must be a UUID"))?;
+            remote_exec_proto::identity::validate_canonical_uuid(&self.broker_id, "broker_id")?;
         }
         self.mcp.validate()?;
         self.exec_output.resolve(&self.state_dir()).validate()?;
@@ -768,6 +766,10 @@ impl BrokerConfig {
         let mut seen_daemon_ids = std::collections::BTreeMap::new();
         for (name, target) in &self.targets {
             if let Some(daemon_id) = &target.expected_daemon_id {
+                remote_exec_proto::identity::validate_canonical_uuid(
+                    daemon_id,
+                    "expected_daemon_id",
+                )?;
                 if let Some(previous) = seen_daemon_ids.insert(daemon_id.clone(), name) {
                     anyhow::bail!(
                         "targets `{previous}` and `{name}` both expect daemon `{daemon_id}`; two targets for the same daemon are not supported"

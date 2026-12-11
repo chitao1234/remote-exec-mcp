@@ -1,8 +1,9 @@
 use remote_exec_host::transfer::stream::{ImportWriter, TransferContext, prepare_import};
 use remote_exec_proto::generated::contract::ErrorKind;
+#[cfg(unix)]
+use remote_exec_proto::transfer::TransferDestinationSymlinkMode;
 use remote_exec_proto::transfer::{
-    TransferCompression, TransferDestinationSymlinkMode, TransferFailure, TransferLimits,
-    TransferOverwrite,
+    TransferCompression, TransferFailure, TransferLimits, TransferOverwrite,
 };
 use remote_exec_proto::wire_contract::{
     DestinationState, EntryKind, EntryStart, ImportOpen, Root, RootKind, TransferComplete,
@@ -847,8 +848,8 @@ async fn plain_archive_budget_counts_across_roots_and_preserves_earlier_commits(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn destination_name_scan_obeys_the_metadata_budget_before_overwriting() {
-    for budget in [2, 3] {
+async fn unrelated_destination_entries_do_not_count_against_the_transfer_limit() {
+    for overwrite in [TransferOverwrite::Merge, TransferOverwrite::Replace] {
         let temp = tempfile::tempdir().unwrap();
         let destination = temp.path().join("destination");
         std::fs::create_dir(&destination).unwrap();
@@ -858,58 +859,39 @@ async fn destination_name_scan_obeys_the_metadata_budget_before_overwriting() {
             std::fs::write(destination.join(name), b"keep").unwrap();
         }
         let mut context = context();
-        context.limits.max_entries = budget;
+        context.limits.max_entries = 2;
         let mut open = request(&destination, 1);
         open.roots[0].kind = RootKind::Directory;
+        open.overwrite = overwrite;
         let (accept, writer) = prepare_import(&context, open).await.unwrap();
         writer
             .begin_root(0, accept.root_plan[0].clone())
             .await
             .unwrap();
-        let result = writer
+        writer
+            .begin_entry(EntryStart {
+                kind: EntryKind::Directory,
+                ..file(0)
+            })
+            .await
+            .unwrap();
+        writer.end_entry().await.unwrap();
+        writer
             .begin_entry(EntryStart {
                 rel_path: "existing".into(),
                 ..file(3)
             })
-            .await;
-        if budget == 3 {
-            result.unwrap();
-            writer.write_data(b"new".to_vec()).await.unwrap();
-            writer.end_entry().await.unwrap();
-            assert_eq!(writer.finish().await.unwrap().files, 1);
-            assert_eq!(std::fs::read(existing).unwrap(), b"new");
-        } else {
-            let error = completed_failure(&writer, result.unwrap_err()).await;
-            assert_eq!(error.cause.code.as_str(), "transfer_limit_exceeded");
-            assert!(error.cause.message.is_empty());
-            assert_eq!(
-                error
-                    .cause
-                    .details
-                    .get("limit_resource")
-                    .and_then(|value| value.as_str()),
-                Some("max_entries")
-            );
-            assert_eq!(
-                error
-                    .cause
-                    .details
-                    .get("path")
-                    .and_then(|value| value.as_str()),
-                Some(destination.to_string_lossy().as_ref())
-            );
-            assert!(error.cause.system.is_none());
-            assert_eq!(
-                partial(&error).destination_state,
-                DestinationState::Unchanged
-            );
-            assert_eq!(partial(&error).bytes, 0);
-            assert!(partial(&error).committed_roots.is_empty());
-            assert_eq!(writer.completed().await.unwrap_err(), error);
-            assert_eq!(std::fs::read(existing).unwrap(), b"old");
-        }
+            .await
+            .unwrap();
+        writer.write_data(b"new".to_vec()).await.unwrap();
+        writer.end_entry().await.unwrap();
+        assert_eq!(writer.finish().await.unwrap().entries, 2);
+        assert_eq!(std::fs::read(existing).unwrap(), b"new");
         for name in ["sibling-a", "sibling-b"] {
-            assert_eq!(std::fs::read(destination.join(name)).unwrap(), b"keep");
+            assert_eq!(
+                destination.join(name).exists(),
+                overwrite == TransferOverwrite::Merge
+            );
         }
     }
 }
@@ -977,9 +959,7 @@ async fn cancellation_owns_worker_exit_and_prevents_later_entry_creation() {
         .begin_root(0, accept.root_plan[0].clone())
         .await
         .unwrap();
-    writer.cancel();
-    assert!(writer.begin_entry(file(1)).await.is_err());
-    let error = writer.completed().await.unwrap_err();
+    let error = writer.cancel().await.unwrap_err();
     assert_eq!(
         partial(&error).destination_state,
         DestinationState::Unchanged
@@ -999,8 +979,7 @@ async fn cancelled_import_reports_the_written_prefix_and_can_retry() {
         .unwrap();
     writer.begin_entry(file(6)).await.unwrap();
     writer.write_data(b"pre".to_vec()).await.unwrap();
-    writer.cancel();
-    let error = tokio::time::timeout(std::time::Duration::from_secs(5), writer.completed())
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), writer.cancel())
         .await
         .unwrap()
         .unwrap_err();
@@ -1448,7 +1427,7 @@ async fn compressed_payload_rejects_truncation_and_trailing_garbage_before_writi
 }
 
 #[tokio::test]
-async fn compressed_payload_preserves_concatenated_frames_and_resets_between_messages() {
+async fn compressed_payload_resets_between_messages() {
     let temp = tempfile::tempdir().unwrap();
     let destination = temp.path().join("frames");
     let mut open = request(&destination, 1);
@@ -1459,9 +1438,10 @@ async fn compressed_payload_preserves_concatenated_frames_and_resets_between_mes
         .await
         .unwrap();
     writer.begin_entry(file(11)).await.unwrap();
-    let mut first = zstd::bulk::compress(b"first", 3).unwrap();
-    first.extend(zstd::bulk::compress(b" part", 3).unwrap());
-    writer.write_data(first).await.unwrap();
+    writer
+        .write_data(zstd::bulk::compress(b"first part", 3).unwrap())
+        .await
+        .unwrap();
     writer
         .write_data(zstd::bulk::compress(b"!", 3).unwrap())
         .await
@@ -1907,7 +1887,7 @@ async fn export_read_failure_after_prepare_is_a_typed_source_error() {
             Ok(_) => panic!("unreadable source emitted an unexpected event"),
         }
     };
-    assert_eq!(error.code(), RpcErrorCode::Internal);
+    assert_eq!(error.code(), RpcErrorCode::FilePermissionDenied);
     let error: remote_exec_proto::error::Error = error.into();
     assert_eq!(
         error.details.get("phase").and_then(|value| value.as_str()),
@@ -1965,7 +1945,8 @@ async fn replace_prune_failure_keeps_completed_bytes_but_does_not_commit_the_roo
         }
         let error = writer.finish().await.unwrap_err();
         std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(error.cause.kind, ErrorKind::Internal);
+        assert_eq!(error.cause.kind, ErrorKind::PermissionDenied);
+        assert_eq!(error.cause.code.as_str(), "file_permission_denied");
         assert_eq!(partial(&error).files, u64::from(write_entry));
         assert_eq!(partial(&error).bytes, if write_entry { 4 } else { 0 });
         assert_eq!(partial(&error).destination_state, DestinationState::Partial);
@@ -1993,11 +1974,7 @@ async fn raw_pieces_enforce_local_byte_limits_and_wait_for_compressed_end() {
         writer.begin_entry(file(11)).await.unwrap();
         let bytes = match compression {
             TransferCompression::None => b"first part!".to_vec(),
-            TransferCompression::Zstd => {
-                let mut encoded = zstd::bulk::compress(b"first", 1).unwrap();
-                encoded.extend(zstd::bulk::compress(b" part!", 1).unwrap());
-                encoded
-            }
+            TransferCompression::Zstd => zstd::bulk::compress(b"first part!", 1).unwrap(),
         };
         for (index, byte) in bytes.iter().enumerate() {
             writer

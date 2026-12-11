@@ -12,7 +12,10 @@ use support::test_helpers::DEFAULT_TEST_TARGET;
 async fn mux_welcome_metadata_and_exec_round_trip() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
-    assert_eq!(mux.welcome.daemon_id, DEFAULT_TEST_TARGET);
+    assert_eq!(
+        mux.welcome.daemon_id,
+        spawn::test_daemon_id(DEFAULT_TEST_TARGET)
+    );
     assert_eq!(
         mux.welcome.protocol_minor,
         remote_exec_proto::generated::contract::MAX_PROTOCOL_MINOR
@@ -294,6 +297,8 @@ async fn streamed_write_start_and_data_resume_at_every_byte_boundary_until_fin()
         &FileWriteStart {
             path: path.display().to_string(),
             content_bytes: contents.len() as u64,
+
+            encoding: None,
         },
         remote_exec_proto::generated::contract::MAX_PROTOCOL_MINOR,
     );
@@ -365,6 +370,8 @@ async fn streamed_write_reset_or_short_fin_never_publishes_success_and_recovers(
                 &FileWriteStart {
                     path: path.display().to_string(),
                     content_bytes: 8,
+
+                    encoding: None,
                 },
             )
             .await;
@@ -392,6 +399,8 @@ async fn streamed_write_reset_or_short_fin_never_publishes_success_and_recovers(
         let request = FileWriteRequest {
             path: path.display().to_string(),
             content: "recovered\n".into(),
+
+            encoding: None,
         };
         let mut recovered = mux.file_write(&request).await;
         let response: FileWriteResponse = read_reply::<
@@ -451,6 +460,8 @@ async fn rejected_write_frames_leave_only_the_accepted_prefix_and_allow_a_retry(
                 &FileWriteStart {
                     path: path.into(),
                     content_bytes: 6,
+
+                    encoding: None,
                 },
             )
             .await;
@@ -472,13 +483,15 @@ async fn rejected_write_frames_leave_only_the_accepted_prefix_and_allow_a_retry(
         };
         assert_eq!(error.code.as_str(), code);
         assert_eq!(error.operation.as_deref(), Some("file_write"));
-        assert_eq!(error.details.to_json()[detail], value);
+        assert_eq!(error.details.to_mcp_json()[detail], value);
         assert_eq!(std::fs::read(fixture.workdir.join(path)).unwrap(), b"ab");
 
         let mut retry = mux
             .file_write(&FileWriteRequest {
                 path: path.into(),
                 content: "recovered\n".into(),
+
+                encoding: None,
             })
             .await;
         let recovered: FileWriteResponse = tokio::time::timeout(
@@ -510,6 +523,8 @@ async fn streamed_write_retains_unicode_decoder_state_between_data_messages() {
             &FileWriteStart {
                 path: "split.txt".into(),
                 content_bytes: 8,
+
+                encoding: None,
             },
         )
         .await;
@@ -543,6 +558,8 @@ async fn complete_rpc_request_with_fin_still_executes_and_returns_its_response()
     let request = FileWriteRequest {
         path: path.display().to_string(),
         content: "a complete request survives request-side FIN".into(),
+
+        encoding: None,
     };
     let mut stream = mux.file_write(&request).await;
     stream.shutdown().await.unwrap();
@@ -572,6 +589,8 @@ async fn one_large_raw_frame_streams_to_disk_without_waiting_for_its_whole_body(
             &FileWriteStart {
                 path: "large-frame.txt".into(),
                 content_bytes: bytes.len() as u64,
+
+                encoding: None,
             },
         )
         .await;

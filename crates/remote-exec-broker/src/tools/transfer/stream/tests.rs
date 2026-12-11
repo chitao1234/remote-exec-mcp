@@ -208,7 +208,10 @@ async fn result<T>(task: tokio::task::JoinHandle<T>) -> T {
 fn unknown_unavailable() -> DomainError {
     let mut error = DomainError::new(RpcErrorCode::DaemonUnavailable, "endpoint backend paused");
     error.code = remote_exec_proto::error::DomainCode::raw("backend_paused");
-    error = error.with_details(serde_json::json!({"operator_detail": 17}));
+    error = error.with_extension(
+        "operator_detail",
+        remote_exec_proto::id_tlv::extensions::ExtensionValue::uint(17),
+    );
     error
 }
 
@@ -219,8 +222,10 @@ fn wire_result(error: DomainError) -> DomainError {
 #[tokio::test]
 async fn destination_failure_is_read_while_source_accept_is_blocked() {
     for cause in [
-        DomainError::new(RpcErrorCode::TransferLimitExceeded, "destination limit")
-            .with_details(serde_json::json!({"operator_detail": 17})),
+        DomainError::new(RpcErrorCode::TransferLimitExceeded, "destination limit").with_extension(
+            "operator_detail",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::uint(17),
+        ),
         unknown_unavailable(),
     ] {
         let (source, _unread_source) = pair(1);
@@ -303,7 +308,10 @@ async fn source_error_receives_one_authoritative_destination_partial() {
     });
     read_frame(&mut source_peer).await.unwrap();
     let cause = DomainError::new(RpcErrorCode::TransferSourceMissing, "source disappeared")
-        .with_details(serde_json::json!({"source_detail": "keep"}));
+        .with_extension(
+            "source_detail",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::string("keep"),
+        );
     remote_exec_mux::write_error(&mut source_peer, &cause)
         .await
         .unwrap();
@@ -629,6 +637,30 @@ async fn malformed_source_entries_abort_the_relay_and_keep_the_destination_snaps
             .unwrap();
         assert_eq!(result(task).await.unwrap_err(), expected);
     }
+}
+
+#[test]
+fn same_minor_transcode_preserves_unknown_fields() {
+    let root = remote_exec_proto::wire_contract::RootStart {
+        root_index: 1,
+        name: "root".into(),
+    };
+    let mut body = message_codec::encode::<msg::RootStart>(&root, 1)
+        .unwrap()
+        .into_parts()
+        .1;
+    body.extend_from_slice(&[3, 2, 0xaa, 0x55]);
+
+    let (kind, forwarded) = transcode::<msg::RootStart>(body.clone(), 1, 1).unwrap();
+    assert_eq!(kind, MessageKind::RootStart);
+    assert_eq!(forwarded, body);
+
+    let (_, downgraded) = transcode::<msg::RootStart>(body, 1, 0).unwrap();
+    let canonical = message_codec::encode::<msg::RootStart>(&root, 0)
+        .unwrap()
+        .into_parts()
+        .1;
+    assert_eq!(downgraded, canonical);
 }
 
 #[tokio::test]

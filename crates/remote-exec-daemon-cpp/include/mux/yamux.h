@@ -47,7 +47,7 @@ struct FrameHeader {
 
 enum class HeaderDecodeResult : std::uint8_t { Ok, Truncated, BadVersion, BadType, DataTooLarge };
 
-std::vector<std::uint8_t> encode_frame_header(const FrameHeader& header);
+std::array<std::uint8_t, YAMUX_HEADER_LEN> encode_frame_header(const FrameHeader& header);
 
 // Decodes one header without exceptions. max_frame_data only constrains data
 // frames; window update, ping, and go away lengths are opaque values.
@@ -123,9 +123,11 @@ public:
     std::size_t output_bytes() const {
         return output_bytes_ + pending_updates_.size() * YAMUX_HEADER_LEN;
     }
+#ifdef REMOTE_EXEC_CPP_TESTING
     std::size_t output_overhead_bytes() const {
         return (output_.size() + pending_updates_.size()) * YAMUX_HEADER_LEN;
     }
+#endif
     void discard_output();
     bool write_open(std::uint32_t stream_id) const;
 
@@ -177,7 +179,7 @@ private:
     const StreamState* find_stream(std::uint32_t stream_id) const;
 
     bool accept_syn(const FrameHeader& header);
-    StreamState* create_stream(std::uint32_t stream_id);
+    void create_stream(std::uint32_t stream_id);
     bool valid_peer_stream_id(std::uint32_t stream_id) const;
 
     void process_input();

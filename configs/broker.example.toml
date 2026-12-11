@@ -9,6 +9,7 @@
 
 # --- Identity and state ---
 # Omit broker_id to generate a UUID and save it into this config file.
+# Configured identity IDs must use lowercase hyphenated UUID spelling.
 # state_dir defaults to a directory derived from that ID. Keep both across
 # restarts to restore session mappings; forward IDs do not survive a restart.
 #broker_id = "00000000-0000-4000-8000-000000000000"
@@ -180,7 +181,7 @@ allow_insecure_http = true
 # These waits do not extend ordinary RPC timeouts.
 #[local.yield_time.exec_command]
 #default_ms = 10000
-#max_ms = 30000
+#max_ms = 300000
 #min_ms = 250
 
 #[local.yield_time.write_stdin_poll]
@@ -190,7 +191,7 @@ allow_insecure_http = true
 
 #[local.yield_time.write_stdin_input]
 #default_ms = 250
-#max_ms = 30000
+#max_ms = 300000
 #min_ms = 250
 
 # --- Optional text file tools ---
@@ -212,6 +213,7 @@ allow_insecure_http = true
 # TTL expires idle output, including unfinished sessions; reading does not renew
 # it. Later output can recreate the file. Size limits are soft: large output may
 # lose an older prefix, and store pressure reclaims older archives.
+# Historical transcript layouts require a fresh output directory on upgrade.
 #[exec_output]
 #enabled = true
 #dir = "/var/lib/remote-exec/broker-state/transcripts"

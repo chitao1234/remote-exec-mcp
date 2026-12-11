@@ -40,6 +40,7 @@ pub struct TransferFilesInput {
     pub symlink_mode: TransferSymlinkMode,
     #[serde(default)]
     pub destination_symlink_mode: TransferDestinationSymlinkMode,
+    #[serde(default)]
     pub create_parent: bool,
 }
 

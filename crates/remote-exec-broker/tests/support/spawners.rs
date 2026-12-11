@@ -14,7 +14,7 @@ use super::stub_daemon::{
     set_transfer_compression_support, spawn_plain_mux_daemon_with_platform,
     spawn_plain_mux_retryable_exec_write_daemon, spawn_plain_mux_stub_daemon,
     spawn_plain_mux_stub_on_listener, spawn_plain_mux_unknown_session_exec_write_daemon,
-    stub_daemon_state,
+    stub_daemon_id, stub_daemon_state,
 };
 use super::test_helpers::{DEFAULT_TEST_TARGET, XP_TEST_TARGET, toml_string};
 
@@ -310,13 +310,15 @@ pub async fn spawn_broker_with_stub_daemon() -> BrokerFixture {
 pub async fn spawn_broker_with_alternative_stub_daemon() -> BrokerFixture {
     let (primary_addr, primary_state) = spawn_plain_mux_stub_daemon().await;
     let (alternative_addr, alternative_state) = spawn_plain_mux_stub_daemon().await;
-    *primary_state.welcome_daemon_id.lock().await = "wrong-daemon".to_string();
-    *alternative_state.welcome_daemon_id.lock().await = "stub-daemon".to_string();
+    let expected_id = stub_daemon_id(DEFAULT_TEST_TARGET);
+    *primary_state.welcome_daemon_id.lock().await =
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"wrong-daemon").to_string();
+    *alternative_state.welcome_daemon_id.lock().await = expected_id.clone();
     spawn_broker_fixture_with_stub_target(
         primary_addr,
         alternative_state,
         Some(&format!(
-            "alternative_addresses = [\"http://{alternative_addr}\"]\nexpected_daemon_id = \"stub-daemon\""
+            "alternative_addresses = [\"http://{alternative_addr}\"]\nexpected_daemon_id = \"{expected_id}\""
         )),
         None,
     )
@@ -332,11 +334,13 @@ pub async fn spawn_broker_with_stub_daemon_and_extra_config(
 
 pub async fn spawn_broker_with_initially_rejected_stub_daemon() -> BrokerFixture {
     let (addr, stub_state) = spawn_plain_mux_stub_daemon().await;
-    *stub_state.welcome_daemon_id.lock().await = "wrong-daemon".to_string();
+    let expected_id = stub_daemon_id(DEFAULT_TEST_TARGET);
+    *stub_state.welcome_daemon_id.lock().await =
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"wrong-daemon").to_string();
     spawn_broker_fixture_with_stub_target(
         addr,
         stub_state,
-        Some("expected_daemon_id = \"stub-daemon\""),
+        Some(&format!("expected_daemon_id = \"{expected_id}\"")),
         None,
     )
     .await

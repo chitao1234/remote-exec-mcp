@@ -122,13 +122,6 @@ impl PinnedServerCertificateVerifier {
         pinned_leaf_certs: Vec<Vec<u8>>,
         expected_daemon_id: Option<String>,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            !pinned_leaf_certs.is_empty()
-                || skip_server_name_verification
-                || expected_daemon_id.is_some(),
-            "pinned_server_cert_pem must contain at least one certificate"
-        );
-
         let provider = rustls::crypto::CryptoProvider::get_default()
             .context("failed to load rustls crypto provider")?;
         let signature_algorithms = provider.signature_verification_algorithms;
@@ -234,17 +227,17 @@ impl ServerCertVerifier for PinnedServerCertificateVerifier {
     }
 }
 
-fn load_certs(pem_bytes: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+pub(crate) fn load_certs(pem_bytes: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     let mut pem = std::io::Cursor::new(pem_bytes);
     Ok(rustls_pemfile::certs(&mut pem).collect::<Result<Vec<_>, _>>()?)
 }
 
-fn load_key(pem_bytes: &[u8]) -> anyhow::Result<PrivateKeyDer<'static>> {
+pub(crate) fn load_key(pem_bytes: &[u8]) -> anyhow::Result<PrivateKeyDer<'static>> {
     let mut pem = std::io::Cursor::new(pem_bytes);
     rustls_pemfile::private_key(&mut pem)?.context("missing private key")
 }
 
-fn load_roots(pem_bytes: &[u8]) -> anyhow::Result<RootCertStore> {
+pub(crate) fn load_roots(pem_bytes: &[u8]) -> anyhow::Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     for cert in load_certs(pem_bytes)? {
         roots.add(cert)?;

@@ -1,66 +1,25 @@
 use std::path::PathBuf;
 
+use remote_exec_proto::generated::contract::PatchFailureReason;
+
 use super::lines::{LineRange, LineStats, Selection};
 
 #[derive(Debug, Clone)]
-pub enum ParseError {
-    Header,
-    Footer,
-    EnvironmentId,
-    Action,
-    AddLine,
-    HunkHeader,
-    HunkLine,
-    HunkNoChanges,
-    EmptyUpdate,
-    ActionAtPath(Box<ParseError>, PathBuf),
+pub struct ParseError {
+    pub(super) reason: PatchFailureReason,
+    pub(super) path: Option<PathBuf>,
 }
 
-impl std::fmt::Display for ParseError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let message = match self {
-            Self::Header => "invalid patch header",
-            Self::Footer => "invalid patch footer",
-            Self::EnvironmentId => "patch environment ID cannot be empty",
-            Self::Action => "unsupported patch action",
-            Self::AddLine => "add file lines must start with `+`",
-            Self::HunkHeader => "invalid update hunk header",
-            Self::HunkLine => "invalid update hunk line",
-            Self::HunkNoChanges => "update hunk has no changes",
-            Self::EmptyUpdate => "update file hunk is empty",
-            Self::ActionAtPath(error, _) => return std::fmt::Display::fmt(error, formatter),
-        };
-        formatter.write_str(message)
+impl From<PatchFailureReason> for ParseError {
+    fn from(reason: PatchFailureReason) -> Self {
+        Self { reason, path: None }
     }
 }
-
-impl std::error::Error for ParseError {}
 
 impl ParseError {
-    pub(super) fn reason(&self) -> &'static str {
-        match self {
-            Self::Header => "invalid_header",
-            Self::Footer => "invalid_footer",
-            Self::EnvironmentId => "empty_environment_id",
-            Self::Action => "invalid_action",
-            Self::AddLine => "invalid_add_line",
-            Self::HunkHeader => "invalid_hunk_header",
-            Self::HunkLine => "invalid_hunk_line",
-            Self::HunkNoChanges => "hunk_no_changes",
-            Self::EmptyUpdate => "empty_update",
-            Self::ActionAtPath(error, _) => error.reason(),
-        }
-    }
-
-    pub(super) fn path(&self) -> Option<&std::path::Path> {
-        match self {
-            Self::ActionAtPath(_, path) => Some(path),
-            _ => None,
-        }
-    }
-
-    fn with_path(self, path: PathBuf) -> Self {
-        Self::ActionAtPath(Box::new(self), path)
+    fn with_path(mut self, path: PathBuf) -> Self {
+        self.path = Some(path);
+        self
     }
 }
 
@@ -117,7 +76,7 @@ fn parse_hunk_header(line: &str) -> Result<Option<&str>, ParseError> {
     if let Some(rest) = line.strip_prefix("@@ ") {
         return Ok(Some(rest));
     }
-    Err(ParseError::HunkHeader)
+    Err(PatchFailureReason::InvalidHunkHeader.into())
 }
 
 pub fn parse_patch(input: &str) -> Result<ParsedPatch<'_>, ParseError> {
@@ -135,14 +94,16 @@ impl<'a> PatchParser<'a> {
     fn new(input: &'a str) -> Result<Self, ParseError> {
         let mut remaining = input.lines();
         if remaining.next().map(trim_patch_whitespace) != Some("*** Begin Patch") {
-            return Err(ParseError::Header);
+            return Err(PatchFailureReason::InvalidHeader.into());
         }
-        if input.lines().last().map(trim_patch_whitespace) != Some("*** End Patch") {
-            return Err(ParseError::Footer);
-        }
+        let footer = remaining
+            .next_back()
+            .filter(|line| trim_patch_whitespace(line) == "*** End Patch")
+            .ok_or(PatchFailureReason::InvalidFooter)?;
+        let body_end = footer.as_ptr() as usize - input.as_ptr() as usize;
         let current = remaining.next();
         Ok(Self {
-            input,
+            input: &input[..body_end],
             remaining,
             current,
             environment_id: None,
@@ -172,7 +133,7 @@ impl<'a> PatchParser<'a> {
             return Ok(());
         };
         if environment_id.is_empty() {
-            return Err(ParseError::EnvironmentId);
+            return Err(PatchFailureReason::EmptyEnvironmentId.into());
         }
         self.environment_id = Some(environment_id.to_string());
         self.advance();
@@ -199,7 +160,7 @@ impl<'a> PatchParser<'a> {
                 .map_err(|error| error.with_path(path));
         }
 
-        Err(ParseError::Action)
+        Err(PatchFailureReason::InvalidAction.into())
     }
 
     fn parse_add_file(&mut self, path: PathBuf) -> Result<PatchAction<'a>, ParseError> {
@@ -208,7 +169,10 @@ impl<'a> PatchParser<'a> {
         let mut stats = LineStats::default();
         while !self.at_body_end() && !is_structural_control_line(self.current()) {
             let raw = self.current();
-            stats.push(raw.strip_prefix('+').ok_or(ParseError::AddLine)?);
+            stats.push(
+                raw.strip_prefix('+')
+                    .ok_or(PatchFailureReason::InvalidAddLine)?,
+            );
             self.advance();
         }
 
@@ -235,7 +199,7 @@ impl<'a> PatchParser<'a> {
             }
         }
         if hunks.is_empty() {
-            return Err(ParseError::EmptyUpdate);
+            return Err(PatchFailureReason::EmptyUpdate.into());
         }
 
         Ok(PatchAction::Update {
@@ -269,7 +233,7 @@ impl<'a> PatchParser<'a> {
                 new.push("");
             } else {
                 if !line.starts_with([' ', '-', '+']) {
-                    return Err(ParseError::HunkLine);
+                    return Err(PatchFailureReason::InvalidHunkLine.into());
                 }
                 let content = &line[1..];
                 match line.as_bytes()[0] {
@@ -282,7 +246,7 @@ impl<'a> PatchParser<'a> {
                         new.push(content);
                         added.push(content);
                     }
-                    _ => return Err(ParseError::HunkLine),
+                    _ => return Err(PatchFailureReason::InvalidHunkLine.into()),
                 }
             }
             self.advance();
@@ -294,7 +258,7 @@ impl<'a> PatchParser<'a> {
         let introduced = LineRange::with_stats(body, Selection::Added, added);
         let is_end_of_file = self.consume_end_of_file_marker();
         if old_lines.is_empty() && new_lines.is_empty() {
-            return Err(ParseError::HunkNoChanges);
+            return Err(PatchFailureReason::HunkNoChanges.into());
         }
 
         Ok(UpdateChunk {
@@ -321,7 +285,7 @@ impl<'a> PatchParser<'a> {
             return Ok(None);
         }
 
-        Err(ParseError::HunkHeader)
+        Err(PatchFailureReason::InvalidHunkHeader.into())
     }
 
     fn current_line_is_update_chunk_body(&self) -> bool {
@@ -347,7 +311,7 @@ impl<'a> PatchParser<'a> {
     }
 
     fn at_body_end(&self) -> bool {
-        self.current.is_none() || self.remaining.clone().next().is_none()
+        self.current.is_none()
     }
 
     fn current(&self) -> &'a str {
@@ -367,7 +331,7 @@ impl<'a> PatchParser<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PatchAction, parse_patch};
+    use super::{PatchAction, PatchFailureReason, parse_patch};
 
     #[test]
     fn parses_horizontal_and_unicode_control_whitespace_and_moves() {
@@ -469,18 +433,18 @@ mod tests {
             "*** Begin Patch\n*** Add File: generated.txt\nmissing-prefix\n*** End Patch\n",
         )
         .unwrap_err();
-        assert_eq!(error.reason(), "invalid_add_line");
+        assert_eq!(error.reason, PatchFailureReason::InvalidAddLine);
         assert_eq!(
-            error.path().and_then(std::path::Path::to_str),
+            error.path.as_deref().and_then(std::path::Path::to_str),
             Some("generated.txt")
         );
 
         let error =
             parse_patch("*** Begin Patch\n*** Update File: source.txt\n@@bad\n*** End Patch\n")
                 .unwrap_err();
-        assert_eq!(error.reason(), "invalid_hunk_header");
+        assert_eq!(error.reason, PatchFailureReason::InvalidHunkHeader);
         assert_eq!(
-            error.path().and_then(std::path::Path::to_str),
+            error.path.as_deref().and_then(std::path::Path::to_str),
             Some("source.txt")
         );
     }

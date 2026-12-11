@@ -8,7 +8,6 @@ use remote_exec_proto::rpc::{
 
 use crate::daemon_client::{DaemonClient, DaemonClientError};
 use crate::local::backend::LocalDaemonClient;
-use crate::port_forward::ForwardCleanupHandle;
 
 #[derive(Clone)]
 pub(crate) struct TargetBackend {
@@ -16,28 +15,7 @@ pub(crate) struct TargetBackend {
 }
 
 trait TargetBackendClient: Send + Sync {
-    fn forward_cleanup_handle(&self) -> ForwardCleanupHandle;
     fn shutdown(&self) -> BoxFuture<'_, ()>;
-
-    fn open_transcript_sink<'a>(
-        &'a self,
-        public_session_id: &'a str,
-        mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
-        from_offset: u64,
-        gaps_from_offset: u64,
-    ) -> BoxFuture<
-        'a,
-        Result<
-            Option<(
-                remote_exec_mux::MuxStream,
-                remote_exec_proto::wire_contract::TranscriptOpenResult,
-            )>,
-            DaemonClientError,
-        >,
-    > {
-        let _ = (public_session_id, mode, from_offset, gaps_from_offset);
-        Box::pin(async { Ok(None) })
-    }
 
     fn patch_apply(
         &self,
@@ -75,10 +53,6 @@ trait TargetBackendClient: Send + Sync {
 }
 
 impl TargetBackend {
-    pub(crate) fn forward_cleanup_handle(&self) -> ForwardCleanupHandle {
-        self.client.forward_cleanup_handle()
-    }
-
     pub(crate) async fn shutdown(&self) {
         self.client.shutdown().await;
     }
@@ -95,30 +69,6 @@ impl TargetBackend {
         Self {
             client: Arc::new(client),
         }
-    }
-
-    pub(crate) async fn open_transcript_sink(
-        &self,
-        public_session_id: &str,
-        mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
-        from_offset: u64,
-        gaps_from_offset: u64,
-    ) -> Result<
-        Option<(
-            remote_exec_mux::MuxStream,
-            remote_exec_proto::wire_contract::TranscriptOpenResult,
-        )>,
-        DaemonClientError,
-    > {
-        self.client
-            .open_transcript_sink(public_session_id, mode, from_offset, gaps_from_offset)
-            .await
-    }
-
-    pub(crate) fn rotate_connection_if_idle(&self, min_age: std::time::Duration) -> bool {
-        self.client
-            .remote_client()
-            .is_some_and(|client| client.rotate_connection_if_idle(min_age))
     }
 
     pub(crate) async fn patch_apply(
@@ -167,37 +117,8 @@ impl TargetBackend {
 }
 
 impl TargetBackendClient for DaemonClient {
-    fn forward_cleanup_handle(&self) -> ForwardCleanupHandle {
-        DaemonClient::forward_cleanup_handle(self)
-    }
-
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(DaemonClient::shutdown(self))
-    }
-
-    fn open_transcript_sink<'a>(
-        &'a self,
-        public_session_id: &'a str,
-        mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
-        from_offset: u64,
-        gaps_from_offset: u64,
-    ) -> BoxFuture<
-        'a,
-        Result<
-            Option<(
-                remote_exec_mux::MuxStream,
-                remote_exec_proto::wire_contract::TranscriptOpenResult,
-            )>,
-            DaemonClientError,
-        >,
-    > {
-        Box::pin(DaemonClient::open_transcript_sink(
-            self,
-            public_session_id,
-            mode,
-            from_offset,
-            gaps_from_offset,
-        ))
     }
 
     fn patch_apply(
@@ -246,10 +167,6 @@ impl TargetBackendClient for DaemonClient {
 }
 
 impl TargetBackendClient for LocalDaemonClient {
-    fn forward_cleanup_handle(&self) -> ForwardCleanupHandle {
-        LocalDaemonClient::forward_cleanup_handle(self)
-    }
-
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(LocalDaemonClient::shutdown(self))
     }

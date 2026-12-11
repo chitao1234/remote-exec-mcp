@@ -2,9 +2,7 @@
 
 #include <mutex>
 
-#include "core/id_tlv_store.h"
 #include "core/owned_bytes.h"
-#include "core/reconnect_diagnostics.h"
 #include "core/state_lock.h"
 #include "generated/wire_types.h"
 #include <atomic>
@@ -91,7 +89,6 @@ struct TranscriptGap {
     std::uint64_t to_offset;
     TranscriptGapReason reason;
     std::uint64_t marker_bytes;
-    remote_exec::id_tlv::store::Record persistent_fields;
 };
 
 struct TranscriptOpenResult {
@@ -205,46 +202,27 @@ public:
         // Error-path classification under this archive's operation lock.
         // A missing half-pair is damage, never normal retention expiry.
         bool missing() const;
-        bool open_session(const std::string& id, TranscriptOpenResult* result, std::string* error);
+        bool open_session(TranscriptOpenResult* result, std::string* error);
         bool create_session(
-            const std::string& id,
             TranscriptOpenResult* result,
             std::string* error,
             bool* already_exists = nullptr
         );
         bool continue_session(
-            const std::string& id,
             std::uint64_t from_offset,
             TranscriptOpenResult* result,
             std::string* error
         );
-        bool append(
-            const std::string& id,
-            std::uint64_t from_offset,
-            const std::string& bytes,
-            std::string* error
-        );
-        bool append(
-            const std::string& id,
-            std::uint64_t from_offset,
-            ByteView bytes,
-            std::string* error
-        );
-        bool append(
-            const std::string& id,
-            std::uint64_t from_offset,
-            const OwnedBytes& bytes,
-            std::string* error
-        );
+        bool append(std::uint64_t from_offset, const std::string& bytes, std::string* error);
+        bool append(std::uint64_t from_offset, ByteView bytes, std::string* error);
+        bool append(std::uint64_t from_offset, const OwnedBytes& bytes, std::string* error);
         bool record_gap(
-            const std::string& id,
             std::uint64_t from_offset,
             std::uint64_t to_offset,
             TranscriptGapReason reason,
             std::string* error
         );
         bool read(
-            const std::string& id,
             std::uint64_t from_offset,
             std::size_t max_bytes,
             std::string* bytes,
@@ -255,18 +233,12 @@ public:
             std::uint64_t* file_offset = nullptr
         );
         bool rotate_for_quota(
-            const std::string& id,
             std::uint64_t max_free,
             std::uint64_t* freed_bytes,
             std::string* error
         );
-        bool seal(
-            const std::string& id,
-            const remote_exec::wire::TranscriptSeal& value,
-            std::string* error
-        );
+        bool seal(const remote_exec::wire::TranscriptSeal& value, std::string* error);
         bool offsets(
-            const std::string& id,
             std::uint64_t* earliest_offset,
             std::uint64_t* total_bytes,
             std::string* error
@@ -289,8 +261,7 @@ public:
         const std::string& broker_id,
         const std::string& id,
         const std::function<bool()>& active,
-        const std::function<void(Locked&)>& operation,
-        std::string* error = nullptr
+        const std::function<void(Locked&)>& operation
     );
 
 private:
@@ -311,9 +282,6 @@ private:
         std::shared_ptr<const remote_exec::wire::TranscriptSeal> seal;
         std::uint64_t last_touched_ms;
         std::vector<TranscriptGap> gaps;
-        std::uint8_t gap_markers;
-        std::uint16_t schema_minor;
-        remote_exec::id_tlv::store::Record persistent_fields;
         std::mutex mutex;
         ScopedFile output;
         std::string io_error;
@@ -388,7 +356,7 @@ private:
     std::vector<std::shared_ptr<Entry>> entry_snapshot() const;
     std::vector<std::shared_ptr<Entry>> owner_entry_snapshot(const std::string& broker_id) const;
     void publish_accounting(Entry& entry);
-    bool ensure_gap_markers(Entry& entry, std::string* error);
+    bool repair_final_gap_marker(Entry& entry, std::string* error);
     std::uint64_t physical_bytes(const Entry& entry) const;
     bool maintenance(std::string* error, const std::string& owner_failure = {});
     bool maintain_owner(const std::string& broker_id, std::string* error);
@@ -414,7 +382,7 @@ private:
     // Declared first so the lifetime lock outlives all open payload files.
     std::unique_ptr<StateLock> root_lock_;
     mutable std::mutex mutex_;
-    ReconnectDiagnostics maintenance_diagnostics_;
+    bool maintenance_failed_ = false;
     Config config_;
     // Catalog lock never nests with Entry::mutex; cached statistics are only
     // maintenance hints, rechecked under the selected archive's operation lock.

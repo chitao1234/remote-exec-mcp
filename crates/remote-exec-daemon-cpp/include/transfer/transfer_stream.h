@@ -108,11 +108,7 @@ struct ExportStep {
 
 class ExportStream {
 public:
-    ExportStream(
-        const PreparedExport& export_request,
-        const std::vector<std::string>& root_plan,
-        std::vector<TransferWarning> warnings
-    );
+    ExportStream(const PreparedExport& export_request, const std::vector<std::string>& root_plan);
     ~ExportStream();
 
     // Produce the next frame. Returns false when the transfer is complete.
@@ -130,7 +126,7 @@ private:
     std::string error_;
     PreparedExport export_request_;
     std::vector<std::string> root_plan_;
-    std::vector<TransferWarning> warnings_;
+    std::vector<remote_exec::wire::TransferWarning> warnings_;
     std::unique_ptr<transfer_glob::Matcher> matcher_;
     std::vector<std::shared_ptr<ExportDirectoryFrame>> dir_stack_;
     std::set<std::pair<unsigned long long, unsigned long long>> ancestor_inodes_;
@@ -165,10 +161,8 @@ public:
 
     void begin_root(std::uint32_t root_index, const std::string& name);
     void begin_entry(const remote_exec::wire::EntryStart& entry);
-    void validate_data_length(std::uint64_t length) const;
     void data(const std::vector<std::uint8_t>& bytes);
-    void data(const OwnedBytes& bytes);
-    void data(ByteView bytes);
+    void data(const OwnedBytes& bytes, std::uint64_t length_to_check);
     void end_entry();
     remote_exec::wire::TransferComplete finish();
     remote_exec::wire::TransferComplete abort();
@@ -185,9 +179,11 @@ private:
     };
     void close_current(bool checked = false);
     void check_active() const;
+    void validate_data_length(std::uint64_t length) const;
+    void write_data(ByteView bytes);
     void commit_current_root();
     void finalize_directories(std::size_t root_index, bool best_effort = false);
-    void ensure_parent(const std::string& path);
+    bool ensure_parent(const std::string& path);
     void remove_existing(const std::string& path);
     void remove_unwritten(const std::string& root, const std::set<std::string>& written);
     std::string entry_key(std::size_t root_index, const std::string& relative);

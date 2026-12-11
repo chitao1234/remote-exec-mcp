@@ -50,17 +50,14 @@ void fill_metadata_from_stat(PathMetadata* metadata, const struct stat& st) {
 
 } // namespace
 
-bool parse_absolute_path_prefix(const std::string& path, AbsolutePathPrefix* prefix) {
-    if (prefix == nullptr) {
-        return false;
-    }
-    prefix->value.clear();
-    prefix->start = 0;
+bool parse_absolute_path_prefix(const std::string& path, AbsolutePathPrefix& prefix) {
+    prefix.value.clear();
+    prefix.start = 0;
 
     if (path.empty() || path[0] != '/')
         return false;
-    prefix->value = "/";
-    prefix->start = 1U;
+    prefix.value = "/";
+    prefix.start = 1U;
     return true;
 }
 
@@ -118,15 +115,11 @@ bool path_metadata_no_follow(const std::string& path, PathMetadata* metadata) {
     return true;
 }
 
-bool resolve_followed_path(const std::string& path, std::string* resolved) {
-    if (resolved == nullptr) {
-        errno = EINVAL;
-        return false;
-    }
+bool resolve_followed_path(const std::string& path, std::string& resolved) {
     char buffer[PATH_MAX];
     if (realpath(path.c_str(), buffer) == nullptr)
         return false;
-    resolved->assign(buffer);
+    resolved.assign(buffer);
     return true;
 }
 
@@ -138,19 +131,15 @@ bool modified_time_ms(const std::string& path, std::uint64_t* time) {
     return true;
 }
 
-bool file_identity(const std::string& path, FileIdentity* identity) {
-    if (identity == nullptr) {
-        errno = EINVAL;
-        return false;
-    }
-    *identity = FileIdentity();
+bool file_identity(const std::string& path, FileIdentity& identity) {
+    identity = FileIdentity();
     struct stat st;
     if (posix_eintr::retry<int>([&]() { return stat(path.c_str(), &st); }) != 0) {
         return false;
     }
-    identity->valid = true;
-    identity->device = static_cast<unsigned long long>(st.st_dev);
-    identity->file = static_cast<unsigned long long>(st.st_ino);
+    identity.valid = true;
+    identity.device = static_cast<unsigned long long>(st.st_dev);
+    identity.file = static_cast<unsigned long long>(st.st_ino);
     return true;
 }
 
@@ -171,18 +160,14 @@ bool remove_path(const std::string& path) {
     return false;
 }
 
-bool file_identity_no_follow(const std::string& path, FileIdentity* identity) {
-    if (identity == nullptr) {
-        errno = EINVAL;
-        return false;
-    }
-    *identity = FileIdentity();
+bool file_identity_no_follow(const std::string& path, FileIdentity& identity) {
+    identity = FileIdentity();
     struct stat st;
     if (posix_eintr::retry<int>([&]() { return lstat(path.c_str(), &st); }) != 0)
         return false;
-    identity->valid = true;
-    identity->device = static_cast<unsigned long long>(st.st_dev);
-    identity->file = static_cast<unsigned long long>(st.st_ino);
+    identity.valid = true;
+    identity.device = static_cast<unsigned long long>(st.st_dev);
+    identity.file = static_cast<unsigned long long>(st.st_ino);
     return true;
 }
 
@@ -208,11 +193,7 @@ bool set_path_mode(const std::string& path, unsigned int mode) {
            == 0;
 }
 
-bool read_symlink_target(const std::string& path, std::string* target) {
-    if (target == nullptr) {
-        errno = EINVAL;
-        return false;
-    }
+bool read_symlink_target(const std::string& path, std::string& target) {
     std::size_t capacity = 4096U;
     while (capacity <= MAX_SYMLINK_TARGET_BYTES) {
         std::vector<char> buffer(capacity);
@@ -223,7 +204,7 @@ bool read_symlink_target(const std::string& path, std::string* target) {
             return false;
         }
         if (static_cast<std::size_t>(target_len) < buffer.size()) {
-            target->assign(buffer.data(), static_cast<std::size_t>(target_len));
+            target.assign(buffer.data(), static_cast<std::size_t>(target_len));
             return true;
         }
         if (capacity > MAX_SYMLINK_TARGET_BYTES / 2U) {

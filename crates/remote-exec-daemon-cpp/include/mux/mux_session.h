@@ -178,12 +178,7 @@ private:
     void dispatch_transcript_open(std::uint32_t stream_id, OwnedBytes body);
     void handle_transcript_sink_data(std::uint32_t stream_id, OwnedBytes data);
     void process_transcript_sink(std::uint32_t stream_id);
-    void submit_transcript(
-        std::uint32_t stream_id,
-        remote_exec::contract::MessageKind kind,
-        OwnedBytes body,
-        std::size_t input_bytes = 0U
-    );
+    void submit_transcript(std::uint32_t stream_id);
     void fail_transcript(
         std::uint32_t stream_id,
         remote_exec::contract::RpcErrorCode code,
@@ -200,6 +195,7 @@ private:
     void drop_transcript_sink(std::uint32_t stream_id);
 #endif
     void dispatch_exec_open(std::uint32_t stream_id, const OwnedBytes& body);
+    void dispatch_exec_interrupt(std::uint32_t stream_id, const OwnedBytes& body);
     void dispatch_exec_attach(std::uint32_t stream_id, const remote_exec::wire::ExecResume& attach);
     void begin_exec_output(const std::shared_ptr<ExecAttachState>& state);
     void pump_exec_attach(std::uint32_t stream_id);

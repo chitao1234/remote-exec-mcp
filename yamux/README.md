@@ -17,9 +17,9 @@ support packages.
 
 - **Owned payloads** (`src/frame.rs`, `src/frame/io.rs`, `src/chunks.rs`,
   `src/connection/stream.rs`): immutable byte ranges move through stream and
-  connection queues. `poll_write_owned` and `poll_write_chunks` preserve the
-  caller's data on backpressure and share accepted ranges without payload
-  copies. A data frame can own several memory segments, so application headers
+  connection queues. `poll_write_chunks` preserves the caller's data on
+  backpressure and shares accepted ranges without payload copies. A data frame
+  can own several memory segments, so application headers
   do not require extra tiny yamux frames. Borrowed `AsyncWrite` retains its
   ordinary copy contract and uses the same window and admission logic.
 

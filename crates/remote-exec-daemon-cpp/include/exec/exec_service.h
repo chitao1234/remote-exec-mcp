@@ -89,7 +89,8 @@ public:
         const std::function<void(const std::shared_ptr<ExecControlWork>&)>& ready,
         const ExecCallback& done,
         unsigned long timeout_ms = DEFAULT_REQUEST_TIMEOUT_MS,
-        EventLoop* request_loop = nullptr
+        EventLoop* request_loop = nullptr,
+        bool allow_legacy_interrupt_candidate = false
     );
     void write_input_async(
         const std::shared_ptr<ExecControlWork>& input,
@@ -99,11 +100,17 @@ public:
     void finish_input_async(const std::shared_ptr<ExecControlWork>& input);
     // Stop and retire a creation that was never handed to its broker. Completion
     // remains service-owned even when its request/connection has disappeared.
-    void abandon_async(const std::string& session_id, const std::function<void()>& done);
+    void abandon_async(const std::string& session_id, const std::function<void()>& done = {});
     void stop_async(
         const std::string& id,
         const std::shared_ptr<MuxConnectionLease>& lease,
         remote_exec::wire::ExecCloseCause cause,
+        const ExecCallback& done,
+        EventLoop* request_loop = nullptr
+    );
+    void interrupt_async(
+        const std::string& id,
+        const std::shared_ptr<MuxConnectionLease>& lease,
         const ExecCallback& done,
         EventLoop* request_loop = nullptr
     );
@@ -153,7 +160,17 @@ public:
 private:
     // Called with mutex_ held.
     EventLoop* select_session_loop();
-    void admit_starts();
+    ExecRpcOutcome start_availability(const ExecStartWork& work) const;
+    void admit_starts(
+        const std::shared_ptr<ExecStartWork>& prepared_here = {},
+        std::shared_ptr<ExecStartRequestSpec> spec = {}
+    );
+    void submit_start(
+        const std::shared_ptr<ExecStartWork>& work,
+        void (ExecService::*stage)(const std::shared_ptr<ExecStartWork>&)
+    );
+    void fail_start(const std::shared_ptr<ExecStartWork>& work, const ExecRpcOutcome& error);
+    void prepare_start(const std::shared_ptr<ExecStartWork>& work);
     void launch_start(const std::shared_ptr<ExecStartWork>& work);
     void pump_controls(const std::shared_ptr<ExecSession>& session);
     void write_native_input(
@@ -178,8 +195,8 @@ private:
     void cleanup_process(const std::shared_ptr<ExecSession>& session);
     void abandon_output(const std::shared_ptr<ExecSession>& session);
     void maybe_complete(const std::shared_ptr<ExecSession>& session);
-    void retire_session(const std::string& id);
-    void finish_retirement(const std::shared_ptr<ExecSession>& session);
+    bool session_retired(const std::shared_ptr<ExecSession>& session) const;
+    void retire_session(const std::shared_ptr<ExecSession>& session);
     std::shared_ptr<ExecSession> find_session(const std::string& id) const;
     std::shared_ptr<ExecSession> authorized_session(
         const std::string& id,
@@ -205,18 +222,14 @@ private:
     void join_output_reader(const std::shared_ptr<ExecSession>& session);
     void record_capture_failure(
         const std::shared_ptr<ExecSession>& session,
-        const char* operation,
-        const char* phase,
+        remote_exec::contract::ExecFailurePhase phase,
         const std::string& message,
         int native_code = 0
     );
     void join_exit_waiter(const std::shared_ptr<ExecSession>& session);
     void detach_output(const std::shared_ptr<ExecSession>& session);
     void check_owner_evictions();
-    ExecRpcOutcome acknowledgement(
-        const std::shared_ptr<ExecSession>& session,
-        const std::vector<ExecSessionWarning>& warnings = {}
-    ) const;
+    ExecRpcOutcome acknowledgement(const std::shared_ptr<ExecSession>& session) const;
     ExecRpcOutcome disabled_response() const;
     ExecRpcOutcome busy_response() const;
 
@@ -228,8 +241,6 @@ private:
     bool allow_exec_;
     std::vector<EventLoop*> session_loops_;
     std::size_t next_session_loop_;
-    bool admission_pumping_ = false;
-    bool admission_requested_ = false;
     BlockingPool* pool_;
     ExecReplayRoot replay_root_;
 

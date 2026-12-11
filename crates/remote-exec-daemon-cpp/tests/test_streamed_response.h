@@ -41,7 +41,7 @@ struct ConnectionHarness {
             1U,
             0U,
             make_socket_stream(UniqueSocket(sockets[0])),
-            &loop,
+            loop,
             nullptr,
             options
         );
@@ -116,7 +116,7 @@ inline void test_image_path_errors_over_mux() {
     const auto missing = harness.root / "missing.png";
     const auto directory = harness.root / "image-dir";
     test_fs::create_directories(directory);
-    auto expect_error = [&](const test_fs::path& path, const char* code) {
+    auto expect_error = [&](const test_fs::path& path, const char* code, int native_code) {
         const auto stream = harness.begin_image(path.filename().string());
         MessageKind kind;
         std::vector<std::uint8_t> body;
@@ -132,18 +132,23 @@ inline void test_image_path_errors_over_mux() {
             extension_string(error.details, "path").find(path.filename().string())
             != std::string::npos
         );
+        if (native_code) {
+            TEST_ASSERT(error.system.has);
+            TEST_ASSERT(error.system.value.os_code.has);
+            TEST_ASSERT_EQ((error.system.value.os_code.value), (native_code));
+        }
     };
-    expect_error(missing, "image_missing");
-    expect_error(directory, "image_not_file");
+    expect_error(missing, "image_missing", ENOENT);
+    expect_error(directory, "image_not_file", 0);
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     const auto loop = harness.root / "image-loop.png";
     test_fs::create_symlink(loop.filename(), loop);
-    expect_error(loop, "internal_error");
+    expect_error(loop, "file_read_failed", ELOOP);
     if (geteuid() != 0) {
         const auto unreadable = harness.root / "unreadable.png";
         image_limit_tests::write(unreadable, image_limit_tests::png(1U, 1U));
         TEST_ASSERT(path_utils::set_path_mode(unreadable.string(), 0U));
-        expect_error(unreadable, "internal_error");
+        expect_error(unreadable, "file_permission_denied", EACCES);
     }
 #endif
     native_ping(harness.client, harness.peer.get(), 714U);
@@ -356,7 +361,7 @@ void test_image_response_truncation_returns_error_without_publishing_success() {
                 TEST_ASSERT(remote_exec::mux::decode_envelope(bytes, &kind, &body, &consumed));
                 TEST_ASSERT_EQ((kind), (MessageKind::Error));
                 const auto error = decode_tlv<remote_exec::wire::ErrorReply>(body);
-                TEST_ASSERT_EQ((error.code), ("internal_error"));
+                TEST_ASSERT_EQ((error.code), ("file_read_failed"));
                 failure = error;
             }
             ++fragments;
@@ -382,11 +387,7 @@ void test_image_response_truncation_returns_error_without_publishing_success() {
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
         TEST_ASSERT_EQ((fragments), (2U));
-        TEST_ASSERT_NE(
-            (failure.message.find("source ended before its declared size")),
-            (std::string::npos)
-        );
-        TEST_ASSERT(failure.details.get("reason") != nullptr);
+        TEST_ASSERT_EQ((extension_string(failure.details, "reason")), ("source_truncated"));
         TEST_ASSERT(failure.details.get("path") != nullptr);
         TEST_ASSERT(failure.details.get("offset") != nullptr);
         TEST_ASSERT_EQ((fixture.resets.load()), (0U));

@@ -14,7 +14,8 @@ use shared::blocking_child_process::BlockingChildProcess;
 use shared::fixture::mcp_tool_name;
 pub use shared::forward_io;
 use shared::tunnel_drop_proxy::TunnelDropProxy;
-const BROKER_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+// A forward close can consume its full 30-second cleanup budget.
+const BROKER_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const BROKER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MULTI_TARGET_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const MULTI_TARGET_READY_POLL: Duration = Duration::from_millis(50);
@@ -468,7 +469,7 @@ impl DaemonFixture {
             &remote_exec_proto::wire_contract::Hello {
                 min_minor: remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
                 max_minor: remote_exec_proto::generated::contract::MAX_PROTOCOL_MINOR,
-                broker_id: "daemon-test".to_string(),
+                broker_id: "00000000-0000-4000-8000-0000000000b4".to_string(),
             },
         )
         .await
@@ -527,7 +528,9 @@ impl DaemonFixture {
     fn daemon_config(&self) -> remote_exec_daemon::config::DaemonConfig {
         remote_exec_daemon::config::DaemonConfig {
             target: self.target.clone(),
-            daemon_id: Some(self.target.clone()),
+            daemon_id: Some(
+                uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, self.target.as_bytes()).to_string(),
+            ),
             state_dir: Some(
                 self.workdir
                     .parent()

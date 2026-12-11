@@ -362,12 +362,12 @@ async fn target_info(state: StubDaemonState) -> TargetInfoResponse {
     }
 }
 
-fn stub_daemon_id(target: &str) -> String {
-    if target == "builder-a" {
-        "stub-daemon".to_string()
-    } else {
-        format!("stub-daemon-{target}")
-    }
+pub(crate) fn stub_daemon_id(target: &str) -> String {
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_OID,
+        format!("remote-exec-test-stub-daemon:{target}").as_bytes(),
+    )
+    .to_string()
 }
 
 async fn patch_apply(
@@ -530,7 +530,10 @@ async fn handle_stub_stream(
     }
     if matches!(
         kind,
-        MessageKind::ExecOpen | MessageKind::ExecStop | MessageKind::ExecRelease
+        MessageKind::ExecOpen
+            | MessageKind::ExecInterruptRequest
+            | MessageKind::ExecStop
+            | MessageKind::ExecRelease
     ) {
         return stub_daemon_exec::serve(stream, state, kind, &body).await;
     }
@@ -609,6 +612,9 @@ async fn handle_stub_stream(
     };
     match operation {
         remote_exec_mux::RpcOperation::ExecStop => {
+            unreachable!("exec control dispatch handled above")
+        }
+        remote_exec_mux::RpcOperation::ExecInterrupt => {
             unreachable!("exec control dispatch handled above")
         }
         remote_exec_mux::RpcOperation::PatchApply => {

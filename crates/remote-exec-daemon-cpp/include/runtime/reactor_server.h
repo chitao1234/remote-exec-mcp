@@ -67,7 +67,7 @@ private:
     void schedule_transcript_maintenance();
 #endif
     void start_reverse_connect();
-    void reverse_attempt_finished(bool success);
+    void reverse_attempt_finished(const ReverseConn* attempt);
     void reverse_candidate_failed(
         std::size_t candidate,
         const std::string& address,
@@ -104,14 +104,12 @@ private:
     unsigned short bound_port_;
     bool listener_paused_;
     bool finalized_;
-    bool reverse_mux_active_;
-    bool reverse_mux_connect_in_progress_;
+    std::shared_ptr<ReverseConn> reverse_; // Owned by shard zero through mux close.
+    std::string reverse_registration_;
     EventLoop::Timer reverse_retry_timer_;
 #ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     EventLoop::Timer transcript_maintenance_timer_;
 #endif
-    std::uint64_t next_reverse_id_;
-    std::vector<std::weak_ptr<ReverseConn>> reverse_connections_;
     std::vector<ReconnectDiagnostics> reverse_diagnostics_;
     std::size_t selected_reverse_candidate_;
 #ifdef REMOTE_EXEC_CPP_TESTING

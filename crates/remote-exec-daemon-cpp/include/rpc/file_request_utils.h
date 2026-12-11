@@ -8,26 +8,10 @@
 #include "core/id_tlv_extensions.h"
 #include "generated/contract.h"
 
-// Wire error codes for the file tools. Names match remote-exec-proto's
-// RpcErrorCode wire values.
-enum class FileRpcCode : std::uint8_t {
-    InvalidRequest,
-    SandboxDenied,
-    Missing,
-    NotFile,
-    DecodeFailed,
-    TooLarge,
-    OldStringNotFound,
-    OldStringAmbiguous,
-    ReadFailed,
-    WriteFailed,
-    Internal,
-};
-
 class FileFailure : public std::runtime_error {
 public:
     FileFailure(
-        FileRpcCode code,
+        remote_exec::contract::RpcErrorCode code,
         const std::string& message,
         const std::string& path = {},
         int native_code = 0
@@ -35,13 +19,11 @@ public:
     FileFailure with_fact(const std::string& key, const std::string& value) const;
     FileFailure with_fact(const std::string& key, std::uint64_t value) const;
 
-    FileRpcCode code;
+    remote_exec::contract::RpcErrorCode code;
     std::string path;
     int native_code;
     remote_exec::id_tlv::Extensions details;
 };
-
-remote_exec::contract::RpcErrorCode file_error_code(FileRpcCode code);
 
 // Byte limits and line windows arrive as JSON numbers that are parsed as u64.
 // Parse them without narrowing to the platform long width.
@@ -51,12 +33,7 @@ struct FileReadRequestSpec {
     std::uint64_t offset;
     std::uint64_t limit;
     std::uint64_t max_bytes;
-};
-
-struct FileWriteRequestSpec {
-    std::string path;
-    std::string content;
-    std::uint64_t max_bytes;
+    std::string encoding;
 };
 
 // A synchronous operation borrows its immutable request body. Reject temporary
@@ -90,4 +67,5 @@ struct FileEditRequestSpec {
     TextView new_string;
     bool replace_all;
     std::uint64_t max_bytes;
+    std::string encoding;
 };

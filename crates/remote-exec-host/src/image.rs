@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use remote_exec_proto::id_tlv::extensions::ExtensionValue;
-use remote_exec_proto::rpc::{ImageReadRequest, ImageReadResponse};
+use remote_exec_proto::rpc::{ImageReadRequest, ImageReadResponse, RpcErrorCode};
 
 use crate::AppState;
 use crate::error::ImageError;
@@ -44,7 +44,7 @@ pub async fn read_image_local(
     let path_metadata = authority
         .stat(&resolved_path)
         .await
-        .map_err(|err| metadata_error(path, err))?;
+        .map_err(|err| image_io_error(path, "metadata", err))?;
     if !path_metadata.is_file() {
         return Err(
             ImageError::not_file(format!("image path `{}` is not a file", path.display()))
@@ -52,16 +52,24 @@ pub async fn read_image_local(
                 .with_fact("phase", ExtensionValue::string("metadata")),
         );
     }
-
-    check_bytes(path, path_metadata.len(), MAX_IMAGE_BYTES)?;
     let mut file = authority
         .open_read(&resolved_path)
         .await
-        .map_err(|err| read_error(path, err))?;
-    let source_metadata = file.metadata().await.map_err(|err| read_error(path, err))?;
+        .map_err(|err| image_io_error(path, "open", err))?;
+    let source_metadata = file
+        .metadata()
+        .await
+        .map_err(|err| image_io_error(path, "metadata", err))?;
+    if !source_metadata.is_file() {
+        return Err(
+            ImageError::not_file(format!("image path `{}` is not a file", path.display()))
+                .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+                .with_fact("phase", ExtensionValue::string("metadata")),
+        );
+    }
     let mut bytes = crate::bounded_read::read_up_to(&mut file, 32)
         .await
-        .map_err(|err| read_error(path, err))?;
+        .map_err(|err| image_io_error(path, "read", err))?;
     let format = source_format(path, &bytes)?;
     let limit = if passthrough_format(format) {
         MAX_IMAGE_BYTES
@@ -76,7 +84,7 @@ pub async fn read_image_local(
     remaining
         .read_to_end(&mut bytes)
         .await
-        .map_err(|err| read_error(path, err))?;
+        .map_err(|err| image_io_error(path, "read", err))?;
     check_bytes(path, bytes.len() as u64, limit)?;
     let (format, mut rendered_bytes) = render_image_bytes(path, bytes, format)?;
     // A growing source or encoder can cross a geometric allocation boundary.
@@ -126,32 +134,16 @@ fn decode_error(path: &Path, err: image::ImageError) -> ImageError {
     }
 }
 
-fn metadata_error(path: &Path, err: std::io::Error) -> ImageError {
-    let error = if err.kind() == ErrorKind::NotFound {
-        ImageError::missing(format!(
-            "unable to locate image at `{}`: {err}",
-            path.display()
-        ))
-    } else {
-        ImageError::internal(format!(
-            "unable to access image at `{}`: {err}",
-            path.display()
-        ))
+fn image_io_error(path: &Path, phase: &str, error: std::io::Error) -> ImageError {
+    let code = match error.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => RpcErrorCode::ImageMissing,
+        ErrorKind::PermissionDenied => RpcErrorCode::FilePermissionDenied,
+        _ => RpcErrorCode::FileReadFailed,
     };
-    error
-        .with_io(err)
+    ImageError::new(code, "")
+        .with_io(error)
         .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
-        .with_fact("phase", ExtensionValue::string("metadata"))
-}
-
-fn read_error(path: &Path, err: std::io::Error) -> ImageError {
-    ImageError::internal(format!(
-        "unable to read image at `{}`: {err}",
-        path.display()
-    ))
-    .with_io(err)
-    .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
-    .with_fact("phase", ExtensionValue::string("read"))
+        .with_fact("phase", ExtensionValue::string(phase))
 }
 
 fn check_bytes(path: &Path, bytes: u64, limit: u64) -> Result<(), ImageError> {
@@ -250,34 +242,21 @@ fn render_image_bytes(
     if width == 0 || height == 0 {
         return Err(process_error(path, "empty image dimensions"));
     }
-    if width > MAX_DIMENSION
-        || height > MAX_DIMENSION
-        || u64::from(width) * u64::from(height) > MAX_PIXELS
-        || decoder.total_bytes() > MAX_DECODE_BYTES
-    {
-        let resource = if width > MAX_DIMENSION || height > MAX_DIMENSION {
-            "max_dimension"
-        } else if u64::from(width) * u64::from(height) > MAX_PIXELS {
-            "max_pixels"
-        } else {
-            "max_decode_bytes"
-        };
-        let limit = match resource {
-            "max_dimension" => u64::from(MAX_DIMENSION),
-            "max_pixels" => MAX_PIXELS,
-            _ => MAX_DECODE_BYTES,
-        };
-        let failure = ImageError::limit_exceeded("")
+    let dimension_limit = if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        Some(("max_dimension", u64::from(MAX_DIMENSION)))
+    } else {
+        None
+    };
+    let pixel_limit =
+        (u64::from(width) * u64::from(height) > MAX_PIXELS).then_some(("max_pixels", MAX_PIXELS));
+    if let Some((resource, limit)) = dimension_limit.or(pixel_limit) {
+        return Err(ImageError::limit_exceeded("")
             .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
             .with_fact("phase", ExtensionValue::string("decode"))
             .with_fact("limit_resource", ExtensionValue::string(resource))
             .with_fact("width", ExtensionValue::uint(u64::from(width)))
-            .with_fact("height", ExtensionValue::uint(u64::from(height)));
-        return Err(if resource == "max_decode_bytes" {
-            failure.with_fact("limit_bytes", ExtensionValue::uint(limit))
-        } else {
-            failure.with_fact("limit", ExtensionValue::uint(limit))
-        });
+            .with_fact("height", ExtensionValue::uint(u64::from(height)))
+            .with_fact("limit", ExtensionValue::uint(limit)));
     }
     if passthrough_format(source_format) {
         drop(decoder);

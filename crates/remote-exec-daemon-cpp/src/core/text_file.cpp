@@ -19,28 +19,6 @@ const std::uint32_t ENCODING_UTF16BE = 2U;
 // in DetectedTextEncoding::legacy.
 const std::uint32_t ENCODING_LEGACY = 3U;
 
-void append_utf8_code_point(std::uint32_t code_point, std::string* out) {
-    if (code_point <= 0x7FU) {
-        out->push_back(static_cast<char>(code_point));
-        return;
-    }
-    if (code_point <= 0x7FFU) {
-        out->push_back(static_cast<char>(0xC0U | (code_point >> 6)));
-        out->push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
-        return;
-    }
-    if (code_point <= 0xFFFFU) {
-        out->push_back(static_cast<char>(0xE0U | (code_point >> 12)));
-        out->push_back(static_cast<char>(0x80U | ((code_point >> 6) & 0x3FU)));
-        out->push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
-        return;
-    }
-    out->push_back(static_cast<char>(0xF0U | (code_point >> 18)));
-    out->push_back(static_cast<char>(0x80U | ((code_point >> 12) & 0x3FU)));
-    out->push_back(static_cast<char>(0x80U | ((code_point >> 6) & 0x3FU)));
-    out->push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
-}
-
 void encode_utf16(const char* text, std::size_t size, bool little_endian, std::string* out) {
     out->clear();
     out->reserve(size * 2U);
@@ -48,29 +26,8 @@ void encode_utf16(const char* text, std::size_t size, bool little_endian, std::s
     std::size_t i = 0U;
     while (i < size) {
         std::uint32_t code_point = 0U;
-        const unsigned char first = static_cast<unsigned char>(text[i]);
-        std::size_t width = 1U;
-        if (first < 0x80U) {
-            code_point = first;
-        } else if ((first & 0xE0U) == 0xC0U) {
-            width = 2U;
-            code_point = first & 0x1FU;
-        } else if ((first & 0xF0U) == 0xE0U) {
-            width = 3U;
-            code_point = first & 0x0FU;
-        } else if ((first & 0xF8U) == 0xF0U) {
-            width = 4U;
-            code_point = first & 0x07U;
-        } else {
+        if (!utf8_text::next_code_point(text, size, &i, &code_point))
             throw TextFileError(TextFileError::ENCODE_FAILED, "updated text is not valid UTF-8");
-        }
-        if (i + width > size) {
-            throw TextFileError(TextFileError::ENCODE_FAILED, "updated text is not valid UTF-8");
-        }
-        for (std::size_t k = 1U; k < width; ++k) {
-            code_point = (code_point << 6) | (static_cast<unsigned char>(text[i + k]) & 0x3FU);
-        }
-        i += width;
 
         std::uint32_t units[2] = {0U, 0U};
         std::size_t unit_count = 1U;
@@ -135,7 +92,7 @@ bool decode_utf16(const char* bytes, std::size_t size, bool little_endian, std::
             }
             const std::uint32_t code_point =
                 0x10000U + ((unit - 0xD800U) << 10) + (trail - 0xDC00U);
-            append_utf8_code_point(code_point, out);
+            utf8_text::append_code_point(code_point, out);
             i += 2U;
             continue;
         }
@@ -143,47 +100,12 @@ bool decode_utf16(const char* bytes, std::size_t size, bool little_endian, std::
             return false;
         }
 
-        append_utf8_code_point(unit, out);
+        utf8_text::append_code_point(unit, out);
     }
     return true;
 }
 
 } // namespace
-
-bool looks_like_text(const std::string& text) {
-    if (text.find('\0') != std::string::npos) {
-        return false;
-    }
-
-    std::size_t suspicious_controls = 0U;
-    std::size_t char_count = 0U;
-    std::size_t i = 0U;
-    while (i < text.size()) {
-        const unsigned char byte = static_cast<unsigned char>(text[i]);
-        std::size_t width = 1U;
-        if (byte < 0x80U) {
-            if (byte < 0x20U && byte != '\n' && byte != '\r' && byte != '\t' && byte != '\f') {
-                suspicious_controls += 1U;
-            }
-        } else if ((byte & 0xE0U) == 0xC0U) {
-            width = 2U;
-        } else if ((byte & 0xF0U) == 0xE0U) {
-            width = 3U;
-        } else if ((byte & 0xF8U) == 0xF0U) {
-            width = 4U;
-        }
-        if (i + width > text.size()) {
-            width = 1U;
-        }
-        char_count += 1U;
-        i += width;
-    }
-
-    // All-clean text passes, and up to one suspicious control byte in twenty
-    // is tolerated.
-    return suspicious_controls == 0U
-           || suspicious_controls * 20U <= (char_count == 0U ? 1U : char_count);
-}
 
 void decode_text_block(
     const DetectedTextEncoding& encoding,
@@ -253,14 +175,6 @@ void encode_text_block(
     default:
         throw TextFileError(TextFileError::ENCODE_FAILED, "detected encoding cannot be re-encoded");
     }
-}
-
-std::string encode_text(const DetectedTextEncoding& encoding, const std::string& text) {
-    std::string encoded;
-    encode_text_block(encoding, text, &encoded);
-    if (!encoding.bom.empty())
-        encoded.insert(0U, encoding.bom);
-    return encoded;
 }
 
 struct TextEncoder::Impl {
@@ -333,24 +247,6 @@ void TextEncoder::finish(const std::function<void(const char*, std::size_t)>& si
         if (!impl_->encoded.empty())
             sink(impl_->encoded.data(), impl_->encoded.size());
     }
-}
-
-void encode_text_span(
-    const DetectedTextEncoding& encoding,
-    const char* text,
-    std::size_t size,
-    const std::function<void(const char*, std::size_t)>& sink
-) {
-    if (encoding.kind_id == ENCODING_UTF8) {
-        if (!utf8_text::valid(reinterpret_cast<const std::uint8_t*>(text), size))
-            throw TextFileError(TextFileError::ENCODE_FAILED, "updated text is not valid UTF-8");
-        if (size)
-            sink(text, size);
-        return;
-    }
-    TextEncoder encoder(encoding);
-    encoder.feed(text, size, sink);
-    encoder.finish(sink);
 }
 
 void validate_new_text(const DetectedTextEncoding& encoding, const char* text, std::size_t size) {

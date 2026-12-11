@@ -11,32 +11,18 @@ use tokio_util::sync::CancellationToken;
 
 use super::{ConnectionSnapshot, DaemonClientError, DaemonLinkSlot};
 use crate::config::{LivenessConfig, TargetConfig};
-use crate::port_forward::ForwardCleanupHandle;
-use crate::reverse_transport::ReverseTargetConnection;
 use crate::target::CachedTargetHealthStatus;
 
 struct ConnectionLifetime {
     cancel: CancellationToken,
     slot: DaemonLinkSlot,
-    _identity: super::TargetIdentityBinding,
+    identity: super::TargetIdentityBinding,
     task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    cleanup: ForwardCleanupHandle,
-    cleanup_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 impl Drop for ConnectionLifetime {
     fn drop(&mut self) {
         self.cancel.cancel();
-        self._identity.cancel_candidate();
         self.slot.unavailable();
-        self.cleanup.close();
-        if let Some(task) = self
-            .cleanup_task
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            task.abort();
-        }
     }
 }
 
@@ -54,7 +40,7 @@ impl DaemonClient {
     pub(crate) fn new(
         target_name: impl Into<String>,
         config: &TargetConfig,
-        reverse_connection: Option<ReverseTargetConnection>,
+        reverse: bool,
         broker_id: &str,
         liveness: LivenessConfig,
         identity: super::TargetIdentityBinding,
@@ -66,11 +52,7 @@ impl DaemonClient {
             "https:// support requires the remote-exec-broker `broker-tls` Cargo feature"
         );
         crate::install_crypto_provider()?;
-        let reverse = reverse_connection.is_some();
-        let slot = reverse_connection
-            .as_ref()
-            .map(|connection| connection.mux_link())
-            .unwrap_or_default();
+        let slot = identity.slot();
         let cancel = CancellationToken::new();
         let task = if reverse {
             spawn_reverse_link_supervisor(
@@ -90,8 +72,6 @@ impl DaemonClient {
                 identity.clone(),
             )
         };
-        let (cleanup, cleanup_worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
-        let cleanup_task = tokio::spawn(cleanup_worker.run());
         Ok(Self {
             link: slot.clone(),
             reverse,
@@ -101,51 +81,30 @@ impl DaemonClient {
                 .timeouts
                 .connect_timeout()
                 .saturating_add(config.timeouts.startup_probe_timeout())
-                .saturating_mul(
-                    u32::try_from(config.alternative_addresses.len().saturating_add(1))
-                        .unwrap_or(u32::MAX),
-                ),
+                .saturating_mul(config.alternative_addresses.len() as u32 + 1),
             _lifetime: Arc::new(ConnectionLifetime {
                 cancel,
                 slot: slot.clone(),
-                _identity: identity,
+                identity,
                 task: std::sync::Mutex::new(Some(task)),
-                cleanup,
-                cleanup_task: std::sync::Mutex::new(Some(cleanup_task)),
             }),
         })
     }
 
     pub(crate) async fn shutdown(&self) {
         self._lifetime.cancel.cancel();
-        self._lifetime.cleanup.close();
         let link = self.link.close_current();
-        let task = self
-            ._lifetime
-            .task
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let task = self._lifetime.task.lock().unwrap().take();
         if let Some(task) = task {
             let _ = task.await;
         }
-        let cleanup_task = self
-            ._lifetime
-            .cleanup_task
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        if let Some(task) = cleanup_task {
-            let _ = task.await;
-        }
-        self._lifetime._identity.join_candidate().await;
         if let Some(link) = link {
             link.wait_closed().await;
         }
     }
 
-    pub(crate) fn forward_cleanup_handle(&self) -> ForwardCleanupHandle {
-        self._lifetime.cleanup.clone()
+    pub(crate) fn identity_directory(&self) -> super::DaemonIdentityDirectory {
+        self._lifetime.identity.directory()
     }
 
     pub(crate) fn request_timeout(&self) -> Duration {
@@ -176,9 +135,6 @@ impl DaemonClient {
                         "daemon connection to `{}` is shutting down",
                         self.target_name
                     )));
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(timeout());
                 }
                 // Mark the snapshot observed before checking it so installation
                 // between this check and changed() cannot lose its wakeup.
@@ -222,38 +178,24 @@ impl DaemonClient {
             ))
         })
     }
-    pub(crate) async fn open_transcript_sink(
+    pub(crate) fn rotate_connection_if_idle(
         &self,
-        public_session_id: &str,
-        mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
-        from_offset: u64,
-        gaps_from_offset: u64,
-    ) -> Result<
-        Option<(
-            remote_exec_mux::MuxStream,
-            remote_exec_proto::wire_contract::TranscriptOpenResult,
-        )>,
-        DaemonClientError,
-    > {
-        let link = self.rpc_link()?;
-        if link.supports_transcript_sink() {
-            link.open_transcript_sink(public_session_id, mode, from_offset, gaps_from_offset)
-                .await
-        } else {
-            Ok(None)
-        }
-    }
-    pub(crate) fn rotate_connection_if_idle(&self, min_age: Duration) -> bool {
+        min_age: Duration,
+        forward_involves: impl FnOnce(&super::DaemonInstance) -> bool,
+    ) -> bool {
         if self.reverse {
             return false;
         }
         let Some(link) = self.daemon_link() else {
             return false;
         };
-        if link.age() < min_age || !link.is_idle() {
+        if link.age() < min_age || !link.is_idle() || forward_involves(&link.info().into()) {
             return false;
         }
-        link.request_rotation();
+        if !link.begin_rotation() {
+            return false;
+        }
+        self.link.clear(&link);
         true
     }
     pub async fn patch_apply(
@@ -342,8 +284,6 @@ fn spawn_forward_reconnect(
                 .await
                 {
                     Ok(link) => {
-                        let link = Arc::new(link);
-                        slot.install(link.clone());
                         backoff = Duration::from_millis(200);
                         supervise_link(&slot, &link, &target_name, liveness).await;
                         backoff
@@ -364,7 +304,6 @@ fn spawn_forward_reconnect(
         if let Some(link) = link {
             link.wait_closed().await;
         }
-        identity.join_candidate().await;
     })
 }
 
@@ -398,11 +337,6 @@ async fn supervise_link(
             return;
         }
         tokio::select! {
-            _ = link.rotation_requested() => {
-                if !link.is_idle() { continue; }
-                tracing::info!(target, "rotating idle daemon connection");
-                slot.clear(link); return;
-            }
             changed = installed.changed() => {
                 if changed.is_err() || !slot.snapshot().link.as_ref().is_some_and(|current| Arc::ptr_eq(current, link)) { return; }
             }
@@ -478,7 +412,7 @@ mod tests {
         DaemonClient::new(
             "pending",
             &config,
-            None,
+            false,
             "broker",
             LivenessConfig::default(),
             super::super::DaemonIdentityDirectory::default().target("pending"),
@@ -595,7 +529,6 @@ mod tests {
         let slot = DaemonLinkSlot::default();
         slot.install(old.clone());
         let cancel = CancellationToken::new();
-        let (cleanup, _worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
         let client = DaemonClient {
             link: slot.clone(),
             reverse: true,
@@ -605,10 +538,8 @@ mod tests {
             _lifetime: Arc::new(ConnectionLifetime {
                 cancel,
                 slot: slot.clone(),
-                _identity: super::super::DaemonIdentityDirectory::default().target("test"),
+                identity: super::super::DaemonIdentityDirectory::default().target("test"),
                 task: std::sync::Mutex::new(None),
-                cleanup,
-                cleanup_task: std::sync::Mutex::new(None),
             }),
         };
         let target =
@@ -622,6 +553,7 @@ mod tests {
             path: "unused".into(),
             offset: None,
             limit: 1,
+            encoding: None,
         };
         assert!(resolved.file_read(&request, 1024).await.is_err());
         assert!(Arc::ptr_eq(
@@ -688,7 +620,8 @@ mod tests {
             .await
             .expect("the peer must receive a probe while its reply is held");
         assert!(!task.is_finished());
-        link.request_rotation();
+        assert!(link.begin_rotation());
+        slot.clear(&link);
         tokio::time::timeout(Duration::from_secs(3), task)
             .await
             .expect("rotation must be observed while a probe is pending")

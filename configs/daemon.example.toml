@@ -19,6 +19,7 @@ default_workdir = "/srv/work"
 # --- Identity and broker access ---
 # Omit daemon_id to generate a UUID and save it into this file. state_dir
 # defaults to a directory derived from that ID. Keep both across restarts.
+# Configured identity IDs must use lowercase hyphenated UUID spelling.
 # Omitting allowed_brokers accepts any broker; an empty list is invalid.
 # TLS authenticates broker certificate identities. expected_broker_id is an
 # optional check for reverse connections. Plain TCP identity claims are not auth.
@@ -125,6 +126,7 @@ ca_pem = "/etc/remote-exec/ca.pem"
 # it. Later output can recreate the file. Limits are soft: large output may lose
 # an older prefix, and store pressure reclaims older archives. The per-broker
 # limit above applies alongside total_bytes, including archives from prior runs.
+# Historical transcript layouts require a fresh output directory on upgrade.
 #[exec_output]
 #enabled = true
 #dir = "/var/lib/remote-exec/transcripts"
@@ -138,7 +140,7 @@ ca_pem = "/etc/remote-exec/ca.pem"
 # These waits do not extend ordinary request timeouts.
 #[yield_time.exec_command]
 #default_ms = 10000
-#max_ms = 30000
+#max_ms = 300000
 #min_ms = 250
 
 #[yield_time.write_stdin_poll]
@@ -148,7 +150,7 @@ ca_pem = "/etc/remote-exec/ca.pem"
 
 #[yield_time.write_stdin_input]
 #default_ms = 250
-#max_ms = 30000
+#max_ms = 300000
 #min_ms = 250
 
 # --- Filesystem path rules ---

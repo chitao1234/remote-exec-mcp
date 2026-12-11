@@ -276,28 +276,12 @@ fn build_single_daemon_spec(
             .map(|san| parse_subject_alt_name(san))
             .collect::<anyhow::Result<Vec<_>>>()?;
     }
-    daemon.validate()?;
     Ok(daemon)
 }
 
 fn resolve_dev_init_ca(
     args: &DevInitArgs,
 ) -> anyhow::Result<remote_exec_pki::CertificateAuthority> {
-    let reusing = args.reuse_ca.reuse_ca_from_dir.is_some()
-        || args.reuse_ca.reuse_ca_cert_pem.is_some()
-        || args.reuse_ca.reuse_ca_key_pem.is_some();
-    ensure!(
-        !reusing || (args.ca_key_algorithm.is_none() && args.ca_validity_days.is_none()),
-        "--ca-key-algorithm and --ca-validity-days cannot be used when reusing an existing CA"
-    );
-    if args.reuse_ca.reuse_ca_from_dir.is_some()
-        && (args.reuse_ca.reuse_ca_cert_pem.is_some() || args.reuse_ca.reuse_ca_key_pem.is_some())
-    {
-        anyhow::bail!(
-            "cannot combine --reuse-ca-from-dir with --reuse-ca-cert-pem/--reuse-ca-key-pem"
-        );
-    }
-
     if let Some(dir) = args.reuse_ca.reuse_ca_from_dir.as_ref() {
         return load_ca_from_files(
             &dir.join(remote_exec_pki::CA_CERT_FILENAME),

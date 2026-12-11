@@ -421,6 +421,14 @@ inline path operator/(const path& base, const path& child) {
     return base / child.string();
 }
 
+inline path physical_child(const path& base, const std::string& child_name) {
+    std::string joined = base.string();
+    if (!joined.empty() && joined[joined.size() - 1] != test_native_separator())
+        joined.push_back(test_native_separator());
+    joined += child_name;
+    return path::physical(joined);
+}
+
 inline path name(const std::string& logical) {
     return path::physical(map_logical_path(logical));
 }
@@ -732,7 +740,7 @@ inline void remove_all(const path& target) {
             if (name == "." || name == "..") {
                 continue;
             }
-            remove_all(target / name);
+            remove_all(physical_child(target, name));
         } while (remote_exec_win32::find_next_file_native(handle, &data));
         FindClose(handle);
     }
@@ -850,7 +858,7 @@ inline void remove_all(const path& target) {
         if (name == "." || name == "..") {
             continue;
         }
-        remove_all(target / name);
+        remove_all(physical_child(target, name));
     }
 
     if (::closedir(dir) != 0) {

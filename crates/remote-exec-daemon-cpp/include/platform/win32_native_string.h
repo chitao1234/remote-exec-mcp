@@ -65,7 +65,7 @@ inline NativeString native_from_ascii(const char* value) {
 }
 
 #ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
-inline std::string ansi_from_wide(const std::wstring& wide, const char* context) {
+inline std::string ansi_from_wide(const std::wstring& wide) {
     if (wide.empty()) {
         return std::string();
     }
@@ -82,10 +82,7 @@ inline std::string ansi_from_wide(const std::wstring& wide, const char* context)
         &used_default_char
     );
     if (length <= 0) {
-        throw std::runtime_error(
-            std::string("unable to encode UTF-8 as Windows ANSI for ")
-            + (context == nullptr ? "Win32 call" : context)
-        );
+        throw std::runtime_error("unable to encode Unicode text as Windows ANSI");
     }
 
     std::string ansi;
@@ -102,21 +99,15 @@ inline std::string ansi_from_wide(const std::wstring& wide, const char* context)
         &used_default_char
     );
     if (length <= 0 || static_cast<std::size_t>(length) != ansi.size()) {
-        throw std::runtime_error(
-            std::string("unable to encode UTF-8 as Windows ANSI for ")
-            + (context == nullptr ? "Win32 call" : context)
-        );
+        throw std::runtime_error("unable to encode Unicode text as Windows ANSI");
     }
     if (used_default_char != FALSE) {
-        throw std::runtime_error(
-            std::string("UTF-8 text is not representable in the Windows ANSI code page for ")
-            + (context == nullptr ? "Win32 call" : context)
-        );
+        throw std::runtime_error("Unicode text is not representable in the Windows ANSI code page");
     }
     return ansi;
 }
 
-inline std::wstring wide_from_ansi(const std::string& ansi, const char* context) {
+inline std::wstring wide_from_ansi(const std::string& ansi) {
     if (ansi.empty()) {
         return std::wstring();
     }
@@ -124,10 +115,7 @@ inline std::wstring wide_from_ansi(const std::string& ansi, const char* context)
     int length =
         MultiByteToWideChar(CP_ACP, 0, ansi.data(), static_cast<int>(ansi.size()), nullptr, 0);
     if (length <= 0) {
-        throw std::runtime_error(
-            std::string("unable to decode Windows ANSI text as Unicode for ")
-            + (context == nullptr ? "Win32 call" : context)
-        );
+        throw std::runtime_error("unable to decode Windows ANSI text as Unicode");
     }
 
     std::wstring wide;
@@ -141,10 +129,7 @@ inline std::wstring wide_from_ansi(const std::string& ansi, const char* context)
         static_cast<int>(wide.size())
     );
     if (length <= 0 || static_cast<std::size_t>(length) != wide.size()) {
-        throw std::runtime_error(
-            std::string("unable to decode Windows ANSI text as Unicode for ")
-            + (context == nullptr ? "Win32 call" : context)
-        );
+        throw std::runtime_error("unable to decode Windows ANSI text as Unicode");
     }
     return wide;
 }
@@ -153,12 +138,12 @@ inline std::wstring wide_from_ansi(const std::string& ansi, const char* context)
 inline NativeString native_from_utf8(const std::string& value, const char* context) {
     try {
 #ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
-        return ansi_from_wide(win32_utf8::wide_from_utf8(value), context);
+        return ansi_from_wide(win32_utf8::wide_from_utf8(value));
 #else
         (void)context;
         return win32_utf8::wide_from_utf8(value);
 #endif
-    } catch (const std::exception& ex) {
+    } catch (const std::exception&) {
         throw std::runtime_error(
             std::string("unable to convert UTF-8 text for ")
             + (context == nullptr ? "Win32 call" : context) + ": "
@@ -170,12 +155,12 @@ inline NativeString native_from_utf8(const std::string& value, const char* conte
 inline std::string utf8_from_native(const NativeString& value, const char* context) {
     try {
 #ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
-        return win32_utf8::utf8_from_wide(wide_from_ansi(value, context));
+        return win32_utf8::utf8_from_wide(wide_from_ansi(value));
 #else
         (void)context;
         return win32_utf8::utf8_from_wide(value);
 #endif
-    } catch (const std::exception& ex) {
+    } catch (const std::exception&) {
         throw std::runtime_error(
             std::string("unable to convert Win32 text to UTF-8 for ")
             + (context == nullptr ? "Win32 call" : context) + ": "

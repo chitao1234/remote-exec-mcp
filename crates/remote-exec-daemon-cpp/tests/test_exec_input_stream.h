@@ -123,8 +123,7 @@ inline void test_finite_exec_input_over_mux() {
         finish(short_body);
         const auto short_error =
             decode_tlv<remote_exec::wire::ErrorReply>(response(short_body, MessageKind::Error));
-        TEST_ASSERT(short_error.details.get("reason"));
-        TEST_ASSERT_EQ((extension_string(short_error.details, "reason")), ("stdin_length"));
+        TEST_ASSERT_EQ((short_error.code), ("invalid_non_pty_input"));
         const auto oversized_frame = begin(running.daemon_session_id, 0U);
         write_data(oversized_frame, "x");
         finish(oversized_frame);
@@ -191,16 +190,14 @@ inline void test_finite_exec_input_over_mux() {
                 platform::sleep_ms(5U);
             TEST_ASSERT(!child_log->terminal());
             const auto invalid = begin(child.daemon_session_id, 6U);
-            write_data(invalid, "Ctrl+D");
-            finish(invalid);
             rejected_interrupt(invalid);
             TEST_ASSERT(!child_log->terminal());
-            const auto interrupt = begin(child.daemon_session_id, 6U);
-            write_data(interrupt, "cTr");
-            write_data(interrupt, "L+");
-            write_data(interrupt, "c");
-            finish(interrupt);
-            response(interrupt, MessageKind::ExecWriteResponse);
+            std::uint32_t interrupt;
+            TEST_ASSERT(client.open_stream(&interrupt));
+            remote_exec::wire::ExecInterruptRequest request;
+            request.daemon_session_id = child.daemon_session_id;
+            send_tlv(client, peer.get(), interrupt, MessageKind::ExecInterruptRequest, request);
+            response(interrupt, MessageKind::ExecInterruptResponse);
             const auto result = collect_exec(client, peer.get(), child.daemon_session_id);
             if (ignores_interrupt) {
                 TEST_ASSERT_EQ((result.exit_code), (137));
@@ -210,6 +207,8 @@ inline void test_finite_exec_input_over_mux() {
             }
         }
         start.tty = true;
+        // The initial probe above deliberately uses a non-PTY session; switch
+        // back before exercising normal terminal input semantics.
         start.cmd = "stty -echo; printf 'READY\\n'; IFS= read -r a; IFS= read -r b; printf 'A:%s "
                     "B:%s\\n' \"$a\" \"$b\"";
         const auto tty = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
@@ -331,10 +330,18 @@ inline void test_finite_exec_input_over_mux() {
         const auto windows_output = exec.find_output(windows_child.daemon_session_id);
         TEST_ASSERT(windows_output);
         wait_text(windows_output, "READY");
-        const auto windows_interrupt = begin(windows_child.daemon_session_id, 1U);
-        write_data(windows_interrupt, "\x03");
-        finish(windows_interrupt);
-        response(windows_interrupt, MessageKind::ExecWriteResponse);
+        std::uint32_t windows_interrupt;
+        TEST_ASSERT(client.open_stream(&windows_interrupt));
+        remote_exec::wire::ExecInterruptRequest interrupt_request;
+        interrupt_request.daemon_session_id = windows_child.daemon_session_id;
+        send_tlv(
+            client,
+            peer.get(),
+            windows_interrupt,
+            MessageKind::ExecInterruptRequest,
+            interrupt_request
+        );
+        response(windows_interrupt, MessageKind::ExecInterruptResponse);
         const auto windows_result =
             collect_exec(client, peer.get(), windows_child.daemon_session_id);
         if (windows_result.exit_code == 0)

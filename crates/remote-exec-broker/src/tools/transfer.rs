@@ -61,7 +61,6 @@ pub async fn transfer_files(
     let owner_request = request.clone();
     let outcome = state
         .run_owned_work(async move {
-            let _transfer = owner_state.begin_non_resumable_operation();
             stream::execute_stream_transfer(&owner_state, &owner_request, cancel).await
         })
         .await;

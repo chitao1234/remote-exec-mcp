@@ -153,18 +153,15 @@ private:
 
 } // namespace
 
-bool parse_absolute_path_prefix(const std::string& path, AbsolutePathPrefix* prefix) {
-    if (prefix == nullptr) {
-        return false;
-    }
-    prefix->value.clear();
-    prefix->start = 0;
+bool parse_absolute_path_prefix(const std::string& path, AbsolutePathPrefix& prefix) {
+    prefix.value.clear();
+    prefix.start = 0;
 
     if (path.size() >= 3 && std::isalpha(static_cast<unsigned char>(path[0])) != 0 && path[1] == ':'
         && (path[2] == '\\' || path[2] == '/')) {
-        prefix->value = path.substr(0, 2);
-        prefix->value.push_back('\\');
-        prefix->start = 3;
+        prefix.value = path.substr(0, 2);
+        prefix.value.push_back('\\');
+        prefix.start = 3;
         return true;
     }
     if (path.size() < 2U || !is_separator(path[0]) || !is_separator(path[1]))
@@ -185,10 +182,10 @@ bool parse_absolute_path_prefix(const std::string& path, AbsolutePathPrefix* pre
     const std::size_t root_end = share_end == std::string::npos ? path.size() : share_end;
     if (root_end == share_start)
         return false;
-    prefix->value = path.substr(0U, root_end);
-    std::replace(prefix->value.begin(), prefix->value.end(), '/', '\\');
-    prefix->value.push_back('\\');
-    prefix->start = share_end == std::string::npos ? path.size() : share_end + 1U;
+    prefix.value = path.substr(0U, root_end);
+    std::replace(prefix.value.begin(), prefix.value.end(), '/', '\\');
+    prefix.value.push_back('\\');
+    prefix.start = share_end == std::string::npos ? path.size() : share_end + 1U;
     return true;
 }
 
@@ -293,11 +290,7 @@ bool path_metadata_no_follow(const std::string& path, PathMetadata* metadata) {
     return path_metadata(path, metadata);
 }
 
-bool resolve_followed_path(const std::string& path, std::string* resolved) {
-    if (resolved == nullptr) {
-        errno = EINVAL;
-        return false;
-    }
+bool resolve_followed_path(const std::string& path, std::string& resolved) {
     const remote_exec_win32::NativeString native_path =
         remote_exec_win32::native_from_utf8(path, "resolve destination symlink");
     ScopedKernelHandle file(
@@ -354,7 +347,7 @@ bool resolve_followed_path(const std::string& path, std::string* resolved) {
             return false;
         }
         if (length < buffer.size()) {
-            *resolved = remote_exec_win32::utf8_from_native(
+            resolved = remote_exec_win32::utf8_from_native(
                 remote_exec_win32::NativeString(&buffer[0], length),
                 "resolve destination symlink"
             );
@@ -385,12 +378,8 @@ bool modified_time_ms(const std::string& path, std::uint64_t* time) {
     return true;
 }
 
-bool file_identity(const std::string& path, FileIdentity* identity) {
-    if (identity == nullptr) {
-        errno = EINVAL;
-        return false;
-    }
-    *identity = FileIdentity();
+bool file_identity(const std::string& path, FileIdentity& identity) {
+    identity = FileIdentity();
     (void)path;
     return false;
 }
@@ -418,12 +407,8 @@ bool remove_path(const std::string& path) {
     return false;
 }
 
-bool file_identity_no_follow(const std::string& path, FileIdentity* identity) {
-    if (identity == nullptr) {
-        errno = EINVAL;
-        return false;
-    }
-    *identity = FileIdentity();
+bool file_identity_no_follow(const std::string& path, FileIdentity& identity) {
+    identity = FileIdentity();
     (void)path;
     return false;
 }
@@ -502,12 +487,9 @@ bool set_path_mode(const std::string& path, unsigned int mode) {
 #endif
 }
 
-bool read_symlink_target(const std::string& path, std::string* target) {
-    if (target == nullptr) {
-        errno = EINVAL;
-        return false;
-    }
+bool read_symlink_target(const std::string& path, std::string& target) {
     (void)path;
+    (void)target;
 #ifdef ENOSYS
     errno = ENOSYS;
 #else

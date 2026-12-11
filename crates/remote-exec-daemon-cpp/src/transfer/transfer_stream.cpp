@@ -24,6 +24,8 @@
 #include "transfer_glob.h"
 #include "transfer_paths.h"
 
+using remote_exec::contract::RpcErrorCode;
+
 namespace transfer_stream {
 
 #ifdef REMOTE_EXEC_CPP_TESTING
@@ -48,9 +50,12 @@ void set_lifecycle_observer_for_testing(const std::function<void(bool)>& observe
 
 namespace {
 
+using remote_exec::contract::WarningCode;
+using remote_exec::wire::TransferWarning;
+
 const std::size_t EXPORT_CHUNK_BYTES = 256U * 1024U;
 
-void require_wire_path(const std::string& path, TransferRpcCode code) {
+void require_wire_path(const std::string& path, RpcErrorCode code) {
     if (!utf8_text::valid(reinterpret_cast<const std::uint8_t*>(path.data()), path.size()))
         throw TransferFailure(
             code,
@@ -64,7 +69,7 @@ void require_wire_path(const std::string& path, TransferRpcCode code) {
 std::string wire_path(
     const std::string& native,
     const std::string& codeset,
-    TransferRpcCode code,
+    RpcErrorCode code,
     bool component = false
 ) {
     if (codeset == "UTF-8") {
@@ -93,13 +98,13 @@ std::string native_path(
     const std::string& codeset,
     bool component = false
 ) {
-    require_wire_path(text, TransferRpcCode::DestinationUnsupported);
+    require_wire_path(text, RpcErrorCode::TransferDestinationUnsupported);
     try {
         return component ? path_encoding::component_to_native(text, codeset)
                          : path_encoding::to_native_path(text, codeset);
     } catch (const path_encoding::Error&) {
         throw TransferFailure(
-            TransferRpcCode::DestinationUnsupported,
+            RpcErrorCode::TransferDestinationUnsupported,
             "transfer path cannot be represented in the native filename encoding",
             "reason",
             "filename_encoding"
@@ -109,13 +114,13 @@ std::string native_path(
 }
 
 TransferFailure transfer_io_failure(
-    TransferRpcCode code,
+    RpcErrorCode code,
     const std::string& message,
     const std::string& path,
     const char* phase,
     int native_code
 ) {
-    return TransferFailure(code, message)
+    return TransferFailure(file_io_error_code(native_code, code), message)
         .with_path(path)
         .with_fact("phase", phase)
         .with_errno(native_code);
@@ -123,7 +128,7 @@ TransferFailure transfer_io_failure(
 
 void check_stop(const std::shared_ptr<StopSignal>& stop) {
     if (stop && stop->stopped()) {
-        throw TransferFailure(TransferRpcCode::TransferFailed, "transfer cancelled");
+        throw TransferFailure(RpcErrorCode::TransferFailed, "transfer cancelled");
     }
 }
 
@@ -154,7 +159,7 @@ std::string normalize_relative(const std::string& rel, const std::string& name) 
 
 void validate_component(const std::string& part) {
     if (part.find('\0') != std::string::npos) {
-        throw TransferFailure(TransferRpcCode::BadRequest, "transfer path contains NUL");
+        throw TransferFailure(RpcErrorCode::BadRequest, "transfer path contains NUL");
     }
     validate_native_component(part);
 }
@@ -169,7 +174,7 @@ std::string trim_relative(const std::string& value) {
         if (!part.empty() && part != ".") {
             if (part == "..")
                 throw TransferFailure(
-                    TransferRpcCode::BadRequest,
+                    RpcErrorCode::BadRequest,
                     "transfer entry path escapes its root"
                 );
             validate_component(part);
@@ -184,31 +189,25 @@ std::string trim_relative(const std::string& value) {
     return result;
 }
 
-void warn(
-    std::vector<TransferWarning>* warnings,
-    const std::string& code,
-    const std::string& message
-) {
-    if (warnings != nullptr) {
-        TransferWarning warning;
-        warning.code = code;
-        warning.message = utf8_text::diagnostic(message);
-        append_transfer_warning(*warnings, warning);
-    }
+void warn(std::vector<TransferWarning>& warnings, WarningCode code, const std::string& message) {
+    TransferWarning warning;
+    warning.code = wire_value(code);
+    warning.message = utf8_text::diagnostic(message);
+    append_transfer_warning(warnings, warning);
 }
 
-void add_skipped_unsupported(std::vector<TransferWarning>* warnings, const std::string& display) {
+void add_skipped_unsupported(std::vector<TransferWarning>& warnings, const std::string& display) {
     warn(
         warnings,
-        "transfer_skipped_unsupported_entry",
+        WarningCode::TransferSkippedUnsupportedEntry,
         "Skipped unsupported transfer source entry `" + display + "`."
     );
 }
 
-void add_skipped_symlink(std::vector<TransferWarning>* warnings, const std::string& display) {
+void add_skipped_symlink(std::vector<TransferWarning>& warnings, const std::string& display) {
     warn(
         warnings,
-        "transfer_skipped_symlink",
+        WarningCode::TransferSkippedSymlink,
         "Skipped symlink transfer source entry `" + display + "`."
     );
 }
@@ -264,7 +263,7 @@ remote_exec::wire::RootKind root_kind(
         }
         if (symlink_mode == TransferSymlinkMode::Skip) {
             throw TransferFailure(
-                TransferRpcCode::SourceUnsupported,
+                RpcErrorCode::TransferSourceUnsupported,
                 "transfer source contains skipped symlink `" + path + "`"
             );
         }
@@ -278,7 +277,7 @@ remote_exec::wire::RootKind root_kind(
             }
         }
         throw TransferFailure(
-            TransferRpcCode::SourceUnsupported,
+            RpcErrorCode::TransferSourceUnsupported,
             "transfer source symlink target `" + path + "` is not a regular file or directory"
         );
     }
@@ -289,27 +288,13 @@ remote_exec::wire::RootKind root_kind(
         return remote_exec::wire::RootKind::File;
     }
     throw TransferFailure(
-        TransferRpcCode::SourceUnsupported,
+        RpcErrorCode::TransferSourceUnsupported,
         "transfer source path `" + path + "` is not a regular file or directory"
     );
 }
 
 std::string path_key(const std::string& rel) {
     return trim_relative(rel);
-}
-
-std::vector<remote_exec::wire::TransferWarning> to_wire_warnings(
-    const std::vector<TransferWarning>& warnings
-) {
-    std::vector<remote_exec::wire::TransferWarning> result;
-    result.reserve(warnings.size());
-    for (std::size_t i = 0U; i < warnings.size(); ++i) {
-        remote_exec::wire::TransferWarning warning;
-        warning.code = warnings[i].code;
-        warning.message = warnings[i].message;
-        result.push_back(warning);
-    }
-    return result;
 }
 
 bool contains_path(const std::string& parent, const std::string& child) {
@@ -360,12 +345,12 @@ PreparedExport prepare_export(
     check_stop(stop);
     if (open.compression != remote_exec::wire::TransferCompression::None) {
         throw TransferFailure(
-            TransferRpcCode::CompressionUnsupported,
+            RpcErrorCode::TransferCompressionUnsupported,
             "this daemon does not support transfer compression"
         );
     }
     if (open.sources.empty()) {
-        throw TransferFailure(TransferRpcCode::BadRequest, "transfer has no source roots");
+        throw TransferFailure(RpcErrorCode::BadRequest, "transfer has no source roots");
     }
     PreparedExport result;
     result.limits = config.transfer_limits;
@@ -373,7 +358,7 @@ PreparedExport prepare_export(
     result.filename_encoding = paths.filename_encoding;
     if (open.sources.size() > result.limits.max_entries)
         throw TransferFailure(
-            TransferRpcCode::LimitExceeded,
+            RpcErrorCode::TransferLimitExceeded,
             "transfer roots exceed transfer_limits.max_entries",
             "limit_resource",
             "max_entries"
@@ -395,11 +380,13 @@ PreparedExport prepare_export(
         const std::string source =
             resolve_authorized_transfer_path(paths, open.sources[i], SANDBOX_READ);
         path_utils::PathMetadata metadata;
-        if (!path_utils::path_metadata_no_follow(source, &metadata) || !metadata.exists) {
-            const int native_code = errno;
+        const bool inspected = path_utils::path_metadata_no_follow(source, &metadata);
+        if (!inspected || !metadata.exists) {
+            const int native_code = inspected ? 0 : errno;
+            const bool missing = inspected || native_code == ENOENT;
             throw transfer_io_failure(
-                TransferRpcCode::SourceMissing,
-                "transfer source path does not exist",
+                missing ? RpcErrorCode::TransferSourceMissing : RpcErrorCode::FileReadFailed,
+                "unable to inspect transfer source",
                 source,
                 "source_metadata",
                 native_code
@@ -410,7 +397,7 @@ PreparedExport prepare_export(
         root.name = wire_path(
             basename_of(source),
             paths.filename_encoding,
-            TransferRpcCode::SourceUnsupported,
+            RpcErrorCode::TransferSourceUnsupported,
             true
         );
         transfer_path_limit(result.limits, root.name);
@@ -421,7 +408,7 @@ PreparedExport prepare_export(
                 ? entry_location(source)
                 : actual_components(canonicalize_for_sandbox(source)),
             paths.filename_encoding,
-            TransferRpcCode::SourceUnsupported
+            RpcErrorCode::TransferSourceUnsupported
         );
         result.roots.push_back(root);
         ExportRoot prepared;
@@ -455,20 +442,19 @@ struct ExportDirectoryFrame {
 
 ExportStream::ExportStream(
     const PreparedExport& export_request,
-    const std::vector<std::string>& root_plan,
-    std::vector<TransferWarning> warnings
+    const std::vector<std::string>& root_plan
 )
     : error_(), export_request_(export_request), root_plan_(root_plan),
-      warnings_(std::move(warnings)), matcher_(new transfer_glob::Matcher(export_request.exclude)),
-      dir_stack_(), ancestor_inodes_(), root_index_(0U), root_started_(false),
-      root_entry_emitted_(false), entry_phase_(EntryPhase::None), entry_path_(), file_(nullptr),
-      entry_size_hint_(0U), entry_bytes_(0U), bytes_(0U), entries_(0U),
+      matcher_(new transfer_glob::Matcher(export_request.exclude)), dir_stack_(),
+      ancestor_inodes_(), root_index_(0U), root_started_(false), root_entry_emitted_(false),
+      entry_phase_(EntryPhase::None), entry_path_(), file_(nullptr), entry_size_hint_(0U),
+      entry_bytes_(0U), bytes_(0U), entries_(0U),
       max_bytes_(export_request.limits.max_archive_bytes),
       max_entry_bytes_(export_request.limits.max_entry_bytes), pending_entries_(0U),
       complete_(false) {
     if (root_plan_.size() != export_request_.prepared.size()) {
         throw TransferFailure(
-            TransferRpcCode::Internal,
+            RpcErrorCode::Internal,
             "destination root plan does not match source roots"
         );
     }
@@ -494,7 +480,7 @@ bool ExportStream::begin_next_root(ExportStep* step) {
         step->complete.directories = 0U;
         step->complete.bytes = bytes_;
         step->complete.destination_state = remote_exec::wire::DestinationState::Merged;
-        step->complete.warnings = to_wire_warnings(warnings_);
+        step->complete.warnings = std::move(warnings_);
         complete_ = true;
         return true;
     }
@@ -540,7 +526,7 @@ bool ExportStream::next_entry(ExportStep* step) {
             wire_relative = wire_path(
                 relative,
                 export_request_.filename_encoding,
-                TransferRpcCode::SourceUnsupported
+                RpcErrorCode::TransferSourceUnsupported
             );
             if ((child.is_directory && matcher_->is_excluded_directory(wire_relative))
                 || (!child.is_directory && matcher_->is_excluded_path(wire_relative)))
@@ -553,7 +539,8 @@ bool ExportStream::next_entry(ExportStep* step) {
         if (!path_utils::path_metadata_no_follow(path, &metadata)) {
             const int native_code = errno;
             throw transfer_io_failure(
-                native_code == ENOENT ? TransferRpcCode::SourceMissing : TransferRpcCode::Internal,
+                native_code == ENOENT ? RpcErrorCode::TransferSourceMissing
+                                      : RpcErrorCode::FileReadFailed,
                 "unable to inspect transfer source",
                 path,
                 "source_metadata",
@@ -562,15 +549,15 @@ bool ExportStream::next_entry(ExportStep* step) {
         }
         if (metadata.is_symlink) {
             if (export_request_.symlink_mode == TransferSymlinkMode::Skip) {
-                add_skipped_symlink(&warnings_, wire_relative);
+                add_skipped_symlink(warnings_, wire_relative);
                 continue;
             }
             if (export_request_.symlink_mode == TransferSymlinkMode::Preserve) {
                 std::string target;
-                if (!path_utils::read_symlink_target(path, &target)) {
+                if (!path_utils::read_symlink_target(path, target)) {
                     const int native_code = errno;
                     throw transfer_io_failure(
-                        TransferRpcCode::Internal,
+                        RpcErrorCode::FileReadFailed,
                         "unable to read transfer source symlink",
                         path,
                         "source_readlink",
@@ -580,7 +567,7 @@ bool ExportStream::next_entry(ExportStep* step) {
                 const auto wire_target = wire_path(
                     target,
                     export_request_.filename_encoding,
-                    TransferRpcCode::SourceUnsupported
+                    RpcErrorCode::TransferSourceUnsupported
                 );
                 step->kind = ExportStep::EntryStart;
                 step->entry_start = remote_exec::wire::EntryStart();
@@ -594,8 +581,8 @@ bool ExportStream::next_entry(ExportStep* step) {
             if (!path_utils::path_metadata(path, &metadata)) {
                 const int native_code = errno;
                 throw transfer_io_failure(
-                    native_code == ENOENT ? TransferRpcCode::SourceMissing
-                                          : TransferRpcCode::Internal,
+                    native_code == ENOENT ? RpcErrorCode::TransferSourceMissing
+                                          : RpcErrorCode::FileReadFailed,
                     "unable to follow transfer source",
                     path,
                     "source_metadata",
@@ -606,13 +593,13 @@ bool ExportStream::next_entry(ExportStep* step) {
         if (metadata.is_directory) {
             if (depth > 256U) {
                 throw TransferFailure(
-                    TransferRpcCode::SourceUnsupported,
+                    RpcErrorCode::TransferSourceUnsupported,
                     "transfer source directory nesting is too deep"
                 );
             }
             path_utils::FileIdentity identity;
             const bool has_identity = export_request_.symlink_mode == TransferSymlinkMode::Follow
-                                      && path_utils::file_identity(path, &identity)
+                                      && path_utils::file_identity(path, identity)
                                       && identity.valid;
             const std::pair<unsigned long long, unsigned long long> key(
                 identity.device,
@@ -620,7 +607,7 @@ bool ExportStream::next_entry(ExportStep* step) {
             );
             if (has_identity && ancestor_inodes_.count(key) != 0U) {
                 throw TransferFailure(
-                    TransferRpcCode::SourceUnsupported,
+                    RpcErrorCode::TransferSourceUnsupported,
                     "transfer source contains a symlink cycle at `" + path + "`",
                     "reason",
                     "symlink_cycle"
@@ -637,12 +624,12 @@ bool ExportStream::next_entry(ExportStep* step) {
                         wire_path(
                             normalize_relative(relative, name),
                             export_request_.filename_encoding,
-                            TransferRpcCode::SourceUnsupported
+                            RpcErrorCode::TransferSourceUnsupported
                         )
                     );
                     if (pending_entries_ >= export_request_.limits.max_entries) {
                         throw TransferFailure(
-                            TransferRpcCode::LimitExceeded,
+                            RpcErrorCode::TransferLimitExceeded,
                             "transfer pending directory metadata exceeds "
                             "transfer_limits.max_entries",
                             "limit_resource",
@@ -668,7 +655,7 @@ bool ExportStream::next_entry(ExportStep* step) {
             return true;
         }
         if (!metadata.is_regular_file) {
-            add_skipped_unsupported(&warnings_, wire_relative);
+            add_skipped_unsupported(warnings_, wire_relative);
             continue;
         }
         check_stop(export_request_.stop);
@@ -676,7 +663,8 @@ bool ExportStream::next_entry(ExportStep* step) {
         if (file_ == nullptr) {
             const int native_code = errno;
             throw transfer_io_failure(
-                native_code == ENOENT ? TransferRpcCode::SourceMissing : TransferRpcCode::Internal,
+                native_code == ENOENT ? RpcErrorCode::TransferSourceMissing
+                                      : RpcErrorCode::FileReadFailed,
                 "unable to open transfer source file",
                 path,
                 "source_open",
@@ -700,7 +688,7 @@ void ExportStream::start_entry(const std::string& relative) {
     transfer_path_limit(export_request_.limits, relative);
     if (entries_ >= export_request_.limits.max_entries) {
         throw TransferFailure(
-            TransferRpcCode::LimitExceeded,
+            RpcErrorCode::TransferLimitExceeded,
             "transfer exceeds transfer_limits.max_entries",
             "limit_resource",
             "max_entries"
@@ -711,7 +699,6 @@ void ExportStream::start_entry(const std::string& relative) {
 
 bool ExportStream::next(ExportStep* step, std::string* error) {
     (void)error;
-    check_stop(export_request_.stop);
     if (complete_) {
         return false;
     }
@@ -729,20 +716,22 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
             if (entry_phase_ == EntryPhase::File) {
                 const std::uint64_t remaining_hint =
                     entry_size_hint_ > entry_bytes_ ? entry_size_hint_ - entry_bytes_ : 0U;
-                const std::size_t wanted =
-                    remaining_hint > 0U
-                        ? static_cast<std::size_t>(
-                              std::min<std::uint64_t>(remaining_hint, EXPORT_CHUNK_BYTES)
-                          )
-                        : (entry_bytes_ == entry_size_hint_ ? 1U : EXPORT_CHUNK_BYTES);
-                std::vector<std::uint8_t> buffer(wanted);
-                const std::size_t received =
-                    stdio_retry::fread_some(file_, reinterpret_cast<char*>(buffer.data()), wanted);
+                // Give the last hinted block room to reach EOF in the same
+                // read. Any further data uses the normal chunk size.
+                const auto wanted = remaining_hint && remaining_hint < EXPORT_CHUNK_BYTES
+                                        ? static_cast<std::size_t>(remaining_hint) + 1U
+                                        : EXPORT_CHUNK_BYTES;
+                std::vector<std::uint8_t> buffer(std::feof(file_) ? 0U : wanted);
+                const auto received = stdio_retry::fread_some(
+                    file_,
+                    reinterpret_cast<char*>(buffer.data()),
+                    buffer.size()
+                );
                 if (received == 0U) {
                     if (std::ferror(file_)) {
                         const int native_code = errno;
                         throw transfer_io_failure(
-                            TransferRpcCode::Internal,
+                            RpcErrorCode::FileReadFailed,
                             "unable to read transfer source file",
                             entry_path_,
                             "source_read",
@@ -753,8 +742,8 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
                     file_ = nullptr;
                     if (entry_bytes_ != entry_size_hint_) {
                         warn(
-                            &warnings_,
-                            "transfer_source_size_changed",
+                            warnings_,
+                            WarningCode::TransferSourceSizeChanged,
                             "Source entry `" + entry_path_ + "` reported "
                                 + std::to_string(entry_size_hint_) + " bytes but transferred "
                                 + std::to_string(entry_bytes_) + " bytes."
@@ -767,7 +756,7 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
                 }
                 if (entry_bytes_ > max_entry_bytes_ || received > max_entry_bytes_ - entry_bytes_) {
                     throw TransferFailure(
-                        TransferRpcCode::LimitExceeded,
+                        RpcErrorCode::TransferLimitExceeded,
                         "transfer entry exceeds transfer_limits.max_entry_bytes",
                         "limit_resource",
                         "max_entry_bytes"
@@ -775,7 +764,7 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
                 }
                 if (bytes_ > max_bytes_ || received > max_bytes_ - bytes_) {
                     throw TransferFailure(
-                        TransferRpcCode::LimitExceeded,
+                        RpcErrorCode::TransferLimitExceeded,
                         "transfer exceeds transfer_limits.max_archive_bytes",
                         "limit_resource",
                         "max_archive_bytes"
@@ -829,18 +818,18 @@ PreparedImport prepare_import(
 ) {
     check_stop(stop);
     if (open.roots.empty()) {
-        throw TransferFailure(TransferRpcCode::BadRequest, "transfer has no source roots");
+        throw TransferFailure(RpcErrorCode::BadRequest, "transfer has no source roots");
     }
     if (open.compression != remote_exec::wire::TransferCompression::None) {
         throw TransferFailure(
-            TransferRpcCode::CompressionUnsupported,
+            RpcErrorCode::TransferCompressionUnsupported,
             "this daemon does not support transfer compression"
         );
     }
     PreparedImport plan;
     if (open.roots.size() > config.transfer_limits.max_entries)
         throw TransferFailure(
-            TransferRpcCode::LimitExceeded,
+            RpcErrorCode::TransferLimitExceeded,
             "transfer roots exceed transfer_limits.max_entries",
             "limit_resource",
             "max_entries"
@@ -880,16 +869,16 @@ PreparedImport prepare_import(
         && destination_symlink_mode == remote_exec::wire::TransferDestinationSymlinkMode::Follow
         && plan.overwrite == TransferOverwrite::Fail) {
         throw TransferFailure(
-            TransferRpcCode::DestinationExists,
+            RpcErrorCode::TransferDestinationExists,
             "destination entry conflicts with an existing entry"
         );
     }
     if (destination_is_symlink
         && destination_symlink_mode == remote_exec::wire::TransferDestinationSymlinkMode::Follow) {
         std::string followed_path;
-        if (!path_utils::resolve_followed_path(destination, &followed_path)) {
+        if (!path_utils::resolve_followed_path(destination, followed_path)) {
             throw TransferFailure(
-                TransferRpcCode::DestinationUnsupported,
+                RpcErrorCode::TransferDestinationUnsupported,
                 "unable to resolve destination symlink target"
             );
         }
@@ -897,7 +886,7 @@ PreparedImport prepare_import(
         if (!path_utils::path_metadata_no_follow(destination, &destination_metadata)
             || (!destination_metadata.is_directory && !destination_metadata.is_regular_file)) {
             throw TransferFailure(
-                TransferRpcCode::DestinationUnsupported,
+                RpcErrorCode::TransferDestinationUnsupported,
                 "destination symlink does not target a regular file or directory"
             );
         }
@@ -914,7 +903,7 @@ PreparedImport prepare_import(
         && open.mode == remote_exec::wire::TransferMode::Auto && open.roots.size() == 1U
         && open.roots[0].kind == remote_exec::wire::RootKind::Directory && !destination_is_dir) {
         throw TransferFailure(
-            TransferRpcCode::DestinationUnsupported,
+            RpcErrorCode::TransferDestinationUnsupported,
             "auto transfer cannot copy a directory source to a file destination"
         );
     }
@@ -924,7 +913,7 @@ PreparedImport prepare_import(
     if (requested_mode == remote_exec::wire::TransferMode::Exact) {
         if (open.roots.size() != 1U) {
             throw TransferFailure(
-                TransferRpcCode::BadRequest,
+                RpcErrorCode::BadRequest,
                 "exact transfer destination accepts one source root"
             );
         }
@@ -932,7 +921,7 @@ PreparedImport prepare_import(
     } else if (requested_mode == remote_exec::wire::TransferMode::IntoDirectory) {
         if (destination_existed && !destination_is_dir) {
             throw TransferFailure(
-                TransferRpcCode::DestinationUnsupported,
+                RpcErrorCode::TransferDestinationUnsupported,
                 "into_directory destination must be a directory"
             );
         }
@@ -943,7 +932,7 @@ PreparedImport prepare_import(
         } else {
             if (open.roots.size() != 1U) {
                 throw TransferFailure(
-                    TransferRpcCode::BadRequest,
+                    RpcErrorCode::BadRequest,
                     "auto transfer destination accepts one source root unless the destination is a "
                     "directory"
                 );
@@ -961,7 +950,7 @@ PreparedImport prepare_import(
             if (name.empty() || name == "." || name == ".."
                 || name.find('/') != std::string::npos) {
                 throw TransferFailure(
-                    TransferRpcCode::BadRequest,
+                    RpcErrorCode::BadRequest,
                     "source root name is not a valid destination name"
                 );
             }
@@ -979,11 +968,13 @@ PreparedImport prepare_import(
     for (std::size_t i = 0U; i < plan.root_paths.size(); ++i) {
         check_stop(stop);
         const std::string position = entry_location(plan.root_paths[i]);
-        (void)wire_path(position, paths.filename_encoding, TransferRpcCode::DestinationUnsupported);
+        (
+            void
+        )wire_path(position, paths.filename_encoding, RpcErrorCode::TransferDestinationUnsupported);
         for (const auto& previous : positions) {
             if (paths_overlap(position, previous)) {
                 throw TransferFailure(
-                    TransferRpcCode::DestinationExists,
+                    RpcErrorCode::TransferDestinationExists,
                     "transfer destination roots overlap"
                 );
             }
@@ -996,7 +987,7 @@ PreparedImport prepare_import(
             if (!root.source_path.has
                 || !transfer_filesystem::is_absolute_path(root.source_path.value)) {
                 throw TransferFailure(
-                    TransferRpcCode::BadRequest,
+                    RpcErrorCode::BadRequest,
                     "same-endpoint transfer requires an absolute source root path"
                 );
             }
@@ -1007,18 +998,18 @@ PreparedImport prepare_import(
             for (std::size_t i = 0U; i < positions.size(); ++i) {
                 if (paths_overlap(source, positions[i])) {
                     throw TransferFailure(
-                        TransferRpcCode::DestinationExists,
+                        RpcErrorCode::TransferDestinationExists,
                         "transfer source and destination roots overlap on the same endpoint"
                     );
                 }
                 path_utils::FileIdentity source_id, destination_id;
                 if (root.kind == remote_exec::wire::RootKind::File
-                    && path_utils::file_identity_no_follow(source, &source_id)
-                    && path_utils::file_identity_no_follow(positions[i], &destination_id)
+                    && path_utils::file_identity_no_follow(source, source_id)
+                    && path_utils::file_identity_no_follow(positions[i], destination_id)
                     && source_id.device == destination_id.device
                     && source_id.file == destination_id.file) {
                     throw TransferFailure(
-                        TransferRpcCode::DestinationExists,
+                        RpcErrorCode::TransferDestinationExists,
                         "transfer source and destination identify the same file"
                     );
                 }
@@ -1037,7 +1028,7 @@ PreparedImport prepare_import(
     if (!parent.empty() && !path_exists_no_follow(parent)) {
         if (!plan.create_parent) {
             throw TransferFailure(
-                TransferRpcCode::ParentMissing,
+                RpcErrorCode::TransferParentMissing,
                 "destination parent `" + parent + "` does not exist"
             );
         }
@@ -1048,14 +1039,14 @@ PreparedImport prepare_import(
     plan.accept.resolved_destination = wire_path(
         plan.root_paths.size() == 1U ? plan.root_paths[0] : destination,
         paths.filename_encoding,
-        TransferRpcCode::DestinationUnsupported
+        RpcErrorCode::TransferDestinationUnsupported
     );
     plan.accept.compression = remote_exec::wire::TransferCompression::None;
     for (std::size_t i = 0U; i < plan.root_paths.size(); ++i) {
         plan.accept.root_plan.push_back(wire_path(
             basename_of(plan.root_paths[i]),
             paths.filename_encoding,
-            TransferRpcCode::DestinationUnsupported,
+            RpcErrorCode::TransferDestinationUnsupported,
             true
         ));
     }
@@ -1097,8 +1088,8 @@ void ImportWriter::close_current(bool checked) {
     if (checked && (flush_failed || close_failed)) {
         const int native_code = flush_failed ? flush_error : close_error;
         throw transfer_io_failure(
-            TransferRpcCode::Internal,
-            "unable to close destination file",
+            RpcErrorCode::FileWriteFailed,
+            flush_failed ? "unable to flush destination file" : "unable to close destination file",
             current_path_,
             flush_failed ? "destination_flush" : "destination_close",
             native_code
@@ -1109,7 +1100,7 @@ void ImportWriter::close_current(bool checked) {
         if (!path_utils::set_path_mode(current_path_, current_mode_)) {
             const int native_code = errno;
             throw transfer_io_failure(
-                TransferRpcCode::Internal,
+                RpcErrorCode::FileWriteFailed,
                 "unable to set destination file mode",
                 current_path_,
                 "destination_mode",
@@ -1121,7 +1112,7 @@ void ImportWriter::close_current(bool checked) {
 
 void ImportWriter::check_active() const {
     if (finished_) {
-        throw TransferFailure(TransferRpcCode::BadRequest, "transfer writer already finished");
+        throw TransferFailure(RpcErrorCode::BadRequest, "transfer writer already finished");
     }
     check_stop(plan_.stop);
 }
@@ -1135,24 +1126,24 @@ void ImportWriter::commit_current_root() {
     committed_roots_.push_back(wire_path(
         plan_.root_paths[current_root_],
         plan_.filename_encoding,
-        TransferRpcCode::DestinationUnsupported
+        RpcErrorCode::TransferDestinationUnsupported
     ));
 }
 
 void ImportWriter::begin_root(std::uint32_t root_index, const std::string& name) {
     check_active();
     if (entry_phase_ != EntryPhase::None || current_file_ != nullptr) {
-        throw TransferFailure(TransferRpcCode::BadRequest, "transfer root changed during an entry");
+        throw TransferFailure(RpcErrorCode::BadRequest, "transfer root changed during an entry");
     }
     if (root_index >= plan_.root_paths.size()) {
-        throw TransferFailure(TransferRpcCode::BadRequest, "transfer referenced an unknown root");
+        throw TransferFailure(RpcErrorCode::BadRequest, "transfer referenced an unknown root");
     }
     if (roots_started_[root_index]) {
-        throw TransferFailure(TransferRpcCode::BadRequest, "transfer root started twice");
+        throw TransferFailure(RpcErrorCode::BadRequest, "transfer root started twice");
     }
     if (root_index >= plan_.accept.root_plan.size() || plan_.accept.root_plan[root_index] != name) {
         throw TransferFailure(
-            TransferRpcCode::BadRequest,
+            RpcErrorCode::BadRequest,
             "transfer root name does not match the plan"
         );
     }
@@ -1160,7 +1151,7 @@ void ImportWriter::begin_root(std::uint32_t root_index, const std::string& name)
     for (std::size_t i = 0U; i < roots_started_.size(); ++i) {
         if (roots_started_[i] && paths_overlap(position, entry_location(plan_.root_paths[i]))) {
             throw TransferFailure(
-                TransferRpcCode::DestinationExists,
+                RpcErrorCode::TransferDestinationExists,
                 "transfer destination roots identify the same entry"
             );
         }
@@ -1173,15 +1164,14 @@ void ImportWriter::begin_root(std::uint32_t root_index, const std::string& name)
     has_current_root_ = true;
 }
 
-void ImportWriter::ensure_parent(const std::string& path) {
-    check_active();
+bool ImportWriter::ensure_parent(const std::string& path) {
     const std::string parent = parent_of(path);
-    if (parent.empty() || path_exists_no_follow(parent)) {
-        return;
-    }
+    if (parent.empty() || path_exists_no_follow(parent))
+        return false;
     check_active();
     modified_ = true;
     path_utils::create_parent_directories(path);
+    return true;
 }
 
 void ImportWriter::remove_existing(const std::string& path) {
@@ -1198,26 +1188,26 @@ void ImportWriter::remove_existing(const std::string& path) {
 void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
     check_active();
     if (entry_phase_ != EntryPhase::None || current_file_ != nullptr) {
-        throw TransferFailure(TransferRpcCode::BadRequest, "transfer entry already open");
+        throw TransferFailure(RpcErrorCode::BadRequest, "transfer entry already open");
     }
     const std::size_t index = entry.root_index;
     if (index >= plan_.root_paths.size() || !roots_started_[index] || !has_current_root_
         || index != current_root_) {
         throw TransferFailure(
-            TransferRpcCode::BadRequest,
+            RpcErrorCode::BadRequest,
             "transfer entry referenced an inactive root"
         );
     }
     transfer_path_limit(plan_.limits, entry.rel_path);
     if (accepted_entries_ >= plan_.limits.max_entries)
         throw TransferFailure(
-            TransferRpcCode::LimitExceeded,
+            RpcErrorCode::TransferLimitExceeded,
             "transfer exceeds transfer_limits.max_entries",
             "limit_resource",
             "max_entries"
         );
     if (transfer_filesystem::is_absolute_path(entry.rel_path)) {
-        throw TransferFailure(TransferRpcCode::BadRequest, "transfer entry path must be relative");
+        throw TransferFailure(RpcErrorCode::BadRequest, "transfer entry path must be relative");
     }
     // Validate and convert every incoming name before any destination mutation.
     // Seen/replace keys use native bytes, never the UTF-8 presentation spelling.
@@ -1226,14 +1216,14 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
     std::string symlink_target;
     if (entry.kind == remote_exec::wire::EntryKind::Symlink) {
         if (!entry.symlink_target.has)
-            throw TransferFailure(TransferRpcCode::BadRequest, "symlink entry is missing a target");
+            throw TransferFailure(RpcErrorCode::BadRequest, "symlink entry is missing a target");
         symlink_target = native_path(entry.symlink_target.value, plan_.filename_encoding);
     }
-    const std::string rel = entry_key(index, native_relative);
+    std::string rel = entry_key(index, native_relative);
     std::set<std::string>& written = written_[index];
     if (written.find(rel) != written.end()) {
         throw TransferFailure(
-            TransferRpcCode::DestinationExists,
+            RpcErrorCode::TransferDestinationExists,
             "duplicate transfer entry `" + entry.rel_path + "`"
         );
     }
@@ -1243,7 +1233,7 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
     if (plan_.authorizer) {
         plan_.authorizer(path);
     }
-    ensure_parent(path);
+    const bool created_parents = ensure_parent(path);
     current_path_ = path;
     current_rel_ = rel;
     current_written_ = 0U;
@@ -1251,34 +1241,35 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
     current_mode_ = entry.mode.has ? entry.mode.value : 0U;
 
     if (entry.kind == remote_exec::wire::EntryKind::Directory) {
-        if (path_exists_no_follow(path) && !is_directory_no_follow(path)) {
-            path_utils::PathMetadata existing;
-            (void)path_utils::path_metadata_no_follow(path, &existing);
+        path_utils::PathMetadata existing;
+        bool exists = path_utils::path_metadata_no_follow(path, &existing);
+        if (exists && (!existing.is_directory || existing.is_symlink)) {
             if (plan_.overwrite == TransferOverwrite::Fail
                 || (!existing.is_symlink && plan_.overwrite != TransferOverwrite::Replace)) {
                 throw TransferFailure(
-                    TransferRpcCode::DestinationExists,
+                    RpcErrorCode::TransferDestinationExists,
                     "destination entry `" + path + "` conflicts with an existing entry"
                 );
             }
             remove_existing(path);
-        } else if (path_exists_no_follow(path) && plan_.overwrite == TransferOverwrite::Fail) {
+            exists = false;
+        } else if (exists && plan_.overwrite == TransferOverwrite::Fail) {
             throw TransferFailure(
-                TransferRpcCode::DestinationExists,
+                RpcErrorCode::TransferDestinationExists,
                 "destination entry `" + path + "` already exists"
             );
         }
-        check_active();
-        if (!path_exists_no_follow(path)) {
+        if (!exists) {
+            check_active();
             modified_ = true;
+            transfer_filesystem::make_directory_if_missing(path);
         }
-        transfer_filesystem::make_directory_if_missing(path);
     } else if (entry.kind == remote_exec::wire::EntryKind::File) {
         path_utils::PathMetadata existing;
         if (path_utils::path_metadata_no_follow(path, &existing)) {
             if (plan_.overwrite == TransferOverwrite::Fail) {
                 throw TransferFailure(
-                    TransferRpcCode::DestinationExists,
+                    RpcErrorCode::TransferDestinationExists,
                     "destination entry `" + path + "` already exists"
                 );
             }
@@ -1287,7 +1278,7 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
             } else if (existing.is_directory) {
                 if (plan_.overwrite != TransferOverwrite::Replace) {
                     throw TransferFailure(
-                        TransferRpcCode::DestinationExists,
+                        RpcErrorCode::TransferDestinationExists,
                         "destination entry `" + path + "` conflicts with an existing entry"
                     );
                 }
@@ -1300,7 +1291,7 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
         if (current_file_ == nullptr) {
             const int native_code = errno;
             throw transfer_io_failure(
-                TransferRpcCode::Internal,
+                RpcErrorCode::FileWriteFailed,
                 "unable to create destination file",
                 path,
                 "destination_open",
@@ -1313,7 +1304,7 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
                 || (is_directory_no_follow(path)
                     && plan_.overwrite != TransferOverwrite::Replace)) {
                 throw TransferFailure(
-                    TransferRpcCode::DestinationExists,
+                    RpcErrorCode::TransferDestinationExists,
                     "destination entry `" + path + "` already exists"
                 );
             }
@@ -1323,16 +1314,25 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
         modified_ = true;
         if (!path_utils::create_symlink(symlink_target, path)) {
             throw TransferFailure(
-                TransferRpcCode::DestinationUnsupported,
+                RpcErrorCode::TransferDestinationUnsupported,
                 "destination symlink `" + path + "` is not supported on this host"
             );
         }
     }
     ++accepted_entries_;
     // Entry keys, seen sets and pending modes share the admitted entry budget.
-    if (!rel.empty())
+    if (!rel.empty()) {
         names_->remember(path);
-    written.insert(entry_key(index, rel));
+        if (created_parents) {
+            // Implicit parents can acquire native spellings during creation.
+            rel = entry_key(index, rel);
+        } else {
+            const auto separator = rel.find_last_of('/');
+            const auto leaf = separator == std::string::npos ? 0U : separator + 1U;
+            rel.replace(leaf, std::string::npos, names_->actual(path));
+        }
+    }
+    written.insert(std::move(rel));
     entry_phase_ = entry.kind == remote_exec::wire::EntryKind::Directory ? EntryPhase::Directory
                    : entry.kind == remote_exec::wire::EntryKind::File    ? EntryPhase::File
                                                                          : EntryPhase::Symlink;
@@ -1352,7 +1352,7 @@ std::string ImportWriter::entry_key(std::size_t index, const std::string& relati
         path_utils::PathMetadata parent;
         if (path_utils::path_metadata_no_follow(directory, &parent) && parent.is_symlink) {
             throw TransferFailure(
-                TransferRpcCode::BadRequest,
+                RpcErrorCode::BadRequest,
                 "transfer entry traverses an existing destination symlink `" + directory + "`"
             );
         }
@@ -1366,60 +1366,38 @@ std::string ImportWriter::entry_key(std::size_t index, const std::string& relati
 }
 
 void ImportWriter::data(const std::vector<std::uint8_t>& bytes) {
-    data(ByteView(bytes.data(), bytes.size()));
+    validate_data_length(bytes.size());
+    write_data(ByteView(bytes.data(), bytes.size()));
 }
 void ImportWriter::validate_data_length(std::uint64_t length) const {
     check_active();
     if (entry_phase_ != EntryPhase::File || current_file_ == nullptr)
-        throw TransferFailure(TransferRpcCode::BadRequest, "transfer data has no open file entry");
+        throw TransferFailure(RpcErrorCode::BadRequest, "transfer data has no open file entry");
     if (current_written_ > plan_.limits.max_entry_bytes
         || length > plan_.limits.max_entry_bytes - current_written_)
         throw TransferFailure(
-            TransferRpcCode::LimitExceeded,
+            RpcErrorCode::TransferLimitExceeded,
             "transfer entry exceeds transfer_limits.max_entry_bytes",
             "limit_resource",
             "max_entry_bytes"
         );
     if (bytes_ > plan_.limits.max_archive_bytes || length > plan_.limits.max_archive_bytes - bytes_)
         throw TransferFailure(
-            TransferRpcCode::LimitExceeded,
+            RpcErrorCode::TransferLimitExceeded,
             "transfer archive byte limit exceeded",
             "limit_resource",
             "max_archive_bytes"
         );
 }
-void ImportWriter::data(const OwnedBytes& bytes) {
-    validate_data_length(bytes.size());
-    bytes.for_each([this](ByteView part) { data(part); });
+void ImportWriter::data(const OwnedBytes& bytes, std::uint64_t length_to_check) {
+    // At the first piece, check the whole envelope before writing any bytes.
+    validate_data_length(std::max<std::uint64_t>(length_to_check, bytes.size()));
+    bytes.for_each([this](ByteView part) { write_data(part); });
 }
-void ImportWriter::data(ByteView bytes) {
-    check_active();
-    if (entry_phase_ != EntryPhase::File || current_file_ == nullptr) {
-        throw TransferFailure(
-            TransferRpcCode::BadRequest,
-            "transfer data arrived without a file entry"
-        );
-    }
-    if (current_written_ > plan_.limits.max_entry_bytes
-        || bytes.size > plan_.limits.max_entry_bytes - current_written_)
-        throw TransferFailure(
-            TransferRpcCode::LimitExceeded,
-            "transfer entry exceeds transfer_limits.max_entry_bytes",
-            "limit_resource",
-            "max_entry_bytes"
-        );
-    if (bytes_ > plan_.limits.max_archive_bytes
-        || bytes.size > plan_.limits.max_archive_bytes - bytes_) {
-        throw TransferFailure(
-            TransferRpcCode::LimitExceeded,
-            "transfer exceeds transfer_limits.max_archive_bytes",
-            "limit_resource",
-            "max_archive_bytes"
-        );
-    }
+void ImportWriter::write_data(ByteView bytes) {
     std::size_t offset = 0U;
     while (offset < bytes.size) {
-        check_active();
+        check_stop(plan_.stop);
         errno = 0;
         const std::size_t accepted = std::fwrite(
             bytes.data + offset,
@@ -1441,7 +1419,7 @@ void ImportWriter::data(ByteView bytes) {
         if (accepted == 0U || std::ferror(current_file_)) {
             const int native_code = errno;
             throw transfer_io_failure(
-                TransferRpcCode::Internal,
+                RpcErrorCode::FileWriteFailed,
                 "unable to write destination file",
                 current_path_,
                 "destination_write",
@@ -1454,7 +1432,7 @@ void ImportWriter::data(ByteView bytes) {
 void ImportWriter::end_entry() {
     check_active();
     if (entry_phase_ == EntryPhase::None) {
-        throw TransferFailure(TransferRpcCode::BadRequest, "transfer entry ended without starting");
+        throw TransferFailure(RpcErrorCode::BadRequest, "transfer entry ended without starting");
     }
     if (entry_phase_ == EntryPhase::File) {
         close_current(true);
@@ -1545,7 +1523,7 @@ void ImportWriter::finalize_directories(std::size_t index, bool best_effort) {
             if (!path_utils::set_path_mode(directory.path, directory.mode.value)) {
                 const int native_code = errno;
                 const auto failure = transfer_io_failure(
-                    TransferRpcCode::Internal,
+                    RpcErrorCode::FileWriteFailed,
                     "unable to set destination directory mode",
                     directory.path,
                     "destination_mode",
@@ -1553,10 +1531,7 @@ void ImportWriter::finalize_directories(std::size_t index, bool best_effort) {
                 );
                 if (!best_effort)
                     throw failure;
-                remote_exec::wire::TransferWarning warning;
-                warning.code = "transfer_directory_mode_cleanup_failed";
-                warning.message = failure.what();
-                append_transfer_warning(warnings_, warning);
+                warn(warnings_, WarningCode::TransferDirectoryModeCleanupFailed, failure.what());
                 pending.pop_back();
                 continue;
             }
@@ -1584,11 +1559,11 @@ remote_exec::wire::TransferComplete ImportWriter::summary(
 remote_exec::wire::TransferComplete ImportWriter::finish() {
     check_active();
     if (entry_phase_ != EntryPhase::None || current_file_ != nullptr) {
-        throw TransferFailure(TransferRpcCode::BadRequest, "transfer ended during an open entry");
+        throw TransferFailure(RpcErrorCode::BadRequest, "transfer ended during an open entry");
     }
     if (std::find(roots_started_.begin(), roots_started_.end(), false) != roots_started_.end()) {
         throw TransferFailure(
-            TransferRpcCode::BadRequest,
+            RpcErrorCode::BadRequest,
             "transfer ended before every source root arrived"
         );
     }
@@ -1600,7 +1575,7 @@ remote_exec::wire::TransferComplete ImportWriter::finish() {
             committed_roots_.push_back(wire_path(
                 plan_.root_paths[i],
                 plan_.filename_encoding,
-                TransferRpcCode::DestinationUnsupported
+                RpcErrorCode::TransferDestinationUnsupported
             ));
         }
         has_current_root_ = false;

@@ -29,7 +29,8 @@ std::vector<std::uint8_t> make_header(
     header.flags = flags;
     header.stream_id = stream_id;
     header.length = length;
-    return encode_frame_header(header);
+    const auto bytes = encode_frame_header(header);
+    return std::vector<std::uint8_t>(bytes.begin(), bytes.end());
 }
 
 void feed(Connection& connection, const std::vector<std::uint8_t>& bytes) {
@@ -100,7 +101,7 @@ void test_header_round_trip() {
     data.stream_id = 0x01020304U;
     data.length = 0x00001234U;
 
-    const std::vector<std::uint8_t> encoded = encode_frame_header(data);
+    const auto encoded = encode_frame_header(data);
     TEST_ASSERT_EQ((encoded.size()), (YAMUX_HEADER_LEN));
     const std::uint8_t expected[] =
         {0x00U, 0x00U, 0x00U, 0x0fU, 0x01U, 0x02U, 0x03U, 0x04U, 0x00U, 0x00U, 0x12U, 0x34U};
@@ -124,7 +125,7 @@ void test_header_round_trip() {
     update.flags = FLAG_ACK;
     update.stream_id = 0x89abcdefU;
     update.length = 0x05060708U;
-    const std::vector<std::uint8_t> update_bytes = encode_frame_header(update);
+    const auto update_bytes = encode_frame_header(update);
     const std::uint8_t expected_update[] =
         {0x00U, 0x01U, 0x00U, 0x02U, 0x89U, 0xabU, 0xcdU, 0xefU, 0x05U, 0x06U, 0x07U, 0x08U};
     for (std::size_t i = 0; i < YAMUX_HEADER_LEN; ++i) {
@@ -137,6 +138,12 @@ void test_header_round_trip() {
     TEST_ASSERT_EQ((decoded.type), (FrameType::WindowUpdate));
     TEST_ASSERT_EQ((decoded.stream_id), (update.stream_id));
     TEST_ASSERT_EQ((decoded.length), (update.length));
+}
+
+void test_owned_bytes_copy_from_an_offset_view() {
+    const std::uint8_t source[] = {0x10U, 0x21U, 0x32U, 0x43U, 0x54U, 0x65U};
+    auto copied = OwnedBytes::copy(ByteView(source + 1U, 4U));
+    TEST_ASSERT_EQ((copied.flatten()), (std::vector<std::uint8_t>{0x21U, 0x32U, 0x43U, 0x54U}));
 }
 
 void test_header_rejects() {
@@ -973,6 +980,7 @@ int main() {
     test_tiny_reads_use_one_frame_assembly();
     test_stream_reader_preserves_partial_frames_and_owned_body();
     test_header_round_trip();
+    test_owned_bytes_copy_from_an_offset_view();
     test_header_rejects();
     test_handshake_and_bidirectional_data();
     test_send_window_exhaustion();

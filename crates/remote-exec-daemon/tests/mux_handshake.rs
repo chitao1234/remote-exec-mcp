@@ -19,7 +19,7 @@ async fn unsupported_minor_range_closes_only_the_candidate_and_reconnects() {
         &Hello {
             min_minor: MAX_PROTOCOL_MINOR + 1,
             max_minor: MAX_PROTOCOL_MINOR + 1,
-            broker_id: "owner".into(),
+            broker_id: support::mux_client::canonical_test_broker_id("owner"),
         },
     )
     .await
@@ -45,6 +45,38 @@ async fn unsupported_minor_range_closes_only_the_candidate_and_reconnects() {
     tokio::time::timeout(Duration::from_secs(2), incumbent.client.wait_closed())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn noncanonical_broker_uuid_is_rejected_without_fencing_the_incumbent() {
+    let fixture = support::spawn::spawn_daemon("bad-identity").await;
+    let incumbent = fixture.connect_mux_as("owner").await.unwrap();
+    let tcp = tokio::net::TcpStream::connect(fixture.addr).await.unwrap();
+    let (candidate, _, _) = remote_exec_mux::start_client(Box::new(tcp), Default::default());
+    let mut control = candidate.open_stream().await.unwrap();
+    remote_exec_mux::write_hello(
+        &mut control,
+        &Hello {
+            min_minor: remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
+            max_minor: MAX_PROTOCOL_MINOR,
+            broker_id: "00000000-0000-4000-8000-00000000000A".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            remote_exec_mux::read_welcome(&mut control)
+        )
+        .await
+        .expect("noncanonical identity should be rejected promptly")
+        .is_err()
+    );
+    tokio::time::timeout(Duration::from_secs(2), candidate.wait_closed())
+        .await
+        .unwrap();
+    incumbent.assert_alive().await;
 }
 
 #[tokio::test]

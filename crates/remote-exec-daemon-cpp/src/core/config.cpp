@@ -193,13 +193,13 @@ static YieldTimeOperationConfig read_yield_time_operation(
     return config;
 }
 
-static void validate_port_forward_limit(unsigned long value, const std::string& key) {
+static void require_positive(std::uint64_t value, const char* key) {
     if (value == 0UL) {
-        throw std::runtime_error(key + " must be greater than zero");
+        throw std::runtime_error(std::string(key) + " must be greater than zero");
     }
 }
 
-static ConfigValues read_config_values(const std::string& path) {
+static std::string read_config_text(const std::string& path) {
     ScopedFile input(path_utils::open_file(path, "rb"));
     if (!input.valid()) {
         throw std::runtime_error("unable to open config file: " + path);
@@ -220,7 +220,11 @@ static ConfigValues read_config_values(const std::string& path) {
         }
     }
 
-    std::istringstream input_text(contents);
+    return contents;
+}
+
+static ConfigValues parse_config_values(const std::string& text) {
+    std::istringstream input_text(text);
     ConfigValues values;
     std::string line;
     while (std::getline(input_text, line)) {
@@ -338,16 +342,10 @@ static PortForwardLimitConfig read_port_forward_limits(const ConfigValues& value
 }
 
 static void validate_port_forward_limits(const PortForwardLimitConfig& limits) {
-    validate_port_forward_limit(limits.max_udp_binds, "port_forward_max_udp_binds");
-    validate_port_forward_limit(
-        limits.max_active_tcp_streams,
-        "port_forward_max_active_tcp_streams"
-    );
-    validate_port_forward_limit(
-        limits.max_tunnel_queued_bytes,
-        "port_forward_max_tunnel_queued_bytes"
-    );
-    validate_port_forward_limit(limits.connect_timeout_ms, "port_forward_connect_timeout_ms");
+    require_positive(limits.max_udp_binds, "port_forward_max_udp_binds");
+    require_positive(limits.max_active_tcp_streams, "port_forward_max_active_tcp_streams");
+    require_positive(limits.max_tunnel_queued_bytes, "port_forward_max_tunnel_queued_bytes");
+    require_positive(limits.connect_timeout_ms, "port_forward_connect_timeout_ms");
 }
 
 static YieldTimeConfig read_yield_time_config(const ConfigValues& values) {
@@ -374,16 +372,10 @@ static TransferLimitConfig read_transfer_limits(const ConfigValues& values) {
 }
 
 static void validate_transfer_limits(const TransferLimitConfig& limits) {
-    if (limits.max_archive_bytes == 0ULL) {
-        throw std::runtime_error("transfer_max_archive_bytes must be greater than zero");
-    }
-    if (limits.max_entry_bytes == 0ULL) {
-        throw std::runtime_error("transfer_max_entry_bytes must be greater than zero");
-    }
-    if (limits.max_entries == 0ULL)
-        throw std::runtime_error("transfer_max_entries must be greater than zero");
-    if (limits.max_path_bytes == 0ULL)
-        throw std::runtime_error("transfer_max_path_bytes must be greater than zero");
+    require_positive(limits.max_archive_bytes, "transfer_max_archive_bytes");
+    require_positive(limits.max_entry_bytes, "transfer_max_entry_bytes");
+    require_positive(limits.max_entries, "transfer_max_entries");
+    require_positive(limits.max_path_bytes, "transfer_max_path_bytes");
     if (limits.max_entry_bytes > limits.max_archive_bytes) {
         throw std::runtime_error(
             "transfer_max_entry_bytes must be less than or equal to transfer_max_archive_bytes"
@@ -421,27 +413,17 @@ static void validate_daemon_config(const DaemonConfig& config) {
         && config.test_bound_addr_file.empty()) {
         throw std::runtime_error("listen_port = 0 requires test_bound_addr_file");
     }
-    if (config.stdin_write_timeout_ms == 0UL) {
-        throw std::runtime_error("stdin_write_timeout_ms must be greater than zero");
-    }
-    if (config.request_timeout_ms == 0UL) {
-        throw std::runtime_error("request_timeout_ms must be greater than zero");
-    }
-    if (config.max_open_sessions == 0) {
-        throw std::runtime_error("max_open_sessions must be greater than zero");
-    }
+    require_positive(config.stdin_write_timeout_ms, "stdin_write_timeout_ms");
+    require_positive(config.request_timeout_ms, "request_timeout_ms");
+    require_positive(config.max_open_sessions, "max_open_sessions");
     if (config.exec_replay.storage == ExecReplayStorage::File && config.exec_replay.dir.empty()) {
         throw std::runtime_error("exec_replay_dir must not be empty");
     }
-    if (config.exec_replay.window_bytes == 0UL) {
-        throw std::runtime_error("exec_replay_window_bytes must be greater than zero");
-    }
+    require_positive(config.exec_replay.window_bytes, "exec_replay_window_bytes");
     if (config.exec_replay.window_bytes > MAX_FILE_OFFSET - 3U) {
         throw std::runtime_error("exec_replay_window_bytes is too large for file offsets");
     }
-    if (config.exec_replay.total_bytes == 0UL) {
-        throw std::runtime_error("exec_replay_total_bytes must be greater than zero");
-    }
+    require_positive(config.exec_replay.total_bytes, "exec_replay_total_bytes");
     if (config.exec_replay.window_bytes
         > config.exec_replay.total_bytes / config.max_open_sessions) {
         throw std::runtime_error(
@@ -467,42 +449,14 @@ static void validate_daemon_config(const DaemonConfig& config) {
         }
     }
 #endif
-    if (config.max_connections == 0) {
-        throw std::runtime_error("max_connections must be greater than zero");
-    }
-    if (config.io_threads == 0) {
-        throw std::runtime_error("io_threads must be greater than zero");
-    }
-    if (config.blocking_workers == 0) {
-        throw std::runtime_error("blocking_workers must be greater than zero");
-    }
+    require_positive(config.max_connections, "max_connections");
+    require_positive(config.io_threads, "io_threads");
+    require_positive(config.blocking_workers, "blocking_workers");
     validate_port_forward_limits(config.port_forward_limits);
     validate_transfer_limits(config.transfer_limits);
 }
 
 namespace {
-
-std::string read_text(const std::string& path) {
-    FILE* file = path_utils::open_file(path, "rb");
-    if (file == nullptr) {
-        throw std::runtime_error("unable to read config " + path);
-    }
-    std::string text;
-    char buffer[4096];
-    for (;;) {
-        const std::size_t read = std::fread(buffer, 1U, sizeof(buffer), file);
-        text.append(buffer, read);
-        if (read < sizeof(buffer)) {
-            break;
-        }
-    }
-    const bool failed = std::ferror(file) != 0;
-    std::fclose(file);
-    if (failed) {
-        throw std::runtime_error("unable to read config " + path);
-    }
-    return text;
-}
 
 void write_text(const std::string& path, const std::string& text) {
     FILE* file = path_utils::open_file(path, "wb");
@@ -517,33 +471,13 @@ void write_text(const std::string& path, const std::string& text) {
     }
 }
 
-bool looks_like_uuid(const std::string& value) {
-    if (value.size() != 36U) {
-        return false;
-    }
-    for (std::size_t i = 0; i < value.size(); ++i) {
-        const char ch = value[i];
-        if (i == 8U || i == 13U || i == 18U || i == 23U) {
-            if (ch != '-') {
-                return false;
-            }
-            continue;
-        }
-        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-void ensure_daemon_id(const std::string& path, DaemonConfig* config) {
+void ensure_daemon_id(const std::string& path, std::string& text, DaemonConfig* config) {
     if (!config->daemon_id.empty()) {
         return;
     }
     // load_config holds the identity lock and already applied the parser's
     // last-key-wins rule. Edit that exact original value without rebuilding
     // unrelated lines or changing any of their line terminators.
-    std::string text = read_text(path);
     std::size_t value_at = std::string::npos;
     std::size_t insertion_at = text.size();
     bool leading = true;
@@ -565,7 +499,7 @@ void ensure_daemon_id(const std::string& path, DaemonConfig* config) {
             if (equals != std::string::npos && trim_ascii(line.substr(0U, equals)) == "daemon_id") {
                 const auto raw_value = line.substr(equals + 1U);
                 const auto value = trim_ascii(raw_value);
-                // The last occurrence is the one read_config_values used.
+                // The last occurrence is the one parse_config_values used.
                 value_at = std::string::npos;
                 if (unquote(value).empty()) {
                     const auto content = raw_value.find_first_not_of(" \t\r\n");
@@ -602,7 +536,8 @@ DaemonConfig load_config(const std::string& path) {
     // Configs in one directory share a short-lived writeback lock. Its name
     // remains 8.3 even when the chosen config filename is already eight bytes.
     FileLock config_lock(path_utils::join_path(path_utils::parent_directory(path), "identity.lck"));
-    const ConfigValues values = read_config_values(path);
+    auto text = read_config_text(path);
+    const auto values = parse_config_values(text);
     DaemonConfig config;
     config.posix_filename_encoding =
         path_encoding::resolve_codeset(read_optional_string(values, "posix_filename_encoding", ""));
@@ -615,7 +550,10 @@ DaemonConfig load_config(const std::string& path) {
         connection_mode_str == "reverse" ? ConnectionMode::Reverse : ConnectionMode::Listen;
     config.target = read_required_string(values, "target");
     config.daemon_id = read_optional_string(values, "daemon_id", "");
-    ensure_daemon_id(path, &config);
+    ensure_daemon_id(path, text, &config);
+    if (!is_canonical_uuid(config.daemon_id)) {
+        throw std::runtime_error("daemon_id must be a lowercase, hyphenated UUID");
+    }
     config.state_dir = read_optional_string(values, "state_dir", "");
     config.allowed_brokers = read_optional_path_list(values, "allowed_brokers");
     const bool allowed_brokers_configured = values.find("allowed_brokers") != values.end();
@@ -623,13 +561,16 @@ DaemonConfig load_config(const std::string& path) {
         throw std::runtime_error("allowed_brokers must not be empty; omit it to allow all brokers");
     }
     for (std::size_t i = 0; i < config.allowed_brokers.size(); ++i) {
-        if (!looks_like_uuid(config.allowed_brokers[i])) {
-            throw std::runtime_error("allowed_brokers entries must be UUIDs");
+        if (!is_canonical_uuid(config.allowed_brokers[i])) {
+            throw std::runtime_error("allowed_brokers entries must be lowercase, hyphenated UUIDs");
         }
     }
     config.expected_broker_id = read_optional_string(values, "expected_broker_id", "");
     if (values.find("expected_broker_id") != values.end() && config.expected_broker_id.empty()) {
         throw std::runtime_error("expected_broker_id must not be empty");
+    }
+    if (!config.expected_broker_id.empty() && !is_canonical_uuid(config.expected_broker_id)) {
+        throw std::runtime_error("expected_broker_id must be a lowercase, hyphenated UUID");
     }
     config.max_sessions_per_broker =
         read_optional_unsigned_long(values, "max_sessions_per_broker", DEFAULT_MAX_OPEN_SESSIONS);

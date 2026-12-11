@@ -1,21 +1,18 @@
 //! Daemon-side yamux forwarding.
 
 use anyhow::Context as _;
-use futures_util::FutureExt;
 use remote_exec_proto::generated::messages::message as msg;
 use remote_exec_proto::message_codec;
-use remote_exec_util::reconnect_log::ReconnectLog;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
-use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 
 #[cfg(test)]
 use remote_exec_mux::read_frame;
-use remote_exec_mux::{FrameRead, FrameWrite, MuxHandle, MuxStream, write_message};
+use remote_exec_mux::{FrameRead, MuxHandle, MuxStream, write_message};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::RpcErrorCode;
@@ -24,7 +21,7 @@ use remote_exec_proto::wire_contract::{
     DatagramHeader, ForwardAccept, ForwardDial, ForwardProtocol, ForwardRegister, ForwardRole,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket, lookup_host};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -36,7 +33,6 @@ pub(crate) struct ForwardRuntimeLimits {
 
 pub(crate) struct ForwardManager {
     handle: Arc<MuxHandle>,
-    protocol_minor: u16,
     shutdown: CancellationToken,
     connection_id: String,
     broker_id: String,
@@ -49,9 +45,8 @@ pub(crate) struct ForwardManager {
 
 /// Forward records outlive the individual registration/removal waiter.
 pub(crate) struct ForwardRegistry {
-    entries: Mutex<HashMap<(String, String, bool), Arc<RetainedForward>>>,
+    entries: StdMutex<HashMap<(String, String, bool), Arc<RetainedForward>>>,
     detached_retention: std::time::Duration,
-    jobs: StdMutex<JoinSet<()>>,
     maintenance_changed: Arc<Notify>,
 }
 
@@ -89,92 +84,31 @@ struct RetainedForward {
 struct RelayDiagnostics {
     forward_id: String,
     role: ForwardRole,
-    failures: StdMutex<ReconnectLog>,
 }
 
 impl RelayDiagnostics {
     fn new(forward_id: String, role: ForwardRole) -> Self {
-        Self {
-            forward_id,
-            role,
-            failures: StdMutex::new(ReconnectLog::new(1)),
-        }
+        Self { forward_id, role }
     }
 
-    fn connected(&self) {
-        let recovery = self
-            .failures
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .connected(0);
-        if recovery.recovered {
-            tracing::info!(forward_id = %self.forward_id, role = ?self.role,
-                suppressed_attempts = recovery.suppressed_attempts, "forward destination recovered");
-        }
+    fn failed(&self, operation: &str, error: &anyhow::Error) {
+        tracing::warn!(forward_id = %self.forward_id, role = ?self.role, %operation,
+            error = %format_args!("{error:#}"), "forward failed");
     }
 
-    fn failed(&self, protocol: &str, error: &anyhow::Error) {
-        let domain = error.downcast_ref::<DomainError>();
-        let cause = format!("{error:#}");
-        if routine_relay_end(error) {
-            tracing::debug!(forward_id = %self.forward_id, role = ?self.role, %protocol, %cause,
-                system = ?domain.and_then(|error| error.system.as_ref()), "forward relay ended");
-            return;
-        }
-        if self
-            .failures
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .failed(0, cause.clone(), false)
-            .visible
-        {
-            tracing::warn!(forward_id = %self.forward_id, role = ?self.role, %protocol, %cause,
-                code = ?domain.map(|error| error.code.as_str()),
-                system = ?domain.and_then(|error| error.system.as_ref()), "forward relay failed");
-        }
-    }
-}
-
-fn routine_relay_end(error: &anyhow::Error) -> bool {
-    if let Some(domain) = error.downcast_ref::<DomainError>() {
-        // A reset during setup means traffic never reached an established relay.
+    fn tcp_io_failed(&self, endpoint: &str, error: &std::io::Error) {
         if matches!(
-            RpcErrorCode::from_wire_value(domain.code.as_str()),
-            Some(
-                RpcErrorCode::PortConnectFailed
-                    | RpcErrorCode::PortBindFailed
-                    | RpcErrorCode::PortInUse
-                    | RpcErrorCode::UnknownEndpoint
-                    | RpcErrorCode::InvalidEndpoint
-            )
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::NotConnected
         ) {
-            return false;
+            tracing::debug!(forward_id = %self.forward_id, role = ?self.role, %endpoint, %error, "TCP forward ended");
+        } else {
+            tracing::warn!(forward_id = %self.forward_id, role = ?self.role, %endpoint, %error, "TCP forward I/O failed");
         }
-        return domain.system.as_ref().is_some_and(|system| {
-            matches!(
-                system.kind.as_str(),
-                "connection_reset" | "connection_aborted" | "broken_pipe" | "not_connected"
-            )
-        });
     }
-    if matches!(
-        error.downcast_ref::<remote_exec_mux::FrameError>(),
-        Some(remote_exec_mux::FrameError::Eof)
-    ) {
-        return true;
-    }
-    error
-        .chain()
-        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .any(|error| {
-            matches!(
-                error.kind(),
-                std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::NotConnected
-            )
-        })
 }
 
 fn observe_forward_task(forward_id: &str, task: &str, result: Result<(), tokio::task::JoinError>) {
@@ -186,55 +120,38 @@ fn observe_forward_task(forward_id: &str, task: &str, result: Result<(), tokio::
 }
 
 enum ForwardState {
-    Opening(Arc<PreparingForward>),
+    Opening(PreparingForward),
     Open(OpenForward),
-    Closing { connection_id: String },
+    Retiring {
+        connection_id: String,
+        retain: bool,
+        finished: CancellationToken,
+    },
+    Detached {
+        listener: PreparedListener,
+        since: std::time::Instant,
+    },
+    Closing,
 }
 
 struct PreparingForward {
     connection_id: String,
     cancel: CancellationToken,
-    accepted: CancellationToken,
-    prepared: StdMutex<Option<Result<PreparedListener, DomainError>>>,
 }
 
 struct OpenForward {
     connection_id: String,
-    resources: Arc<ForwardResources>,
     cancel: CancellationToken,
-    detached_at: Option<std::time::Instant>,
-}
-
-impl OpenForward {
-    fn is_attached_to(&self, connection_id: &str) -> bool {
-        self.connection_id == connection_id
-            && self.detached_at.is_none()
-            && !self.cancel.is_cancelled()
-    }
-}
-
-/// One role keeps its listener and every current/retiring worker until they
-/// have actually stopped. Awaiting a worker never removes its join ownership.
-struct ForwardResources {
-    bound_endpoint: Option<String>,
-    workers: Mutex<ForwardWorkers>,
+    listener: PreparedListener,
+    workers: ForwardWorkers,
 }
 
 struct ForwardWorkers {
-    listener: Option<RetainedListener>,
     listener_task: Option<JoinHandle<()>>,
     children: JoinSet<()>,
 }
 
 impl ForwardWorkers {
-    fn listener_stopped(&self) -> bool {
-        self.listener.is_some()
-            && self
-                .listener_task
-                .as_ref()
-                .is_none_or(JoinHandle::is_finished)
-    }
-
     async fn retire(&mut self, forward_id: &str) {
         if let Some(task) = self.listener_task.as_mut() {
             observe_forward_task(forward_id, "listener", task.await);
@@ -268,16 +185,16 @@ enum RetainedListener {
 
 type PreparedListener = (Option<String>, Option<RetainedListener>);
 
-/// A cancelled registration waiter abandons only its own provisional entry.
-struct RegistrationInterest {
-    cancel: CancellationToken,
-    accepted: bool,
+/// The registration future is the sole owner of its uncommitted socket.
+struct PendingRegistration {
+    registry: Arc<ForwardRegistry>,
+    entry: Option<Arc<RetainedForward>>,
 }
 
-impl Drop for RegistrationInterest {
+impl Drop for PendingRegistration {
     fn drop(&mut self) {
-        if !self.accepted {
-            self.cancel.cancel();
+        if let Some(entry) = self.entry.take() {
+            self.registry.finish(&entry);
         }
     }
 }
@@ -301,9 +218,8 @@ impl RetainedForward {
 impl ForwardRegistry {
     pub(crate) fn new(detached_retention: std::time::Duration) -> Arc<Self> {
         let registry = Arc::new(Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: StdMutex::new(HashMap::new()),
             detached_retention,
-            jobs: StdMutex::new(JoinSet::new()),
             maintenance_changed: Arc::new(Notify::new()),
         });
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -317,21 +233,8 @@ impl ForwardRegistry {
                     let Some(registry) = weak.upgrade() else {
                         break;
                     };
-                    let deadline = registry.sweep_expired().await;
+                    let deadline = registry.sweep_expired();
                     drop(registry);
-                    // Poll the JoinSet itself: a notification sent from a job's
-                    // final instruction can precede its actual task completion.
-                    let completed = std::future::poll_fn(|cx| {
-                        let Some(registry) = weak.upgrade() else {
-                            return Poll::Ready(None);
-                        };
-                        let mut jobs = registry.jobs.lock().unwrap_or_else(|p| p.into_inner());
-                        if jobs.is_empty() {
-                            Poll::Pending
-                        } else {
-                            jobs.poll_join_next(cx)
-                        }
-                    });
                     tokio::select! {
                         _ = notified => {},
                         _ = async {
@@ -340,11 +243,6 @@ impl ForwardRegistry {
                                 None => std::future::pending::<()>().await,
                             }
                         } => {},
-                        result = completed => {
-                            if let Some(Err(error)) = result {
-                                observe_forward_task("registry", "lifecycle", Err(error));
-                            }
-                        }
                     }
                 }
             });
@@ -352,27 +250,8 @@ impl ForwardRegistry {
         registry
     }
 
-    fn reap_jobs(&self) {
-        let mut jobs = self
-            .jobs
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        while let Some(result) = jobs.try_join_next() {
-            observe_forward_task("registry", "lifecycle", result);
-        }
-    }
-
-    fn spawn_job(&self, future: impl Future<Output = ()> + Send + 'static) {
-        self.reap_jobs();
-        self.jobs
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .spawn(future);
-        self.maintenance_changed.notify_one();
-    }
-
-    async fn finish(&self, entry: &Arc<RetainedForward>) {
-        let mut entries = self.entries.lock().await;
+    fn finish(&self, entry: &Arc<RetainedForward>) {
+        let mut entries = self.entries.lock().expect("forward registry poisoned");
         if entries
             .get(&entry.key())
             .is_some_and(|current| Arc::ptr_eq(current, entry))
@@ -391,73 +270,124 @@ impl ForwardRegistry {
         self.maintenance_changed.notify_one();
     }
 
-    fn close_open(self: &Arc<Self>, entry: Arc<RetainedForward>, open: OpenForward) {
+    // The record remains indexed while its workers retire, including when
+    // the caller stops waiting for a removal acknowledgement.
+    fn retire(
+        self: &Arc<Self>,
+        entry: &Arc<RetainedForward>,
+        state: &mut ForwardState,
+        retain: bool,
+    ) -> CancellationToken {
+        let ForwardState::Open(mut open) = std::mem::replace(state, ForwardState::Closing) else {
+            unreachable!("only an open forward owns workers");
+        };
+        let finished = CancellationToken::new();
+        *state = ForwardState::Retiring {
+            connection_id: open.connection_id,
+            retain,
+            finished: finished.clone(),
+        };
         open.cancel.cancel();
         let registry = self.clone();
-        self.spawn_job(async move {
-            {
-                let mut workers = open.resources.workers.lock().await;
-                workers.retire(&entry.forward_id).await;
-                workers.listener.take();
+        let entry = entry.clone();
+        let completion = finished.clone();
+        tokio::spawn(async move {
+            open.workers.retire(&entry.forward_id).await;
+            let mut state = entry.state();
+            if matches!(&*state, ForwardState::Retiring { retain: true, .. }) {
+                *state = ForwardState::Detached {
+                    listener: open.listener,
+                    since: std::time::Instant::now(),
+                };
+                registry.maintenance_changed.notify_one();
+                entry.changed.notify_waiters();
+            } else {
+                drop(open.listener);
+                *state = ForwardState::Closing;
+                drop(state);
+                registry.finish(&entry);
             }
-            drop(open);
-            registry.finish(&entry).await;
+            completion.cancel();
         });
+        finished
+    }
+
+    fn close(
+        self: &Arc<Self>,
+        entry: &Arc<RetainedForward>,
+        requester: Option<&ForwardManager>,
+    ) -> bool {
+        let mut state = entry.state();
+        if let Some(requester) = requester {
+            let attached_to = match &*state {
+                ForwardState::Opening(pending) => Some(&pending.connection_id),
+                ForwardState::Open(open) if !open.cancel.is_cancelled() => {
+                    Some(&open.connection_id)
+                }
+                _ => None,
+            };
+            if requester.shutdown.is_cancelled()
+                || attached_to.is_some_and(|id| id != &requester.connection_id)
+            {
+                return false;
+            }
+        }
+        match &mut *state {
+            ForwardState::Opening(pending) => {
+                pending.cancel.cancel();
+                *state = ForwardState::Closing;
+            }
+            ForwardState::Open(_) => {
+                self.retire(entry, &mut state, false);
+            }
+            ForwardState::Retiring { retain, .. } => *retain = false,
+            ForwardState::Detached { .. } => {
+                *state = ForwardState::Closing;
+                drop(state);
+                self.finish(entry);
+            }
+            ForwardState::Closing => {}
+        }
+        true
     }
 
     pub(crate) async fn evict_owner(self: &Arc<Self>, owner_token: &str) {
-        let closing = {
-            let entries = self.entries.lock().await;
-            let mut closing = Vec::new();
-            for ((broker, _, _), entry) in entries.iter() {
-                if broker != owner_token {
-                    continue;
-                }
-                let mut state = entry.state();
-                let connection_id = match &*state {
-                    ForwardState::Opening(pending) => pending.connection_id.clone(),
-                    ForwardState::Open(open) => open.connection_id.clone(),
-                    ForwardState::Closing { connection_id } => connection_id.clone(),
-                };
-                match std::mem::replace(&mut *state, ForwardState::Closing { connection_id }) {
-                    ForwardState::Opening(pending) => pending.cancel.cancel(),
-                    ForwardState::Open(open) => self.close_open(entry.clone(), open),
-                    ForwardState::Closing { .. } => {}
-                }
-                entry.changed.notify_waiters();
-                closing.push(entry.clone());
-            }
-            closing
-        };
+        let closing: Vec<_> = self
+            .entries
+            .lock()
+            .expect("forward registry poisoned")
+            .values()
+            .filter(|entry| entry.broker_id == owner_token)
+            .cloned()
+            .collect();
+        for entry in &closing {
+            self.close(entry, None);
+        }
         futures_util::future::join_all(closing.iter().map(|entry| entry.closed.cancelled())).await;
     }
 
-    async fn sweep_expired(self: &Arc<Self>) -> Option<std::time::Instant> {
-        let entries = self.entries.lock().await;
-        let expired_at = std::time::Instant::now()
-            .checked_sub(self.detached_retention)
-            .unwrap_or_else(std::time::Instant::now);
-        let mut next_deadline: Option<std::time::Instant> = None;
-        for entry in entries.values() {
+    fn sweep_expired(&self) -> Option<std::time::Instant> {
+        let entries: Vec<_> = self
+            .entries
+            .lock()
+            .expect("forward registry poisoned")
+            .values()
+            .cloned()
+            .collect();
+        let now = std::time::Instant::now();
+        let mut next_deadline = None;
+        for entry in entries {
             let mut state = entry.state();
-            let expired = matches!(&*state, ForwardState::Open(open)
-                if open.detached_at.is_some_and(|at| at <= expired_at));
-            if expired {
-                let connection_id = match &*state {
-                    ForwardState::Open(open) => open.connection_id.clone(),
-                    _ => unreachable!(),
-                };
-                if let ForwardState::Open(open) =
-                    std::mem::replace(&mut *state, ForwardState::Closing { connection_id })
-                {
-                    self.close_open(entry.clone(), open);
-                }
-            } else if let ForwardState::Open(open) = &*state {
-                if let Some(deadline) = open
-                    .detached_at
-                    .and_then(|at| at.checked_add(self.detached_retention))
-                {
-                    next_deadline = Some(next_deadline.map_or(deadline, |next| deadline.min(next)));
+            if let ForwardState::Detached { since, .. } = &*state {
+                if now.saturating_duration_since(*since) >= self.detached_retention {
+                    *state = ForwardState::Closing;
+                    drop(state);
+                    self.finish(&entry);
+                } else if let Some(deadline) = since.checked_add(self.detached_retention) {
+                    next_deadline = Some(
+                        next_deadline
+                            .map_or(deadline, |next: std::time::Instant| next.min(deadline)),
+                    );
                 }
             }
         }
@@ -466,13 +396,8 @@ impl ForwardRegistry {
 }
 
 impl ForwardManager {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the connection and its negotiated minor accompany owner and forward limits"
-    )]
     pub(crate) fn new(
         handle: Arc<MuxHandle>,
-        protocol_minor: u16,
         shutdown: CancellationToken,
         connection_id: String,
         broker_id: String,
@@ -482,7 +407,6 @@ impl ForwardManager {
     ) -> Self {
         Self {
             handle,
-            protocol_minor,
             shutdown,
             connection_id,
             broker_id,
@@ -492,6 +416,10 @@ impl ForwardManager {
             max_active_tcp_streams: limits.max_active_tcp_streams.max(1),
             max_udp_peers: limits.max_udp_peers.max(1),
         }
+    }
+
+    pub(crate) fn protocol_minor(&self) -> u16 {
+        self.handle.protocol_minor()
     }
 
     pub(crate) async fn register(
@@ -515,338 +443,200 @@ impl ForwardManager {
             registration.forward_id.clone(),
             registration.role == ForwardRole::Connect,
         );
-        let mut prepare = Some(prepare);
-        loop {
-            let mut entries = self.registry.entries.lock().await;
-            if self.shutdown.is_cancelled() {
-                return Err(cancelled_registration());
-            }
-            if let Some(entry) = entries.get(&key).cloned() {
-                if entry.role != registration.role
-                    || entry.protocol != registration.protocol
-                    || entry.connect_endpoint != registration.connect_endpoint
-                {
-                    return Err(DomainError::new(
-                        RpcErrorCode::ForwardAlreadyAttached,
-                        "forward role is already registered with different settings",
-                    ));
-                }
-                let notified = entry.changed.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                let resources = match &*entry.state() {
-                    ForwardState::Open(open) => Some(open.resources.clone()),
-                    _ => None,
-                };
-                drop(entries);
-                if let Some(resources) = resources {
-                    // Adoption takes workers before registry/state. Keep this
-                    // worker ownership through retirement, but release the
-                    // registry/state locks before waiting for those workers.
-                    let mut workers = tokio::select! {
-                        _ = self.shutdown.cancelled() => return Err(cancelled_registration()),
-                        workers = resources.workers.lock() => workers,
-                    };
-                    let retire = {
-                        let entries = self.registry.entries.lock().await;
-                        if self.shutdown.is_cancelled() {
-                            return Err(cancelled_registration());
-                        }
-                        let mut state = entry.state();
-                        match &mut *state {
-                            ForwardState::Open(open)
-                                if entries
-                                    .get(&key)
-                                    .is_some_and(|current| Arc::ptr_eq(current, &entry)) =>
-                            {
-                                if open.is_attached_to(&self.connection_id)
-                                    && !workers.listener_stopped()
-                                {
-                                    return Ok(resources.bound_endpoint.clone());
-                                }
-                                open.cancel.cancel();
-                                true
-                            }
-                            _ => false,
-                        }
-                    };
-                    if retire {
-                        workers.retire(&entry.forward_id).await;
-                        // Remove/sweep can enter Closing while retirement waits.
-                        // Revalidate the exact registry entry and Open state
-                        // before installing a new attachment under both locks.
-                        let entries = self.registry.entries.lock().await;
-                        if self.shutdown.is_cancelled() {
-                            return Err(cancelled_registration());
-                        }
-                        let mut state = entry.state();
-                        if let ForwardState::Open(open) = &mut *state {
-                            if entries
-                                .get(&key)
-                                .is_some_and(|current| Arc::ptr_eq(current, &entry))
-                            {
-                                open.connection_id = self.connection_id.clone();
-                                open.detached_at = None;
-                                self.registry.maintenance_changed.notify_one();
-                                open.cancel = self.shutdown.child_token();
-                                workers.listener_task = workers.listener.as_ref().map(|listener| {
-                                    spawn_listener_task(
-                                        self.handle.clone(),
-                                        self.protocol_minor,
-                                        entry.diagnostics.clone(),
-                                        listener,
-                                        entry.active_tcp_streams.clone(),
-                                        open.cancel.clone(),
-                                        self.max_active_tcp_streams,
-                                    )
-                                });
-                                return Ok(resources.bound_endpoint.clone());
-                            }
-                        }
-                    }
-                    continue;
-                }
-                tokio::select! {
-                    _ = self.shutdown.cancelled() => return Err(cancelled_registration()),
-                    _ = notified => {},
-                }
-                continue;
-            }
-            self.ownership.reserve_forward(&self.broker_id)?;
-            let pending = Arc::new(PreparingForward {
-                connection_id: self.connection_id.clone(),
-                cancel: self.shutdown.child_token(),
-                accepted: CancellationToken::new(),
-                prepared: StdMutex::new(None),
-            });
-            let entry = Arc::new(RetainedForward {
-                broker_id: self.broker_id.clone(),
-                forward_id: registration.forward_id.clone(),
-                role: registration.role,
-                protocol: registration.protocol,
-                connect_endpoint: registration.connect_endpoint.clone(),
-                active_tcp_streams: Arc::new(AtomicUsize::new(0)),
-                state: StdMutex::new(ForwardState::Opening(pending.clone())),
-                changed: Notify::new(),
-                closed: CancellationToken::new(),
-                diagnostics: Arc::new(RelayDiagnostics::new(
-                    registration.forward_id.clone(),
-                    registration.role,
-                )),
-                reservation: StdMutex::new(Some(ForwardReservation {
-                    ownership: self.ownership.clone(),
-                    broker_id: self.broker_id.clone(),
-                })),
-            });
-            entries.insert(key.clone(), entry.clone());
-            let mut interest = RegistrationInterest {
-                cancel: pending.cancel.clone(),
-                accepted: false,
-            };
-            let registry = self.registry.clone();
-            let owner_entry = entry.clone();
-            let owner_pending = pending.clone();
-            let prepare = prepare.take().expect("one preparation per registration");
-            self.registry.spawn_job(async move {
-                let prepared = tokio::select! {
-                    _ = owner_pending.cancel.cancelled() => Err(cancelled_registration()),
-                    prepared = AssertUnwindSafe(prepare).catch_unwind() => match prepared {
-                        Ok(prepared) => prepared,
-                        Err(payload) => Err(DomainError::internal(RpcErrorCode::Internal,
-                            format!("forward preparation panicked: {}", remote_exec_util::panic_message(payload.as_ref())))),
-                    },
-                };
-                let mut prepared = Some(prepared);
-                {
-                    let entries = registry.entries.lock().await;
-                    let state = owner_entry.state();
-                    let current_record = entries
-                        .get(&owner_entry.key())
-                        .is_some_and(|current| Arc::ptr_eq(current, &owner_entry));
-                    let current_prepare = matches!(
-                        &*state,
-                        ForwardState::Opening(current) if Arc::ptr_eq(current, &owner_pending)
-                    );
-                    if current_record && current_prepare && !owner_pending.cancel.is_cancelled() {
-                        *owner_pending
-                            .prepared
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner()) = prepared.take();
-                    }
-                }
-                drop(prepared);
-                owner_entry.changed.notify_waiters();
-                loop {
-                    let notified = owner_entry.changed.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if owner_pending.accepted.is_cancelled() {
-                        return;
-                    }
-                    if owner_pending.cancel.is_cancelled() {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = owner_pending.cancel.cancelled() => break,
-                        _ = notified => {}
-                    }
-                }
-                // Remove may follow acceptance before this job is polled.
-                // The accepted listener's close job then owns final cleanup.
-                if owner_pending.accepted.is_cancelled() {
-                    return;
-                }
-                owner_pending
-                    .prepared
+        let (entry, cancel) = loop {
+            let entry = {
+                let mut entries = self
+                    .registry
+                    .entries
                     .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .take();
-                registry.finish(&owner_entry).await;
-            });
-            drop(entries);
-            loop {
-                let notified = entry.changed.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                {
-                    let entries = self.registry.entries.lock().await;
-                    if pending.cancel.is_cancelled() {
-                        return Err(cancelled_registration());
-                    }
-                    let mut state = entry.state();
-                    if !entries
-                        .get(&key)
-                        .is_some_and(|current| Arc::ptr_eq(current, &entry))
-                        || !matches!(&*state, ForwardState::Opening(current) if Arc::ptr_eq(current, &pending))
-                    {
-                        return Err(cancelled_registration());
-                    }
-                    let prepared = pending
-                        .prepared
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .take();
-                    if let Some(prepared) = prepared {
-                        let (bound_endpoint, listener) = prepared?;
-                        let cancel = pending.cancel.clone();
-                        let task = listener.as_ref().map(|listener| {
-                            spawn_listener_task(
-                                self.handle.clone(),
-                                self.protocol_minor,
-                                entry.diagnostics.clone(),
-                                listener,
-                                entry.active_tcp_streams.clone(),
-                                cancel.clone(),
-                                self.max_active_tcp_streams,
-                            )
-                        });
-                        *state = ForwardState::Open(OpenForward {
-                            connection_id: self.connection_id.clone(),
-                            resources: Arc::new(ForwardResources {
-                                bound_endpoint: bound_endpoint.clone(),
-                                workers: Mutex::new(ForwardWorkers {
-                                    listener,
-                                    listener_task: task,
-                                    children: JoinSet::new(),
-                                }),
-                            }),
-                            cancel,
-                            detached_at: None,
-                        });
-                        interest.accepted = true;
-                        pending.accepted.cancel();
-                        entry.changed.notify_waiters();
-                        return Ok(bound_endpoint);
-                    }
-                    drop(state);
-                    drop(entries);
+                    .expect("forward registry poisoned");
+                if self.shutdown.is_cancelled() {
+                    return Err(cancelled_registration());
                 }
-                tokio::select! { _ = pending.cancel.cancelled() => return Err(cancelled_registration()), _ = notified => {} }
+                if let Some(entry) = entries.get(&key) {
+                    entry.clone()
+                } else {
+                    self.ownership.reserve_forward(&self.broker_id)?;
+                    let cancel = self.shutdown.child_token();
+                    let pending = PreparingForward {
+                        connection_id: self.connection_id.clone(),
+                        cancel: cancel.clone(),
+                    };
+                    let entry = Arc::new(RetainedForward {
+                        broker_id: self.broker_id.clone(),
+                        forward_id: registration.forward_id.clone(),
+                        role: registration.role,
+                        protocol: registration.protocol,
+                        connect_endpoint: registration.connect_endpoint.clone(),
+                        active_tcp_streams: Arc::new(AtomicUsize::new(0)),
+                        state: StdMutex::new(ForwardState::Opening(pending)),
+                        changed: Notify::new(),
+                        closed: CancellationToken::new(),
+                        diagnostics: Arc::new(RelayDiagnostics::new(
+                            registration.forward_id.clone(),
+                            registration.role,
+                        )),
+                        reservation: StdMutex::new(Some(ForwardReservation {
+                            ownership: self.ownership.clone(),
+                            broker_id: self.broker_id.clone(),
+                        })),
+                    });
+                    entries.insert(key.clone(), entry.clone());
+                    break (entry, cancel);
+                }
+            };
+            if entry.role != registration.role
+                || entry.protocol != registration.protocol
+                || entry.connect_endpoint != registration.connect_endpoint
+            {
+                return Err(DomainError::new(
+                    RpcErrorCode::ForwardAlreadyAttached,
+                    "forward role is already registered with different settings",
+                ));
             }
-        }
-    }
-
-    pub(crate) async fn remove(self: &Arc<Self>, forward_id: &str) {
-        let closing = {
-            let entries = self.registry.entries.lock().await;
-            if self.shutdown.is_cancelled() {
-                return;
-            }
-            let mut closing = Vec::new();
-            for ((broker, id, _), entry) in entries.iter() {
-                if broker != &self.broker_id || id != forward_id {
+            let changed = entry.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut state = entry.state();
+                if self.shutdown.is_cancelled() {
+                    return Err(cancelled_registration());
+                }
+                if entry.closed.is_cancelled() {
                     continue;
                 }
-                let mut state = entry.state();
-                let connection_id = match &*state {
-                    ForwardState::Opening(pending)
-                        if pending.connection_id == self.connection_id =>
-                    {
-                        pending.connection_id.clone()
-                    }
-                    ForwardState::Open(open)
-                        if open.detached_at.is_some()
-                            || open.connection_id == self.connection_id =>
-                    {
-                        open.connection_id.clone()
-                    }
-                    ForwardState::Closing { connection_id } => connection_id.clone(),
-                    _ => continue,
-                };
-                match std::mem::replace(&mut *state, ForwardState::Closing { connection_id }) {
-                    ForwardState::Opening(pending) => pending.cancel.cancel(),
-                    ForwardState::Open(open) => self.registry.close_open(entry.clone(), open),
-                    ForwardState::Closing { .. } => {}
-                }
-                entry.changed.notify_waiters();
-                closing.push(entry.clone());
-            }
-            closing
-        };
-        futures_util::future::join_all(closing.iter().map(|entry| entry.closed.cancelled())).await;
-    }
-
-    /// A real transport loss retains accepted listeners for reconnect. Pending
-    /// registrations were never accepted and are cancelled instead.
-    pub(crate) async fn release_all(&self) {
-        let retiring = {
-            let entries = self.registry.entries.lock().await;
-            let now = std::time::Instant::now();
-            let mut retiring = Vec::new();
-            for entry in entries.values() {
-                if entry.broker_id != self.broker_id {
-                    continue;
-                }
-                let mut state = entry.state();
                 match &mut *state {
-                    ForwardState::Opening(pending)
-                        if pending.connection_id == self.connection_id =>
-                    {
-                        pending.cancel.cancel();
-                        *state = ForwardState::Closing {
-                            connection_id: self.connection_id.clone(),
-                        };
-                        entry.changed.notify_waiters();
+                    ForwardState::Open(open) => {
+                        let listener_running = open
+                            .workers
+                            .listener_task
+                            .as_ref()
+                            .is_none_or(|task| !task.is_finished());
+                        if open.connection_id == self.connection_id
+                            && !open.cancel.is_cancelled()
+                            && listener_running
+                        {
+                            return Ok(open.listener.0.clone());
+                        }
+                        self.registry.retire(&entry, &mut state, true);
                     }
-                    ForwardState::Open(open) if open.connection_id == self.connection_id => {
-                        open.cancel.cancel();
-                        open.detached_at = Some(now);
-                        retiring.push((entry.clone(), open.resources.clone()));
+                    ForwardState::Detached { .. } => {
+                        let ForwardState::Detached { listener, .. } =
+                            std::mem::replace(&mut *state, ForwardState::Closing)
+                        else {
+                            unreachable!()
+                        };
+                        let endpoint = listener.0.clone();
+                        *state = ForwardState::Open(self.attach(&entry, listener));
+                        self.registry.maintenance_changed.notify_one();
+                        return Ok(endpoint);
                     }
                     _ => {}
                 }
             }
-            retiring
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return Err(cancelled_registration()),
+                _ = changed => {},
+            }
         };
-        self.registry.maintenance_changed.notify_one();
-        for (entry, resources) in retiring {
-            let mut workers = resources.workers.lock().await;
-            let detached = matches!(&*entry.state(), ForwardState::Open(open)
-                if open.connection_id == self.connection_id && open.detached_at.is_some());
-            if detached {
-                workers.retire(&entry.forward_id).await;
+        let mut registration = PendingRegistration {
+            registry: self.registry.clone(),
+            entry: Some(entry.clone()),
+        };
+        let (bound_endpoint, listener) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled_registration()),
+            prepared = prepare => prepared?,
+        };
+        let mut state = entry.state();
+        if cancel.is_cancelled() || !matches!(&*state, ForwardState::Opening(_)) {
+            return Err(cancelled_registration());
+        }
+        *state = ForwardState::Open(self.attach(&entry, (bound_endpoint.clone(), listener)));
+        registration.entry.take();
+        entry.changed.notify_waiters();
+        Ok(bound_endpoint)
+    }
+
+    fn attach(&self, entry: &RetainedForward, listener: PreparedListener) -> OpenForward {
+        let cancel = self.shutdown.child_token();
+        let listener_task = listener.1.as_ref().map(|listener| {
+            spawn_listener_task(
+                self.handle.clone(),
+                entry.diagnostics.clone(),
+                listener,
+                entry.active_tcp_streams.clone(),
+                cancel.clone(),
+                self.max_active_tcp_streams,
+            )
+        });
+        OpenForward {
+            connection_id: self.connection_id.clone(),
+            cancel,
+            listener,
+            workers: ForwardWorkers {
+                listener_task,
+                children: JoinSet::new(),
+            },
+        }
+    }
+
+    pub(crate) async fn remove(self: &Arc<Self>, forward_id: &str) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let mut closing: Vec<_> = {
+            let entries = self
+                .registry
+                .entries
+                .lock()
+                .expect("forward registry poisoned");
+            [false, true]
+                .into_iter()
+                .filter_map(|connect| {
+                    entries
+                        .get(&(self.broker_id.clone(), forward_id.into(), connect))
+                        .cloned()
+                })
+                .collect()
+        };
+        closing.retain(|entry| self.registry.close(entry, Some(self)));
+        futures_util::future::join_all(closing.iter().map(|entry| entry.closed.cancelled())).await;
+    }
+
+    pub(crate) async fn release_all(&self) {
+        let entries: Vec<_> = self
+            .registry
+            .entries
+            .lock()
+            .expect("forward registry poisoned")
+            .values()
+            .filter(|entry| entry.broker_id == self.broker_id)
+            .cloned()
+            .collect();
+        let mut finished = Vec::new();
+        for entry in entries {
+            let mut state = entry.state();
+            match &mut *state {
+                ForwardState::Opening(pending) if pending.connection_id == self.connection_id => {
+                    pending.cancel.cancel();
+                    *state = ForwardState::Closing;
+                    finished.push(entry.closed.clone());
+                }
+                ForwardState::Open(open) if open.connection_id == self.connection_id => {
+                    finished.push(self.registry.retire(&entry, &mut state, true));
+                }
+                ForwardState::Retiring {
+                    connection_id,
+                    finished: task,
+                    ..
+                } if connection_id == &self.connection_id => {
+                    finished.push(task.clone());
+                }
+                _ => {}
             }
         }
+        futures_util::future::join_all(finished.iter().map(CancellationToken::cancelled)).await;
     }
 
     pub(crate) async fn handle_dial(&self, stream: MuxStream, dial: ForwardDial) {
@@ -855,7 +645,11 @@ impl ForwardManager {
             return;
         }
         let entry = {
-            let entries = self.registry.entries.lock().await;
+            let entries = self
+                .registry
+                .entries
+                .lock()
+                .expect("forward registry poisoned");
             entries
                 .get(&(self.broker_id.clone(), dial.forward_id.clone(), true))
                 .cloned()
@@ -864,25 +658,14 @@ impl ForwardManager {
             tracing::warn!(forward_id = %dial.forward_id, "forward dial for an unknown forward");
             return;
         };
-        let resources = match &*entry.state() {
-            ForwardState::Open(open) => open.resources.clone(),
-            _ => return,
-        };
-        let mut workers = tokio::select! {
-            biased;
-            _ = self.shutdown.cancelled() => return,
-            workers = resources.workers.lock() => workers,
-        };
-        // Removal/adoption may have begun while this request waited for the
-        // resource owner. Commit the child under the same role state lock.
-        let state = entry.state();
-        let ForwardState::Open(open) = &*state else {
+        let mut state = entry.state();
+        let ForwardState::Open(open) = &mut *state else {
             return;
         };
-        if !open.is_attached_to(&self.connection_id) || self.shutdown.is_cancelled() {
+        if open.connection_id != self.connection_id || open.cancel.is_cancelled() {
             return;
         }
-        workers.reap_children(&entry.forward_id);
+        open.workers.reap_children(&entry.forward_id);
         let cancel = open.cancel.clone();
         let connect_endpoint = entry.connect_endpoint.clone();
         let protocol = entry.protocol;
@@ -900,7 +683,7 @@ impl ForwardManager {
         let connect_timeout = self.connect_timeout;
         let max_udp_peers = self.max_udp_peers;
         let diagnostics = entry.diagnostics.clone();
-        workers.children.spawn(async move {
+        open.workers.children.spawn(async move {
             guard.disarm();
             let _active = active;
             let result = match protocol {
@@ -972,7 +755,6 @@ async fn prepare_listener(registration: ForwardRegister) -> Result<PreparedListe
 
 fn spawn_listener_task(
     handle: Arc<MuxHandle>,
-    minor: u16,
     diagnostics: Arc<RelayDiagnostics>,
     listener: &RetainedListener,
     active_tcp_streams: Arc<AtomicUsize>,
@@ -985,7 +767,6 @@ fn spawn_listener_task(
             tokio::spawn(async move {
                 run_tcp_listener(
                     handle,
-                    minor,
                     diagnostics,
                     listener,
                     active_tcp_streams,
@@ -999,7 +780,7 @@ fn spawn_listener_task(
             let socket = socket.clone();
             tokio::spawn(async move {
                 if let Err(error) =
-                    run_udp_listener(handle, minor, diagnostics.clone(), socket, cancel).await
+                    run_udp_listener(handle, diagnostics.clone(), socket, cancel).await
                 {
                     diagnostics.failed("UDP", &error);
                 }
@@ -1018,7 +799,6 @@ impl Drop for ActiveTcpGuard {
 
 async fn run_tcp_listener(
     handle: Arc<MuxHandle>,
-    minor: u16,
     diagnostics: Arc<RelayDiagnostics>,
     listener: Arc<TcpListener>,
     active_streams: Arc<AtomicUsize>,
@@ -1070,7 +850,7 @@ async fn run_tcp_listener(
             let mut stream = tokio::select! {
                 _ = relay_cancel.cancelled() => return,
                 opened = relay_handle.open_stream() => match opened {
-                    Ok(stream) => stream.with_protocol_minor(minor),
+                    Ok(stream) => stream,
                     Err(error) => {
                         tracing::debug!(forward_id = %relay_forward_id, %error, "forward stream open failed");
                         return;
@@ -1092,22 +872,18 @@ async fn run_tcp_listener(
                 tracing::debug!(forward_id = %relay_forward_id, %error, "forward accept preface failed");
                 return;
             }
-            relay_diagnostics.connected();
             let mut socket = socket;
             let abort = stream.abort_handle();
             let result = tokio::select! {
                 _ = relay_cancel.cancelled() => return,
-                _ = abort.closed() => return,
+                _ = abort.aborted() => return,
                 result = tokio::io::copy_bidirectional(&mut stream, &mut socket) => result,
             };
             if result.is_ok() {
                 guard.disarm();
             }
             if let Err(error) = result {
-                relay_diagnostics.failed(
-                    "TCP",
-                    &anyhow::Error::new(tcp_relay_error(&peer.to_string(), &error)),
-                );
+                relay_diagnostics.tcp_io_failed(&peer.to_string(), &error);
             }
         });
     }
@@ -1147,16 +923,15 @@ async fn relay_tcp_connect(
     socket.set_nodelay(true).map_err(|error| {
         anyhow::Error::new(system_error::connect_error(connect_endpoint, &error))
     })?;
-    diagnostics.connected();
     let abort = stream.abort_handle();
     tokio::select! {
         _ = cancel.cancelled() => Ok(()),
-        _ = abort.closed() => Ok(()),
+        _ = abort.aborted() => Ok(()),
         result = tokio::io::copy_bidirectional(stream, &mut socket) => {
-            result.map_err(|error| {
-                anyhow::Error::new(tcp_relay_error(connect_endpoint, &error))
-            })?;
-            guard.disarm();
+            match result {
+                Ok(_) => guard.disarm(),
+                Err(error) => diagnostics.tcp_io_failed(connect_endpoint, &error),
+            }
             Ok(())
         }
     }
@@ -1164,7 +939,6 @@ async fn relay_tcp_connect(
 
 async fn run_udp_listener(
     handle: Arc<MuxHandle>,
-    minor: u16,
     diagnostics: Arc<RelayDiagnostics>,
     socket: Arc<UdpSocket>,
     cancel: CancellationToken,
@@ -1174,10 +948,8 @@ async fn run_udp_listener(
         _ = cancel.cancelled() => return Ok(()),
         opened = handle.open_stream() => opened,
     };
-    let mut stream = opened
-        .context("opening UDP listener lane")?
-        .with_protocol_minor(minor);
-    let mut guard = stream.abort_guard();
+    let mut stream = opened.context("opening UDP listener lane")?;
+    let guard = stream.abort_guard();
     let accept = ForwardAccept {
         forward_id: forward_id.clone(),
         stream_seq: 0,
@@ -1188,147 +960,28 @@ async fn run_udp_listener(
         result = write_message::<msg::ForwardAccept>(&mut stream, &accept) => result,
     };
     preface.context("sending UDP listener preface")?;
-    diagnostics.connected();
-    stream.set_raw_data_limit(65_536);
-    let mut buffer = vec![0u8; 65_536];
-    let mut pending_header = None;
-    let mut outgoing = None;
-    let mut incoming: Option<(SocketAddr, Vec<u8>)> = None;
-    let mut peer_fin = false;
-    loop {
-        if peer_fin && outgoing.is_none() && incoming.is_none() {
-            if let Err(error) = guard.finish_terminal_ref(&mut stream).await {
-                tracing::debug!(%forward_id, %error, "UDP lane FIN failed after graceful completion");
-            }
-            return Ok(());
-        }
-        let event = tokio::select! {
-            _ = cancel.cancelled() => break,
-            event = std::future::poll_fn(|cx| {
-                let progress = remote_exec_mux::duplex::poll_duplex(
-                    &mut stream, cx, !peer_fin && incoming.is_none(),
-                );
-                let sent = match &incoming {
-                    Some((peer, body)) => match socket.poll_send_to(cx, body, *peer) {
-                        Poll::Ready(result) => Some(result), Poll::Pending => None,
-                    },
-                    None => None,
-                };
-                let received = if !peer_fin && outgoing.is_none() {
-                    let mut bytes = tokio::io::ReadBuf::new(&mut buffer);
-                    match socket.poll_recv_from(cx, &mut bytes) {
-                        Poll::Ready(result) => Some(result.map(|peer| (bytes.filled().len(), peer))),
-                        Poll::Pending => None,
-                    }
-                } else { None };
-                let progress = match progress { Poll::Ready(value) => Some(value), Poll::Pending => None };
-                if progress.is_some() || sent.is_some() || received.is_some() {
-                    Poll::Ready((progress, sent, received))
-                } else { Poll::Pending }
-            }) => event,
-        };
-        let (progress, sent, received) = event;
-        if let Some(result) = sent {
-            if let Err(error) = result {
-                let domain = system_error::write_error("udp listener", &error);
-                if !matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
-                ) {
-                    return Err(anyhow::Error::new(domain));
-                }
-            }
-            incoming = None;
-        }
-        if let Some(progress) = progress {
-            if let Some(result) = progress.flushed {
-                result.context("flushing UDP listener frame")?;
-                advance_datagram(&mut stream, &mut outgoing)
-                    .context("queuing UDP listener payload")?;
-            }
-            if let Some(frame) = progress.frame {
-                if matches!(frame, Err(remote_exec_mux::FrameError::Eof))
-                    && pending_header.is_none()
-                    && !stream.get_ref().get_ref().is_closed()
-                {
-                    peer_fin = true;
-                } else {
-                    let (kind, body) = datagram_frame(frame, pending_header.as_ref())?;
-                    let datagram = decode_datagram_frame(&mut pending_header, kind, body, minor)?;
-                    if let Some((peer, body)) = datagram {
-                        let peer = peer
-                            .parse::<SocketAddr>()
-                            .with_context(|| format!("invalid UDP reply peer `{peer}`"))?;
-                        incoming = Some((peer, body));
-                    }
-                }
-            }
-        }
-        if let Some(received) = received {
-            let (length, peer) = match received {
-                Ok(value) => value,
-                Err(error) => {
-                    let domain = system_error::read_error("udp listener", &error);
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
-                    ) {
-                        continue;
-                    }
-                    return Err(anyhow::Error::new(domain));
-                }
-            };
-            queue_datagram(
-                &mut stream,
-                &mut outgoing,
-                &peer.to_string(),
-                &buffer[..length],
-            )
-            .context("queuing UDP listener datagram")?;
-        }
-    }
-    Ok(())
+    relay_udp_lane(
+        &mut stream,
+        guard,
+        UdpEndpoint::Listener(&socket),
+        &cancel,
+        &diagnostics,
+    )
+    .await
 }
 
-/// One datagram owns its body while the header is pending, then transfers it
-/// into the stream. No next socket read is admitted until that body drains.
-enum PendingDatagram {
-    Header(remote_exec_proto::message_codec::MessageBody),
-    Payload,
-}
+const UDP_MAX_DATAGRAM: usize = 65_536;
+const UDP_SEND_TARGET: usize = 256 * 1024;
 
-fn queue_datagram(
-    stream: &mut MuxStream,
-    outgoing: &mut Option<PendingDatagram>,
-    peer: &str,
-    bytes: &[u8],
-) -> Result<(), remote_exec_mux::FrameError> {
-    debug_assert!(outgoing.is_none());
+fn queue_datagram(stream: &mut MuxStream, peer: String, bytes: &[u8]) -> anyhow::Result<()> {
     let header = message_codec::encode::<msg::DatagramHeader>(
         &DatagramHeader {
-            peer: peer.to_owned(),
+            peer,
             length: bytes.len() as u32,
         },
         stream.protocol_minor(),
-    )
-    .map_err(|error| {
-        remote_exec_mux::FrameError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-    })?;
-    stream.enqueue_encoded(header)?;
-    *outgoing = Some(PendingDatagram::Header(
-        remote_exec_proto::message_codec::MessageBody::new(bytes::Bytes::copy_from_slice(bytes)),
-    ));
-    Ok(())
-}
-
-fn advance_datagram(
-    stream: &mut MuxStream,
-    outgoing: &mut Option<PendingDatagram>,
-) -> Result<(), remote_exec_mux::FrameError> {
-    if let Some(PendingDatagram::Header(mut body)) = outgoing.take() {
-        stream.enqueue_owned_frame(MessageKind::RawData, &mut body)?;
-        *outgoing = Some(PendingDatagram::Payload);
-    }
+    )?;
+    stream.append_data_message(header, bytes::Bytes::copy_from_slice(bytes))?;
     Ok(())
 }
 
@@ -1370,17 +1023,9 @@ fn poll_udp_reply(
 }
 
 #[cfg(test)]
-async fn write_datagram(
-    stream: &mut MuxStream,
-    peer: &str,
-    bytes: &[u8],
-) -> Result<(), remote_exec_mux::FrameError> {
-    let mut outgoing = None;
-    queue_datagram(stream, &mut outgoing, peer, bytes)?;
-    while outgoing.is_some() {
-        remote_exec_mux::flush_frame(stream).await?;
-        advance_datagram(stream, &mut outgoing)?;
-    }
+async fn write_datagram(stream: &mut MuxStream, peer: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    queue_datagram(stream, peer.to_owned(), bytes)?;
+    remote_exec_mux::flush_frame(stream).await?;
     Ok(())
 }
 
@@ -1414,8 +1059,7 @@ async fn relay_udp_connect(
     connect_timeout: std::time::Duration,
     diagnostics: &RelayDiagnostics,
 ) -> anyhow::Result<()> {
-    let minor = stream.protocol_minor();
-    let mut guard = stream.abort_guard();
+    let guard = stream.abort_guard();
     let destination = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(()),
@@ -1426,147 +1070,259 @@ async fn relay_udp_connect(
             )))??
         }
     };
-    diagnostics.connected();
-    let mut peers: HashMap<String, UdpPeer> = HashMap::new();
-    let mut peer_order = VecDeque::new();
-    let mut sequence = 0u64;
-    stream.set_raw_data_limit(65_536);
-    let mut buffer = vec![0u8; 65_536];
-    let mut pending_header = None;
-    let mut outgoing = None;
-    let mut incoming: Option<(String, Vec<u8>)> = None;
-    let mut peer_fin = false;
-    loop {
-        if peer_fin && outgoing.is_none() && incoming.is_none() {
-            if let Err(error) = guard.finish_terminal_ref(&mut stream).await {
-                tracing::debug!(forward_id = %diagnostics.forward_id, %error, "UDP lane FIN failed after graceful completion");
+    relay_udp_lane(
+        &mut stream,
+        guard,
+        UdpEndpoint::Connect {
+            destination,
+            max_peers: max_udp_peers,
+            peers: HashMap::new(),
+            peer_order: VecDeque::new(),
+        },
+        &cancel,
+        diagnostics,
+    )
+    .await
+}
+
+enum UdpEndpoint<'a> {
+    Listener(&'a UdpSocket),
+    Connect {
+        destination: SocketAddr,
+        max_peers: usize,
+        peers: HashMap<String, UdpPeer>,
+        peer_order: VecDeque<String>,
+    },
+}
+
+enum UdpSendTarget {
+    Address(SocketAddr),
+    Peer(String),
+}
+
+impl UdpEndpoint<'_> {
+    async fn send_target(&mut self, peer: String, sequence: u64) -> anyhow::Result<UdpSendTarget> {
+        let Self::Connect {
+            destination,
+            max_peers,
+            peers,
+            peer_order,
+        } = self
+        else {
+            let address = peer
+                .parse()
+                .with_context(|| format!("invalid UDP reply peer `{peer}`"))?;
+            return Ok(UdpSendTarget::Address(address));
+        };
+        if !peers.contains_key(&peer) {
+            if peers.len() >= *max_peers {
+                if let Some(oldest) = peers
+                    .iter()
+                    .min_by_key(|(_, state)| state.last_used)
+                    .map(|(peer, _)| peer.clone())
+                {
+                    peers.remove(&oldest);
+                    peer_order.retain(|peer| peer != &oldest);
+                }
             }
-            return Ok(());
+            let family = if destination.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+            let socket = bind_udp_peer(family)
+                .await
+                .map_err(|error| system_error::bind_error(family, &error))?;
+            peers.insert(
+                peer.clone(),
+                UdpPeer {
+                    socket,
+                    last_used: sequence,
+                    #[cfg(test)]
+                    _lifetime: UDP_PEER_LIFETIME.try_with(Arc::clone).ok(),
+                },
+            );
+            peer_order.push_back(peer.clone());
         }
+        peers.get_mut(&peer).unwrap().last_used = sequence;
+        Ok(UdpSendTarget::Peer(peer))
+    }
+
+    fn poll_send(
+        &self,
+        target: &UdpSendTarget,
+        body: &[u8],
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<usize>> {
+        match (self, target) {
+            (Self::Listener(socket), UdpSendTarget::Address(peer)) => {
+                socket.poll_send_to(cx, body, *peer)
+            }
+            (
+                Self::Connect {
+                    destination, peers, ..
+                },
+                UdpSendTarget::Peer(peer),
+            ) => peers[peer].socket.poll_send_to(cx, body, *destination),
+            _ => unreachable!("UDP send target belongs to its endpoint"),
+        }
+    }
+
+    fn poll_recv(
+        &mut self,
+        buffer: &mut [u8],
+        cx: &mut Context<'_>,
+    ) -> Poll<(String, std::io::Result<usize>)> {
+        match self {
+            Self::Listener(socket) => {
+                let mut bytes = tokio::io::ReadBuf::new(buffer);
+                match std::task::ready!(socket.poll_recv_from(cx, &mut bytes)) {
+                    Ok(peer) => Poll::Ready((peer.to_string(), Ok(bytes.filled().len()))),
+                    Err(error) => Poll::Ready((String::new(), Err(error))),
+                }
+            }
+            Self::Connect {
+                peers, peer_order, ..
+            } => poll_udp_reply(peers, peer_order, buffer, cx),
+        }
+    }
+
+    fn socket_error(
+        &mut self,
+        peer: Option<&str>,
+        error: std::io::Error,
+        send: bool,
+        diagnostics: &RelayDiagnostics,
+    ) -> anyhow::Result<()> {
+        let endpoint = match self {
+            Self::Listener(_) => "udp listener",
+            Self::Connect {
+                peers, peer_order, ..
+            } => {
+                let peer = peer.expect("UDP connect socket has a peer");
+                peers.remove(peer);
+                peer_order.retain(|candidate| candidate != peer);
+                peer
+            }
+        };
+        let domain = if send {
+            system_error::write_error(endpoint, &error)
+        } else {
+            system_error::read_error(endpoint, &error)
+        };
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+        ) {
+            tracing::debug!(forward_id = %diagnostics.forward_id, %error, "UDP socket unreachable");
+        } else if matches!(self, Self::Listener(_)) {
+            return Err(domain.into());
+        } else {
+            diagnostics.failed(
+                if send {
+                    "UDP peer send"
+                } else {
+                    "UDP peer receive"
+                },
+                &domain.into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+async fn relay_udp_lane(
+    stream: &mut MuxStream,
+    mut guard: remote_exec_mux::StreamAbortGuard,
+    mut endpoint: UdpEndpoint<'_>,
+    cancel: &CancellationToken,
+    diagnostics: &RelayDiagnostics,
+) -> anyhow::Result<()> {
+    let minor = stream.protocol_minor();
+    stream.set_raw_data_limit(UDP_MAX_DATAGRAM as u64);
+    let mut buffer = vec![0u8; UDP_MAX_DATAGRAM];
+    let mut header = None;
+    let mut incoming: Option<(UdpSendTarget, Vec<u8>)> = None;
+    let mut sequence = 0u64;
+    loop {
         let (progress, sent, received) = tokio::select! {
-            _ = cancel.cancelled() => break,
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
             event = std::future::poll_fn(|cx| {
-                let progress = remote_exec_mux::duplex::poll_duplex(
-                    &mut stream, cx, !peer_fin && incoming.is_none(),
-                );
-                let sent = match &incoming {
-                    Some((peer, body)) => match peers.get(peer).expect("pending UDP peer").socket.poll_send_to(cx, body, destination) {
-                        Poll::Ready(result) => Some(result), Poll::Pending => None,
-                    },
-                    None => None,
+                let progress = remote_exec_mux::duplex::poll_duplex(stream, cx, incoming.is_none());
+                let sent = incoming.as_ref().map_or(Poll::Pending, |(target, body)| {
+                    endpoint.poll_send(target, body, cx)
+                });
+                // Leave at most one newly received datagram above the target.
+                let received = if stream.pending_write_bytes() < UDP_SEND_TARGET {
+                    endpoint.poll_recv(&mut buffer, cx)
+                } else {
+                    Poll::Pending
                 };
-                let received = if !peer_fin && outgoing.is_none() {
-                    match poll_udp_reply(&peers, &mut peer_order, &mut buffer, cx) {
-                        Poll::Ready(value) => Some(value), Poll::Pending => None,
-                    }
-                } else { None };
-                let progress = match progress { Poll::Ready(value) => Some(value), Poll::Pending => None };
-                if progress.is_some() || sent.is_some() || received.is_some() {
-                    Poll::Ready((progress, sent, received))
-                } else { Poll::Pending }
+                match (progress, sent, received) {
+                    (Poll::Pending, Poll::Pending, Poll::Pending) => Poll::Pending,
+                    results => Poll::Ready(results),
+                }
             }) => event,
         };
         sequence = sequence.saturating_add(1);
-        if let Some(result) = sent {
-            let (peer, _) = incoming.take().unwrap();
+        if let Poll::Ready(result) = sent {
+            let (target, _) = incoming.take().unwrap();
             if let Err(error) = result {
-                let domain = system_error::write_error(&destination.to_string(), &error);
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
-                ) {
-                    tracing::debug!(forward_id = %diagnostics.forward_id, system = ?domain.system, message = %domain.message, "UDP forward peer send failed");
-                } else {
-                    diagnostics.failed("UDP peer send", &anyhow::Error::new(domain));
-                }
-                peers.remove(&peer);
-                peer_order.retain(|candidate| candidate != &peer);
+                let peer = match &target {
+                    UdpSendTarget::Address(_) => None,
+                    UdpSendTarget::Peer(peer) => Some(peer.as_str()),
+                };
+                endpoint.socket_error(peer, error, true, diagnostics)?;
             }
         }
-        if let Some(progress) = progress {
+        if let Poll::Ready(progress) = progress {
             if let Some(result) = progress.flushed {
-                result?;
-                advance_datagram(&mut stream, &mut outgoing)?;
+                result.context("writing UDP lane")?;
             }
             if let Some(frame) = progress.frame {
                 if matches!(frame, Err(remote_exec_mux::FrameError::Eof))
-                    && pending_header.is_none()
+                    && header.is_none()
                     && !stream.get_ref().get_ref().is_closed()
                 {
-                    peer_fin = true;
-                } else {
-                    let (kind, body) = datagram_frame(frame, pending_header.as_ref())?;
-                    let datagram = decode_datagram_frame(&mut pending_header, kind, body, minor)?;
-                    if let Some((peer, body)) = datagram {
-                        if !peers.contains_key(&peer) {
-                            if peers.len() >= max_udp_peers {
-                                let oldest = peers
-                                    .iter()
-                                    .min_by_key(|(_, state)| state.last_used)
-                                    .map(|(peer, _)| peer.clone());
-                                if let Some(oldest) = oldest {
-                                    peers.remove(&oldest);
-                                    peer_order.retain(|candidate| candidate != &oldest);
-                                }
-                            }
-                            let family = if destination.is_ipv6() {
-                                "[::]:0"
-                            } else {
-                                "0.0.0.0:0"
-                            };
-                            let socket = tokio::select! {
-                                biased;
-                                _ = cancel.cancelled() => break,
-                                socket = bind_udp_peer(family) => socket.map_err(|error| anyhow::Error::new(system_error::bind_error(family, &error)))?,
-                            };
-                            peers.insert(
-                                peer.clone(),
-                                UdpPeer {
-                                    socket,
-                                    last_used: sequence,
-                                    #[cfg(test)]
-                                    _lifetime: UDP_PEER_LIFETIME.try_with(Arc::clone).ok(),
-                                },
-                            );
-                            peer_order.push_back(peer.clone());
-                        }
-                        peers.get_mut(&peer).unwrap().last_used = sequence;
-                        incoming = Some((peer, body));
-                    }
+                    // Shutdown flushes the frames already admitted to the writer.
+                    return tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Ok(()),
+                        result = guard.finish_ref(stream) => result.context("closing UDP lane"),
+                    };
+                }
+                let (kind, body) = datagram_frame(frame, header.as_ref())?;
+                if let Some((peer, body)) = decode_datagram_frame(&mut header, kind, body, minor)? {
+                    let target = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Ok(()),
+                        target = endpoint.send_target(peer, sequence) => target?,
+                    };
+                    incoming = Some((target, body));
                 }
             }
         }
-        if let Some((peer, received)) = received {
-            let length = match received {
-                Ok(length) => length,
-                Err(error) => {
-                    let domain = system_error::read_error(&peer, &error);
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
-                    ) {
-                        tracing::debug!(forward_id = %diagnostics.forward_id, system = ?domain.system, message = %domain.message, "UDP forward peer read failed");
-                    } else {
-                        diagnostics.failed("UDP peer receive", &anyhow::Error::new(domain));
+        if let Poll::Ready((peer, received)) = received {
+            match received {
+                Ok(length) => {
+                    if let UdpEndpoint::Connect { peers, .. } = &mut endpoint {
+                        if let Some(state) = peers.get_mut(&peer) {
+                            state.last_used = sequence;
+                        }
                     }
-                    peers.remove(&peer);
-                    peer_order.retain(|candidate| candidate != &peer);
-                    if incoming
-                        .as_ref()
-                        .is_some_and(|(pending, _)| pending == &peer)
+                    queue_datagram(stream, peer, &buffer[..length])?;
+                }
+                Err(error) => {
+                    endpoint.socket_error(Some(&peer), error, false, diagnostics)?;
+                    if matches!(&incoming, Some((UdpSendTarget::Peer(pending), _)) if pending == &peer)
                     {
                         incoming = None;
                     }
-                    continue;
                 }
-            };
-            if let Some(state) = peers.get_mut(&peer) {
-                state.last_used = sequence;
             }
-            queue_datagram(&mut stream, &mut outgoing, &peer, &buffer[..length])?;
         }
     }
-    Ok(())
 }
 
 /// Headers and payloads form one datagram; a new header cannot replace an
@@ -1619,14 +1375,6 @@ fn decode_datagram_frame(
     }
 }
 
-fn tcp_relay_error(endpoint: &str, error: &std::io::Error) -> DomainError {
-    // copy_bidirectional does not expose which read/write/shutdown failed.
-    // Retain the stable code, but do not invent a direction in the diagnosis.
-    let mut domain = system_error::read_error(endpoint, error);
-    domain.message = format!("TCP relay with `{endpoint}` failed: {error}");
-    domain
-}
-
 async fn bind_tcp(endpoint: &str) -> Result<TcpListener, DomainError> {
     let address = resolve_endpoint(endpoint).await?;
     TcpListener::bind(address)
@@ -1657,21 +1405,6 @@ mod lifecycle_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
 
-    #[test]
-    fn setup_reset_remains_visible_while_connected_reset_is_routine() {
-        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
-        for setup in [
-            system_error::connect_error("127.0.0.1:1", &reset),
-            system_error::bind_error("127.0.0.1:1", &reset),
-            system_error::resolve_error("endpoint:1", &reset),
-        ] {
-            assert!(!routine_relay_end(&setup.into()));
-        }
-        assert!(routine_relay_end(
-            &system_error::read_error("127.0.0.1:1", &reset).into()
-        ));
-    }
-
     fn manager(limit: usize) -> Arc<ForwardManager> {
         let ownership = Ownership::new(OwnershipLimits {
             max_forward_streams_per_broker: limit,
@@ -1687,7 +1420,6 @@ mod lifecycle_tests {
         let registry = ForwardRegistry::new(Duration::from_secs(10));
         Arc::new(ForwardManager::new(
             handle,
-            0,
             CancellationToken::new(),
             "connection-test".to_string(),
             "broker-test".to_string(),
@@ -1781,7 +1513,6 @@ mod lifecycle_tests {
         let cancel = CancellationToken::new();
         let task = tokio::spawn(run_tcp_listener(
             server.clone(),
-            0,
             Arc::new(RelayDiagnostics::new(
                 "tcp-admission-test".into(),
                 ForwardRole::Listen,
@@ -1887,7 +1618,7 @@ mod lifecycle_tests {
             .registry
             .entries
             .lock()
-            .await
+            .expect("forward registry poisoned")
             .get(&(
                 manager.broker_id.clone(),
                 id.to_string(),
@@ -1897,19 +1628,12 @@ mod lifecycle_tests {
             .clone()
     }
 
-    fn resources(entry: &RetainedForward) -> Arc<ForwardResources> {
-        match &*entry.state() {
-            ForwardState::Open(open) => open.resources.clone(),
-            _ => panic!("accepted forward must be open"),
-        }
-    }
-
-    // Observe the exact owned socket: an ephemeral endpoint can be claimed by
-    // another test as soon as our listener is released.
-    async fn tcp_listener(entry: &RetainedForward) -> std::sync::Weak<TcpListener> {
-        let resources = resources(entry);
-        let workers = resources.workers.lock().await;
-        let Some(RetainedListener::Tcp(listener)) = &workers.listener else {
+    fn tcp_listener(entry: &RetainedForward) -> std::sync::Weak<TcpListener> {
+        let state = entry.state();
+        let ForwardState::Open(open) = &*state else {
+            panic!("accepted forward must be open");
+        };
+        let Some(RetainedListener::Tcp(listener)) = &open.listener.1 else {
             panic!("accepted TCP forward must own its listener");
         };
         Arc::downgrade(listener)
@@ -1926,7 +1650,7 @@ mod lifecycle_tests {
             .unwrap()
             .unwrap();
         let entry = record(&manager, "deadline", ForwardRole::Listen).await;
-        let listener = tcp_listener(&entry).await;
+        let listener = tcp_listener(&entry);
         assert_eq!(
             listener
                 .upgrade()
@@ -1961,14 +1685,14 @@ mod lifecycle_tests {
         let request = registration("retained", ForwardRole::Listen);
         let endpoint = manager.register(request.clone()).await.unwrap().unwrap();
         let entry = record(&manager, "retained", ForwardRole::Listen).await;
-        let listener = tcp_listener(&entry).await;
+        let listener = tcp_listener(&entry);
         manager.release_all().await;
-        if let ForwardState::Open(open) = &mut *entry.state() {
-            open.detached_at = Some(std::time::Instant::now() - Duration::from_secs(11));
+        if let ForwardState::Detached { since, .. } = &mut *entry.state() {
+            *since = std::time::Instant::now() - Duration::from_secs(11);
         } else {
             panic!("accepted listener must remain retained after detach");
         }
-        manager.registry.sweep_expired().await;
+        manager.registry.sweep_expired();
         assert!(!entry.closed.is_cancelled());
         assert!(
             listener.upgrade().is_some(),
@@ -1977,7 +1701,6 @@ mod lifecycle_tests {
         // A new connection takes the same socket without allocating a slot.
         let replacement = Arc::new(ForwardManager::new(
             manager.handle.clone(),
-            0,
             CancellationToken::new(),
             "replacement".into(),
             manager.broker_id.clone(),
@@ -1991,7 +1714,7 @@ mod lifecycle_tests {
         ));
         assert_eq!(replacement.register(request).await.unwrap(), Some(endpoint));
         assert!(
-            listener.ptr_eq(&tcp_listener(&entry).await),
+            listener.ptr_eq(&tcp_listener(&entry)),
             "takeover must preserve the same listener"
         );
         replacement.remove("retained").await;
@@ -2052,7 +1775,14 @@ mod lifecycle_tests {
         tokio::time::timeout(Duration::from_secs(1), entry.closed.cancelled())
             .await
             .unwrap();
-        assert!(manager.registry.entries.lock().await.is_empty());
+        assert!(
+            manager
+                .registry
+                .entries
+                .lock()
+                .expect("forward registry poisoned")
+                .is_empty()
+        );
         manager
             .register(registration("next", ForwardRole::Connect))
             .await
@@ -2103,12 +1833,17 @@ mod lifecycle_tests {
             entry.closed.cancelled().await;
             assert!(weak_listener.upgrade().is_none());
             assert!(release_tx.send(()).is_err());
-            assert!(old.registry.entries.lock().await.is_empty());
+            assert!(
+                old.registry
+                    .entries
+                    .lock()
+                    .expect("forward registry poisoned")
+                    .is_empty()
+            );
             old.shutdown.cancel();
 
             let replacement = ForwardManager::new(
                 old.handle.clone(),
-                0,
                 CancellationToken::new(),
                 "replacement-connection".into(),
                 old.broker_id.clone(),
@@ -2155,7 +1890,6 @@ mod lifecycle_tests {
         )
         .await
         .unwrap_err();
-        assert!(!routine_relay_end(&error));
         let error = error.downcast::<DomainError>().unwrap();
         assert_eq!(
             error.code.as_str(),
@@ -2224,7 +1958,7 @@ mod lifecycle_tests {
             .registry
             .entries
             .lock()
-            .await
+            .expect("forward registry poisoned")
             .values()
             .next()
             .cloned();
@@ -2241,24 +1975,28 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn preparation_panic_delivers_failure_and_releases_its_owned_slot() {
+    async fn preparation_panic_releases_its_owned_slot() {
         let manager = manager(1);
+        let task_manager = manager.clone();
         let error = tokio::time::timeout(
             Duration::from_secs(1),
-            manager.register_with(registration("panicked", ForwardRole::Listen), async {
-                panic!("accepted forward preparation panic");
+            tokio::spawn(async move {
+                task_manager
+                    .register_with(registration("panicked", ForwardRole::Listen), async {
+                        panic!("accepted forward preparation panic");
+                    })
+                    .await
             }),
         )
         .await
         .expect("accepted preparation must complete after panic")
         .unwrap_err();
-        assert_eq!(error.code.as_str(), RpcErrorCode::Internal.wire_value());
-        assert!(error.message.contains("accepted forward preparation panic"));
+        assert!(error.is_panic());
         let entry = manager
             .registry
             .entries
             .lock()
-            .await
+            .expect("forward registry poisoned")
             .values()
             .next()
             .cloned();
@@ -2297,7 +2035,6 @@ mod lifecycle_tests {
                 let mut lane = if listener {
                     task = Some(tokio::spawn(run_udp_listener(
                         Arc::new(server.clone()),
-                        0,
                         diagnostics.clone(),
                         socket,
                         CancellationToken::new(),
@@ -2397,6 +2134,36 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
+    async fn udp_writer_accepts_another_datagram_before_flushing() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, _, _) = remote_exec_mux::start_client(Box::new(client_io), Default::default());
+        let (server, mut inbound, _) =
+            remote_exec_mux::start_server(Box::new(server_io), Default::default());
+        let mut sender = client.open_stream().await.unwrap();
+        queue_datagram(&mut sender, "first".into(), b"hello").unwrap();
+        let first = sender.pending_write_bytes();
+        assert!(first > 0);
+        queue_datagram(&mut sender, "second".into(), b"").unwrap();
+        assert!(sender.pending_write_bytes() > first);
+        remote_exec_mux::flush_frame(&mut sender).await.unwrap();
+        assert_eq!(sender.pending_write_bytes(), 0);
+
+        let mut receiver = inbound.recv().await.unwrap();
+        for (peer, payload) in [("first", &b"hello"[..]), ("second", &b""[..])] {
+            let (kind, body) = read_frame(&mut receiver).await.unwrap();
+            assert_eq!(kind, MessageKind::DatagramHeader);
+            let header = message_codec::decode::<msg::DatagramHeader>(&body, 0).unwrap();
+            assert_eq!(header.peer, peer);
+            assert_eq!(header.length as usize, payload.len());
+            let (kind, body) = read_frame(&mut receiver).await.unwrap();
+            assert_eq!(kind, MessageKind::RawData);
+            assert_eq!(body, payload);
+        }
+        client.close();
+        server.close();
+    }
+
+    #[tokio::test]
     async fn complete_udp_fin_is_normal_and_sends_fin_in_reply() {
         for listener in [false, true] {
             let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -2417,7 +2184,6 @@ mod lifecycle_tests {
             let (mut lane, task) = if listener {
                 let task = tokio::spawn(run_udp_listener(
                     Arc::new(server.clone()),
-                    0,
                     diagnostics,
                     socket,
                     CancellationToken::new(),
@@ -2484,11 +2250,16 @@ mod lifecycle_tests {
         let entry = record(&manager, "accepted", ForwardRole::Connect).await;
         let (stopping_tx, stopping_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
-        let resources = resources(&entry);
-        resources.workers.lock().await.listener_task = Some(tokio::spawn(async move {
-            let _ = stopping_tx.send(());
-            let _ = release_rx.await;
-        }));
+        {
+            let mut state = entry.state();
+            let ForwardState::Open(open) = &mut *state else {
+                unreachable!()
+            };
+            open.workers.listener_task = Some(tokio::spawn(async move {
+                let _ = stopping_tx.send(());
+                let _ = release_rx.await;
+            }));
+        }
         let removing = tokio::spawn({
             let manager = manager.clone();
             async move { manager.remove("accepted").await }
@@ -2521,7 +2292,6 @@ mod lifecycle_tests {
         old.release_all().await;
         let replacement = Arc::new(ForwardManager::new(
             old.handle.clone(),
-            0,
             CancellationToken::new(),
             "replacement-connection".to_string(),
             old.broker_id.clone(),
@@ -2588,10 +2358,12 @@ mod lifecycle_tests {
             .unwrap()
             .unwrap();
         let entry = record(&manager, "blocked", ForwardRole::Listen).await;
-        let resources = resources(&entry);
         let socket = {
-            let workers = resources.workers.lock().await;
-            let Some(RetainedListener::Udp(socket)) = &workers.listener else {
+            let state = entry.state();
+            let ForwardState::Open(open) = &*state else {
+                unreachable!()
+            };
+            let Some(RetainedListener::Udp(socket)) = &open.listener.1 else {
                 panic!("accepted UDP forward must own its socket");
             };
             assert_eq!(socket.local_addr().unwrap().to_string(), bound);
@@ -2619,14 +2391,19 @@ mod lifecycle_tests {
             .unwrap()
             .unwrap();
         let entry = record(&manager, "retiring", ForwardRole::Listen).await;
-        let listener = tcp_listener(&entry).await;
-        let resources = resources(&entry);
+        let listener = tcp_listener(&entry);
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
-        resources.workers.lock().await.children.spawn(async move {
-            let _ = started_tx.send(());
-            let _ = release_rx.await;
-        });
+        {
+            let mut state = entry.state();
+            let ForwardState::Open(open) = &mut *state else {
+                unreachable!()
+            };
+            open.workers.children.spawn(async move {
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+            });
+        }
         started_rx.await.unwrap();
         let detaching = tokio::spawn({
             let manager = manager.clone();
@@ -2634,8 +2411,7 @@ mod lifecycle_tests {
         });
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                if matches!(&*entry.state(), ForwardState::Open(open) if open.detached_at.is_some())
-                {
+                if matches!(&*entry.state(), ForwardState::Retiring { .. }) {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -2822,7 +2598,6 @@ mod lifecycle_tests {
         let cancel = CancellationToken::new();
         let relay = tokio::spawn(run_udp_listener(
             Arc::new(server.clone()),
-            0,
             Arc::new(RelayDiagnostics::new(
                 "udp-pressure".into(),
                 ForwardRole::Listen,

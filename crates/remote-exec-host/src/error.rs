@@ -1,6 +1,7 @@
 use std::fmt;
 
 use remote_exec_proto::error::Error;
+use remote_exec_proto::generated::contract::PatchFailureReason;
 use remote_exec_proto::id_tlv::extensions::{ExtensionValue, Extensions};
 use remote_exec_proto::rpc::RpcErrorCode;
 
@@ -48,20 +49,14 @@ pub(crate) fn internal(code: RpcErrorCode, message: impl Into<String>) -> HostRp
 macro_rules! define_domain_error {
     (
         $error:ident,
-        $kind:ident,
         $internal_log:literal,
         {
-            $($ctor:ident => $variant:ident => $code:expr),+ $(,)?
+            $($ctor:ident => $code:expr),+ $(,)?
         }
     ) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum $kind {
-            $($variant,)+
-        }
-
         #[derive(Debug)]
         pub struct $error {
-            kind: $kind,
+            code: RpcErrorCode,
             message: String,
             details: Extensions,
             io: Option<std::io::Error>,
@@ -70,14 +65,12 @@ macro_rules! define_domain_error {
         impl $error {
             $(
                 pub fn $ctor(message: impl Into<String>) -> Self {
-                    Self::new($kind::$variant, message)
+                    Self::new($code, message)
                 }
             )+
 
             pub fn code(&self) -> RpcErrorCode {
-                match self.kind {
-                    $($kind::$variant => $code,)+
-                }
+                self.code
             }
 
             pub fn with_context(mut self, context: impl std::fmt::Display) -> Self {
@@ -96,12 +89,11 @@ macro_rules! define_domain_error {
             }
 
             fn into_host_rpc_error(self) -> HostRpcError {
-                let kind = self.kind;
-                let code = self.code();
+                let code = self.code;
                 let message = self.message;
                 let details = self.details;
                 let io = self.io;
-                let mut error = if kind == $kind::Internal {
+                let mut error = if code == RpcErrorCode::Internal {
                     tracing::error!(
                         code = code.wire_value(),
                         %message,
@@ -127,9 +119,9 @@ macro_rules! define_domain_error {
                 error
             }
 
-            fn new(kind: $kind, message: impl Into<String>) -> Self {
+            pub(crate) fn new(code: RpcErrorCode, message: impl Into<String>) -> Self {
                 Self {
-                    kind,
+                    code,
                     message: message.into(),
                     details: Extensions::new(),
                     io: None,
@@ -155,76 +147,70 @@ macro_rules! define_domain_error {
 
 define_domain_error!(
     TransferError,
-    TransferErrorKind,
     "daemon internal transfer error",
     {
-        sandbox_denied => SandboxDenied => RpcErrorCode::SandboxDenied,
-        invalid_sequence => InvalidSequence => RpcErrorCode::BadRequest,
-        path_not_absolute => PathNotAbsolute => RpcErrorCode::TransferPathNotAbsolute,
-        destination_exists => DestinationExists => RpcErrorCode::TransferDestinationExists,
-        parent_missing => ParentMissing => RpcErrorCode::TransferParentMissing,
-        destination_unsupported => DestinationUnsupported => RpcErrorCode::TransferDestinationUnsupported,
-        compression_unsupported => CompressionUnsupported => RpcErrorCode::TransferCompressionUnsupported,
-        source_unsupported => SourceUnsupported => RpcErrorCode::TransferSourceUnsupported,
-        source_missing => SourceMissing => RpcErrorCode::TransferSourceMissing,
-        limit_exceeded => LimitExceeded => RpcErrorCode::TransferLimitExceeded,
-        failed => Failed => RpcErrorCode::TransferFailed,
-        internal => Internal => RpcErrorCode::Internal,
+        sandbox_denied => RpcErrorCode::SandboxDenied,
+        invalid_sequence => RpcErrorCode::BadRequest,
+        path_not_absolute => RpcErrorCode::TransferPathNotAbsolute,
+        destination_exists => RpcErrorCode::TransferDestinationExists,
+        parent_missing => RpcErrorCode::TransferParentMissing,
+        destination_unsupported => RpcErrorCode::TransferDestinationUnsupported,
+        compression_unsupported => RpcErrorCode::TransferCompressionUnsupported,
+        source_unsupported => RpcErrorCode::TransferSourceUnsupported,
+        limit_exceeded => RpcErrorCode::TransferLimitExceeded,
+        failed => RpcErrorCode::TransferFailed,
+        internal => RpcErrorCode::Internal,
     }
 );
 
 define_domain_error!(
     ImageError,
-    ImageErrorKind,
     "daemon internal image error",
     {
-        sandbox_denied => SandboxDenied => RpcErrorCode::SandboxDenied,
-        invalid_detail => InvalidDetail => RpcErrorCode::InvalidDetail,
-        missing => Missing => RpcErrorCode::ImageMissing,
-        not_file => NotFile => RpcErrorCode::ImageNotFile,
-        decode_failed => DecodeFailed => RpcErrorCode::ImageDecodeFailed,
-        limit_exceeded => LimitExceeded => RpcErrorCode::ImageLimitExceeded,
-        internal => Internal => RpcErrorCode::Internal,
+        sandbox_denied => RpcErrorCode::SandboxDenied,
+        invalid_detail => RpcErrorCode::InvalidDetail,
+        not_file => RpcErrorCode::ImageNotFile,
+        decode_failed => RpcErrorCode::ImageDecodeFailed,
+        limit_exceeded => RpcErrorCode::ImageLimitExceeded,
+        internal => RpcErrorCode::Internal,
     }
 );
 
 define_domain_error!(
     PatchError,
-    PatchErrorKind,
     "daemon internal patch error",
     {
-        sandbox_denied => SandboxDenied => RpcErrorCode::SandboxDenied,
-        failed => Failed => RpcErrorCode::PatchFailed,
-        limit_exceeded => LimitExceeded => RpcErrorCode::PatchLimitExceeded,
-        internal => Internal => RpcErrorCode::Internal,
+        sandbox_denied => RpcErrorCode::SandboxDenied,
+        failed => RpcErrorCode::PatchFailed,
+        limit_exceeded => RpcErrorCode::PatchLimitExceeded,
+        internal => RpcErrorCode::Internal,
     }
 );
 
 define_domain_error!(
     FileError,
-    FileErrorKind,
     "daemon internal file tool error",
     {
-        invalid_request => InvalidRequest => RpcErrorCode::BadRequest,
-        sandbox_denied => SandboxDenied => RpcErrorCode::SandboxDenied,
-        missing => Missing => RpcErrorCode::FileMissing,
-        not_file => NotFile => RpcErrorCode::FileNotFile,
-        decode_failed => DecodeFailed => RpcErrorCode::FileDecodeFailed,
-        too_large => TooLarge => RpcErrorCode::FileTooLarge,
-        old_string_not_found => OldStringNotFound => RpcErrorCode::FileOldStringNotFound,
-        old_string_ambiguous => OldStringAmbiguous => RpcErrorCode::FileOldStringAmbiguous,
-        read_failed => ReadFailed => RpcErrorCode::FileReadFailed,
-        write_failed => WriteFailed => RpcErrorCode::FileWriteFailed,
-        internal => Internal => RpcErrorCode::Internal,
+        invalid_request => RpcErrorCode::BadRequest,
+        sandbox_denied => RpcErrorCode::SandboxDenied,
+        missing => RpcErrorCode::FileMissing,
+        not_file => RpcErrorCode::FileNotFile,
+        decode_failed => RpcErrorCode::FileDecodeFailed,
+        too_large => RpcErrorCode::FileTooLarge,
+        old_string_not_found => RpcErrorCode::FileOldStringNotFound,
+        old_string_ambiguous => RpcErrorCode::FileOldStringAmbiguous,
+        read_failed => RpcErrorCode::FileReadFailed,
+        write_failed => RpcErrorCode::FileWriteFailed,
+        internal => RpcErrorCode::Internal,
     }
 );
 
 impl PatchError {
-    pub(crate) fn hunk_mismatch(reason: &str, hunk: usize) -> Self {
-        let mut failure = Self::failed("patch hunk did not match the target file");
+    pub(crate) fn hunk_mismatch(reason: PatchFailureReason, hunk: usize) -> Self {
+        let mut failure = Self::failed("");
         failure
             .details
-            .insert("reason", ExtensionValue::string(reason));
+            .insert("reason", ExtensionValue::string(reason.wire_value()));
         failure
             .details
             .insert("hunk", ExtensionValue::uint(hunk as u64));

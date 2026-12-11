@@ -156,6 +156,7 @@ mod tests {
                 &FileWriteStart {
                     path: "file".into(),
                     content_bytes: 1,
+                    encoding: None,
                 },
                 b"x",
                 Instant::now() + interval,
@@ -197,6 +198,7 @@ mod tests {
                 &FileWriteStart {
                     path: "file".into(),
                     content_bytes: 5,
+                    encoding: None,
                 },
                 b"input",
             )

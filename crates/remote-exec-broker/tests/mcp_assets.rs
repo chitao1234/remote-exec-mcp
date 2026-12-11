@@ -268,6 +268,30 @@ async fn apply_patch_runs_against_enabled_local_target() {
 }
 
 #[tokio::test]
+async fn apply_patch_renders_the_local_parser_reason_and_path() {
+    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    let result = fixture
+        .raw_tool_result(
+            "apply_patch",
+            serde_json::json!({
+                "target": "local",
+                "input": "*** Begin Patch\n*** Add File: note.txt\nmissing prefix\n*** End Patch\n",
+                "workdir": fixture.local_workdir()
+            }),
+        )
+        .await;
+
+    assert!(result.is_error);
+    let output = result.text_output();
+    assert!(
+        output.contains("An added file line must start with `+`."),
+        "{output}"
+    );
+    assert!(output.contains("File `note.txt`."), "{output}");
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn local_relay_routes_patch_and_image_to_backing_remote() {
     let fixture =
         support::spawners::spawn_broker_with_stub_daemon_and_extra_config("local = \"builder-a\"")
@@ -584,7 +608,17 @@ async fn view_image_does_not_publish_data_before_success_terminal() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     fixture
         .set_image_read_response(support::stub_daemon::StubImageReadResponse::PartialError(
-            DomainError::new(RpcErrorCode::Internal, "image read failed at offset 65536"),
+            DomainError::new(RpcErrorCode::FileReadFailed, "")
+                .with_extension(
+                    "reason",
+                    remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
+                        "source_truncated",
+                    ),
+                )
+                .with_extension(
+                    "offset",
+                    remote_exec_proto::id_tlv::extensions::ExtensionValue::uint(65536),
+                ),
         ))
         .await;
     let result = fixture
@@ -596,11 +630,13 @@ async fn view_image_does_not_publish_data_before_success_terminal() {
         )
         .await;
     assert!(result.is_error);
+    let output = result.text_output();
+    assert!(output.contains("file_read_failed"), "{output}");
     assert!(
-        result
-            .text_output()
-            .contains("image read failed at offset 65536")
+        output.contains("The image source ended before its declared size."),
+        "{output}"
     );
+    assert!(output.contains("Offset 65536 bytes."), "{output}");
     assert!(
         result
             .raw_content
@@ -617,7 +653,10 @@ async fn view_image_invalid_detail_matches_daemon_message() {
         .set_image_read_response(support::stub_daemon::StubImageReadResponse::Error(DomainError::new(
                 RpcErrorCode::InvalidDetail,
                 "view_image.detail only supports `original`; omit `detail` for default resized behavior, got `low`",
-            ).with_details(serde_json::json!({"accepted_detail": "original"})))
+            ).with_extension(
+                "accepted_detail",
+                remote_exec_proto::id_tlv::extensions::ExtensionValue::string("original"),
+            ))
         )
         .await;
 

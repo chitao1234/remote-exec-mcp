@@ -11,7 +11,7 @@ impl EntryNames {
         &mut self,
         path: &Path,
         _metadata: &fs::Metadata,
-        _metadata_limit: u64,
+        _resolve_existing_spelling: bool,
     ) -> Result<OsString, crate::error::TransferError> {
         windows_entry_name(path).map_err(|error| super::destination_path_error_at(path, error))
     }
@@ -23,6 +23,14 @@ impl EntryNames {
 
 pub(super) fn same_entry(left: &Path, right: &Path) -> bool {
     left == right
+}
+
+pub(in crate::transfer::stream) type RootEntryKey = PathBuf;
+
+pub(in crate::transfer::stream) fn root_entry_key(path: &Path) -> Option<RootEntryKey> {
+    windows_entry_name(path)
+        .ok()
+        .map(|name| path.with_file_name(name))
 }
 
 pub(super) fn resolve_spelling(path: &mut PathBuf) -> io::Result<()> {

@@ -91,11 +91,19 @@ pub struct DevInitArgs {
     pub key_algorithm: Option<KeyAlgorithm>,
 
     /// Override the algorithm of a newly generated CA.
-    #[arg(long, value_enum)]
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = ["reuse_ca_from_dir", "reuse_ca_cert_pem", "reuse_ca_key_pem"]
+    )]
     pub ca_key_algorithm: Option<KeyAlgorithm>,
 
     /// Validity of a newly generated CA in days [default: 3650].
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u32).range(1..),
+        conflicts_with_all = ["reuse_ca_from_dir", "reuse_ca_cert_pem", "reuse_ca_key_pem"]
+    )]
     pub ca_validity_days: Option<u32>,
 
     /// Requested leaf validity, capped by the issuer's expiration.
@@ -117,13 +125,24 @@ pub struct DevInitArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct ReuseCaArgs {
-    #[arg(long)]
+    #[arg(
+        long,
+        requires = "reuse_ca_key_pem",
+        conflicts_with = "reuse_ca_from_dir"
+    )]
     pub reuse_ca_cert_pem: Option<PathBuf>,
 
-    #[arg(long)]
+    #[arg(
+        long,
+        requires = "reuse_ca_cert_pem",
+        conflicts_with = "reuse_ca_from_dir"
+    )]
     pub reuse_ca_key_pem: Option<PathBuf>,
 
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with_all = ["reuse_ca_cert_pem", "reuse_ca_key_pem"]
+    )]
     pub reuse_ca_from_dir: Option<PathBuf>,
 }
 

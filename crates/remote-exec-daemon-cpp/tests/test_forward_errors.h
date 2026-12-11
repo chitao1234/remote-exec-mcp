@@ -392,24 +392,25 @@ inline void failed_registration_waiter_keeps_the_committed_result() {
         on_loop(loop, [&]() {
             manager->register_forward_async(
                 request,
-                [](const remote_exec::wire::ForwardRegisterAck& ack) {
-                    TEST_ASSERT(!ack.error.has);
-                    throw std::runtime_error("first result consumer failed");
-                }
+                [registered](const remote_exec::wire::ForwardRegisterAck& ack) {
+                    registered->set_value(ack);
+                },
+                1U
             );
             manager->register_forward_async(
                 request,
-                [registered](const remote_exec::wire::ForwardRegisterAck& ack) {
-                    registered->set_value(ack);
-                }
+                [](const remote_exec::wire::ForwardRegisterAck& ack) {
+                    TEST_ASSERT(ack.error.has);
+                },
+                2U
             );
+            manager->cancel_registration(request.forward_id, request.role, 2U);
         });
         gate.release();
     }
     TEST_ASSERT_EQ((registration.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     const auto ack = registration.get();
     TEST_ASSERT(!ack.error.has && ack.listen_endpoint.has);
-    // The listener committed before either callback, and remains usable.
     UniqueSocket peer(connect_port_forward_socket(ack.listen_endpoint.value, "tcp", 1000U));
     peer.reset();
     on_loop(loop, [&]() {
@@ -477,7 +478,7 @@ inline void failed_activation_notification_keeps_the_committed_connection() {
     native_ping(client, pair[1], 6731U);
     on_loop(loop, [&]() {
         TEST_ASSERT(activated == 1U && !closed);
-        const auto lease = service.observe("result-broker");
+        const auto lease = service.observe(test_mux_peer::test_identity_id("result-broker"));
         TEST_ASSERT(lease && lease->available());
         service.close_all();
         loop.stop();

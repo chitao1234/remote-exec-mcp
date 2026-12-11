@@ -545,12 +545,18 @@ async fn source_error_intent_retains_cause_details_and_destination_snapshot() {
         let mut stream = open_single_root_import(&mux, &destination, TransferCompression::None)
             .await
             .0;
-        cause.details = remote_exec_proto::id_tlv::extensions::Extensions::from_json_object(
-            &serde_json::json!({
-                "origin": "source", "retry_context": 7, "partial": "upstream extension",
-            }),
-        )
-        .unwrap();
+        cause.details.insert(
+            "origin",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::string("source"),
+        );
+        cause.details.insert(
+            "retry_context",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::uint(7),
+        );
+        cause.details.insert(
+            "partial",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::string("upstream extension"),
+        );
         cause.details.insert(
             "future",
             remote_exec_proto::id_tlv::extensions::ExtensionValue::from_raw(200, &[0, 255, 17])
@@ -567,8 +573,8 @@ async fn source_error_intent_retains_cause_details_and_destination_snapshot() {
         assert_eq!(error.kind, cause.kind.as_str());
         assert_eq!(error.message, cause.message);
         assert_eq!(error.retryable, cause.retryable);
-        assert_eq!(error.details.to_json()["origin"], "source");
-        assert_eq!(error.details.to_json()["retry_context"], 7);
+        assert_eq!(error.details.to_mcp_json()["origin"], "source");
+        assert_eq!(error.details.to_mcp_json()["retry_context"], 7);
         assert_eq!(error.details, cause.details);
         assert_eq!(destination_snapshot(&error).bytes, 0);
         assert_eq!(
@@ -994,13 +1000,10 @@ async fn compressed_import_keeps_original_raw_boundaries_across_native_pieces() 
         )
         .await
         .unwrap();
-        let mut encoded = Vec::new();
-        for half in original.chunks(128 * 1024) {
-            let mut compressor = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
-            compressor.include_checksum(true).unwrap();
-            compressor.write_all(half).unwrap();
-            encoded.extend(compressor.finish().unwrap());
-        }
+        let mut compressor = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+        compressor.include_checksum(true).unwrap();
+        compressor.write_all(&original).unwrap();
+        let mut encoded = compressor.finish().unwrap();
         assert!(encoded.len() > 64 * 1024);
         if case == "checksum" {
             *encoded.last_mut().unwrap() ^= 1;

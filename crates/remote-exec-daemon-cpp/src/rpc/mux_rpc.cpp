@@ -19,6 +19,8 @@
 #include "rpc/rpc_failures.h"
 #include "rpc/server_request_utils.h"
 
+using remote_exec::contract::RpcErrorCode;
+
 namespace {
 
 constexpr std::uint64_t MAX_FILE_WRITE_BYTES = 4U * 1024U * 1024U;
@@ -42,12 +44,10 @@ public:
     const char* operation() const override { return "image_read"; }
     MuxRpc::Result::Chunk next(std::size_t max_bytes) override {
         if (remaining_) {
-            const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(
-                remaining_,
-                max_bytes > terminal_.retained_size() + 16U
-                    ? max_bytes - terminal_.retained_size() - 16U
-                    : 0U
-            ));
+            // Reserve space for the RawData envelope prefix.
+            const auto count = static_cast<std::size_t>(
+                std::min<std::uint64_t>(remaining_, max_bytes > 16U ? max_bytes - 16U : 0U)
+            );
             if (!count)
                 throw std::invalid_argument("image response read size is zero");
             std::vector<std::uint8_t> bytes(count);
@@ -59,31 +59,25 @@ public:
             );
             const auto saved_error = errno;
             if (received != count) {
-                std::string cause = "image read `" + path_ + "` at offset "
-                                    + std::to_string(source_->length - remaining_) + ": expected "
-                                    + std::to_string(count) + " bytes, received "
-                                    + std::to_string(received);
-                if (std::ferror(source_->file.get()) && saved_error)
-                    cause += ": " + errno_error::message_from_errno(saved_error);
-                else
-                    cause += ": source ended before its declared size";
+                const bool read_failed = std::ferror(source_->file.get()) != 0;
+                const int native_code = read_failed ? saved_error : 0;
                 throw ImageFailure(
-                    ImageRpcCode::Internal,
-                    cause,
+                    file_io_error_code(native_code, RpcErrorCode::FileReadFailed),
+                    native_code ? errno_error::message_from_errno(native_code) : std::string(),
                     path_,
-                    std::ferror(source_->file.get()) ? saved_error : 0,
-                    "source_truncated",
+                    native_code,
+                    read_failed ? "" : "source_truncated",
                     source_->length - remaining_ + received,
                     true
                 )
                     .with_fact("phase", "read");
             }
             remaining_ -= count;
-            auto frames = mux_session_detail::EncodedMessage::raw_data(std::move(bytes))
-                              .take_envelope(minor_);
-            if (!remaining_)
-                frames.append(std::move(terminal_));
-            return {std::move(frames), remaining_ == 0U, {}};
+            return {
+                mux_session_detail::EncodedMessage::raw_data(std::move(bytes))
+                    .take_envelope(minor_),
+                false
+            };
         }
         return {std::move(terminal_), true, {}};
     }
@@ -149,7 +143,7 @@ struct WorkerReleasedProducer {
 };
 
 MuxRpc::Result make_error(
-    remote_exec::contract::RpcErrorCode code,
+    RpcErrorCode code,
     const std::string& message,
     std::uint16_t minor,
     const std::vector<std::string>& updated_paths = {},
@@ -165,7 +159,7 @@ MuxRpc::Result make_error(
     }
     if (patch) {
         using remote_exec::id_tlv::ExtensionValue;
-        error.details.set("reason", ExtensionValue::string(patch->reason));
+        error.details.set("reason", ExtensionValue::string(wire_value(patch->reason)));
         if (!patch->path.empty())
             error.details.set("path", ExtensionValue::string(patch->path));
         if (patch->hunk)
@@ -217,7 +211,7 @@ MuxRpc::Result MuxRpc::dispatch(
                 minor,
                 &error
             )) {
-            return make_error(remote_exec::contract::RpcErrorCode::BadRequest, error, minor);
+            return make_error(RpcErrorCode::BadRequest, error, minor);
         }
         return file_read(request, minor);
     }
@@ -229,7 +223,7 @@ MuxRpc::Result MuxRpc::dispatch(
         auto flattened = body.contiguous() ? OwnedBytes() : OwnedBytes(body.flatten());
         const auto bytes = body.contiguous() ? body.front() : flattened.front();
         if (!remote_exec::id_tlv::decode_view(bytes, &request, minor, &error))
-            return make_error(remote_exec::contract::RpcErrorCode::BadRequest, error, minor);
+            return make_error(RpcErrorCode::BadRequest, error, minor);
         return file_edit(request, minor);
     }
     if (request_kind == remote_exec::contract::MessageKind::ImageReadRequest) {
@@ -243,7 +237,7 @@ MuxRpc::Result MuxRpc::dispatch(
                 minor,
                 &error
             )) {
-            return make_error(remote_exec::contract::RpcErrorCode::BadRequest, error, minor);
+            return make_error(RpcErrorCode::BadRequest, error, minor);
         }
         return image_read(request, minor);
     }
@@ -253,15 +247,11 @@ MuxRpc::Result MuxRpc::dispatch(
         auto flattened = body.contiguous() ? OwnedBytes() : OwnedBytes(body.flatten());
         const auto bytes = body.contiguous() ? body.front() : flattened.front();
         if (!remote_exec::id_tlv::decode_view(bytes, &request, minor, &error))
-            return make_error(remote_exec::contract::RpcErrorCode::BadRequest, error, minor);
+            return make_error(RpcErrorCode::BadRequest, error, minor);
         return patch_apply(request, minor);
     }
 
-    return make_error(
-        remote_exec::contract::RpcErrorCode::BadRequest,
-        "unexpected mux request kind",
-        minor
-    );
+    return make_error(RpcErrorCode::BadRequest, "unexpected mux request kind", minor);
 }
 
 remote_exec::wire::TargetInfoResponse MuxRpc::target_info(bool supports_transcript_sink) const {
@@ -307,6 +297,7 @@ MuxRpc::Result MuxRpc::file_read(
         spec.offset = request.offset.value;
         spec.limit = request.limit;
         spec.max_bytes = UINT64_MAX;
+        spec.encoding = request.encoding.has ? request.encoding.value : std::string();
         return Result::produced(
             std::make_shared<TextReadProducer>(open_file_read(paths_, text_decode_, spec), minor)
         );
@@ -325,7 +316,8 @@ std::unique_ptr<FileWriteStream> MuxRpc::open_file_write(
         text_decode_,
         request.path,
         MAX_FILE_WRITE_BYTES,
-        request.content_bytes
+        request.content_bytes,
+        request.encoding.has ? request.encoding.value : std::string()
     );
 }
 
@@ -346,6 +338,13 @@ MuxRpc::Result MuxRpc::file_edit(
         );
         spec.replace_all = request.replace_all;
         spec.max_bytes = MAX_FILE_EDIT_SOURCE_BYTES;
+        spec.encoding.assign(
+            request.encoding.has ? std::string(
+                                       reinterpret_cast<const char*>(request.encoding.value.data),
+                                       request.encoding.value.size
+                                   )
+                                 : std::string()
+        );
         const FileEditOutcome outcome = edit_file_text(paths_, text_decode_, spec);
 
         remote_exec::wire::FileEditResponse response;
@@ -391,7 +390,7 @@ MuxRpc::Result MuxRpc::patch_apply(
     std::uint16_t minor
 ) const {
     if (!allow_apply_patch_) {
-        return make_error(remote_exec::contract::RpcErrorCode::PatchDisabled, "", minor);
+        return make_error(RpcErrorCode::PatchDisabled, "", minor);
     }
     try {
         const std::string workdir =
@@ -402,12 +401,22 @@ MuxRpc::Result MuxRpc::patch_apply(
                                 : std::string();
         const std::string resolved_workdir = resolve_typed_workdir(paths_, workdir);
         const PathAuthority authority(paths_);
+        PatchApplyOptions options = patch_options_;
+        DetectedTextEncoding encoding;
+        if (request.encoding.has) {
+            const std::string label(
+                reinterpret_cast<const char*>(request.encoding.value.data),
+                request.encoding.value.size
+            );
+            encoding = request_text_encoding(label);
+            options.encoding = &encoding;
+        }
         const PatchApplyResult applied = apply_patch_view_with_options(
             resolved_workdir,
             TextView(reinterpret_cast<const char*>(request.patch.data), request.patch.size),
             &authority,
             paths_.windows_posix_root,
-            patch_options_
+            options
         );
         remote_exec::wire::PatchApplyResponse response;
         response.output = applied.output;
@@ -421,26 +430,21 @@ MuxRpc::Result MuxRpc::patch_apply(
         return Result::success<remote_exec::contract::RpcOperation::PatchApply>(response, minor);
     } catch (const SandboxError&) {
         return Result::failure(rpc_failure(std::current_exception()), minor);
+    } catch (const FileFailure&) {
+        return Result::failure(rpc_failure(std::current_exception()), minor);
     } catch (const PatchDiagnostic& error) {
-        return make_error(
-            remote_exec::contract::RpcErrorCode::PatchFailed,
-            "",
-            minor,
-            error.updated_paths(),
-            &error
-        );
+        return make_error(RpcErrorCode::PatchFailed, "", minor, error.updated_paths(), &error);
     } catch (const PatchApplyPartialError& error) {
         return make_error(
-            error.limit_exceeded() ? remote_exec::contract::RpcErrorCode::PatchLimitExceeded
-                                   : remote_exec::contract::RpcErrorCode::PatchFailed,
+            error.limit_exceeded() ? RpcErrorCode::PatchLimitExceeded : RpcErrorCode::PatchFailed,
             "",
             minor,
             error.updated_paths()
         );
     } catch (const PatchLimitError& error) {
-        return make_error(remote_exec::contract::RpcErrorCode::PatchLimitExceeded, "", minor);
+        return make_error(RpcErrorCode::PatchLimitExceeded, "", minor);
     } catch (const std::exception& error) {
         REMOTE_EXEC_CPP_LOG(LOG_DEBUG, "patch_apply", error.what());
-        return make_error(remote_exec::contract::RpcErrorCode::PatchFailed, "", minor);
+        return make_error(RpcErrorCode::PatchFailed, "", minor);
     }
 }

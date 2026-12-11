@@ -6,6 +6,7 @@
 #include "core/logging.h"
 #include "core/utf8_text.h"
 #include "platform/path_encoding.h"
+#include "platform/platform.h"
 #include "policy/filesystem_sandbox.h"
 #include "port_forward/port_forward_error.h"
 #include "rpc/file_request_utils.h"
@@ -37,6 +38,8 @@ template <typename Error> inline void attach_errno(Error& error, int code) {
                               : code == EACCES || code == EPERM ? "permission_denied"
                               : code == EINTR                   ? "interrupted"
                               : code == EINVAL                  ? "invalid_input"
+                              : code == ENOSPC                  ? "storage_full"
+                              : code == EROFS                   ? "read_only_filesystem"
                                                                 : "other";
     error.details.set("native_error_domain", remote_exec::id_tlv::ExtensionValue::string("errno"));
 }
@@ -55,21 +58,22 @@ inline RpcFailure rpc_failure(const std::exception_ptr& failure) {
         );
         return result;
     } catch (const FileFailure& error) {
-        auto result = rpc_failure(file_error_code(error.code), error.what());
+        auto result = rpc_failure(error.code, error.what());
         result.details = error.details;
         attach_error_path(result, error.path);
         attach_errno(result, error.native_code);
         if (!result.details.get("phase")) {
-            const char* phase = error.code == FileRpcCode::DecodeFailed  ? "decode"
-                                : error.code == FileRpcCode::ReadFailed  ? "read"
-                                : error.code == FileRpcCode::WriteFailed ? "write"
-                                                                         : nullptr;
+            const char* phase =
+                error.code == remote_exec::contract::RpcErrorCode::FileDecodeFailed  ? "decode"
+                : error.code == remote_exec::contract::RpcErrorCode::FileReadFailed  ? "read"
+                : error.code == remote_exec::contract::RpcErrorCode::FileWriteFailed ? "write"
+                                                                                     : nullptr;
             if (phase)
                 result.details.set("phase", remote_exec::id_tlv::ExtensionValue::string(phase));
         }
         return result;
     } catch (const ImageFailure& error) {
-        auto result = rpc_failure(image_error_code(error.code), error.what());
+        auto result = rpc_failure(error.code, error.what());
         result.details = error.details;
         attach_error_path(result, error.path);
         attach_errno(result, error.native_code);
@@ -81,18 +85,26 @@ inline RpcFailure rpc_failure(const std::exception_ptr& failure) {
         if (error.has_offset)
             result.details.set("offset", remote_exec::id_tlv::ExtensionValue::uint(error.offset));
         if (!result.details.get("phase")) {
-            const char* phase = error.code == ImageRpcCode::DecodeFailed    ? "decode"
-                                : error.code == ImageRpcCode::LimitExceeded ? "decode"
-                                                                            : nullptr;
+            const char* phase =
+                error.code == remote_exec::contract::RpcErrorCode::ImageDecodeFailed    ? "decode"
+                : error.code == remote_exec::contract::RpcErrorCode::ImageLimitExceeded ? "decode"
+                                                                                        : nullptr;
             if (phase)
                 result.details.set("phase", remote_exec::id_tlv::ExtensionValue::string(phase));
         }
         return result;
     } catch (const TransferFailure& error) {
-        auto result = rpc_failure(transfer_error_code(error.code), error.what());
+        auto result = rpc_failure(error.code, error.what());
         result.details = error.details;
         attach_error_path(result, error.path);
         attach_errno(result, error.native_code);
+        if (error.native_code && !result.details.get("native_message"))
+            result.details.set(
+                "native_message",
+                remote_exec::id_tlv::ExtensionValue::string(
+                    utf8_text::diagnostic(errno_error::message_from_errno(error.native_code))
+                )
+            );
         return result;
     } catch (const SandboxError& error) {
         auto result = rpc_failure(remote_exec::contract::RpcErrorCode::SandboxDenied, error.what());

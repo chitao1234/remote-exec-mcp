@@ -5,8 +5,8 @@ use std::sync::OnceLock;
 use anyhow::Context;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::server::{ParsedCertificate, WebPkiClientVerifier};
 use rustls::{
     DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig, SignatureScheme,
 };
@@ -133,10 +133,14 @@ async fn server_config(daemon_config: &DaemonConfig) -> anyhow::Result<ServerCon
     } else {
         inner
     };
-    let verifier = Arc::new(PrincipalClientCertificateVerifier::new(
-        verifier,
-        daemon_config.allowed_brokers.clone(),
-    )) as Arc<dyn ClientCertVerifier>;
+    let verifier = if let Some(allowed_brokers) = &daemon_config.allowed_brokers {
+        Arc::new(PrincipalClientCertificateVerifier::new(
+            verifier,
+            allowed_brokers.clone(),
+        )) as Arc<dyn ClientCertVerifier>
+    } else {
+        verifier
+    };
 
     Ok(ServerConfig::builder()
         .with_client_cert_verifier(verifier)
@@ -146,11 +150,11 @@ async fn server_config(daemon_config: &DaemonConfig) -> anyhow::Result<ServerCon
 #[derive(Debug)]
 struct PrincipalClientCertificateVerifier {
     inner: Arc<dyn ClientCertVerifier>,
-    allowed_brokers: Option<Vec<String>>,
+    allowed_brokers: Vec<String>,
 }
 
 impl PrincipalClientCertificateVerifier {
-    fn new(inner: Arc<dyn ClientCertVerifier>, allowed_brokers: Option<Vec<String>>) -> Self {
+    fn new(inner: Arc<dyn ClientCertVerifier>, allowed_brokers: Vec<String>) -> Self {
         Self {
             inner,
             allowed_brokers,
@@ -179,29 +183,19 @@ impl ClientCertVerifier for PrincipalClientCertificateVerifier {
     ) -> Result<ClientCertVerified, rustls::Error> {
         self.inner
             .verify_client_cert(end_entity, intermediates, now)?;
-        let Some(allowed_brokers) = &self.allowed_brokers else {
-            return Ok(ClientCertVerified::assertion());
-        };
         let broker_id = remote_exec_pki::required_principal_id(
             end_entity.as_ref(),
             remote_exec_pki::Principal::Broker(String::new()),
             "client",
         )
         .map_err(|error| rustls::Error::General(error.to_string()))?;
-        if !allowed_brokers.iter().any(|allowed| allowed == &broker_id) {
-            return Err(rustls::Error::General(
-                "client certificate broker principal is not allowlisted".to_string(),
-            ));
-        }
-        if remote_exec_pki::certificate_principals(end_entity.as_ref())
-            .map_err(|error| rustls::Error::General(error.to_string()))?
+        if !self
+            .allowed_brokers
             .iter()
-            .filter(|principal| matches!(principal, remote_exec_pki::Principal::Broker(_)))
-            .count()
-            != 1
+            .any(|allowed| allowed == &broker_id)
         {
             return Err(rustls::Error::General(
-                "client certificate must carry exactly one broker principal".to_string(),
+                "client certificate broker principal is not allowlisted".to_string(),
             ));
         }
         Ok(ClientCertVerified::assertion())
@@ -272,7 +266,6 @@ impl ClientCertVerifier for PinnedClientCertificateVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        let _ = ParsedCertificate::try_from(end_entity)?;
         self.inner
             .verify_client_cert(end_entity, intermediates, now)?;
 
@@ -312,17 +305,17 @@ impl ClientCertVerifier for PinnedClientCertificateVerifier {
     }
 }
 
-fn load_certs(pem_bytes: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+pub(crate) fn load_certs(pem_bytes: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     let mut pem = std::io::Cursor::new(pem_bytes);
     Ok(rustls_pemfile::certs(&mut pem).collect::<Result<Vec<_>, _>>()?)
 }
 
-fn load_key(pem_bytes: &[u8]) -> anyhow::Result<PrivateKeyDer<'static>> {
+pub(crate) fn load_key(pem_bytes: &[u8]) -> anyhow::Result<PrivateKeyDer<'static>> {
     let mut pem = std::io::Cursor::new(pem_bytes);
     rustls_pemfile::private_key(&mut pem)?.context("missing private key")
 }
 
-fn load_roots(pem_bytes: &[u8]) -> anyhow::Result<RootCertStore> {
+pub(crate) fn load_roots(pem_bytes: &[u8]) -> anyhow::Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     for cert in load_certs(pem_bytes)? {
         roots.add(cert)?;
@@ -410,7 +403,7 @@ mod tests {
     fn allowlisted_broker_principal_is_accepted() {
         let verifier = PrincipalClientCertificateVerifier::new(
             Arc::new(AcceptAny),
-            Some(vec!["00000000-0000-4000-8000-0000000000a1".to_string()]),
+            vec!["00000000-0000-4000-8000-0000000000a1".to_string()],
         );
         verifier
             .verify_client_cert(
@@ -425,7 +418,7 @@ mod tests {
     fn unlisted_broker_principal_is_rejected() {
         let verifier = PrincipalClientCertificateVerifier::new(
             Arc::new(AcceptAny),
-            Some(vec!["00000000-0000-4000-8000-0000000000a1".to_string()]),
+            vec!["00000000-0000-4000-8000-0000000000a1".to_string()],
         );
         let error = verifier
             .verify_client_cert(

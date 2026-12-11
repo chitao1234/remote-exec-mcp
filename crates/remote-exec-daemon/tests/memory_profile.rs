@@ -16,7 +16,7 @@ use remote_exec_proto::generated::messages::message;
 use remote_exec_proto::rpc::ExecStartRequest;
 use remote_exec_proto::wire_contract::{ExecOpen, ExecReleaseMode};
 
-const PROFILE_BROKER_ID: &str = "memory-profile-broker";
+const PROFILE_BROKER_ID: &str = "00000000-0000-4000-8000-0000000000b1";
 
 fn profile_setting(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -38,7 +38,7 @@ fn write_daemon_config(tempdir: &Path, listen: SocketAddr, max_sessions: usize) 
     let config_path = tempdir.join("daemon.toml");
     let config = format!(
         r#"target = "memory-profile"
-daemon_id = "memory-profile"
+daemon_id = "00000000-0000-4000-8000-0000000000b2"
 listen = {}
 default_workdir = {}
 state_dir = {}

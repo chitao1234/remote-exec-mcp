@@ -43,18 +43,7 @@ using remote_exec::wire::ForwardRole;
 const std::size_t FORWARD_READ_CHUNK = 64U * 1024U;
 const std::size_t FORWARD_UDP_BUFFER = 64U * 1024U;
 const int FORWARD_ACCEPTS_PER_EVENT = 32;
-
-std::string forward_error_message(
-    const std::string& operation,
-    const std::string& endpoint,
-    const std::string& detail
-) {
-    std::string message = operation + " on `" + endpoint + "` failed";
-    if (!detail.empty()) {
-        message += ": " + detail;
-    }
-    return message;
-}
+const int FORWARD_DATAGRAMS_PER_EVENT = 32;
 
 } // namespace
 
@@ -78,7 +67,7 @@ struct MuxForwardRole {
     MuxForwardRole()
         : role(ForwardRole::Listen), protocol(ForwardProtocol::Tcp), max_streams(1U),
           max_forward_queued_bytes(0U), max_udp_peers(0U), next_stream_seq(1U),
-          phase(Phase::Preparing), workers(0U), detached_at_ms(0U) {}
+          phase(Phase::Preparing), workers(0U) {}
 
     std::string forward_id;
     ForwardRole role;
@@ -89,13 +78,11 @@ struct MuxForwardRole {
     std::uint64_t max_forward_queued_bytes;
     unsigned long max_udp_peers;
     UniqueSocket listener;
-    UniqueSocket udp_socket;
     std::uint64_t next_stream_seq;
-    enum class Phase { Preparing, Attached, Detaching, Detached, Removing, Closed };
+    enum class Phase { Preparing, Attached, Detaching, Removing };
     enum class Retirement : std::uint8_t { Detach, Remove };
-    std::atomic<Phase> phase;
+    Phase phase;
     std::size_t workers;
-    std::uint64_t detached_at_ms;
     std::string broker_id;
     std::string listen_endpoint;
     std::unique_ptr<ForwardQuota> quota;
@@ -103,7 +90,6 @@ struct MuxForwardRole {
     std::map<std::uint32_t, std::shared_ptr<ForwardTcpRelay>> tcp;
     std::map<std::uint32_t, std::shared_ptr<ForwardUdpRelay>> udp;
     std::vector<std::function<void()>> retired;
-    std::function<void(const std::function<void()>&)> remove;
     ReconnectDiagnostics connect_diagnostics;
 
     bool matches(const ForwardRegister& registration) const {
@@ -146,7 +132,7 @@ struct ForwardUdpPeer {
 };
 
 struct ForwardUdpRelay : ForwardStreamOwner {
-    ForwardUdpRelay() : stream_id(0U), closed(false), pending_length(0U), pending_bytes(0U) {}
+    ForwardUdpRelay() : stream_id(0U), closed(false), pending_length(0U) {}
 
     std::shared_ptr<MuxForwardRole> entry;
     std::shared_ptr<MuxForwardRole> role_owner() const override { return entry; }
@@ -154,11 +140,8 @@ struct ForwardUdpRelay : ForwardStreamOwner {
     SocketAddress destination;
     bool closed;
     std::shared_ptr<remote_exec::mux::ReceiveInput> input;
-    std::size_t pending_input_bytes = 0U;
     std::string pending_peer;
     std::uint32_t pending_length;
-    std::deque<std::pair<std::string, OwnedBytes>> pending_datagrams;
-    std::size_t pending_bytes;
     std::map<std::string, std::shared_ptr<ForwardUdpPeer>> peers;
     ReconnectDiagnostics io_diagnostics;
 };
@@ -170,9 +153,9 @@ struct ForwardPreparation {
     remote_exec::contract::RpcErrorCode error_code =
         remote_exec::contract::RpcErrorCode::PortBindFailed;
     remote_exec::wire::Optional<remote_exec::wire::SystemContext> error_system;
-    std::vector<MuxForwardManager::RegisterDone> callbacks;
+    MuxForwardManager::RegisterDone done;
+    std::uint32_t request_id = 0U;
     UniqueSocket listener;
-    UniqueSocket udp_socket;
     std::string bound_endpoint;
 };
 
@@ -250,82 +233,87 @@ std::shared_ptr<MuxForwardRole> MuxForwardRegistry::acquire(
 ) {
     std::lock_guard<std::mutex> lock(mutex_);
     const Key key(broker, registration.forward_id, registration.role == ForwardRole::Connect);
-    const auto found = entries_.find(key);
-    if (found != entries_.end()) {
-        auto role = found->second;
-        if (role->phase != MuxForwardRole::Phase::Detached) {
-            *error = "forward role is still attached or retiring";
-            return {};
-        }
-        if (!role->matches(registration)) {
-            *error = "forward role is already registered with different settings";
-            return {};
-        }
-        const std::weak_ptr<MuxForwardRole> weak = role;
-        role->remove = [weak, remove](const std::function<void()>& done) {
-            if (const auto held = weak.lock())
-                remove(held, done);
-            else
-                done();
-        };
-        role->listen_endpoint = registration.listen_endpoint;
-        role->phase = MuxForwardRole::Phase::Preparing;
-        request_sweep();
-        return role;
-    }
     if (stopping_) {
         *error = "forward registry is stopping";
         return {};
+    }
+    const auto found = entries_.find(key);
+    const std::function<void(const std::function<void()>&)> release_unused =
+        [](const std::function<void()>& done) { done(); };
+    const auto attach = [&](Entry& entry) {
+        const std::weak_ptr<MuxForwardRole> weak = entry.role;
+        entry.remove = remove ? std::function<void(const std::function<void()>&)>(
+                                    [weak, remove](const std::function<void()>& done) {
+                                        if (const auto held = weak.lock())
+                                            remove(held, done);
+                                        else
+                                            done();
+                                    }
+                                )
+                              : release_unused;
+        entry.detached_deadline = 0U;
+        entry.role->phase = MuxForwardRole::Phase::Preparing;
+        return entry.role;
+    };
+    if (found != entries_.end()) {
+        auto& entry = found->second;
+        if (entry.remove) {
+            *error = "forward role is still attached or retiring";
+            return {};
+        }
+        if (!entry.role->matches(registration)) {
+            *error = "forward role is already registered with different settings";
+            return {};
+        }
+        entry.role->listen_endpoint = registration.listen_endpoint;
+        request_sweep();
+        return attach(entry);
     }
     if (ownership_ && !ownership_->reserve_forward(broker, error)) {
         *quota_exhausted = true;
         return {};
     }
-    const auto role = std::make_shared<MuxForwardRole>();
-    role->broker_id = broker;
-    role->forward_id = registration.forward_id;
-    role->role = registration.role;
-    role->protocol = registration.protocol;
-    role->connect_endpoint = registration.connect_endpoint;
-    role->listen_endpoint = registration.listen_endpoint;
-    role->quota.reset(new ForwardQuota(ownership_, broker));
-    const std::weak_ptr<MuxForwardRole> weak = role;
-    role->remove = [weak, remove](const std::function<void()>& done) {
-        if (const auto held = weak.lock())
-            remove(held, done);
-        else
-            done();
-    };
-    entries_[key] = role;
-    return role;
+    Entry& entry = entries_[key];
+    entry.role = std::make_shared<MuxForwardRole>();
+    auto& role = *entry.role;
+    role.broker_id = broker;
+    role.forward_id = registration.forward_id;
+    role.role = registration.role;
+    role.protocol = registration.protocol;
+    role.connect_endpoint = registration.connect_endpoint;
+    role.listen_endpoint = registration.listen_endpoint;
+    role.quota.reset(new ForwardQuota(ownership_, broker));
+    return attach(entry);
 }
+
 void MuxForwardRegistry::detached(const std::shared_ptr<MuxForwardRole>& role) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (role->phase == MuxForwardRole::Phase::Removing) {
-        const Key key(role->broker_id, role->forward_id, role->role == ForwardRole::Connect);
-        entries_.erase(key);
+    const Key key(role->broker_id, role->forward_id, role->role == ForwardRole::Connect);
+    const auto entry = entries_.find(key);
+    if (entry == entries_.end() || entry->second.role != role || entry->second.removing) {
         role->listener.reset();
-        role->udp_socket.reset();
         role->quota.reset();
-        role->phase = MuxForwardRole::Phase::Closed;
-    } else {
-        role->detached_at_ms = platform::monotonic_ms();
-        role->phase = MuxForwardRole::Phase::Detached;
+        if (entry != entries_.end() && entry->second.role == role)
+            entries_.erase(entry);
+        return;
     }
+    const auto now = platform::monotonic_ms();
+    entry->second.detached_deadline =
+        now + std::min(detached_retention_ms_, std::numeric_limits<std::uint64_t>::max() - now);
+    entry->second.remove = {};
     request_sweep();
 }
+
 void MuxForwardRegistry::erase(const std::shared_ptr<MuxForwardRole>& role) {
     std::lock_guard<std::mutex> lock(mutex_);
     const Key key(role->broker_id, role->forward_id, role->role == ForwardRole::Connect);
     const auto it = entries_.find(key);
-    if (it != entries_.end() && it->second == role)
-        entries_.erase(it);
-    role->phase = MuxForwardRole::Phase::Closed;
     role->listener.reset();
-    role->udp_socket.reset();
     role->quota.reset();
-    request_sweep();
+    if (it != entries_.end() && it->second.role == role)
+        entries_.erase(it);
 }
+
 void MuxForwardRegistry::remove(
     const std::string& broker,
     const std::string& id,
@@ -334,31 +322,30 @@ void MuxForwardRegistry::remove(
     std::vector<std::function<void(const std::function<void()>&)>> removers;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (auto it = entries_.begin(); it != entries_.end();) {
-            const auto role = it->second;
-            if (role->broker_id != broker || role->forward_id != id) {
-                ++it;
+        for (const bool connect : {false, true}) {
+            const auto it = entries_.find(Key(broker, id, connect));
+            if (it == entries_.end())
                 continue;
-            }
-            if (role->phase == MuxForwardRole::Phase::Detached) {
-                role->phase = MuxForwardRole::Phase::Closed;
-                role->listener.reset();
-                role->udp_socket.reset();
-                role->quota.reset();
-                it = entries_.erase(it);
+            auto& entry = it->second;
+            if (entry.remove) {
+                entry.removing = true;
+                removers.push_back(entry.remove);
             } else {
-                role->phase = MuxForwardRole::Phase::Removing;
-                removers.push_back(role->remove);
-                ++it;
+                entry.role->listener.reset();
+                entry.role->quota.reset();
+                entries_.erase(it);
+                request_sweep();
             }
         }
-        request_sweep();
     }
     if (removers.empty()) {
         done();
         return;
     }
-    // Completion may arrive from different owner loops.
+    if (removers.size() == 1U) {
+        removers.front()(done);
+        return;
+    }
     const auto remaining = std::make_shared<std::atomic<std::size_t>>(removers.size());
     for (const auto& remove : removers)
         remove([remaining, done]() {
@@ -366,69 +353,57 @@ void MuxForwardRegistry::remove(
                 done();
         });
 }
-void MuxForwardRegistry::evict_owner(
-    const std::string& owner_token,
-    const std::function<void()>& done
-) {
-    std::vector<std::string> ids;
+
+void MuxForwardRegistry::evict_owner(const std::string& owner_token) {
+    std::vector<std::function<void(const std::function<void()>&)>> removers;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto& entry : entries_) {
-            if (entry.second->broker_id == owner_token) {
-                ids.push_back(entry.second->forward_id);
+        for (auto it = entries_.lower_bound(Key(owner_token, "", false));
+             it != entries_.end() && std::get<0>(it->first) == owner_token;) {
+            auto& entry = it->second;
+            if (entry.remove) {
+                entry.removing = true;
+                removers.push_back(entry.remove);
+                ++it;
+            } else {
+                entry.role->listener.reset();
+                entry.role->quota.reset();
+                it = entries_.erase(it);
             }
         }
+        request_sweep();
     }
-    std::sort(ids.begin(), ids.end());
-    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-    if (ids.empty()) {
-        if (done) {
-            done();
-        }
-        return;
-    }
-    const auto remaining = std::make_shared<std::atomic<std::size_t>>(ids.size());
-    for (const auto& id : ids) {
-        remove(owner_token, id, [remaining, done]() {
-            if (remaining->fetch_sub(1U) == 1U && done) {
-                done();
-            }
-        });
-    }
+    for (const auto& remove : removers)
+        remove([]() {});
 }
 
 void MuxForwardRegistry::shutdown() {
     std::lock_guard<std::mutex> lock(mutex_);
     stopping_ = true;
-    if (loop_ && sweep_timer_)
-        loop_->cancel_timer(sweep_timer_);
-    for (const auto& entry : entries_) {
-        const auto& role = entry.second;
-        if (role->workers == 0U) {
-            role->listener.reset();
-            role->udp_socket.reset();
-            role->quota.reset();
+    sweep_timer_.cancel();
+    for (const auto& item : entries_) {
+        const auto& entry = item.second;
+        if (!entry.remove) {
+            entry.role->listener.reset();
+            entry.role->quota.reset();
         }
     }
     entries_.clear();
 }
+
 void MuxForwardRegistry::schedule_sweep() {
-    if (!loop_)
-        return;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (stopping_)
+    if (stopping_ || !loop_)
         return;
     sweep_timer_.cancel();
     std::uint64_t deadline = std::numeric_limits<std::uint64_t>::max();
     bool found = false;
     for (const auto& item : entries_) {
-        const auto& role = item.second;
-        if (role->phase != MuxForwardRole::Phase::Detached)
-            continue;
-        const auto remaining = std::numeric_limits<std::uint64_t>::max() - role->detached_at_ms;
-        const auto expires = role->detached_at_ms + std::min(remaining, detached_retention_ms_);
-        deadline = std::min(deadline, expires);
-        found = true;
+        const auto& entry = item.second;
+        if (!entry.remove) {
+            deadline = std::min(deadline, entry.detached_deadline);
+            found = true;
+        }
     }
     if (!found)
         return;
@@ -438,6 +413,7 @@ void MuxForwardRegistry::schedule_sweep() {
             self->sweep_expired(fired);
     });
 }
+
 void MuxForwardRegistry::sweep_expired(const EventLoop::TimerKey& fired) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -449,13 +425,10 @@ void MuxForwardRegistry::sweep_expired(const EventLoop::TimerKey& fired) {
 }
 void MuxForwardRegistry::expire_detached_locked(std::uint64_t now_ms) {
     for (auto it = entries_.begin(); it != entries_.end();) {
-        const auto role = it->second;
-        if (role->phase == MuxForwardRole::Phase::Detached && now_ms >= role->detached_at_ms
-            && now_ms - role->detached_at_ms >= detached_retention_ms_) {
-            role->phase = MuxForwardRole::Phase::Closed;
-            role->listener.reset();
-            role->udp_socket.reset();
-            role->quota.reset();
+        const auto& entry = it->second;
+        if (!entry.remove && now_ms >= entry.detached_deadline) {
+            entry.role->listener.reset();
+            entry.role->quota.reset();
             it = entries_.erase(it);
         } else
             ++it;
@@ -527,21 +500,21 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     explicit Impl(const Options& value);
     ~Impl();
 
-    bool register_forward(
+    void install_role(const std::shared_ptr<ForwardEntry>& role);
+    void register_forward_async(
         const ForwardRegister& registration,
-        std::string* error,
-        std::string* endpoint,
-        bool* quota_exhausted,
-        remote_exec::contract::RpcErrorCode* error_code,
-        remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system,
-        const std::shared_ptr<ForwardEntry>& prepared
+        const RegisterDone& done,
+        std::uint32_t request_id
     );
-    void register_forward_async(const ForwardRegister& registration, const RegisterDone& done);
     void finish_registration(const std::shared_ptr<ForwardEntry>& role);
     void finish_retirement(const std::shared_ptr<ForwardEntry>& role);
     void retire_role(const std::shared_ptr<ForwardEntry>& role, ForwardEntry::Retirement reason);
     bool owns_stream(std::uint32_t stream_id) const;
-    void cancel_registration(const std::string& forward_id, ForwardRole role);
+    void cancel_registration(
+        const std::string& forward_id,
+        ForwardRole role,
+        std::uint32_t request_id
+    );
     void remove_forward_async(const std::string& forward_id, const std::function<void()>& done);
     void remove_forward(const std::string& forward_id);
     void on_dial(
@@ -600,26 +573,8 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         const std::exception_ptr& failure
     );
 
-    bool register_tcp_listener(
-        const std::shared_ptr<ForwardEntry>& entry,
-        const std::string& endpoint,
-        UniqueSocket reused_socket,
-        const std::string& reused_endpoint,
-        std::string* error,
-        std::string* bound_endpoint,
-        remote_exec::contract::RpcErrorCode* error_code,
-        remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system
-    );
-    bool register_udp_listener(
-        const std::shared_ptr<ForwardEntry>& entry,
-        const std::string& endpoint,
-        UniqueSocket reused_socket,
-        const std::string& reused_endpoint,
-        std::string* error,
-        std::string* bound_endpoint,
-        remote_exec::contract::RpcErrorCode* error_code,
-        remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system
-    );
+    void install_tcp_listener(const std::shared_ptr<ForwardEntry>& entry);
+    void install_udp_listener(const std::shared_ptr<ForwardEntry>& entry);
     void udp_listen_ready(std::uint32_t stream_id);
     void udp_events(std::uint32_t stream_id, const SocketReadyEvents& events);
     void udp_stream_data(const std::shared_ptr<UdpRelay>& relay, OwnedBytes data);
@@ -676,7 +631,10 @@ MuxSendResult MuxForwardManager::Impl::flush_send(
 ) {
     if (closed_ || !options_.send)
         return MuxSendResult::Closed;
+    const bool udp = relay->role_owner()->protocol == ForwardProtocol::Udp;
     const auto result = drain_pending(relay->pending_send, [&](OwnedBytes& bytes, bool finish) {
+        if (udp && !queued_within_limit(stream_id, bytes.size()))
+            return MuxSendResult::Backpressured;
         return options_.send(stream_id, bytes, finish);
     });
     return result == PendingDrain::Backpressured ? MuxSendResult::Backpressured
@@ -705,8 +663,6 @@ MuxSendResult MuxForwardManager::Impl::send_envelope(
     mux_session_detail::EncodedMessage message,
     bool finish
 ) {
-    if (!mux_session_detail::message_allowed(message.kind(), protocol_minor_))
-        return MuxSendResult::Closed;
     auto encoded = message.take_envelope(protocol_minor_);
     if (encoded.empty())
         return MuxSendResult::Closed;
@@ -736,12 +692,9 @@ void MuxForwardManager::Impl::on_stream_writable(std::uint32_t stream_id) {
 void MuxForwardManager::Impl::udp_update_interest(const std::shared_ptr<UdpRelay>& relay) {
     if (!relay || relay->closed || !options_.loop)
         return;
-    const int interest =
-        source_can_advance(relay->pending_send.empty(), false, queued_bytes(relay->stream_id))
-            ? IO_READ
-            : 0;
-    if (relay->entry->role == ForwardRole::Listen && relay->entry->udp_socket.valid())
-        options_.loop->set_interest(relay->entry->udp_socket.get(), interest);
+    const int interest = relay->pending_send.empty() ? IO_READ : 0;
+    if (relay->entry->role == ForwardRole::Listen && relay->entry->listener.valid())
+        options_.loop->set_interest(relay->entry->listener.get(), interest);
     for (const auto& peer : relay->peers)
         if (peer.second->socket.valid())
             options_.loop->set_interest(peer.second->socket.get(), interest);
@@ -779,26 +732,18 @@ MuxSendResult MuxForwardManager::Impl::send_datagram(
     const std::string& peer,
     std::vector<std::uint8_t> data
 ) {
-    const auto stream_id = relay->stream_id;
-    if (!mux_session_detail::message_allowed(MessageKind::DatagramHeader, protocol_minor_)
-        || !mux_session_detail::message_allowed(MessageKind::RawData, protocol_minor_)) {
-        return MuxSendResult::Closed;
-    }
     remote_exec::wire::DatagramHeader header;
     header.peer = peer;
     header.length = static_cast<std::uint32_t>(data.size());
-    auto encoded_header =
-        mux_session_detail::encode_message<MessageKind::DatagramHeader>(header, protocol_minor_)
-            .take_envelope(protocol_minor_);
-    auto encoded_data =
-        mux_session_detail::EncodedMessage::raw_data_envelope(std::move(data), protocol_minor_);
-    if (encoded_header.empty() || encoded_data.empty()) {
-        return MuxSendResult::Closed;
-    }
-    encoded_header.append(std::move(encoded_data));
-    const auto result = queue_send(stream_id, relay, std::move(encoded_header), false);
-    udp_update_interest(relay);
-    return result;
+    auto packet = mux_session_detail::EncodedMessage::datagram_envelopes(
+        header,
+        std::move(data),
+        protocol_minor_
+    );
+    if (packet.size() > relay->entry->max_forward_queued_bytes)
+        return MuxSendResult::Accepted;
+    relay->pending_send.push_back({std::move(packet), false});
+    return flush_send(relay->stream_id, relay);
 }
 
 void MuxForwardManager::set_owner(
@@ -811,58 +756,36 @@ void MuxForwardManager::set_owner(
     impl_->ownership = ownership;
 }
 
-bool MuxForwardManager::Impl::register_forward(
-    const ForwardRegister& registration,
-    std::string* error,
-    std::string* endpoint,
-    bool*,
-    remote_exec::contract::RpcErrorCode* code,
-    remote_exec::wire::Optional<remote_exec::wire::SystemContext>* system,
-    const std::shared_ptr<ForwardEntry>& role
-) {
+void MuxForwardManager::Impl::install_role(const std::shared_ptr<ForwardEntry>& role) {
     role->max_streams = options_.limits ? options_.limits->max_active_tcp_streams : 1UL;
     role->max_forward_queued_bytes =
         options_.limits ? options_.limits->max_tunnel_queued_bytes : 0UL;
     role->max_udp_peers = options_.limits ? options_.limits->max_udp_binds : 0UL;
-    bool ok = true;
-    if (registration.role == ForwardRole::Listen) {
-        if (registration.protocol == ForwardProtocol::Tcp)
-            ok = register_tcp_listener(
-                role,
-                registration.listen_endpoint,
-                std::move(role->listener),
-                role->bound_endpoint,
-                error,
-                endpoint,
-                code,
-                system
+    if (role->protocol == ForwardProtocol::Udp
+        && (!mux_session_detail::message_allowed(MessageKind::DatagramHeader, protocol_minor_)
+            || !mux_session_detail::message_allowed(MessageKind::RawData, protocol_minor_)))
+        throw PortForwardError(
+            remote_exec::contract::RpcErrorCode::ForwardUnsupported,
+            "UDP forwarding requires datagram messages"
+        );
+    if (role->role == ForwardRole::Connect) {
+        if (role->connect_endpoint.empty())
+            throw PortForwardError(
+                remote_exec::contract::RpcErrorCode::BadRequest,
+                "connect endpoint must not be empty"
             );
-        else
-            ok = register_udp_listener(
-                role,
-                registration.listen_endpoint,
-                std::move(role->udp_socket),
-                role->bound_endpoint,
-                error,
-                endpoint,
-                code,
-                system
-            );
-    } else if (registration.connect_endpoint.empty()) {
-        *error = "connect endpoint must not be empty";
-        *code = remote_exec::contract::RpcErrorCode::BadRequest;
-        ok = false;
+    } else if (role->protocol == ForwardProtocol::Tcp) {
+        install_tcp_listener(role);
+    } else {
+        install_udp_listener(role);
     }
-    if (ok) {
-        auto expected = ForwardEntry::Phase::Preparing;
-        ok = role->phase.compare_exchange_strong(expected, ForwardEntry::Phase::Attached);
-    }
-    return ok;
+    role->phase = ForwardEntry::Phase::Attached;
 }
 
 void MuxForwardManager::Impl::register_forward_async(
     const ForwardRegister& registration,
-    const RegisterDone& done
+    const RegisterDone& done,
+    std::uint32_t request_id
 ) {
     const auto key =
         std::make_pair(registration.forward_id, registration.role == ForwardRole::Connect);
@@ -870,11 +793,16 @@ void MuxForwardManager::Impl::register_forward_async(
     if (existing != forwards_.end()) {
         const auto role = existing->second;
         if (role->matches(registration)) {
-            if (role->phase == ForwardEntry::Phase::Preparing && role->preparation) {
-                role->preparation->callbacks.push_back(done);
-                return;
-            }
             if (role->phase == ForwardEntry::Phase::Attached) {
+                if (role->role == ForwardRole::Listen && role->protocol == ForwardProtocol::Udp
+                    && role->udp.empty()) {
+                    role->phase = ForwardEntry::Phase::Preparing;
+                    role->preparation = std::make_shared<PendingRegistration>(registration);
+                    role->preparation->done = done;
+                    role->preparation->request_id = request_id;
+                    finish_registration(role);
+                    return;
+                }
                 done(registration_ack(
                     registration,
                     true,
@@ -957,29 +885,27 @@ void MuxForwardManager::Impl::register_forward_async(
     }
     forwards_[key] = role;
     role->preparation = std::make_shared<PendingRegistration>(registration);
-    role->preparation->callbacks.push_back(done);
-    if (registration.role == ForwardRole::Connect || role->listener.valid()
-        || role->udp_socket.valid()) {
+    role->preparation->done = done;
+    role->preparation->request_id = request_id;
+    if (registration.role == ForwardRole::Connect || role->listener.valid()) {
         finish_registration(role);
         return;
     }
     const auto self = shared_from_this();
     EventLoop* loop = options_.loop;
     ++role->workers;
-    const bool posted = options_.pool && loop && options_.pool->post([self, role, loop]() {
-        const auto work = role->preparation;
+    const auto work = role->preparation;
+    const bool posted = options_.pool && loop && options_.pool->post([self, role, work, loop]() {
         try {
-            const auto protocol = role->protocol == ForwardProtocol::Tcp ? "tcp" : "udp";
+            const auto protocol =
+                work->registration.protocol == ForwardProtocol::Tcp ? "tcp" : "udp";
             UniqueSocket socket(bind_port_forward_socket(
-                normalize_port_forward_endpoint(role->listen_endpoint),
+                normalize_port_forward_endpoint(work->registration.listen_endpoint),
                 protocol
             ));
             set_socket_nonblocking(socket.get(), true);
             work->bound_endpoint = socket_local_endpoint(socket.get());
-            if (role->protocol == ForwardProtocol::Tcp)
-                work->listener = std::move(socket);
-            else
-                work->udp_socket = std::move(socket);
+            work->listener = std::move(socket);
         } catch (const PortForwardError& error) {
             work->error = exception_message(std::current_exception());
             work->error_code = error.code();
@@ -1008,28 +934,18 @@ void MuxForwardManager::Impl::finish_registration(const std::shared_ptr<ForwardE
     if (role->phase == ForwardEntry::Phase::Preparing) {
         if (work->listener.valid())
             role->listener = std::move(work->listener);
-        if (work->udp_socket.valid())
-            role->udp_socket = std::move(work->udp_socket);
         if (!work->bound_endpoint.empty())
             role->bound_endpoint = work->bound_endpoint;
     }
     work->listener.reset();
-    work->udp_socket.reset();
-    bool ok = false, quota = false;
-    std::string error = work->error, endpoint;
+    bool ok = false;
+    std::string error = work->error;
     auto code = work->error_code;
     auto system = work->error_system;
     if (!closed_ && role->phase == ForwardEntry::Phase::Preparing && error.empty()) {
         try {
-            ok = register_forward(
-                work->registration,
-                &error,
-                &endpoint,
-                &quota,
-                &code,
-                &system,
-                role
-            );
+            install_role(role);
+            ok = true;
         } catch (const PortForwardError& failure) {
             error = exception_message(std::current_exception());
             code = failure.code();
@@ -1055,18 +971,22 @@ void MuxForwardManager::Impl::finish_registration(const std::shared_ptr<ForwardE
                 .quoted_field("reason", error)
                 .str()
         );
-    const auto callbacks = work->callbacks;
     role->preparation.reset();
     if (!ok)
         retire_role(role, ForwardEntry::Retirement::Remove);
-    for (const auto& callback : callbacks)
-        callback(registration_ack(work->registration, ok, endpoint, error, code, quota, system));
-    finish_retirement(role);
+    work->done(
+        registration_ack(work->registration, ok, role->bound_endpoint, error, code, false, system)
+    );
 }
 
-void MuxForwardManager::Impl::cancel_registration(const std::string& id, ForwardRole role) {
+void MuxForwardManager::Impl::cancel_registration(
+    const std::string& id,
+    ForwardRole role,
+    std::uint32_t request_id
+) {
     const auto found = forwards_.find(std::make_pair(id, role == ForwardRole::Connect));
-    if (found != forwards_.end() && found->second->phase == ForwardEntry::Phase::Preparing) {
+    if (found != forwards_.end() && found->second->phase == ForwardEntry::Phase::Preparing
+        && found->second->preparation->request_id == request_id) {
         const auto role = found->second;
         retire_role(role, ForwardEntry::Retirement::Remove);
     }
@@ -1103,27 +1023,12 @@ void MuxForwardManager::Impl::retire_role(
     const std::shared_ptr<ForwardEntry>& role,
     ForwardEntry::Retirement reason
 ) {
-    if (role->phase == ForwardEntry::Phase::Closed
-        || role->phase == ForwardEntry::Phase::Detached) {
-        const auto callbacks = role->retired;
-        role->retired.clear();
-        for (const auto& callback : callbacks)
-            callback();
-        return;
-    }
     if (reason == ForwardEntry::Retirement::Remove)
         role->phase = ForwardEntry::Phase::Removing;
-    else {
-        auto expected = role->phase.load();
-        while (expected != ForwardEntry::Phase::Removing
-               && expected != ForwardEntry::Phase::Detaching
-               && !role->phase.compare_exchange_weak(expected, ForwardEntry::Phase::Detaching)) {
-        }
-    }
-    if (role->listener.valid() && options_.loop)
+    else if (role->phase != ForwardEntry::Phase::Removing)
+        role->phase = ForwardEntry::Phase::Detaching;
+    if (role->protocol == ForwardProtocol::Tcp && role->listener.valid() && options_.loop)
         options_.loop->remove(role->listener.get());
-    if (role->udp_socket.valid() && options_.loop)
-        options_.loop->remove(role->udp_socket.get());
     std::vector<std::shared_ptr<TcpRelay>> tcp;
     for (const auto& item : role->tcp)
         tcp.push_back(item.second);
@@ -1132,18 +1037,8 @@ void MuxForwardManager::Impl::retire_role(
     std::vector<std::shared_ptr<UdpRelay>> udp;
     for (const auto& item : role->udp)
         udp.push_back(item.second);
-    // Detached listeners keep only their socket; the old lane/peers are retired.
-    UniqueSocket retained_udp;
-    if (role->phase == ForwardEntry::Phase::Detaching)
-        retained_udp = std::move(role->udp_socket);
     for (const auto& relay : udp)
         close_udp_relay(relay, true);
-    if (retained_udp.valid())
-        role->udp_socket = std::move(retained_udp);
-    if (role->phase == ForwardEntry::Phase::Removing) {
-        role->listener.reset();
-        role->udp_socket.reset();
-    }
     finish_retirement(role);
 }
 void MuxForwardManager::Impl::finish_retirement(const std::shared_ptr<ForwardEntry>& role) {
@@ -1151,14 +1046,13 @@ void MuxForwardManager::Impl::finish_retirement(const std::shared_ptr<ForwardEnt
          && role->phase != ForwardEntry::Phase::Detaching)
         || role->workers || role->preparation)
         return;
-    const auto callbacks = role->retired;
+    const auto callbacks = std::move(role->retired);
     role->retired.clear();
     const auto key = std::make_pair(role->forward_id, role->role == ForwardRole::Connect);
     const auto found = forwards_.find(key);
     if (found != forwards_.end() && found->second == role)
         forwards_.erase(found);
-    if (role->phase == ForwardEntry::Phase::Detaching
-        && (role->listener.valid() || role->udp_socket.valid()))
+    if (role->phase == ForwardEntry::Phase::Detaching && role->listener.valid())
         registry->detached(role);
     else
         registry->erase(role);
@@ -1166,231 +1060,28 @@ void MuxForwardManager::Impl::finish_retirement(const std::shared_ptr<ForwardEnt
         callback();
 }
 
-bool MuxForwardManager::Impl::register_tcp_listener(
-    const std::shared_ptr<ForwardEntry>& entry,
-    const std::string& endpoint_value,
-    UniqueSocket reused_socket,
-    const std::string& reused_endpoint,
-    std::string* error,
-    std::string* bound_endpoint,
-    remote_exec::contract::RpcErrorCode* error_code,
-    remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system
-) {
-    const std::string endpoint = normalize_port_forward_endpoint(endpoint_value);
-    SOCKET raw = reused_socket.release();
-    try {
-        if (raw == INVALID_SOCKET) {
-            throw std::runtime_error("prepared TCP listener is unavailable");
-        }
-        set_socket_nonblocking(raw, true);
-    } catch (const PortForwardError& ex) {
-        if (raw != INVALID_SOCKET) {
-            close_socket(raw);
-        }
-        if (error != nullptr) {
-            *error = forward_error_message(
-                "opening tcp listener",
-                endpoint,
-                exception_message(std::current_exception())
-            );
-        }
-        if (error_code != nullptr) {
-            *error_code = ex.code();
-        }
-        if (error_system != nullptr) {
-            *error_system = ex.system();
-        }
-        return false;
-    } catch (...) {
-        if (raw != INVALID_SOCKET) {
-            close_socket(raw);
-        }
-        if (error != nullptr) {
-            *error = forward_error_message(
-                "opening tcp listener",
-                endpoint,
-                exception_message(std::current_exception())
-            );
-        }
-        if (error_code != nullptr) {
-            *error_code = remote_exec::contract::RpcErrorCode::Internal;
-        }
-        return false;
-    }
-    entry->listener.reset(raw);
-
-    std::weak_ptr<Impl> weak = shared_from_this();
-    if (options_.loop == nullptr
-        || !options_.loop->add(raw, IO_READ, [weak, entry](const SocketReadyEvents&) {
-               std::shared_ptr<Impl> self = weak.lock();
-               if (self) {
-                   self->accept_ready(entry);
-               }
-           })) {
-        entry->listener.reset();
-        if (error != nullptr) {
-            *error = forward_error_message(
-                "opening tcp listener",
-                endpoint,
-                "event loop rejected socket"
-            );
-        }
-        if (error_code != nullptr) {
-            *error_code = remote_exec::contract::RpcErrorCode::PortBindFailed;
-        }
-        return false;
-    }
-
-    if (bound_endpoint != nullptr) {
-        try {
-            *bound_endpoint =
-                reused_endpoint.empty() ? socket_local_endpoint(raw) : reused_endpoint;
-            entry->bound_endpoint = *bound_endpoint;
-        } catch (const PortForwardError& ex) {
-            options_.loop->remove(raw);
-            entry->listener.reset();
-            if (error != nullptr) {
-                *error = forward_error_message(
-                    "opening tcp listener",
-                    endpoint,
-                    exception_message(std::current_exception())
-                );
-            }
-            if (error_code != nullptr) {
-                *error_code = ex.code();
-            }
-            if (error_system != nullptr) {
-                *error_system = ex.system();
-            }
-            return false;
-        } catch (...) {
-            options_.loop->remove(raw);
-            entry->listener.reset();
-            if (error != nullptr) {
-                *error = forward_error_message(
-                    "opening tcp listener",
-                    endpoint,
-                    exception_message(std::current_exception())
-                );
-            }
-            if (error_code != nullptr) {
-                *error_code = remote_exec::contract::RpcErrorCode::Internal;
-            }
-            return false;
-        }
-    }
-    return true;
+void MuxForwardManager::Impl::install_tcp_listener(const std::shared_ptr<ForwardEntry>& entry) {
+    const std::weak_ptr<Impl> weak = shared_from_this();
+    if (!entry->listener.valid() || !options_.loop
+        || !options_.loop
+                ->add(entry->listener.get(), IO_READ, [weak, entry](const SocketReadyEvents&) {
+                    if (const auto self = weak.lock())
+                        self->accept_ready(entry);
+                }))
+        throw PortForwardError(
+            remote_exec::contract::RpcErrorCode::PortBindFailed,
+            "unable to watch TCP listener"
+        );
 }
 
-bool MuxForwardManager::Impl::register_udp_listener(
-    const std::shared_ptr<ForwardEntry>& entry,
-    const std::string& endpoint_value,
-    UniqueSocket reused_socket,
-    const std::string& reused_endpoint,
-    std::string* error,
-    std::string* bound_endpoint,
-    remote_exec::contract::RpcErrorCode* error_code,
-    remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system
-) {
-    const std::string endpoint = normalize_port_forward_endpoint(endpoint_value);
-    SOCKET raw = reused_socket.release();
-    try {
-        if (raw == INVALID_SOCKET) {
-            throw std::runtime_error("prepared UDP listener is unavailable");
-        }
-        set_socket_nonblocking(raw, true);
-    } catch (const PortForwardError& ex) {
-        if (raw != INVALID_SOCKET) {
-            close_socket(raw);
-        }
-        if (error != nullptr) {
-            *error = forward_error_message(
-                "opening udp listener",
-                endpoint,
-                exception_message(std::current_exception())
-            );
-        }
-        if (error_code != nullptr) {
-            *error_code = ex.code();
-        }
-        if (error_system != nullptr) {
-            *error_system = ex.system();
-        }
-        return false;
-    } catch (...) {
-        if (raw != INVALID_SOCKET) {
-            close_socket(raw);
-        }
-        if (error != nullptr) {
-            *error = forward_error_message(
-                "opening udp listener",
-                endpoint,
-                exception_message(std::current_exception())
-            );
-        }
-        if (error_code != nullptr) {
-            *error_code = remote_exec::contract::RpcErrorCode::Internal;
-        }
-        return false;
-    }
-
-    std::string bound;
-    try {
-        bound = reused_endpoint.empty() ? socket_local_endpoint(raw) : reused_endpoint;
-    } catch (const PortForwardError& ex) {
-        close_socket(raw);
-        if (error != nullptr) {
-            *error = forward_error_message(
-                "opening udp listener",
-                endpoint,
-                exception_message(std::current_exception())
-            );
-        }
-        if (error_code != nullptr) {
-            *error_code = ex.code();
-        }
-        if (error_system != nullptr) {
-            *error_system = ex.system();
-        }
-        return false;
-    } catch (...) {
-        close_socket(raw);
-        if (error != nullptr) {
-            *error = forward_error_message(
-                "opening udp listener",
-                endpoint,
-                exception_message(std::current_exception())
-            );
-        }
-        if (error_code != nullptr) {
-            *error_code = remote_exec::contract::RpcErrorCode::Internal;
-        }
-        return false;
-    }
-
+void MuxForwardManager::Impl::install_udp_listener(const std::shared_ptr<ForwardEntry>& entry) {
     std::uint32_t stream_id = 0U;
-    if (!options_.open_stream || !options_.open_stream(&stream_id)) {
-        close_socket(raw);
-        if (error != nullptr) {
-            *error = forward_error_message(
-                "opening udp listener",
-                endpoint,
-                "unable to open forward stream"
-            );
-        }
-        return false;
-    }
-    if (closed_) {
-        close_socket(raw);
-        if (error != nullptr) {
-            *error =
-                forward_error_message("opening udp listener", endpoint, "mux connection closed");
-        }
-        return false;
-    }
-
-    entry->udp_socket.reset(raw);
-
+    if (!entry->listener.valid() || !options_.open_stream || !options_.open_stream(&stream_id))
+        throw PortForwardError(
+            remote_exec::contract::RpcErrorCode::PortBindFailed,
+            "unable to open UDP forward stream"
+        );
+    const auto raw = entry->listener.get();
     std::shared_ptr<UdpRelay> relay = std::make_shared<UdpRelay>();
     relay->entry = entry;
     relay->stream_id = stream_id;
@@ -1404,24 +1095,17 @@ bool MuxForwardManager::Impl::register_udp_listener(
     accept.peer = std::string();
     auto message =
         mux_session_detail::encode_message<MessageKind::ForwardAccept>(accept, protocol_minor_);
-    if (send_envelope(stream_id, relay, std::move(message), false) == MuxSendResult::Closed) {
-        close_udp_relay(relay, true);
-        if (error)
-            *error = forward_error_message(
-                "opening udp listener",
-                endpoint,
-                "unable to send forward accept"
-            );
-        return false;
-    }
+    if (send_envelope(stream_id, relay, std::move(message), false) == MuxSendResult::Closed)
+        throw PortForwardError(
+            remote_exec::contract::RpcErrorCode::PortBindFailed,
+            "unable to send UDP forward accept"
+        );
 
     std::weak_ptr<Impl> weak = shared_from_this();
     if (options_.loop == nullptr
         || !options_.loop->add(
             raw,
-            source_can_advance(relay->pending_send.empty(), false, queued_bytes(stream_id))
-                ? IO_READ
-                : 0,
+            relay->pending_send.empty() ? IO_READ : 0,
             [weak, stream_id](const SocketReadyEvents& events) {
                 std::shared_ptr<Impl> self = weak.lock();
                 if (self) {
@@ -1429,26 +1113,11 @@ bool MuxForwardManager::Impl::register_udp_listener(
                 }
             }
         )) {
-        relay->entry->udp.erase(stream_id);
-        streams_.erase(stream_id);
-        entry->udp_socket.reset();
-        reset_stream(stream_id);
-
-        if (error != nullptr) {
-            *error = forward_error_message(
-                "opening udp listener",
-                endpoint,
-                "event loop rejected socket"
-            );
-        }
-        return false;
+        throw PortForwardError(
+            remote_exec::contract::RpcErrorCode::PortBindFailed,
+            "unable to watch UDP listener"
+        );
     }
-
-    entry->bound_endpoint = bound;
-    if (bound_endpoint != nullptr) {
-        *bound_endpoint = bound;
-    }
-    return true;
 }
 
 void MuxForwardManager::Impl::accept_ready(const std::shared_ptr<ForwardEntry>& entry) {
@@ -1615,11 +1284,6 @@ void MuxForwardManager::Impl::tcp_socket_readable(const std::shared_ptr<TcpRelay
             tcp_send_fin(relay);
             tcp_update_interest(relay);
             tcp_finish(relay);
-            return;
-        }
-        if (!queued_within_limit(relay->stream_id, result.bytes)) {
-            reset_stream(relay->stream_id);
-            close_tcp_relay(relay, false);
             return;
         }
         std::vector<std::uint8_t> data(
@@ -2042,50 +1706,50 @@ void MuxForwardManager::Impl::udp_events(std::uint32_t stream_id, const SocketRe
 
 void MuxForwardManager::Impl::udp_listen_ready(std::uint32_t stream_id) {
     const std::shared_ptr<UdpRelay> relay = find_udp_relay(stream_id);
-    if (!relay || relay->closed || relay->entry->role != ForwardRole::Listen || !relay->entry
-        || !relay->entry->udp_socket.valid()
-        || !source_can_advance(
-            relay->pending_send.empty(),
-            false,
-            queued_bytes(relay->stream_id)
-        )) {
+    if (!relay || relay->closed || relay->entry->role != ForwardRole::Listen
+        || !relay->entry->listener.valid() || !relay->pending_send.empty()) {
         return;
     }
     char buffer[FORWARD_UDP_BUFFER];
-    sockaddr_storage peer_address;
-    std::memset(&peer_address, 0, sizeof(peer_address));
-    socklen_t peer_len = sizeof(peer_address);
-    const int received = recv_port_forward_datagram(
-        relay->entry->udp_socket.get(),
-        buffer,
-        sizeof(buffer),
-        reinterpret_cast<sockaddr*>(&peer_address),
-        &peer_len
-    );
-    if (received < 0) {
-        const int error = last_socket_error();
-        if (!would_block_error(error) && !udp_peer_unreachable_receive_error(error))
-            report_forward_failure(
-                relay->entry,
-                relay->io_diagnostics,
-                stream_id,
-                "UDP receive",
-                socket_error_message("recvfrom", error)
-            );
-        return;
+    for (int i = 0; i < FORWARD_DATAGRAMS_PER_EVENT; ++i) {
+        sockaddr_storage peer_address;
+        std::memset(&peer_address, 0, sizeof(peer_address));
+        socklen_t peer_len = sizeof(peer_address);
+        const int received = recv_port_forward_datagram(
+            relay->entry->listener.get(),
+            buffer,
+            sizeof(buffer),
+            reinterpret_cast<sockaddr*>(&peer_address),
+            &peer_len
+        );
+        if (received < 0) {
+            const int error = last_socket_error();
+            if (!would_block_error(error) && !udp_peer_unreachable_receive_error(error))
+                report_forward_failure(
+                    relay->entry,
+                    relay->io_diagnostics,
+                    stream_id,
+                    "UDP receive",
+                    socket_error_message("recvfrom", error)
+                );
+            return;
+        }
+        const std::string peer =
+            printable_port_forward_endpoint(reinterpret_cast<sockaddr*>(&peer_address), peer_len);
+        std::vector<std::uint8_t> data(
+            reinterpret_cast<std::uint8_t*>(buffer),
+            reinterpret_cast<std::uint8_t*>(buffer) + received
+        );
+        const auto sent = send_datagram(relay, peer, std::move(data));
+        if (sent == MuxSendResult::Closed) {
+            close_udp_relay(relay, true);
+            return;
+        }
+        if (sent == MuxSendResult::Backpressured) {
+            udp_update_interest(relay);
+            return;
+        }
     }
-    const std::string peer =
-        printable_port_forward_endpoint(reinterpret_cast<sockaddr*>(&peer_address), peer_len);
-    std::vector<std::uint8_t> data(
-        reinterpret_cast<std::uint8_t*>(buffer),
-        reinterpret_cast<std::uint8_t*>(buffer) + received
-    );
-    const auto sent = send_datagram(relay, peer, std::move(data));
-    if (sent == MuxSendResult::Closed) {
-        close_udp_relay(relay, true);
-        return;
-    }
-    return; // One datagram owns admission until its application block drains.
 }
 
 void MuxForwardManager::Impl::udp_stream_data(
@@ -2100,7 +1764,7 @@ void MuxForwardManager::Impl::udp_stream_data(
         close_udp_relay(relay, false);
         return;
     }
-    if (!relay->pending_datagrams.empty())
+    if (relay->entry->role == ForwardRole::Connect && relay->destination.family == 0)
         return;
     for (;;) {
         remote_exec::mux::Envelope message;
@@ -2146,10 +1810,6 @@ void MuxForwardManager::Impl::udp_stream_data(
             udp_handle_datagram(relay, peer, std::move(body));
             if (relay->closed)
                 return;
-            if (!relay->pending_datagrams.empty()) {
-                relay->pending_input_bytes = message.wire_bytes;
-                return;
-            }
             relay->input->complete(message.wire_bytes);
         } else if (kind == MessageKind::Error) {
             close_udp_relay(relay, false);
@@ -2176,14 +1836,14 @@ void MuxForwardManager::Impl::udp_handle_datagram(
     data.make_contiguous();
     const auto view = data.front();
     if (relay->entry->role == ForwardRole::Listen) {
-        if (!relay->entry->udp_socket.valid()) {
+        if (!relay->entry->listener.valid()) {
             return;
         }
         try {
             const SocketAddress address = parse_port_forward_peer(peer);
             const char* payload = data.empty() ? "" : reinterpret_cast<const char*>(view.data);
             const int sent = send_port_forward_datagram(
-                relay->entry->udp_socket.get(),
+                relay->entry->listener.get(),
                 payload,
                 data.size(),
                 address.sockaddr_ptr(),
@@ -2213,27 +1873,6 @@ void MuxForwardManager::Impl::udp_handle_datagram(
         return;
     }
 
-    if (relay->destination.family == 0) {
-        const unsigned long limit = relay->entry ? relay->entry->max_forward_queued_bytes : 0UL;
-        const std::size_t headroom = static_cast<std::size_t>(limit);
-        const std::size_t peer_bytes = peer.size();
-        const std::size_t envelope_overhead = 64U;
-        if (limit == 0UL || data.size() > headroom || peer_bytes > headroom - data.size()
-            || envelope_overhead > headroom - data.size() - peer_bytes) {
-            reset_stream(relay->stream_id);
-            close_udp_relay(relay, false);
-            return;
-        }
-        const std::size_t queued_cost = data.size() + peer_bytes + envelope_overhead;
-        if (relay->pending_bytes > headroom - queued_cost) {
-            reset_stream(relay->stream_id);
-            close_udp_relay(relay, false);
-            return;
-        }
-        relay->pending_datagrams.push_back(std::make_pair(peer, std::move(data)));
-        relay->pending_bytes += queued_cost;
-        return;
-    }
     const std::shared_ptr<UdpPeer> socket = udp_peer_for(relay, peer);
     if (!socket || !socket->socket.valid()) {
         return;
@@ -2346,19 +1985,6 @@ void MuxForwardManager::Impl::finish_udp_resolve(
     relay->destination = *destination;
     report_connect_recovery(relay->entry);
 
-    if (!relay->pending_datagrams.empty()) {
-        std::deque<std::pair<std::string, OwnedBytes>> pending;
-        pending.swap(relay->pending_datagrams);
-        relay->pending_bytes = 0U;
-        for (std::size_t i = 0; i < pending.size(); ++i) {
-            if (relay->closed) {
-                return;
-            }
-            udp_handle_datagram(relay, pending[i].first, std::move(pending[i].second));
-        }
-    }
-    relay->input->complete(relay->pending_input_bytes);
-    relay->pending_input_bytes = 0U;
     udp_stream_data(relay, OwnedBytes());
 }
 
@@ -2424,9 +2050,7 @@ std::shared_ptr<MuxForwardManager::Impl::UdpPeer> MuxForwardManager::Impl::udp_p
     if (options_.loop == nullptr
         || !options_.loop->add(
             raw,
-            source_can_advance(relay->pending_send.empty(), false, queued_bytes(stream_id))
-                ? IO_READ
-                : 0,
+            relay->pending_send.empty() ? IO_READ : 0,
             [weak, stream_id, peer](const SocketReadyEvents&) {
                 std::shared_ptr<Impl> self = weak.lock();
                 if (self) {
@@ -2454,7 +2078,7 @@ std::shared_ptr<MuxForwardManager::Impl::UdpPeer> MuxForwardManager::Impl::udp_p
 void MuxForwardManager::Impl::udp_peer_ready(std::uint32_t stream_id, const std::string& peer) {
     const std::shared_ptr<UdpRelay> relay = find_udp_relay(stream_id);
     if (!relay || relay->closed || relay->entry->role == ForwardRole::Listen
-        || !source_can_advance(relay->pending_send.empty(), false, queued_bytes(stream_id))) {
+        || !relay->pending_send.empty()) {
         return;
     }
     std::map<std::string, std::shared_ptr<UdpPeer>>::iterator it = relay->peers.find(peer);
@@ -2464,45 +2088,50 @@ void MuxForwardManager::Impl::udp_peer_ready(std::uint32_t stream_id, const std:
     const std::shared_ptr<UdpPeer> socket = it->second;
 
     char buffer[FORWARD_UDP_BUFFER];
-    sockaddr_storage peer_address;
-    std::memset(&peer_address, 0, sizeof(peer_address));
-    socklen_t peer_len = sizeof(peer_address);
-    const int received = recv_port_forward_datagram(
-        socket->socket.get(),
-        buffer,
-        sizeof(buffer),
-        reinterpret_cast<sockaddr*>(&peer_address),
-        &peer_len
-    );
-    if (received < 0) {
-        const int error = last_socket_error();
-        if (would_block_error(error))
+    for (int i = 0; i < FORWARD_DATAGRAMS_PER_EVENT; ++i) {
+        sockaddr_storage peer_address;
+        std::memset(&peer_address, 0, sizeof(peer_address));
+        socklen_t peer_len = sizeof(peer_address);
+        const int received = recv_port_forward_datagram(
+            socket->socket.get(),
+            buffer,
+            sizeof(buffer),
+            reinterpret_cast<sockaddr*>(&peer_address),
+            &peer_len
+        );
+        if (received < 0) {
+            const int error = last_socket_error();
+            if (would_block_error(error))
+                return;
+            if (!udp_peer_unreachable_receive_error(error))
+                report_forward_failure(
+                    relay->entry,
+                    relay->io_diagnostics,
+                    stream_id,
+                    "UDP peer receive",
+                    socket_error_message("recvfrom", error)
+                );
+            if (options_.loop)
+                options_.loop->remove(socket->socket.get());
+            socket->socket.reset();
+            relay->peers.erase(peer);
             return;
-        if (!udp_peer_unreachable_receive_error(error))
-            report_forward_failure(
-                relay->entry,
-                relay->io_diagnostics,
-                stream_id,
-                "UDP peer receive",
-                socket_error_message("recvfrom", error)
-            );
-        if (options_.loop)
-            options_.loop->remove(socket->socket.get());
-        socket->socket.reset();
-        relay->peers.erase(peer);
-        return;
+        }
+        std::vector<std::uint8_t> data(
+            reinterpret_cast<std::uint8_t*>(buffer),
+            reinterpret_cast<std::uint8_t*>(buffer) + received
+        );
+        socket->last_used = platform::monotonic_ms();
+        const auto sent = send_datagram(relay, peer, std::move(data));
+        if (sent == MuxSendResult::Closed) {
+            close_udp_relay(relay, true);
+            return;
+        }
+        if (sent == MuxSendResult::Backpressured) {
+            udp_update_interest(relay);
+            return;
+        }
     }
-    std::vector<std::uint8_t> data(
-        reinterpret_cast<std::uint8_t*>(buffer),
-        reinterpret_cast<std::uint8_t*>(buffer) + received
-    );
-    socket->last_used = platform::monotonic_ms();
-    const auto sent = send_datagram(relay, peer, std::move(data));
-    if (sent == MuxSendResult::Closed) {
-        close_udp_relay(relay, true);
-        return;
-    }
-    return;
 }
 
 void MuxForwardManager::Impl::close_udp_relay(
@@ -2527,24 +2156,14 @@ void MuxForwardManager::Impl::close_udp_relay(
     }
     relay->peers.clear();
     relay->input->clear();
-    relay->pending_datagrams.clear();
-    relay->pending_bytes = 0U;
     relay->entry->udp.erase(stream_id);
     streams_.erase(stream_id);
-    if (relay->entry->role == ForwardRole::Listen) {
-        if (relay->entry->udp_socket.valid()) {
-            if (options_.loop != nullptr) {
-                options_.loop->remove(relay->entry->udp_socket.get());
-            }
-            relay->entry->udp_socket.reset();
-        }
-    }
+    if (relay->entry->role == ForwardRole::Listen && relay->entry->listener.valid()
+        && options_.loop)
+        options_.loop->remove(relay->entry->listener.get());
     if (reset_mux) {
         reset_stream(stream_id);
     }
-    if (relay->entry->role == ForwardRole::Listen
-        && relay->entry->phase == ForwardEntry::Phase::Attached)
-        retire_role(relay->entry, ForwardEntry::Retirement::Remove);
 }
 
 MuxForwardManager::MuxForwardManager(const Options& options) : impl_(new Impl(options)) {
@@ -2562,7 +2181,8 @@ MuxForwardManager::~MuxForwardManager() {
 
 void MuxForwardManager::register_forward_async(
     const ForwardRegister& registration,
-    const RegisterDone& done
+    const RegisterDone& done,
+    std::uint32_t request_id
 ) {
     impl_->register_forward_async(
         registration,
@@ -2572,9 +2192,7 @@ void MuxForwardManager::register_forward_async(
             try {
                 done(result);
             } catch (...) {
-                // The role's authoritative transition has already completed.
-                // A failed result consumer cannot revise it or skip another
-                // waiter attached to the same preparation.
+                // The role transition precedes delivery of its reply.
                 REMOTE_EXEC_CPP_LOG(
                     LOG_ERROR,
                     "forward",
@@ -2584,11 +2202,16 @@ void MuxForwardManager::register_forward_async(
                         .str()
                 );
             }
-        }
+        },
+        request_id
     );
 }
-void MuxForwardManager::cancel_registration(const std::string& id, ForwardRole role) {
-    impl_->cancel_registration(id, role);
+void MuxForwardManager::cancel_registration(
+    const std::string& id,
+    ForwardRole role,
+    std::uint32_t request_id
+) {
+    impl_->cancel_registration(id, role, request_id);
 }
 void MuxForwardManager::remove_forward_async(
     const std::string& id,

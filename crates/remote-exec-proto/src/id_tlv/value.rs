@@ -53,9 +53,18 @@ impl Value for Binary {
 }
 
 pub fn encode<T: Value>(value: &T, minor: u16) -> Result<Vec<u8>, CodecError> {
+    encode_sized(value, minor, value.value_len(minor))
+}
+
+pub(crate) fn encode_sized<T: Value>(
+    value: &T,
+    minor: u16,
+    length: usize,
+) -> Result<Vec<u8>, CodecError> {
     value.check_minor(minor)?;
-    let mut output = Vec::with_capacity(value.value_len(minor));
+    let mut output = Vec::with_capacity(length);
     value.write_value(&mut output, minor);
+    debug_assert_eq!(output.len(), length);
     Ok(output)
 }
 

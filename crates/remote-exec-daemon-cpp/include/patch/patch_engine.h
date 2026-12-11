@@ -5,9 +5,11 @@
 #include <string>
 #include <vector>
 
+#include "generated/contract.h"
 #include "rpc/file_request_utils.h"
 
 class PathAuthority;
+struct DetectedTextEncoding;
 
 const std::size_t PATCH_MAX_INPUT_BYTES = 4U * 1024U * 1024U;
 const std::size_t PATCH_MAX_FILE_BYTES = 16U * 1024U * 1024U;
@@ -43,10 +45,11 @@ private:
 
 class PatchDiagnostic : public PatchApplyPartialError {
 public:
-    PatchDiagnostic(const char* reason, const char* message)
-        : PatchApplyPartialError(message, {}), reason(reason), hunk(0U) {}
-
-    PatchDiagnostic(const char* reason, const char* message, const std::string& action_path)
+    PatchDiagnostic(
+        remote_exec::contract::PatchFailureReason reason,
+        const char* message,
+        const std::string& action_path = {}
+    )
         : PatchApplyPartialError(message, {}), reason(reason), path(action_path), hunk(0U) {}
 
     PatchDiagnostic(
@@ -57,7 +60,7 @@ public:
         : PatchApplyPartialError(failure.what(), updated_paths), reason(failure.reason), path(path),
           hunk(failure.hunk) {}
 
-    const char* reason;
+    remote_exec::contract::PatchFailureReason reason;
     std::string path;
     std::size_t hunk;
 };
@@ -70,6 +73,7 @@ struct PatchApplyOptions {
     // result back in that encoding. Requires a build with the text encoding
     // feature; without it this flag has no effect.
     bool allow_encoding_autodetect;
+    const DetectedTextEncoding* encoding = nullptr;
 };
 
 PatchApplyResult apply_patch(

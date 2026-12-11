@@ -7,7 +7,6 @@ use remote_exec_proto::rpc::{
 };
 
 use crate::daemon_client::DaemonClientError;
-use crate::port_forward::ForwardCleanupHandle;
 
 #[derive(Clone)]
 pub struct LocalDaemonClient {
@@ -18,22 +17,18 @@ pub struct LocalDaemonClient {
 struct LocalLoopback {
     link: Arc<crate::daemon_link::DaemonLink>,
     cancel: tokio_util::sync::CancellationToken,
-    cleanup: ForwardCleanupHandle,
     tasks: std::sync::Mutex<LoopbackTasks>,
 }
 
 // Also protects initialization failures before LocalLoopback exists.
 struct LoopbackTasks {
     server: Option<tokio::task::JoinHandle<()>>,
-    cleanup: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for LoopbackTasks {
     fn drop(&mut self) {
-        for task in [&mut self.server, &mut self.cleanup] {
-            if let Some(task) = task.take() {
-                task.abort();
-            }
+        if let Some(task) = self.server.take() {
+            task.abort();
         }
     }
 }
@@ -42,7 +37,6 @@ impl Drop for LocalLoopback {
     fn drop(&mut self) {
         self.cancel.cancel();
         self.link.close();
-        self.cleanup.close();
     }
 }
 
@@ -99,9 +93,8 @@ impl LocalDaemonClient {
             )
             .await;
         });
-        let mut tasks = LoopbackTasks {
+        let tasks = LoopbackTasks {
             server: Some(server_task),
-            cleanup: None,
         };
         let mut link = crate::daemon_link::DaemonLink::connect_io(
             crate::local::TARGET_NAME,
@@ -114,21 +107,14 @@ impl LocalDaemonClient {
         link.initialize_metadata(crate::local::TARGET_NAME, None, None)?;
         link.activate().await?;
         let link = Arc::new(link);
-        let (cleanup, worker) = ForwardCleanupHandle::local(&link, cancel.clone());
-        tasks.cleanup = Some(tokio::spawn(worker.run()));
         Ok(Self {
             state,
             loopback: Arc::new(LocalLoopback {
                 link,
                 cancel,
-                cleanup,
                 tasks: std::sync::Mutex::new(tasks),
             }),
         })
-    }
-
-    pub(crate) fn forward_cleanup_handle(&self) -> ForwardCleanupHandle {
-        self.loopback.cleanup.clone()
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -136,19 +122,14 @@ impl LocalDaemonClient {
         // than leaving local processes on the daemon's reconnect retention TTL.
         self.state.cancel_shutdown();
         self.loopback.cancel.cancel();
-        self.loopback.cleanup.close();
         self.loopback.link.close();
-        let (server, cleanup) = {
-            let mut tasks = self
-                .loopback
-                .tasks
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            (tasks.server.take(), tasks.cleanup.take())
-        };
-        if let Some(task) = cleanup {
-            let _ = task.await;
-        }
+        let server = self
+            .loopback
+            .tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .server
+            .take();
         if let Some(task) = server {
             let _ = task.await;
         }
@@ -251,9 +232,14 @@ mod tests {
         #[cfg(windows)]
         let (shell, cmd) = ("cmd.exe", "echo ready & ping -n 31 127.0.0.1 >nul");
         config.default_shell = Some(shell.into());
-        let client = super::LocalDaemonClient::new("local-shutdown", &config, None, false)
-            .await
-            .unwrap();
+        let client = super::LocalDaemonClient::new(
+            "00000000-0000-4000-8000-0000000000a1",
+            &config,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         let retained_client = client.clone();
         let retained_state = client.state.clone();
         let link = client.daemon_link();

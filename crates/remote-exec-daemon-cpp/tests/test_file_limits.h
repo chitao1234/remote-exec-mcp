@@ -1,13 +1,15 @@
 #pragma once
 
+#include "test_file_ops.h"
+
 #include <string>
 
-#include "core/text_file.h"
 #include "policy/file_ops.h"
 #include "rpc/file_request_utils.h"
 #include "runtime/route_context.h"
 #include "test_assert.h"
 #include "test_filesystem.h"
+#include "test_text_encoding.h"
 
 inline void run_file_limit_tests() {
     const auto root = test_fs::unique_test_root("cpp-file-limits");
@@ -34,7 +36,7 @@ inline void run_file_limit_tests() {
     try {
         (void)read_file_text(paths, settings, missing);
     } catch (const FileFailure& error) {
-        missing_failed = error.code == FileRpcCode::Missing;
+        missing_failed = error.code == remote_exec::contract::RpcErrorCode::FileMissing;
         TEST_ASSERT_NE((std::string(error.what()).find("missing.txt")), (std::string::npos));
         TEST_ASSERT_NE((std::string(error.what()).find("errno")), (std::string::npos));
         TEST_ASSERT_EQ((error.path), ((root / "missing.txt").string()));
@@ -57,21 +59,65 @@ inline void run_file_limit_tests() {
     TEST_ASSERT(!write_file_text(paths, settings, write).created);
     TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (write.content));
 
+#ifdef REMOTE_EXEC_CPP_HAS_TEXT_ENCODING
+    TextDecodeSettings explicit_encoding_settings;
+    DetectedTextEncoding shift_jis;
+    TEST_ASSERT(text_encoding_from_label("Shift_JIS", &shift_jis));
+    FileWriteRequestSpec explicit_write;
+    explicit_write.path = "explicit.txt";
+    explicit_write.content = "日本語\n";
+    explicit_write.max_bytes = 128U;
+    explicit_write.encoding = "Shift_JIS";
+    TEST_ASSERT(write_file_text(paths, explicit_encoding_settings, explicit_write).created);
+    TEST_ASSERT_EQ(
+        (test_fs::read_file_bytes(root / "explicit.txt")),
+        (encode_text(shift_jis, explicit_write.content))
+    );
+    FileReadRequestSpec explicit_read = read;
+    explicit_read.path = explicit_write.path;
+    explicit_read.encoding = "Shift_JIS";
+    TEST_ASSERT_EQ(
+        (read_file_text(paths, explicit_encoding_settings, explicit_read).output),
+        ("1: 日本語\n\n(EOF reached, file has 1 lines)")
+    );
+    FileEditRequestSpec explicit_edit;
+    explicit_edit.path = explicit_write.path;
+    explicit_edit.old_string = "日本語";
+    explicit_edit.new_string = "漢字";
+    explicit_edit.replace_all = false;
+    explicit_edit.max_bytes = 128U;
+    explicit_edit.encoding = "Shift_JIS";
+    TEST_ASSERT_EQ(
+        (edit_file_text(paths, explicit_encoding_settings, explicit_edit).replacements),
+        (1U)
+    );
+    TEST_ASSERT_EQ(
+        (test_fs::read_file_bytes(root / "explicit.txt")),
+        (encode_text(shift_jis, "漢字\n"))
+    );
+    bool unsupported_encoding_rejected = false;
+    try {
+        explicit_write.encoding = "UTF-32";
+        (void)write_file_text(paths, explicit_encoding_settings, explicit_write);
+    } catch (const FileFailure& error) {
+        unsupported_encoding_rejected =
+            error.code == remote_exec::contract::RpcErrorCode::BadRequest;
+    }
+    TEST_ASSERT(unsupported_encoding_rejected);
+#endif
+
     const std::string oversized(5U, static_cast<char>(0xff));
     test_fs::write_file_bytes(file, oversized);
-    for (unsigned action = 0U; action < 2U; ++action) {
-        bool limited = false;
-        try {
-            if (action == 0U)
-                edit_file_text(paths, settings, edit);
-            else
-                write_file_text(paths, settings, write);
-        } catch (const FileFailure& error) {
-            limited = error.code == FileRpcCode::TooLarge;
-        }
-        TEST_ASSERT(limited);
-        TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (oversized));
+    bool edit_limited = false;
+    try {
+        edit_file_text(paths, settings, edit);
+    } catch (const FileFailure& error) {
+        edit_limited = error.code == remote_exec::contract::RpcErrorCode::FileTooLarge;
     }
+    TEST_ASSERT(edit_limited);
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (oversized));
+    TEST_ASSERT(!write_file_text(paths, settings, write).created);
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (write.content));
 
     // Skipping a source line does not retain it or apply the formatted-output
     // budget to its bytes. A selected range stops before validating its suffix.
@@ -110,7 +156,7 @@ inline void run_file_limit_tests() {
     try {
         read_file_text(paths, settings, read);
     } catch (const FileFailure& error) {
-        limited = error.code == FileRpcCode::TooLarge;
+        limited = error.code == remote_exec::contract::RpcErrorCode::FileTooLarge;
     }
     TEST_ASSERT(limited);
 
@@ -119,6 +165,22 @@ inline void run_file_limit_tests() {
     const auto last = read_file_text(paths, settings, read);
     TEST_ASSERT_EQ((last.output), ("2: b\n\n(EOF reached, file has 2 lines)"));
     TEST_ASSERT(last.has_total_lines && last.total_lines == 2U && last.eof);
+
+    // The selected CRLF crosses the read boundary, and the undecodable
+    // suffix shares the next block with the selected newline.
+    test_fs::write_file_bytes(file, std::string(32U * 1024U - 4U, 'x') + "\nab\r\n\xff");
+    const auto split = read_file_text(paths, settings, read);
+    TEST_ASSERT_EQ((split.output), ("2: ab\n\n(showing lines 2-2; total lines unknown)"));
+    TEST_ASSERT(!split.eof);
+    auto tail = read;
+    tail.offset = 3U;
+    bool malformed_tail = false;
+    try {
+        read_file_text(paths, settings, tail);
+    } catch (const FileFailure& error) {
+        malformed_tail = error.code == remote_exec::contract::RpcErrorCode::FileDecodeFailed;
+    }
+    TEST_ASSERT(malformed_tail);
 
     // The UTF-16 decoder retains byte order and surrogate state across the
     // same native read boundary used for UTF-8.
@@ -140,22 +202,26 @@ inline void run_file_limit_tests() {
     TEST_ASSERT_EQ((wide.output), ("2: selected\n\n(EOF reached, file has 2 lines)"));
     TEST_ASSERT(wide.has_total_lines && wide.total_lines == 2U);
 
-    // Invalid Unicode in a replacement target must be rejected before the
-    // write descriptor truncates it, including when detection is disabled.
+    // Fixed UTF-8 overwrite discards old bytes without decoding them. When
+    // autodetection is enabled, invalid source text still rejects the write.
     const std::string binary("\xff\xfe\0\0\0\0", 6U);
-    for (const auto allow : {false, true}) {
-        test_fs::write_file_bytes(file, binary);
-        TextDecodeSettings options;
-        options.allow_encoding_autodetect = allow;
-        bool rejected = false;
-        try {
-            open_file_write(paths, options, "bounded.txt", 128U, 1U);
-        } catch (const FileFailure& error) {
-            rejected = error.code == FileRpcCode::DecodeFailed;
-        }
-        TEST_ASSERT(rejected);
-        TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (binary));
+    test_fs::write_file_bytes(file, binary);
+    auto fixed_utf8 = open_file_write(paths, settings, "bounded.txt", 128U, 2U);
+    fixed_utf8->write("ok", 2U);
+    fixed_utf8->finish();
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), ("ok"));
+
+    test_fs::write_file_bytes(file, binary);
+    TextDecodeSettings autodetect_invalid;
+    autodetect_invalid.allow_encoding_autodetect = true;
+    bool rejected = false;
+    try {
+        open_file_write(paths, autodetect_invalid, "bounded.txt", 128U, 1U);
+    } catch (const FileFailure& error) {
+        rejected = error.code == remote_exec::contract::RpcErrorCode::FileDecodeFailed;
     }
+    TEST_ASSERT(rejected);
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (binary));
 
     {
         auto encoding = TextFile::from_bytes(
@@ -168,7 +234,6 @@ inline void run_file_limit_tests() {
         )
                             .encoding();
         encoding.bom.clear();
-        encoding.bom_length = 0U;
         auto source = encode_text(encoding, "first café\n" + std::string(512U * 1024U, 'x') + "\n");
         source.push_back('x');
         test_fs::write_file_bytes(file, source);
@@ -182,7 +247,7 @@ inline void run_file_limit_tests() {
         try {
             read_file_text(paths, autodetect, page_request);
         } catch (const FileFailure& error) {
-            rejected = error.code == FileRpcCode::DecodeFailed;
+            rejected = error.code == remote_exec::contract::RpcErrorCode::FileDecodeFailed;
         }
         TEST_ASSERT(rejected);
 
@@ -195,7 +260,7 @@ inline void run_file_limit_tests() {
         try {
             edit_file_text(paths, autodetect, mutate);
         } catch (const FileFailure& error) {
-            rejected = error.code == FileRpcCode::DecodeFailed;
+            rejected = error.code == remote_exec::contract::RpcErrorCode::FileDecodeFailed;
         }
         TEST_ASSERT(rejected);
         TEST_ASSERT(test_fs::read_file_bytes(file) == source);
@@ -252,7 +317,7 @@ inline void run_file_limit_tests() {
     try {
         read_file_text(paths, settings, read);
     } catch (const FileFailure& error) {
-        legacy_rejected = error.code == FileRpcCode::DecodeFailed;
+        legacy_rejected = error.code == remote_exec::contract::RpcErrorCode::FileDecodeFailed;
     }
     TEST_ASSERT(legacy_rejected);
     const std::string updated("価格を更新します。\n");
@@ -277,7 +342,7 @@ inline void run_file_limit_tests() {
         unrepresentable->write("\xf0\x9f\x99\x82", 4U);
         unrepresentable->finish();
     } catch (const FileFailure& error) {
-        encode_rejected = error.code == FileRpcCode::WriteFailed;
+        encode_rejected = error.code == remote_exec::contract::RpcErrorCode::FileWriteFailed;
         TEST_ASSERT_NE(
             (std::string(error.what()).find("cannot be represented")),
             (std::string::npos)
@@ -298,7 +363,7 @@ inline void run_file_limit_tests() {
     try {
         edit_file_text(paths, autodetect, edit);
     } catch (const FileFailure& error) {
-        edit_rejected = error.code == FileRpcCode::WriteFailed;
+        edit_rejected = error.code == remote_exec::contract::RpcErrorCode::FileWriteFailed;
     }
     TEST_ASSERT(edit_rejected);
     TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (rewritten));

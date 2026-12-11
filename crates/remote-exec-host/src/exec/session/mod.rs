@@ -20,8 +20,6 @@ pub use capability::{
     windows_pty_backend_override_for_mode,
 };
 pub use spawn::SpawnCommand;
-#[cfg(windows)]
-pub use spawn::windows_pty_debug_report;
 #[allow(unused_imports, reason = "shared with exec tests")]
 pub(crate) use spawn::{spawn, spawn_with_windows_pty_backend_override};
 #[cfg(test)]

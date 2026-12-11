@@ -31,7 +31,7 @@ void DestinationNames::index_name(
         directory.by_name.erase(previous);
     }
     path_utils::FileIdentity identity;
-    if (path_utils::file_identity_no_follow(path_utils::join_path(parent, name), &identity)) {
+    if (path_utils::file_identity_no_follow(path_utils::join_path(parent, name), identity)) {
         const Identity key(identity.device, identity.file);
         directory.identities[key].insert(name);
         directory.by_name[name] = key;
@@ -45,7 +45,7 @@ std::string DestinationNames::lookup(
     const std::string& name
 ) {
     path_utils::FileIdentity identity;
-    if (!path_utils::file_identity_no_follow(path, &identity))
+    if (!path_utils::file_identity_no_follow(path, identity))
         return name;
     if (!directory.loaded) {
         const auto entries = path_utils::read_directory_entries(
@@ -72,13 +72,13 @@ std::string DestinationNames::lookup(
     const auto found = directory.identities.find(Identity(identity.device, identity.file));
     if (found == directory.identities.end() || found->second.empty()) {
         throw TransferFailure(
-            TransferRpcCode::DestinationExists,
+            remote_exec::contract::RpcErrorCode::TransferDestinationExists,
             "destination entry spelling changed during transfer"
         );
     }
     if (found->second.size() != 1U) {
         throw TransferFailure(
-            TransferRpcCode::DestinationExists,
+            remote_exec::contract::RpcErrorCode::TransferDestinationExists,
             "destination alias has ambiguous hardlink names"
         );
     }

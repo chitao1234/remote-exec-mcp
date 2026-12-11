@@ -845,10 +845,22 @@ void test_transfer_converts_native_names_and_targets_at_wire_boundaries() {
     test_fs::create_directories(source);
     const std::string native_name = "\xD6\xD0.txt";
     const std::string utf8_name = "\xE4\xB8\xAD.txt";
-    test_fs::write_file_bytes(
-        test_fs::path::physical(source.string() + "/" + native_name),
-        "contents"
+    const auto native_file = test_fs::path::physical(source.string() + "/" + native_name);
+    ScopedFile native_output(test_fs::open_file(native_file, "wb"));
+    if (!native_output.valid()) {
+        std::fprintf(
+            stderr,
+            "[ SKIPPED ] test_transfer_converts_native_names_and_targets_at_wire_boundaries "
+            "(filesystem does not accept non-UTF-8 filenames)\n"
+        );
+        return;
+    }
+    const std::string contents = "contents";
+    TEST_ASSERT_EQ(
+        (std::fwrite(contents.data(), 1U, contents.size(), native_output.get())),
+        (contents.size())
     );
+    TEST_ASSERT_EQ((native_output.close()), (0));
     test_fs::create_symlink(test_fs::path::physical(native_name), source / "link");
     remote_exec::wire::ExportOpen exporting;
     exporting.transfer_id = "native-codec-export";
@@ -913,7 +925,7 @@ void test_transfer_converts_native_names_and_targets_at_wire_boundaries() {
         ("contents")
     );
     std::string target;
-    TEST_ASSERT(path_utils::read_symlink_target(native_destination + "/link", &target));
+    TEST_ASSERT(path_utils::read_symlink_target(native_destination + "/link", target));
     TEST_ASSERT_EQ((target), (native_name));
 
     // An unrepresentable link target must fail before replacing an existing

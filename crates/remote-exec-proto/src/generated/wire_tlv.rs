@@ -1597,6 +1597,38 @@ impl Value for crate::wire_contract::ExecControlResponse {
         })
     }
 }
+impl Value for crate::wire_contract::ExecInterruptRequest {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        let value = &self.daemon_session_id;
+        value.check_minor(_minor)?;
+        Ok(())
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        let mut length = 0;
+        let value = &self.daemon_session_id;
+        length += field_len(1, value, _minor);
+        length
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        let value = &self.daemon_session_id;
+        field(_output, 1, value, _minor);
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut daemon_session_id = None;
+        let mut reader = Reader::new(_bytes);
+        while let Some(item) = reader.next_field()? {
+            if item.id == 1 {
+                if daemon_session_id.is_some() {
+                    return Err(CodecError::DuplicateField(1));
+                }
+                daemon_session_id = Some(Value::read_value(item.payload, _minor)?);
+            }
+        }
+        Ok(Self {
+            daemon_session_id: daemon_session_id.ok_or(CodecError::MissingField(1))?,
+        })
+    }
+}
 impl Value for crate::wire_contract::ExecStartRequest {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         let value = &self.cmd;
@@ -2587,6 +2619,11 @@ impl Value for crate::rpc::FileEditRequest {
         value.check_minor(_minor)?;
         let value = &self.replace_all;
         value.check_minor(_minor)?;
+        if _minor >= 3 {
+            if let Some(value) = &self.encoding {
+                value.check_minor(_minor)?;
+            }
+        }
         Ok(())
     }
     fn value_len(&self, _minor: u16) -> usize {
@@ -2599,6 +2636,11 @@ impl Value for crate::rpc::FileEditRequest {
         length += field_len(3, value, _minor);
         let value = &self.replace_all;
         length += field_len(4, value, _minor);
+        if _minor >= 3 {
+            if let Some(value) = &self.encoding {
+                length += field_len(6, value, _minor);
+            }
+        }
         length += field_len(5, &4194304u64, _minor);
         length
     }
@@ -2611,6 +2653,11 @@ impl Value for crate::rpc::FileEditRequest {
         field(_output, 3, value, _minor);
         let value = &self.replace_all;
         field(_output, 4, value, _minor);
+        if _minor >= 3 {
+            if let Some(value) = &self.encoding {
+                field(_output, 6, value, _minor);
+            }
+        }
         field(_output, 5, &4194304u64, _minor);
     }
     fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
@@ -2618,6 +2665,7 @@ impl Value for crate::rpc::FileEditRequest {
         let mut old_string = None;
         let mut new_string = None;
         let mut replace_all = None;
+        let mut encoding = None;
         let mut reader = Reader::new(_bytes);
         while let Some(item) = reader.next_field()? {
             match item.id {
@@ -2645,6 +2693,12 @@ impl Value for crate::rpc::FileEditRequest {
                     }
                     replace_all = Some(Value::read_value(item.payload, _minor)?);
                 }
+                6 if _minor >= 3 => {
+                    if encoding.is_some() {
+                        return Err(CodecError::DuplicateField(6));
+                    }
+                    encoding = Some(Value::read_value(item.payload, _minor)?);
+                }
                 _ => {}
             }
         }
@@ -2653,6 +2707,7 @@ impl Value for crate::rpc::FileEditRequest {
             old_string: old_string.ok_or(CodecError::MissingField(2))?,
             new_string: new_string.ok_or(CodecError::MissingField(3))?,
             replace_all: replace_all.ok_or(CodecError::MissingField(4))?,
+            encoding,
         })
     }
 }
@@ -2780,6 +2835,11 @@ impl Value for crate::rpc::FileReadRequest {
         }
         let value = &self.limit;
         value.check_minor(_minor)?;
+        if _minor >= 3 {
+            if let Some(value) = &self.encoding {
+                value.check_minor(_minor)?;
+            }
+        }
         Ok(())
     }
     fn value_len(&self, _minor: u16) -> usize {
@@ -2791,6 +2851,11 @@ impl Value for crate::rpc::FileReadRequest {
         }
         let value = &self.limit;
         length += field_len(3, value, _minor);
+        if _minor >= 3 {
+            if let Some(value) = &self.encoding {
+                length += field_len(5, value, _minor);
+            }
+        }
         length += field_len(4, &4194304u64, _minor);
         length
     }
@@ -2802,12 +2867,18 @@ impl Value for crate::rpc::FileReadRequest {
         }
         let value = &self.limit;
         field(_output, 3, value, _minor);
+        if _minor >= 3 {
+            if let Some(value) = &self.encoding {
+                field(_output, 5, value, _minor);
+            }
+        }
         field(_output, 4, &4194304u64, _minor);
     }
     fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
         let mut path = None;
         let mut offset = None;
         let mut limit = None;
+        let mut encoding = None;
         let mut reader = Reader::new(_bytes);
         while let Some(item) = reader.next_field()? {
             match item.id {
@@ -2829,6 +2900,12 @@ impl Value for crate::rpc::FileReadRequest {
                     }
                     limit = Some(Value::read_value(item.payload, _minor)?);
                 }
+                5 if _minor >= 3 => {
+                    if encoding.is_some() {
+                        return Err(CodecError::DuplicateField(5));
+                    }
+                    encoding = Some(Value::read_value(item.payload, _minor)?);
+                }
                 _ => {}
             }
         }
@@ -2836,6 +2913,7 @@ impl Value for crate::rpc::FileReadRequest {
             path: path.ok_or(CodecError::MissingField(1))?,
             offset,
             limit: limit.ok_or(CodecError::MissingField(3))?,
+            encoding,
         })
     }
 }
@@ -2894,6 +2972,11 @@ impl Value for crate::wire_contract::FileWriteStart {
         value.check_minor(_minor)?;
         let value = &self.content_bytes;
         value.check_minor(_minor)?;
+        if _minor >= 3 {
+            if let Some(value) = &self.encoding {
+                value.check_minor(_minor)?;
+            }
+        }
         Ok(())
     }
     fn value_len(&self, _minor: u16) -> usize {
@@ -2902,6 +2985,11 @@ impl Value for crate::wire_contract::FileWriteStart {
         length += field_len(1, value, _minor);
         let value = &self.content_bytes;
         length += field_len(2, value, _minor);
+        if _minor >= 3 {
+            if let Some(value) = &self.encoding {
+                length += field_len(4, value, _minor);
+            }
+        }
         length += field_len(3, &4194304u64, _minor);
         length
     }
@@ -2910,11 +2998,17 @@ impl Value for crate::wire_contract::FileWriteStart {
         field(_output, 1, value, _minor);
         let value = &self.content_bytes;
         field(_output, 2, value, _minor);
+        if _minor >= 3 {
+            if let Some(value) = &self.encoding {
+                field(_output, 4, value, _minor);
+            }
+        }
         field(_output, 3, &4194304u64, _minor);
     }
     fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
         let mut path = None;
         let mut content_bytes = None;
+        let mut encoding = None;
         let mut reader = Reader::new(_bytes);
         while let Some(item) = reader.next_field()? {
             match item.id {
@@ -2930,12 +3024,19 @@ impl Value for crate::wire_contract::FileWriteStart {
                     }
                     content_bytes = Some(Value::read_value(item.payload, _minor)?);
                 }
+                4 if _minor >= 3 => {
+                    if encoding.is_some() {
+                        return Err(CodecError::DuplicateField(4));
+                    }
+                    encoding = Some(Value::read_value(item.payload, _minor)?);
+                }
                 _ => {}
             }
         }
         Ok(Self {
             path: path.ok_or(CodecError::MissingField(1))?,
             content_bytes: content_bytes.ok_or(CodecError::MissingField(2))?,
+            encoding,
         })
     }
 }
@@ -4117,6 +4218,11 @@ impl Value for crate::rpc::PatchApplyRequest {
         if let Some(value) = &self.workdir {
             value.check_minor(_minor)?;
         }
+        if _minor >= 3 {
+            if let Some(value) = &self.encoding {
+                value.check_minor(_minor)?;
+            }
+        }
         Ok(())
     }
     fn value_len(&self, _minor: u16) -> usize {
@@ -4126,6 +4232,11 @@ impl Value for crate::rpc::PatchApplyRequest {
         if let Some(value) = &self.workdir {
             length += field_len(2, value, _minor);
         }
+        if _minor >= 3 {
+            if let Some(value) = &self.encoding {
+                length += field_len(3, value, _minor);
+            }
+        }
         length
     }
     fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
@@ -4134,10 +4245,16 @@ impl Value for crate::rpc::PatchApplyRequest {
         if let Some(value) = &self.workdir {
             field(_output, 2, value, _minor);
         }
+        if _minor >= 3 {
+            if let Some(value) = &self.encoding {
+                field(_output, 3, value, _minor);
+            }
+        }
     }
     fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
         let mut patch = None;
         let mut workdir = None;
+        let mut encoding = None;
         let mut reader = Reader::new(_bytes);
         while let Some(item) = reader.next_field()? {
             match item.id {
@@ -4153,12 +4270,19 @@ impl Value for crate::rpc::PatchApplyRequest {
                     }
                     workdir = Some(Value::read_value(item.payload, _minor)?);
                 }
+                3 if _minor >= 3 => {
+                    if encoding.is_some() {
+                        return Err(CodecError::DuplicateField(3));
+                    }
+                    encoding = Some(Value::read_value(item.payload, _minor)?);
+                }
                 _ => {}
             }
         }
         Ok(Self {
             patch: patch.ok_or(CodecError::MissingField(1))?,
             workdir,
+            encoding,
         })
     }
 }

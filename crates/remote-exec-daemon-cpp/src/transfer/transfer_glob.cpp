@@ -11,7 +11,7 @@ namespace {
 
 TransferFailure invalid_pattern(const std::string& pattern, const std::string& reason) {
     return TransferFailure(
-        TransferRpcCode::TransferFailed,
+        remote_exec::contract::RpcErrorCode::TransferFailed,
         "invalid exclude pattern `" + pattern + "`: " + reason
     );
 }

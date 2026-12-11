@@ -56,16 +56,14 @@ bool set_socket_cloexec_flag(SOCKET socket) {
 void apply_socket_sigpipe_policy(SOCKET socket) {
 #if !REMOTE_EXEC_CPP_HAVE_MSG_NOSIGNAL && REMOTE_EXEC_CPP_HAVE_SO_NOSIGPIPE
     int yes = 1;
-    (void)posix_eintr::retry<int>([&]() {
-        return setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
-    });
+    (void)setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
 #else
     (void)socket;
 #endif
 }
 
 int get_socket_name(SOCKET socket, sockaddr* address, socklen_t* address_len) {
-    return posix_eintr::retry<int>([&]() { return getsockname(socket, address, address_len); });
+    return getsockname(socket, address, address_len);
 }
 
 std::string gai_error_message(const std::string& operation, int status) {
@@ -84,11 +82,11 @@ void close_socket(SOCKET socket) {
 }
 
 void shutdown_socket(SOCKET socket) {
-    (void)posix_eintr::retry<int>([&]() { return shutdown(socket, SHUT_RDWR); });
+    (void)shutdown(socket, SHUT_RDWR);
 }
 
 int shutdown_socket_send(SOCKET socket) {
-    return posix_eintr::retry<int>([&]() { return shutdown(socket, SHUT_WR); });
+    return shutdown(socket, SHUT_WR);
 }
 
 bool set_socket_cloexec(SOCKET socket) {
@@ -98,8 +96,7 @@ bool set_socket_cloexec(SOCKET socket) {
 SOCKET create_socket_cloexec(int family, int type, int protocol) {
     SOCKET created = INVALID_SOCKET;
 #if REMOTE_EXEC_CPP_HAVE_SOCK_CLOEXEC
-    created =
-        posix_eintr::retry<int>([&]() { return socket(family, type | SOCK_CLOEXEC, protocol); });
+    created = socket(family, type | SOCK_CLOEXEC, protocol);
     if (created != INVALID_SOCKET) {
         apply_socket_sigpipe_policy(created);
         return created;
@@ -108,7 +105,7 @@ SOCKET create_socket_cloexec(int family, int type, int protocol) {
         return INVALID_SOCKET;
     }
 #endif
-    created = posix_eintr::retry<int>([&]() { return socket(family, type, protocol); });
+    created = socket(family, type, protocol);
     if (created == INVALID_SOCKET) {
         return INVALID_SOCKET;
     }
@@ -126,16 +123,10 @@ void set_socket_timeout_ms(SOCKET socket, unsigned long timeout_ms) {
     timeval value;
     value.tv_sec = static_cast<long>(timeout_ms / 1000UL);
     value.tv_usec = static_cast<long>((timeout_ms % 1000UL) * 1000UL);
-    if (posix_eintr::retry<int>([&]() {
-            return setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &value, sizeof(value));
-        })
-        != 0) {
+    if (setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &value, sizeof(value)) != 0) {
         throw_socket_option_error("SO_RCVTIMEO", errno);
     }
-    if (posix_eintr::retry<int>([&]() {
-            return setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &value, sizeof(value));
-        })
-        != 0) {
+    if (setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &value, sizeof(value)) != 0) {
         throw_socket_option_error("SO_SNDTIMEO", errno);
     }
 }
@@ -342,8 +333,6 @@ int wait_socket_readable(SOCKET socket, unsigned long timeout_ms) {
         set_last_socket_error(result.native_error);
         return -1;
     }
-    if (result.status == SocketWaitStatus::Ready && result.events.exceptional)
-        return -1;
     return result.status == SocketWaitStatus::Ready ? 1 : 0;
 }
 
@@ -379,10 +368,7 @@ SocketConnectResult finish_socket_connect(SOCKET socket, const SocketReadyEvents
         return result;
     int socket_error = 0;
     socklen_t socket_error_len = static_cast<socklen_t>(sizeof(socket_error));
-    if (posix_eintr::retry<int>([&]() {
-            return getsockopt(socket, SOL_SOCKET, SO_ERROR, &socket_error, &socket_error_len);
-        })
-        != 0) {
+    if (getsockopt(socket, SOL_SOCKET, SO_ERROR, &socket_error, &socket_error_len) != 0) {
         result.status = SocketConnectStatus::Error;
         result.native_error = errno;
         return result;
@@ -401,24 +387,18 @@ SocketConnectResult finish_socket_connect(SOCKET socket, const SocketReadyEvents
 
 int set_socket_nodelay(SOCKET socket) {
     const int yes = 1;
-    return posix_eintr::retry<int>([&]() {
-        return setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
-    });
+    return setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
 }
 
 int set_socket_reuseaddr(SOCKET socket) {
     int yes = 1;
-    return posix_eintr::retry<int>([&]() {
-        return setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    });
+    return setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 }
 
 int set_socket_ipv6_only(SOCKET socket) {
 #if REMOTE_EXEC_CPP_HAVE_IPV6 && REMOTE_EXEC_CPP_HAVE_IPV6_V6ONLY
     int yes = 1;
-    return posix_eintr::retry<int>([&]() {
-        return setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
-    });
+    return setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
 #else
     (void)socket;
     return 0;
@@ -475,7 +455,7 @@ int sendto_bounded(
 }
 
 int connect_socket(SOCKET socket, const sockaddr* address, socklen_t address_len) {
-    return posix_eintr::retry<int>([&]() { return connect(socket, address, address_len); });
+    return connect(socket, address, address_len);
 }
 
 SOCKET accept_socket(SOCKET listener, sockaddr* peer_address, socklen_t* peer_len) {
@@ -508,11 +488,11 @@ SOCKET accept_socket_cloexec(SOCKET listener, sockaddr* peer_address, socklen_t*
 }
 
 int bind_socket(SOCKET socket, const sockaddr* address, socklen_t address_len) {
-    return posix_eintr::retry<int>([&]() { return bind(socket, address, address_len); });
+    return bind(socket, address, address_len);
 }
 
 int listen_socket(SOCKET socket, int backlog) {
-    return posix_eintr::retry<int>([&]() { return listen(socket, backlog); });
+    return listen(socket, backlog);
 }
 
 int socket_name(SOCKET socket, sockaddr* address, socklen_t* address_len) {

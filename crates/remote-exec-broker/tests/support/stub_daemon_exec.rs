@@ -241,6 +241,28 @@ pub(super) async fn serve(
             write_message::<msg::ExecStopped>(stream, &ExecStopped {}).await?;
             Ok(())
         }
+        MessageKind::ExecInterruptRequest => {
+            let interrupt =
+                message_codec::decode::<msg::ExecInterruptRequest>(body, stream.protocol_minor())?;
+            anyhow::ensure!(
+                interrupt.daemon_session_id == *state.daemon_session_id.lock().await,
+                "unknown stub exec session"
+            );
+            state
+                .exec_terminate_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            state.exec_finished.send_replace(true);
+            write_message::<msg::ExecInterruptResponse>(
+                stream,
+                &ExecControlResponse {
+                    daemon_session_id: interrupt.daemon_session_id,
+                    daemon_instance_id: state.daemon_instance_id.lock().await.clone(),
+                    warnings: Vec::new(),
+                },
+            )
+            .await?;
+            Ok(())
+        }
         MessageKind::ExecRelease => {
             let release: ExecRelease =
                 message_codec::decode::<msg::ExecRelease>(body, stream.protocol_minor())?;
@@ -541,10 +563,13 @@ pub(super) async fn transcript(
     let store = state
         .transcripts
         .get_or_try_init(|| {
-            TranscriptStore::open(TranscriptConfig {
-                dir: state.transcript_dir.path().to_path_buf(),
-                ..TranscriptConfig::default()
-            })
+            TranscriptStore::open_for_broker(
+                TranscriptConfig {
+                    dir: state.transcript_dir.path().to_path_buf(),
+                    ..TranscriptConfig::default()
+                },
+                "00000000-0000-4000-8000-000000000001",
+            )
         })
         .await?;
     let opened = match open.mode {
@@ -638,7 +663,7 @@ pub(super) async fn transcript(
                     return Ok(());
                 }
                 store
-                    .append(&open.public_session_id, header.from_offset, &bytes)
+                    .append(&open.public_session_id, header.from_offset, bytes)
                     .await?;
                 state
                     .transcript_append_calls

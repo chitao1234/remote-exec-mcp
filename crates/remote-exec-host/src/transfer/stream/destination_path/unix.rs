@@ -11,11 +11,9 @@ use crate::error::TransferError;
 
 #[derive(Default)]
 pub(super) struct EntryNames {
-    // Enumerate a POSIX parent at most once, including on case-folding mounts.
-    // Multiple names for one inode remain distinct; ambiguous hardlink aliases
-    // are rejected rather than guessed.
+    // Replacement pruning needs the actual on-disk spelling on case-folding
+    // mounts. Other overwrite modes use the native path lookup directly.
     directories: HashMap<PathBuf, HashMap<(u64, u64), Vec<OsString>>>,
-    cached_entries: u64,
 }
 
 impl EntryNames {
@@ -23,7 +21,7 @@ impl EntryNames {
         &mut self,
         path: &Path,
         metadata: &fs::Metadata,
-        metadata_limit: u64,
+        resolve_existing_spelling: bool,
     ) -> Result<OsString, TransferError> {
         let parent = path.parent().ok_or_else(|| {
             TransferError::internal("").with_fact(
@@ -37,6 +35,9 @@ impl EntryNames {
                 ExtensionValue::string(crate::host_path::display_path(path)),
             )
         })?;
+        if !resolve_existing_spelling {
+            return Ok(name.to_os_string());
+        }
         if !self.directories.contains_key(parent) {
             let mut names: HashMap<_, Vec<_>> = HashMap::new();
             for entry in fs::read_dir(parent)
@@ -44,20 +45,6 @@ impl EntryNames {
             {
                 let entry =
                     entry.map_err(|error| super::destination_path_error_at(parent, error))?;
-                self.cached_entries = self.cached_entries.checked_add(1).ok_or_else(|| {
-                    TransferError::internal("")
-                        .with_context("transfer metadata count overflow")
-                        .with_fact(
-                            "path",
-                            ExtensionValue::string(crate::host_path::display_path(parent)),
-                        )
-                })?;
-                if self.cached_entries > metadata_limit {
-                    return Err(TransferError::limit("max_entries").with_fact(
-                        "path",
-                        ExtensionValue::string(crate::host_path::display_path(parent)),
-                    ));
-                }
                 let info = match fs::symlink_metadata(entry.path()) {
                     Ok(info) => info,
                     // Siblings can disappear during a normal parallel copy.
@@ -125,9 +112,17 @@ impl EntryNames {
     }
 }
 
+pub(in crate::transfer::stream) type RootEntryKey = (u64, u64);
+
+pub(in crate::transfer::stream) fn root_entry_key(path: &Path) -> Option<RootEntryKey> {
+    fs::symlink_metadata(path)
+        .ok()
+        .map(|info| (info.dev(), info.ino()))
+}
+
 pub(super) fn same_entry(left: &Path, right: &Path) -> bool {
-    if let (Ok(left), Ok(right)) = (fs::symlink_metadata(left), fs::symlink_metadata(right)) {
-        return left.dev() == right.dev() && left.ino() == right.ino();
+    if let (Some(left), Some(right)) = (root_entry_key(left), root_entry_key(right)) {
+        return left == right;
     }
     left == right
 }
@@ -147,12 +142,15 @@ mod tests {
         let metadata = fs::symlink_metadata(&original).unwrap();
         let mut names = EntryNames::default();
         for (path, expected) in [(&original, "original"), (&hardlink, "hardlink")] {
-            assert_eq!(names.existing_name(path, &metadata, 2).unwrap(), expected);
+            assert_eq!(
+                names.existing_name(path, &metadata, true).unwrap(),
+                expected
+            );
         }
 
         // On a case-folding mount the lookup of "ORIGINAL" can yield this
         // metadata while the directory listing contains two names for the inode.
-        let error = names.existing_name(&alias, &metadata, 2).unwrap_err();
+        let error = names.existing_name(&alias, &metadata, true).unwrap_err();
         let error: crate::error::HostRpcError = error.into();
         assert_eq!(error.code.as_str(), "transfer_destination_exists");
         assert!(
@@ -167,9 +165,24 @@ mod tests {
 
         fs::remove_file(hardlink).unwrap();
         assert_eq!(
-            names.existing_name(&alias, &metadata, 2).unwrap(),
+            names.existing_name(&alias, &metadata, true).unwrap(),
             "original"
         );
         assert_eq!(fs::read(original).unwrap(), b"contents");
+    }
+
+    #[test]
+    fn ordinary_overwrite_uses_the_requested_name_without_scanning_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("original");
+        let alias = temp.path().join("ORIGINAL");
+        fs::write(&original, b"contents").unwrap();
+        let metadata = fs::symlink_metadata(&original).unwrap();
+        let mut names = EntryNames::default();
+        assert_eq!(
+            names.existing_name(&alias, &metadata, false).unwrap(),
+            "ORIGINAL"
+        );
+        assert!(names.directories.is_empty());
     }
 }

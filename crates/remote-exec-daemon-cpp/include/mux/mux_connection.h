@@ -27,7 +27,7 @@ public:
         std::uint64_t id,
         std::size_t shard_index,
         const std::shared_ptr<Stream>& stream,
-        EventLoop* loop,
+        EventLoop& loop,
         MuxService* service,
         const MuxSession::Options& session_options
     );
@@ -53,7 +53,11 @@ public:
 #ifdef REMOTE_EXEC_CPP_TESTING
     static std::size_t budget_for_testing();
     static std::size_t data_budget_for_testing();
-    std::size_t buffered_for_testing() const { return buffered_bytes(); }
+    std::size_t charged_for_testing() const { return retained_->bytes; }
+    std::size_t buffered_for_testing() const {
+        return retained_->bytes + core_.output_overhead_bytes()
+               + output_.size() * remote_exec::mux::YAMUX_HEADER_LEN;
+    }
     std::size_t retained_for_testing(std::uint32_t id) const {
         const auto found = pending_.find(id);
         std::size_t bytes = 0U;
@@ -82,7 +86,7 @@ private:
     };
     struct Outbound {
         std::deque<OwnedBytes> chunks;
-        std::size_t headers = 0U;
+        std::size_t bytes = 0U;
         bool finish = false;
     };
     struct NetworkChunk {
@@ -105,11 +109,11 @@ private:
     void start_session();
     void request_pump(bool rescan = true);
     void wake_senders();
+    void budget_released(std::size_t previous);
     void pump();
     bool read_once();
     bool write_once();
     bool encode_round();
-    std::size_t buffered_bytes() const;
     void discard_pending(std::uint32_t stream_id);
     void append_core_output();
     void dispatch_events();
@@ -122,7 +126,7 @@ private:
     std::size_t shard_index_;
     SOCKET fd_;
     std::shared_ptr<Stream> stream_;
-    EventLoop* loop_;
+    EventLoop& loop_;
     MuxService* service_;
     remote_exec::mux::Connection core_;
     MuxSession::Options session_options_;
@@ -132,13 +136,11 @@ private:
     std::deque<NetworkChunk> output_;
     std::size_t network_bytes_;
     std::shared_ptr<RetainedBytes> retained_;
-    std::size_t application_headers_ = 0U;
     std::uint32_t next_outbound_;
-    std::set<std::uint32_t> blocked_senders_;
+    std::map<std::uint32_t, std::size_t> blocked_senders_;
     std::set<std::uint32_t> writable_notifications_;
     std::size_t scans_left_ = 0U;
-    std::size_t sender_scans_left_ = 0U;
-    std::uint32_t next_sender_ = 0U;
+    bool budget_released_ = false;
     bool pump_posted_;
     int ready_events_;
     std::vector<std::uint8_t> read_buffer_;

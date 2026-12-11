@@ -16,18 +16,13 @@ inline std::vector<std::uint8_t> with_preface(const std::vector<std::uint8_t>& b
     return out;
 }
 
-inline bool prefaced_body(
-    const std::vector<std::uint8_t>& bytes,
-    const std::uint8_t** body,
-    std::size_t* size,
-    std::string* error
-) {
-    if (bytes.size() < contract::kProtocolPrefaceBytes) {
-        *error = "truncated protocol preface: received " + std::to_string(bytes.size())
+inline bool validate_preface(const std::uint8_t* bytes, std::size_t length, std::string* error) {
+    if (length < contract::kProtocolPrefaceBytes) {
+        *error = "truncated protocol preface: received " + std::to_string(length)
                  + " bytes, expected " + std::to_string(contract::kProtocolPrefaceBytes);
         return false;
     }
-    if (!std::equal(bytes.begin(), bytes.begin() + 8U, contract::kProtocolMagic)) {
+    if (!std::equal(bytes, bytes + 8U, contract::kProtocolMagic)) {
         const char hex[] = "0123456789abcdef";
         std::string received;
         for (std::size_t i = 0; i < 8U; ++i) {
@@ -45,6 +40,17 @@ inline bool prefaced_body(
                  + std::to_string(contract::kProtocolMajor);
         return false;
     }
+    return true;
+}
+
+inline bool prefaced_body(
+    const std::vector<std::uint8_t>& bytes,
+    const std::uint8_t** body,
+    std::size_t* size,
+    std::string* error
+) {
+    if (!validate_preface(bytes.data(), bytes.size(), error))
+        return false;
     *body = bytes.data() + contract::kProtocolPrefaceBytes;
     *size = bytes.size() - contract::kProtocolPrefaceBytes;
     return true;

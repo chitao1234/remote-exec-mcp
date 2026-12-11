@@ -190,17 +190,6 @@ typedef int(WSAAPI* GetAddrInfoFn)(const char*, const char*, const addrinfo*, ad
 typedef void(WSAAPI* FreeAddrInfoFn)(addrinfo*);
 typedef int(WSAAPI* GetNameInfoFn)(const sockaddr*, socklen_t, char*, DWORD, char*, DWORD, int);
 
-template <typename Fn> Fn load_ws2_32_proc(const char* name) {
-    HMODULE module = GetModuleHandleA("WS2_32.DLL");
-    if (module == nullptr) {
-        module = GetModuleHandleA("ws2_32.dll");
-    }
-    if (module == nullptr) {
-        return nullptr;
-    }
-    return remote_exec_win32::proc_address_as<Fn>(GetProcAddress(module, name));
-}
-
 struct Winsock2AddressApi {
     GetAddrInfoFn getaddrinfo;
     FreeAddrInfoFn freeaddrinfo;
@@ -209,9 +198,24 @@ struct Winsock2AddressApi {
 
 Winsock2AddressApi load_winsock2_address_api() {
     Winsock2AddressApi api;
-    api.getaddrinfo = load_ws2_32_proc<GetAddrInfoFn>("getaddrinfo");
-    api.freeaddrinfo = load_ws2_32_proc<FreeAddrInfoFn>("freeaddrinfo");
-    api.getnameinfo = load_ws2_32_proc<GetNameInfoFn>("getnameinfo");
+    const HMODULE module = GetModuleHandleA("WS2_32.DLL");
+    if (module == nullptr) {
+        api.getaddrinfo = nullptr;
+        api.freeaddrinfo = nullptr;
+        api.getnameinfo = nullptr;
+        return api;
+    }
+    api.getaddrinfo =
+        remote_exec_win32::proc_address_as<GetAddrInfoFn>(GetProcAddress(module, "getaddrinfo"));
+    api.freeaddrinfo =
+        remote_exec_win32::proc_address_as<FreeAddrInfoFn>(GetProcAddress(module, "freeaddrinfo"));
+    api.getnameinfo =
+        remote_exec_win32::proc_address_as<GetNameInfoFn>(GetProcAddress(module, "getnameinfo"));
+    return api;
+}
+
+const Winsock2AddressApi& winsock2_address_api() {
+    static const Winsock2AddressApi api = load_winsock2_address_api();
     return api;
 }
 
@@ -223,7 +227,7 @@ bool resolve_winsock2_addresses(
     std::vector<SocketAddress>* addresses,
     std::string* error
 ) {
-    const Winsock2AddressApi api = load_winsock2_address_api();
+    const Winsock2AddressApi& api = winsock2_address_api();
     if (api.getaddrinfo == nullptr || api.freeaddrinfo == nullptr) {
         return resolve_legacy_ipv4_addresses(
             "Winsock 2 legacy resolver",
@@ -293,11 +297,6 @@ void shutdown_socket(SOCKET socket) {
 
 int shutdown_socket_send(SOCKET socket) {
     return shutdown(socket, SD_SEND);
-}
-
-bool set_socket_cloexec(SOCKET socket) {
-    (void)socket;
-    return true;
 }
 
 SOCKET create_socket_cloexec(int family, int type, int protocol) {
@@ -448,7 +447,7 @@ std::string numeric_socket_address(const sockaddr* address, socklen_t address_le
     }
     return numeric_ipv4_socket_address(address);
 #else
-    const Winsock2AddressApi api = load_winsock2_address_api();
+    const Winsock2AddressApi& api = winsock2_address_api();
     if (api.getnameinfo == nullptr) {
         if (address->sa_family == AF_INET) {
             return numeric_ipv4_socket_address(address);
@@ -688,13 +687,7 @@ SOCKET accept_socket_cloexec(SOCKET listener, sockaddr* peer_address, socklen_t*
     if (client == INVALID_SOCKET) {
         return client;
     }
-    if (set_socket_cloexec(client)) {
-        return client;
-    }
-    const int cloexec_error = last_socket_error();
-    close_socket(client);
-    WSASetLastError(cloexec_error);
-    return INVALID_SOCKET;
+    return client;
 }
 
 int bind_socket(SOCKET socket, const sockaddr* address, socklen_t address_len) {

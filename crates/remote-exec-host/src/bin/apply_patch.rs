@@ -83,6 +83,7 @@ async fn run(args: Vec<OsString>) -> Result<(), CliError> {
         PatchApplyRequest {
             patch,
             workdir: None,
+            encoding: None,
         },
     )
     .await

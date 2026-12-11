@@ -25,10 +25,23 @@ struct Contract {
     error_kind: Vec<ErrorKindSpec>,
     #[serde(default)]
     error: Vec<ErrorSpec>,
+    warning_code: BTreeMap<String, String>,
+    patch_failure_reason: BTreeMap<String, String>,
+    exec_failure_phase: BTreeMap<String, String>,
     #[serde(default)]
     message: Vec<MessageSpec>,
     #[serde(default)]
     rpc: Vec<RpcSpec>,
+}
+
+impl Contract {
+    fn diagnostic_values(&self) -> [(&str, &BTreeMap<String, String>); 3] {
+        [
+            ("WarningCode", &self.warning_code),
+            ("PatchFailureReason", &self.patch_failure_reason),
+            ("ExecFailurePhase", &self.exec_failure_phase),
+        ]
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -190,6 +203,21 @@ fn validate(contract: &Contract) -> Result<()> {
         }
         if wires.insert(error.wire.as_str(), ()).is_some() {
             bail!("duplicate error wire value `{}`", error.wire);
+        }
+    }
+
+    for (name, values) in contract.diagnostic_values() {
+        if values.is_empty() {
+            bail!("{name} has no values");
+        }
+        let mut wires = std::collections::BTreeSet::new();
+        for (variant, wire) in values {
+            if !valid_ident(variant) || !valid_wire(wire) {
+                bail!("invalid {name} entry `{variant}` = `{wire}`");
+            }
+            if !wires.insert(wire) {
+                bail!("duplicate {name} wire value `{wire}`");
+            }
         }
     }
 
@@ -427,6 +455,28 @@ fn render_rust(contract: &Contract) -> String {
     }
     out.push_str("            _ => None,\n        }\n    }\n}\n");
 
+    for (name, values) in contract.diagnostic_values() {
+        out.push_str("\n#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
+        out.push_str(&format!("pub enum {name} {{\n"));
+        for variant in values.keys() {
+            out.push_str(&format!("    {variant},\n"));
+        }
+        out.push_str(&format!("}}\n\nimpl {name} {{\n"));
+        out.push_str("    pub const fn wire_value(self) -> &'static str {\n        match self {\n");
+        for (variant, wire) in values {
+            out.push_str(&format!("            Self::{variant} => \"{wire}\",\n"));
+        }
+        out.push_str("        }\n    }\n\n");
+        out.push_str(
+            "    pub fn from_wire_value(value: &str) -> Option<Self> {\n        match value {\n",
+        );
+        for (variant, wire) in values {
+            out.push_str(&format!(
+                "            \"{wire}\" => Some(Self::{variant}),\n"
+            ));
+        }
+        out.push_str("            _ => None,\n        }\n    }\n}\n");
+    }
     out
 }
 
@@ -601,6 +651,24 @@ fn render_cpp(contract: &Contract) -> String {
         "inline const ErrorSpec* error_spec_by_wire(const char* wire) {\n    for (std::size_t i = 0; i < kErrorSpecCount; ++i) {\n        if (std::strcmp(kErrorSpecs[i].wire, wire) == 0) {\n            return &kErrorSpecs[i];\n        }\n    }\n    return nullptr;\n}\n\n",
     );
 
+    for (name, values) in contract.diagnostic_values() {
+        out.push_str(&format!(
+            "enum class {name} : {} {{\n",
+            wire::cpp_enum_underlying_type(values.len())
+        ));
+        for variant in values.keys() {
+            out.push_str(&format!("    {variant},\n"));
+        }
+        out.push_str(&format!(
+            "}};\n\ninline const char* wire_value({name} value) {{\n    switch (value) {{\n"
+        ));
+        for (variant, wire) in values {
+            out.push_str(&format!(
+                "        case {name}::{variant}: return \"{wire}\";\n"
+            ));
+        }
+        out.push_str("    }\n    return \"\";\n}\n\n");
+    }
     out.push_str("}  // namespace contract\n}  // namespace remote_exec\n");
     out
 }
@@ -764,5 +832,20 @@ mod tests {
         validate(&contract).unwrap();
         assert!(render_rust(&contract).contains("pub fn since_minor(self) -> u16"));
         assert!(render_cpp(&contract).contains("message_kind_since_minor(MessageKind kind)"));
+    }
+
+    #[test]
+    fn diagnostic_catalogue_rejects_duplicate_wire_values() {
+        let mut contract: Contract =
+            toml::from_str(include_str!("../../contract/contract.toml")).unwrap();
+        contract.warning_code.insert(
+            "DuplicateSkippedSymlink".into(),
+            "transfer_skipped_symlink".into(),
+        );
+        let error = validate(&contract).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "duplicate WarningCode wire value `transfer_skipped_symlink`"
+        );
     }
 }

@@ -583,9 +583,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
                     // A normal FIN stays graceful. Complete abandonment must
                     // use the explicit abort intent handled above.
                     State::SendClosed => None,
-                    // The stream was properly closed. We already have sent our FIN frame. The
-                    // remote end has already done so in the past.
-                    State::Closed => None,
+                    // Both FINs were exchanged, or the stream already ended abruptly.
+                    State::Closed | State::Aborted => None,
                 }
             };
             if let Some(w) = shared.reader.take() {
@@ -638,7 +637,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
             // stream reset
             if let Some(s) = self.streams.get_mut(&stream_id) {
                 let mut shared = s.lock();
-                shared.update_state(self.id, stream_id, State::Closed);
+                shared.update_state(self.id, stream_id, State::Aborted);
                 if let Some(w) = shared.reader.take() {
                     w.wake()
                 }
@@ -746,7 +745,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
             // stream reset
             if let Some(s) = self.streams.get_mut(&stream_id) {
                 let mut shared = s.lock();
-                shared.update_state(self.id, stream_id, State::Closed);
+                shared.update_state(self.id, stream_id, State::Aborted);
                 if let Some(w) = shared.reader.take() {
                     w.wake()
                 }
@@ -948,7 +947,7 @@ impl<T> Active<T> {
     fn drop_all_streams(&mut self) {
         for (id, s) in self.streams.drain() {
             let mut shared = s.lock();
-            shared.update_state(self.id, id, State::Closed);
+            shared.update_state(self.id, id, State::Aborted);
             if let Some(w) = shared.reader.take() {
                 w.wake()
             }

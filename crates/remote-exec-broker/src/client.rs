@@ -70,33 +70,24 @@ impl RemoteExecClient {
     }
 
     pub async fn admin(
-        connection: Connection,
+        url: &str,
         password: Option<&str>,
         command: crate::admin::AdminCommand,
     ) -> anyhow::Result<crate::admin::AdminResponse> {
-        match connection {
-            Connection::Config { .. } => anyhow::bail!(
-                "--broker-config cannot attach to an active stdio MCP session; send the admin custom request through that session or use --broker-url"
-            ),
-            Connection::StreamableHttp { url } => {
-                let mut client = connect_streamable_http(&url, password).await?;
-                let params = crate::admin::AdminRequest {
-                    command,
-                    password: None,
-                };
-                let request = ClientRequest::CustomRequest(CustomRequest::new(
-                    crate::admin::CUSTOM_METHOD,
-                    Some(serde_json::to_value(params)?),
-                ));
-                let result = client.service.send_request(request).await?;
-                client.service.close().await?;
-                match result {
-                    ServerResult::CustomResult(CustomResult(value)) => {
-                        Ok(serde_json::from_value(value)?)
-                    }
-                    _ => anyhow::bail!("broker returned an unexpected admin response"),
-                }
-            }
+        let mut service = connect_streamable_http_service(url, password).await?;
+        let params = crate::admin::AdminRequest {
+            command,
+            password: None,
+        };
+        let request = ClientRequest::CustomRequest(CustomRequest::new(
+            crate::admin::CUSTOM_METHOD,
+            Some(serde_json::to_value(params)?),
+        ));
+        let result = service.send_request(request).await?;
+        service.close().await?;
+        match result {
+            ServerResult::CustomResult(CustomResult(value)) => Ok(serde_json::from_value(value)?),
+            _ => anyhow::bail!("broker returned an unexpected admin response"),
         }
     }
 
@@ -285,6 +276,26 @@ async fn connect_streamable_http(
     url: &str,
     admin_password: Option<&str>,
 ) -> anyhow::Result<McpBrokerClient> {
+    let service = connect_streamable_http_service(url, admin_password).await?;
+    let tools = service
+        .list_tools(Some(PaginatedRequestParams::default()))
+        .await
+        .context("listing broker MCP tools")?;
+
+    Ok(McpBrokerClient {
+        service,
+        tool_names: tools
+            .tools
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect(),
+    })
+}
+
+async fn connect_streamable_http_service(
+    url: &str,
+    admin_password: Option<&str>,
+) -> anyhow::Result<RunningService<RoleClient, RemoteExecClientHandler>> {
     crate::broker_tls::ensure_broker_url_supported(url)?;
     crate::install_crypto_provider()?;
     let client = reqwest::Client::builder()
@@ -299,19 +310,7 @@ async fn connect_streamable_http(
         .serve(transport)
         .await
         .context("connecting to broker over streamable HTTP")?;
-    let tools = service
-        .list_tools(Some(PaginatedRequestParams::default()))
-        .await
-        .context("listing broker MCP tools")?;
-
-    Ok(McpBrokerClient {
-        service,
-        tool_names: tools
-            .tools
-            .into_iter()
-            .map(|tool| tool.name.into_owned())
-            .collect(),
-    })
+    Ok(service)
 }
 
 impl DirectBrokerClient {

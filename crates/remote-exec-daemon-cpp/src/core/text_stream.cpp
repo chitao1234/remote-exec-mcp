@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <cstring>
 #include <deque>
@@ -91,31 +92,6 @@ std::size_t sequence_size(
     return 0U;
 }
 
-struct Utf8Probe {
-    unsigned char lead = 0U;
-    std::size_t offset = 0U;
-    std::size_t length = 0U;
-    bool valid = true;
-    void feed(const char* bytes, std::size_t size) {
-        for (std::size_t i = 0U; valid && i < size; ++i) {
-            const auto byte = static_cast<unsigned char>(bytes[i]);
-            if (!offset) {
-                length = utf8_text::sequence_length(byte);
-                if (!length) {
-                    valid = false;
-                    break;
-                }
-                lead = byte;
-                if (length > 1U)
-                    offset = 1U;
-            } else if (!utf8_text::is_valid_sequence_byte(lead, offset, byte))
-                valid = false;
-            else if (++offset == length)
-                offset = 0U;
-        }
-    }
-};
-
 struct TextProbe {
     std::uint64_t controls = 0U;
     std::uint64_t characters = 0U;
@@ -182,7 +158,6 @@ DetectedTextEncoding classify_prefix(const char* bytes, std::size_t size, bool e
         && (std::memcmp(bytes, "\xff\xfe", 2U) == 0 || std::memcmp(bytes, "\xfe\xff", 2U) == 0)) {
         encoding.kind_id = static_cast<unsigned char>(bytes[0]) == 0xffU ? 1U : 2U;
         encoding.bom.assign(bytes, 2U);
-        encoding.bom_length = 2U;
         return encoding;
     }
 
@@ -218,9 +193,8 @@ DetectedTextEncoding classify_prefix(const char* bytes, std::size_t size, bool e
         break;
     }
 
-    Utf8Probe utf8;
-    utf8.feed(bytes, size);
-    if (utf8.valid && (!eof || !utf8.offset))
+    std::size_t through;
+    if (utf8_text::valid_prefix(bytes, size, &through) && (!eof || through == size))
         return encoding;
 
     std::size_t odd = 0U, even = 0U;
@@ -390,38 +364,24 @@ DetectedTextEncoding detect_file_encoding(FILE* file) {
     return classify_prefix(sample.data(), sample.size(), sample.size() < MAX_ENCODING_SAMPLE_BYTES);
 }
 
-DetectedTextEncoding probe_file_encoding(
-    FILE* file,
-    bool allow_autodetect,
-    std::uint64_t max_bytes
-) {
+DetectedTextEncoding probe_file_encoding(FILE* file) {
     try {
-        DetectedTextEncoding encoding;
-        if (allow_autodetect) {
-            const auto sample = read_encoding_sample(file);
-            const bool eof = sample.size() < MAX_ENCODING_SAMPLE_BYTES;
-            encoding = classify_prefix(sample.data(), sample.size(), eof);
-            if (encoding.kind_id == 0U) {
-                Utf8Probe utf8;
-                utf8.feed(sample.data(), sample.size());
-                if (!utf8.valid || (eof && utf8.offset))
-                    decode_failed("target file is not valid utf-8 text");
-            } else {
-                decode_checked(
-                    encoding,
-                    [&](const std::function<void(const char*, std::size_t, bool)>& visitor) {
-                        visit_text_bytes(sample.data(), sample.size(), eof, visitor);
-                    },
-                    [](const char*, std::size_t) {}
-                );
-            }
-        } else {
-            rewind_file(file);
-            Utf8Probe utf8;
-            scan(file, max_bytes, [&](const char* data, std::size_t size, bool) {
-                utf8.feed(data, size);
-            });
-            if (!utf8.valid || utf8.offset)
+        const auto sample = read_encoding_sample(file);
+        const bool eof = sample.size() < MAX_ENCODING_SAMPLE_BYTES;
+        const auto encoding = classify_prefix(sample.data(), sample.size(), eof);
+        if (encoding.kind_id != 0U) {
+            decode_checked(
+                encoding,
+                [&](const std::function<void(const char*, std::size_t, bool)>& visitor) {
+                    visit_text_bytes(sample.data(), sample.size(), eof, visitor);
+                },
+                [](const char*, std::size_t) {}
+            );
+        } else if (sample.compare(0U, 3U, "\xef\xbb\xbf") == 0) {
+            // BOM selection returns before checking the rest of the sample.
+            std::size_t through;
+            if (!utf8_text::valid_prefix(sample.data(), sample.size(), &through)
+                || (eof && through != sample.size()))
                 decode_failed("target file is not valid utf-8 text");
         }
         rewind_file(file);
@@ -455,14 +415,40 @@ TextFile TextFile::from_bytes(std::string bytes, bool allow_autodetect) {
     return result;
 }
 
+TextFile TextFile::from_bytes_with_encoding(
+    std::string bytes,
+    const DetectedTextEncoding* explicit_encoding
+) {
+    TextFile result;
+    if (explicit_encoding)
+        result.encoding_ = *explicit_encoding;
+    if (result.encoding_.kind_id == 0U) {
+        if (!utf8_text::valid(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()))
+            decode_failed("target file is not valid UTF-8 text");
+        result.text_ = std::move(bytes);
+        return result;
+    }
+    decode_checked(
+        result.encoding_,
+        [&](const std::function<void(const char*, std::size_t, bool)>& visitor) {
+            visit_text_bytes(bytes.data(), bytes.size(), true, visitor);
+        },
+        [&](const char* text, std::size_t size) { result.text_.append(text, size); }
+    );
+    return result;
+}
+
 TextFile TextFile::load(
     FILE* file,
     bool allow_autodetect,
     std::uint64_t max_bytes,
-    std::size_t size_hint
+    std::size_t size_hint,
+    const DetectedTextEncoding* explicit_encoding
 ) {
     TextFile result;
-    if (allow_autodetect)
+    if (explicit_encoding)
+        result.encoding_ = *explicit_encoding;
+    else if (allow_autodetect)
         result.encoding_ = detect_file_encoding(file);
     else
         rewind_file(file);
@@ -488,4 +474,38 @@ TextFile TextFile::load(
         [&](const char* text, std::size_t size) { result.text_.append(text, size); }
     );
     return result;
+}
+
+bool text_encoding_from_label(const std::string& label, DetectedTextEncoding* encoding) {
+    std::size_t begin = 0U;
+    std::size_t end = label.size();
+    while (begin < end && static_cast<unsigned char>(label[begin]) <= 0x20U)
+        ++begin;
+    while (end > begin && static_cast<unsigned char>(label[end - 1U]) <= 0x20U)
+        --end;
+    std::string canonical;
+    canonical.reserve(end - begin);
+    for (std::size_t i = begin; i < end; ++i) {
+        const auto byte = label[i];
+        const auto value = static_cast<unsigned char>(byte);
+        if (value < 0x21U || value >= 0x7fU)
+            return false;
+        canonical.push_back(static_cast<char>(std::toupper(value)));
+    }
+    *encoding = DetectedTextEncoding();
+    if (canonical == "UTF-8" || canonical == "UTF8" || canonical == "ASCII"
+        || canonical == "US-ASCII")
+        return true;
+    if (canonical == "UTF-16" || canonical == "UTF-16LE" || canonical == "UTF16LE") {
+        encoding->kind_id = 1U;
+        return true;
+    }
+    if (canonical == "UTF-16BE" || canonical == "UTF16BE") {
+        encoding->kind_id = 2U;
+        return true;
+    }
+    if (!legacy_encoding_from_label(canonical, &encoding->legacy))
+        return false;
+    encoding->kind_id = 3U;
+    return true;
 }

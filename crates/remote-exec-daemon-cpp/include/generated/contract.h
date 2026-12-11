@@ -13,7 +13,7 @@ namespace contract {
 constexpr char kProtocolMagic[] = "REXIDTLV";
 constexpr std::uint16_t kProtocolMajor = 7;
 constexpr std::uint16_t kMinProtocolMinor = 0;
-constexpr std::uint16_t kMaxProtocolMinor = 2;
+constexpr std::uint16_t kMaxProtocolMinor = 3;
 constexpr std::size_t kProtocolPrefaceBytes = sizeof(kProtocolMagic) - 1U + sizeof(kProtocolMajor);
 
 enum class ExtensionKind : std::uint8_t {
@@ -69,6 +69,8 @@ enum class MessageKind : std::uint8_t {
     ExecOpened,
     ExecWriteStart,
     ExecWriteResponse,
+    ExecInterruptRequest,
+    ExecInterruptResponse,
     PatchApplyRequest,
     PatchApplyResponse,
     ImageReadRequest,
@@ -167,6 +169,10 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 36;
     case MessageKind::ExecWriteResponse:
         return 37;
+    case MessageKind::ExecInterruptRequest:
+        return 67;
+    case MessageKind::ExecInterruptResponse:
+        return 68;
     case MessageKind::PatchApplyRequest:
         return 38;
     case MessageKind::PatchApplyResponse:
@@ -281,6 +287,10 @@ inline std::uint16_t message_kind_since_minor(MessageKind kind) {
         return 0;
     case MessageKind::ExecWriteResponse:
         return 0;
+    case MessageKind::ExecInterruptRequest:
+        return 3;
+    case MessageKind::ExecInterruptResponse:
+        return 3;
     case MessageKind::PatchApplyRequest:
         return 0;
     case MessageKind::PatchApplyResponse:
@@ -395,6 +405,10 @@ inline const char* message_kind_name(MessageKind kind) {
         return "ExecWriteStart";
     case MessageKind::ExecWriteResponse:
         return "ExecWriteResponse";
+    case MessageKind::ExecInterruptRequest:
+        return "ExecInterruptRequest";
+    case MessageKind::ExecInterruptResponse:
+        return "ExecInterruptResponse";
     case MessageKind::PatchApplyRequest:
         return "PatchApplyRequest";
     case MessageKind::PatchApplyResponse:
@@ -540,6 +554,12 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         return true;
     case 37:
         *out = MessageKind::ExecWriteResponse;
+        return true;
+    case 67:
+        *out = MessageKind::ExecInterruptRequest;
+        return true;
+    case 68:
+        *out = MessageKind::ExecInterruptResponse;
         return true;
     case 38:
         *out = MessageKind::PatchApplyRequest;
@@ -755,6 +775,7 @@ enum class RpcErrorCode : std::uint8_t {
     FileOldStringAmbiguous,
     FileReadFailed,
     FileWriteFailed,
+    FilePermissionDenied,
     TranscriptNotFound,
     TranscriptExists,
     Internal,
@@ -1030,6 +1051,11 @@ constexpr ErrorSpec kErrorSpecs[] = {
      "file_write_failed",
      ErrorKind::Internal,
      false},
+    {RpcErrorCode::FilePermissionDenied,
+     "FilePermissionDenied",
+     "file_permission_denied",
+     ErrorKind::PermissionDenied,
+     false},
     {RpcErrorCode::TranscriptNotFound,
      "TranscriptNotFound",
      "transcript_not_found",
@@ -1185,12 +1211,14 @@ inline const ErrorSpec* error_spec(RpcErrorCode code) {
         return &kErrorSpecs[63];
     case RpcErrorCode::FileWriteFailed:
         return &kErrorSpecs[64];
-    case RpcErrorCode::TranscriptNotFound:
+    case RpcErrorCode::FilePermissionDenied:
         return &kErrorSpecs[65];
-    case RpcErrorCode::TranscriptExists:
+    case RpcErrorCode::TranscriptNotFound:
         return &kErrorSpecs[66];
-    case RpcErrorCode::Internal:
+    case RpcErrorCode::TranscriptExists:
         return &kErrorSpecs[67];
+    case RpcErrorCode::Internal:
+        return &kErrorSpecs[68];
     }
     return nullptr;
 }
@@ -1207,6 +1235,114 @@ inline const ErrorSpec* error_spec_by_wire(const char* wire) {
         }
     }
     return nullptr;
+}
+
+enum class WarningCode : std::uint8_t {
+    ApplyPatchViaExecCommand,
+    ExecSessionEvicted,
+    ExecSessionLimitApproaching,
+    TransferDirectoryModeCleanupFailed,
+    TransferSkippedSymlink,
+    TransferSkippedUnsupportedEntry,
+    TransferSourceSizeChanged,
+    TransferWarningsOmitted,
+};
+
+inline const char* wire_value(WarningCode value) {
+    switch (value) {
+    case WarningCode::ApplyPatchViaExecCommand:
+        return "apply_patch_via_exec_command";
+    case WarningCode::ExecSessionEvicted:
+        return "exec_session_evicted";
+    case WarningCode::ExecSessionLimitApproaching:
+        return "exec_session_limit_approaching";
+    case WarningCode::TransferDirectoryModeCleanupFailed:
+        return "transfer_directory_mode_cleanup_failed";
+    case WarningCode::TransferSkippedSymlink:
+        return "transfer_skipped_symlink";
+    case WarningCode::TransferSkippedUnsupportedEntry:
+        return "transfer_skipped_unsupported_entry";
+    case WarningCode::TransferSourceSizeChanged:
+        return "transfer_source_size_changed";
+    case WarningCode::TransferWarningsOmitted:
+        return "transfer_warnings_omitted";
+    }
+    return "";
+}
+
+enum class PatchFailureReason : std::uint8_t {
+    ContextNotFound,
+    EmptyEnvironmentId,
+    EmptyUpdate,
+    HunkNoChanges,
+    HunkNotFound,
+    InvalidAction,
+    InvalidAddLine,
+    InvalidFooter,
+    InvalidHeader,
+    InvalidHunkHeader,
+    InvalidHunkLine,
+};
+
+inline const char* wire_value(PatchFailureReason value) {
+    switch (value) {
+    case PatchFailureReason::ContextNotFound:
+        return "context_not_found";
+    case PatchFailureReason::EmptyEnvironmentId:
+        return "empty_environment_id";
+    case PatchFailureReason::EmptyUpdate:
+        return "empty_update";
+    case PatchFailureReason::HunkNoChanges:
+        return "hunk_no_changes";
+    case PatchFailureReason::HunkNotFound:
+        return "hunk_not_found";
+    case PatchFailureReason::InvalidAction:
+        return "invalid_action";
+    case PatchFailureReason::InvalidAddLine:
+        return "invalid_add_line";
+    case PatchFailureReason::InvalidFooter:
+        return "invalid_footer";
+    case PatchFailureReason::InvalidHeader:
+        return "invalid_header";
+    case PatchFailureReason::InvalidHunkHeader:
+        return "invalid_hunk_header";
+    case PatchFailureReason::InvalidHunkLine:
+        return "invalid_hunk_line";
+    }
+    return "";
+}
+
+enum class ExecFailurePhase : std::uint8_t {
+    OutputFinish,
+    OutputPump,
+    OutputRead,
+    OutputReaderPanic,
+    ProcessWait,
+    ReplayAppend,
+    ReplayFinalize,
+    WorkerJoin,
+};
+
+inline const char* wire_value(ExecFailurePhase value) {
+    switch (value) {
+    case ExecFailurePhase::OutputFinish:
+        return "output_finish";
+    case ExecFailurePhase::OutputPump:
+        return "output_pump";
+    case ExecFailurePhase::OutputRead:
+        return "output_read";
+    case ExecFailurePhase::OutputReaderPanic:
+        return "output_reader_panic";
+    case ExecFailurePhase::ProcessWait:
+        return "process_wait";
+    case ExecFailurePhase::ReplayAppend:
+        return "replay_append";
+    case ExecFailurePhase::ReplayFinalize:
+        return "replay_finalize";
+    case ExecFailurePhase::WorkerJoin:
+        return "worker_join";
+    }
+    return "";
 }
 
 } // namespace contract

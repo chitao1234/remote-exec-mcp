@@ -20,12 +20,12 @@ bool is_separator(char ch) {
 
 bool is_absolute_path(const std::string& path) {
     AbsolutePathPrefix prefix;
-    return parse_absolute_path_prefix(path, &prefix);
+    return parse_absolute_path_prefix(path, prefix);
 }
 
 std::string parent_directory(const std::string& path) {
     AbsolutePathPrefix prefix;
-    const bool absolute = parse_absolute_path_prefix(path, &prefix);
+    const bool absolute = parse_absolute_path_prefix(path, prefix);
     std::size_t end = path.size();
     while (end > prefix.start && is_separator(path[end - 1U]))
         --end;
@@ -47,7 +47,7 @@ std::string parent_directory(const std::string& path) {
 
 std::string leaf_name(const std::string& path) {
     AbsolutePathPrefix prefix;
-    const bool absolute = parse_absolute_path_prefix(path, &prefix);
+    const bool absolute = parse_absolute_path_prefix(path, prefix);
     std::size_t end = path.size();
     while (end > prefix.start && is_separator(path[end - 1U]))
         --end;
@@ -80,7 +80,7 @@ std::string join_path(const std::string& base, const std::string& child) {
 
 std::string lexical_normalize(const std::string& path) {
     AbsolutePathPrefix prefix;
-    parse_absolute_path_prefix(path, &prefix);
+    parse_absolute_path_prefix(path, prefix);
     std::vector<std::string> components;
     std::size_t start = prefix.start;
     for (std::size_t end = start; end <= path.size(); ++end) {
@@ -113,7 +113,7 @@ void create_parent_directories(const std::string& path) {
     }
 
     AbsolutePathPrefix prefix;
-    parse_absolute_path_prefix(parent, &prefix);
+    parse_absolute_path_prefix(parent, prefix);
     std::string current = prefix.value;
     for (std::size_t i = prefix.start; i < parent.size(); ++i) {
         const char ch = parent[i];

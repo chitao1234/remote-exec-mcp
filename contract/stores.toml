@@ -18,7 +18,7 @@ fields = [
 [store.BrokerSessions]
 module = "broker_sessions"
 magic = "REXSESS\u0000"
-major = 1
+major = 2
 minor = 0
 root = "Root"
 
@@ -40,13 +40,14 @@ fields = [
   { name = "daemon_instance_id", id = 5, type = "string", presence = "required" },
   # Field 6 held original command text. It is no longer retained; do not reuse.
   { name = "captured_through", id = 7, type = "u64", presence = "required" },
-  { name = "completion", id = 8, type = "BrokerCompletion", presence = "optional", preserve_raw = true },
+  { name = "completion", id = 8, type = "BrokerCompletion", presence = "optional" },
   { name = "delivery_kind", id = 9, type = "DeliveryKind", presence = "required" },
   { name = "delivered_through", id = 10, type = "u64", presence = "required" },
   { name = "intent", id = 11, type = "ExecCloseCause", presence = "optional" },
   { name = "last_used_order", id = 12, type = "u64", presence = "required" },
   { name = "endpoint_kind", id = 13, type = "EndpointKind", presence = "required" },
   { name = "endpoint_daemon_id", id = 14, type = "string", presence = "optional" },
+  { name = "is_pty", id = 15, type = "u8", presence = "required" },
 ]
 
 [[store.BrokerSessions.record]]
@@ -63,7 +64,7 @@ magic = "REXTRSR\u0000"
 major = 1
 minor = 2
 root = "Root"
-# Unix timestamps and a closed numeric gap reason are specific to this store.
+# Gap reasons use a closed numeric enum in this store.
 
 [[store.RustTranscript.enum]]
 name = "GapReason"
@@ -75,9 +76,8 @@ fields = [
   { name = "from_offset", id = 1, type = "u64", presence = "required" },
   { name = "to_offset", id = 2, type = "u64", presence = "required" },
   { name = "reason", id = 3, type = "GapReason", presence = "required" },
-  # Persisted starting in minor 2. Zero means no saved length. If the root
-  # selects the marker-aware payload format, readers derive it from this gap.
-  { name = "marker_bytes", id = 4, type = "u64", presence = "defaulted" },
+  # Physical byte length of the rendered marker in the payload.
+  { name = "marker_bytes", id = 4, type = "u64", presence = "required" },
 ]
 
 [[store.RustTranscript.record]]
@@ -86,12 +86,11 @@ fields = [
   { name = "id", id = 1, type = "string", presence = "required" },
   { name = "total_bytes", id = 2, type = "u64", presence = "required" },
   { name = "earliest_offset", id = 3, type = "u64", presence = "required" },
-  { name = "seal", id = 4, type = "TranscriptSeal", presence = "optional", preserve_raw = true },
-  # Fields 5/6 were created_at_ms and last_touched_ms in minor 0.
-  # Both IDs are retired and must not be reused. Retention age comes from file mtime.
+  { name = "seal", id = 4, type = "TranscriptSeal", presence = "optional" },
+  # Fields 5/6 are retired. Retention age comes from file mtime.
   { name = "gaps", id = 7, type = "Gap[]", presence = "required" },
-  # Selects the marker-aware payload mapping.
-  { name = "gap_markers", id = 8, type = "u8", presence = "defaulted", since_minor = 1 },
+  # Current payloads contain rendered gap markers and store this as 1.
+  { name = "gap_markers", id = 8, type = "u8", presence = "required" },
 ]
 
 [store.CppTranscript]
@@ -101,7 +100,7 @@ major = 1
 minor = 2
 root = "Root"
 cpp = true
-# C++ retains monotonic timestamps and string reasons. Do not merge this store
+# C++ retains string gap reasons. Do not merge this store
 # with RustTranscript: sharing generation does not promise disk interchange.
 
 [[store.CppTranscript.record]]
@@ -110,9 +109,8 @@ fields = [
   { name = "from_offset", id = 1, type = "u64", presence = "required" },
   { name = "to_offset", id = 2, type = "u64", presence = "required" },
   { name = "reason", id = 3, type = "string", presence = "required" },
-  # Persisted starting in minor 2. Zero means no saved length. If the root
-  # selects the marker-aware payload format, readers derive it from this gap.
-  { name = "marker_bytes", id = 4, type = "u64", presence = "defaulted" },
+  # Physical byte length of the rendered marker in the payload.
+  { name = "marker_bytes", id = 4, type = "u64", presence = "required" },
 ]
 
 [[store.CppTranscript.record]]
@@ -121,10 +119,9 @@ fields = [
   { name = "id", id = 1, type = "string", presence = "required" },
   { name = "total_bytes", id = 2, type = "u64", presence = "required" },
   { name = "earliest_offset", id = 3, type = "u64", presence = "required" },
-  { name = "seal", id = 4, type = "TranscriptSeal", presence = "optional", preserve_raw = true },
-  # Fields 5/6 were created_at_ms and last_touched_ms in minor 0.
-  # Both IDs are retired and must not be reused. Retention age comes from file mtime.
+  { name = "seal", id = 4, type = "TranscriptSeal", presence = "optional" },
+  # Fields 5/6 are retired. Retention age comes from file mtime.
   { name = "gaps", id = 7, type = "Gap[]", presence = "required" },
-  # Selects the marker-aware payload mapping.
-  { name = "gap_markers", id = 8, type = "u8", presence = "defaulted", since_minor = 1 },
+  # Current payloads contain rendered gap markers and store this as 1.
+  { name = "gap_markers", id = 8, type = "u8", presence = "required" },
 ]

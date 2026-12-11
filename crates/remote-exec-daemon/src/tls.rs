@@ -16,6 +16,8 @@ mod tls_impl;
 mod tls_impl;
 
 pub(crate) use tls_impl::{install_crypto_provider, serve_tls_with_shutdown_on_listener};
+#[cfg(feature = "tls")]
+pub(crate) use tls_impl::{load_certs, load_key, load_roots};
 
 pub(crate) fn validate_config(config: &DaemonConfig) -> anyhow::Result<()> {
     if matches!(config.transport, DaemonTransport::Http)

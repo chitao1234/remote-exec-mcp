@@ -10,14 +10,14 @@ void validate_native_component(const std::string& part) {
     if (part.find_first_of("\\<>:\"|?*") != std::string::npos
         || (!part.empty() && (part.back() == '.' || part.back() == ' '))) {
         throw TransferFailure(
-            TransferRpcCode::DestinationUnsupported,
+            remote_exec::contract::RpcErrorCode::TransferDestinationUnsupported,
             "transfer path component cannot be represented on Windows: `" + part + "`"
         );
     }
     for (const unsigned char ch : part) {
         if (ch < 32U)
             throw TransferFailure(
-                TransferRpcCode::DestinationUnsupported,
+                remote_exec::contract::RpcErrorCode::TransferDestinationUnsupported,
                 "transfer path component contains a Windows control character"
             );
     }
@@ -28,7 +28,7 @@ void validate_native_component(const std::string& part) {
         || (stem.size() == 4U && (stem.substr(0U, 3U) == "COM" || stem.substr(0U, 3U) == "LPT")
             && stem[3] >= '1' && stem[3] <= '9')) {
         throw TransferFailure(
-            TransferRpcCode::DestinationUnsupported,
+            remote_exec::contract::RpcErrorCode::TransferDestinationUnsupported,
             "transfer path component is a reserved Windows device name"
         );
     }
@@ -36,8 +36,11 @@ void validate_native_component(const std::string& part) {
 
 std::string actual_components(const std::string& path) {
     path_utils::AbsolutePathPrefix prefix;
-    if (!path_utils::parse_absolute_path_prefix(path, &prefix))
-        throw TransferFailure(TransferRpcCode::BadRequest, "transfer root path is not absolute");
+    if (!path_utils::parse_absolute_path_prefix(path, prefix))
+        throw TransferFailure(
+            remote_exec::contract::RpcErrorCode::BadRequest,
+            "transfer root path is not absolute"
+        );
     std::string result = prefix.value;
     if (result.size() >= 2U && result[1] == ':')
         result[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(result[0])));
