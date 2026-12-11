@@ -220,8 +220,6 @@ rex_result reverse_transfer_flush(
                     now,
                     err
                 );
-                if (result == REX_ERR_INTERRUPTED)
-                    return result;
                 if (result != REX_OK) {
                     result = reverse_transfer_stream_failed(
                         link,
@@ -238,8 +236,6 @@ rex_result reverse_transfer_flush(
             }
         }
         result = rex_transfer_flush(transfer, REVERSE_TRANSFER_FLUSH_BYTES, now, err);
-        if (result == REX_ERR_INTERRUPTED)
-            return result;
         if (result != REX_OK) {
             result =
                 reverse_transfer_stream_failed(link, link->transfer.slots[index].stream_id, err);

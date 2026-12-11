@@ -351,33 +351,23 @@ rex_result rex_fs_resolve_entry(const char *path, char *out, rex_size capacity, 
     return REX_OK;
 }
 
-/* File operations only ever expose regular files. Opening with O_NONBLOCK
-   keeps a path that changed into a FIFO or device after rex_fs_stat from
-   stalling the event loop, and fstat rejects it before any I/O. */
-static rex_result
-open_regular(const char *path, int flags, int mode, rex_fs_file **out, rex_fs_error *err)
+rex_result rex_fs_open_read(const char *path, rex_fs_file **out, rex_fs_error *err)
 {
-    struct stat status;
     rex_fs_file *file;
     int fd;
 
-    fd = open(path, flags | O_NONBLOCK, (mode_t)mode);
+    rex_fs_error_clear(err);
+    if (path == NULL || out == NULL) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
+        return REX_ERR_INVALID;
+    }
+    *out = NULL;
+    fd = open(path, O_RDONLY);
     if (fd < 0)
         return fail_errno(err, errno);
-    if (fstat(fd, &status) != 0) {
-        int saved = errno;
-
-        (void)close(fd);
-        return fail_errno(err, saved);
-    }
-    if (!S_ISREG(status.st_mode)) {
-        (void)close(fd);
-        fs_error_set(err, REX_FS_REASON_UNSUPPORTED, REX_FS_NATIVE_NONE, 0);
-        return REX_ERR_UNSUPPORTED;
-    }
     file = (rex_fs_file *)calloc(1U, sizeof(*file));
     if (file == NULL) {
-        (void)close(fd);
+        close(fd);
         fs_error_set(err, REX_FS_REASON_NOMEM, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_NOMEM;
     }
@@ -386,26 +376,32 @@ open_regular(const char *path, int flags, int mode, rex_fs_file **out, rex_fs_er
     return REX_OK;
 }
 
-rex_result rex_fs_open_read(const char *path, rex_fs_file **out, rex_fs_error *err)
-{
-    rex_fs_error_clear(err);
-    if (path == NULL || out == NULL) {
-        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
-        return REX_ERR_INVALID;
-    }
-    *out = NULL;
-    return open_regular(path, O_RDONLY, 0, out, err);
-}
-
 rex_result rex_fs_open_write(const char *path, rex_fs_file **out, rex_fs_error *err)
 {
+    rex_fs_file *file;
+    int fd;
+
     rex_fs_error_clear(err);
     if (path == NULL || out == NULL) {
         fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
     }
     *out = NULL;
-    return open_regular(path, O_WRONLY | O_CREAT | O_TRUNC, 0666, out, err);
+    file = (rex_fs_file *)calloc(1U, sizeof(*file));
+    if (file == NULL) {
+        fs_error_set(err, REX_FS_REASON_NOMEM, REX_FS_NATIVE_NONE, 0);
+        return REX_ERR_NOMEM;
+    }
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) {
+        int saved = errno;
+
+        free(file);
+        return fail_errno(err, saved);
+    }
+    file->fd = fd;
+    *out = file;
+    return REX_OK;
 }
 
 rex_result
@@ -426,11 +422,9 @@ rex_fs_read(rex_fs_file *file, void *data, rex_size capacity, rex_size *got, rex
         return fail_errno(err, EIO);
     }
 #endif
-    /* Every installed handler requests shutdown, so EINTR yields instead of
-       repeating a call that may block again. */
-    result = read(file->fd, data, capacity);
-    if (result < 0 && errno == EINTR)
-        return REX_ERR_INTERRUPTED;
+    do {
+        result = read(file->fd, data, capacity);
+    } while (result < 0 && errno == EINTR);
     if (result < 0)
         return fail_errno(err, errno);
     *got = (rex_size)result;
@@ -464,9 +458,9 @@ rex_result rex_fs_write(
         fs_transfer_write_stage = 2;
     }
 #endif
-    result = write(file->fd, data, len);
-    if (result < 0 && errno == EINTR)
-        return REX_ERR_INTERRUPTED;
+    do {
+        result = write(file->fd, data, len);
+    } while (result < 0 && errno == EINTR);
     if (result < 0)
         return fail_errno(err, errno);
     *written = (rex_size)result;

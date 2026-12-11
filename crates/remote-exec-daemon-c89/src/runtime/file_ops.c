@@ -395,8 +395,6 @@ static void write_data(rex_file_op *op, rex_size *budget)
         rex_fs_error error;
         rex_result result =
             rex_fs_write(op->file, op->input + op->input_at, count, &written, &error);
-        if (result == REX_ERR_INTERRUPTED)
-            return;
         *budget -= count;
         ++op->progress;
         if (result != REX_OK || written == 0U) {

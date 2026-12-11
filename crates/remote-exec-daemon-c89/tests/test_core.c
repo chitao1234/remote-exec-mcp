@@ -1110,9 +1110,6 @@ static void test_fs_errors(void)
     CHECK(meta.kind == REX_FS_KIND_DIRECTORY);
 
 #if defined(REX_PLATFORM_POSIX)
-    CHECK(rex_fs_open_read("rex-fs-test-core", &file, &fs_err) == REX_ERR_UNSUPPORTED);
-    CHECK(file == NULL);
-    CHECK(fs_err.reason == REX_FS_REASON_UNSUPPORTED);
     CHECK(rex_fs_symlink("file", "rex-fs-test-core/link", &fs_err) == REX_OK);
     CHECK(rex_fs_lstat("rex-fs-test-core/link", &meta, &fs_err) == REX_OK);
     CHECK(meta.kind == REX_FS_KIND_SYMLINK);

@@ -1825,22 +1825,15 @@ static rex_result rt_export_read_chunk(rex_transfer *transfer, rex_error *err)
         return REX_OK;
     buffer = (unsigned char *)transfer->work.export.chunk;
     rex_fs_error_clear(&fs_error);
-    {
-        rex_result read_result =
-            rex_fs_read(transfer->work.export.file, buffer, wanted, &got, &fs_error);
-
-        if (read_result == REX_ERR_INTERRUPTED)
-            return REX_ERR_INTERRUPTED;
-        if (read_result != REX_OK)
-            return rt_operation_failure(
-                transfer,
-                REX_ERR_IO,
-                "internal_error",
-                "source_read",
-                transfer->path_buf,
-                &fs_error
-            );
-    }
+    if (rex_fs_read(transfer->work.export.file, buffer, wanted, &got, &fs_error) != REX_OK)
+        return rt_operation_failure(
+            transfer,
+            REX_ERR_IO,
+            "internal_error",
+            "source_read",
+            transfer->path_buf,
+            &fs_error
+        );
     if (got == 0U) {
         if (transfer->work.export.file_sent != transfer->work.export.file_size)
             rt_warn(
@@ -2799,19 +2792,16 @@ static rex_result rt_import_write_data(rex_transfer *transfer, rex_view body)
     while (offset < body.len) {
         rex_size written = 0U;
         rex_fs_error fs_error;
-        rex_result write_result;
 
         rex_fs_error_clear(&fs_error);
-        write_result = rex_fs_write(
-            transfer->work.import.file,
-            body.data + offset,
-            body.len - offset,
-            &written,
-            &fs_error
-        );
-        if (write_result == REX_ERR_INTERRUPTED)
-            return REX_ERR_INTERRUPTED;
-        if (write_result != REX_OK || written == 0U)
+        if (rex_fs_write(
+                transfer->work.import.file,
+                body.data + offset,
+                body.len - offset,
+                &written,
+                &fs_error
+            ) != REX_OK
+            || written == 0U)
             return rt_operation_failure(
                 transfer,
                 REX_ERR_IO,
@@ -3119,8 +3109,6 @@ rex_result rex_transfer_process(
         } else {
             result = rt_import_frame(transfer, kind, body, err);
         }
-        if (result == REX_ERR_INTERRUPTED)
-            return result;
         if (result != REX_OK)
             return rt_operation_result(transfer, result, "receive", err);
         rex_buf_consume(input, consumed);
@@ -3163,8 +3151,6 @@ rex_result rex_transfer_flush(rex_transfer *transfer, rex_size budget, rex_time 
                 break;
             if (transfer->after_send != RT_AFTER_NONE) {
                 result = rt_export_after_send(transfer);
-                if (result == REX_ERR_INTERRUPTED)
-                    return result;
                 if (result != REX_OK) {
                     result = rt_operation_result(transfer, result, "source_read", err);
                     if (result != REX_OK)
@@ -3182,8 +3168,6 @@ rex_result rex_transfer_flush(rex_transfer *transfer, rex_size budget, rex_time 
             break;
         before = transfer->bytes;
         result = rt_export_step(transfer, &progress, err);
-        if (result == REX_ERR_INTERRUPTED)
-            return result;
         if (result != REX_OK) {
             result = rt_operation_result(transfer, result, "source_read", err);
             if (result != REX_OK)
