@@ -4,7 +4,6 @@ use crate::exec_stream::{ExecEvent, ExecStream};
 use crate::session_store::{SessionRecord, SessionStore};
 use crate::target::{InstanceConnection, TargetRoutes};
 use crate::transcript_sink::RemoteTranscriptSink;
-use futures_util::FutureExt;
 use remote_exec_host::exec::transcript_store::{
     TranscriptConfig, TranscriptGapReason, TranscriptStore, gap_marker_text,
 };
@@ -1555,7 +1554,12 @@ impl ExecTranscripts {
                 "exec observers are shutting down",
             ));
         }
-        let ready = if let Some(entry) = entries.get(public_session_id) {
+        // The observer owns the sender. A closed channel is stale even if it
+        // still contains a published view.
+        let active = entries
+            .get(public_session_id)
+            .filter(|entry| entry.has_changed().is_ok());
+        let ready = if let Some(entry) = active {
             entry.clone()
         } else {
             let (publish, ready) = watch::channel(None);
@@ -1564,11 +1568,8 @@ impl ExecTranscripts {
             let session_id = public_session_id.to_string();
             let initialize = Box::pin(initialize);
             if !self.inner.spawn_work(async move {
-                let initialized = std::panic::AssertUnwindSafe(initialize)
-                    .catch_unwind()
-                    .await;
-                match initialized {
-                    Ok(Ok(runtime)) => {
+                match initialize.await {
+                    Ok(runtime) => {
                         if runtime.routes.is_none() {
                             Box::pin(finish_removed_endpoint(
                                 &runtime.view,
@@ -1578,39 +1579,13 @@ impl ExecTranscripts {
                             .await;
                         }
                         publish.send_replace(Some(Ok(runtime.view.clone())));
-                        let view = runtime.view.clone();
-                        let routes = runtime.routes.clone();
-                        let identity = runtime.daemon_identity.clone();
-                        let daemon_session_id = runtime.daemon_session_id.clone();
-                        if let Err(payload) = std::panic::AssertUnwindSafe(run_runtime(runtime))
-                            .catch_unwind()
-                            .await
-                        {
-                            tracing::error!(
-                                session_id,
-                                cause = remote_exec_util::panic_message(payload.as_ref()),
-                                "exec runtime panicked; abandoning its source"
-                            );
-                            finish_panicked_runtime(view, routes, identity, daemon_session_id)
-                                .await;
-                        }
+                        run_runtime(runtime).await;
                     }
-                    Ok(Err(failed)) => {
+                    Err(failed) => {
                         publish.send_replace(Some(Err(failed.error)));
                         if let Some(cleanup) = failed.cleanup {
                             Box::pin(finish_failed_archive_recovery(*cleanup)).await;
                         }
-                    }
-                    Err(payload) => {
-                        tracing::error!(
-                            session_id,
-                            cause = remote_exec_util::panic_message(payload.as_ref()),
-                            "exec runtime initialization panicked"
-                        );
-                        publish.send_replace(Some(Err(DomainError::new(
-                            RpcErrorCode::DaemonUnavailable,
-                            "exec runtime initialization failed",
-                        ))));
                     }
                 }
                 if let Some(inner) = inner.upgrade() {
@@ -1753,45 +1728,6 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
         }
         tokio::select! {_=view.cancel.cancelled()=>return,result=changes.changed()=>if result.is_err(){return;}}
     }
-}
-
-async fn finish_panicked_runtime(
-    view: Arc<ExecView>,
-    routes: Option<Arc<TargetRoutes>>,
-    identity: DaemonInstance,
-    daemon_session_id: String,
-) {
-    if !view.sessions.has_completion(&view.public_session_id) {
-        commit_owned_completion(
-            &view,
-            BrokerCompletion::SourceLost(ExecSourceLost {
-                reason: ExecLossReason::ReplayUnavailable,
-                error: Some(remote_exec_mux::domain_to_wire(&DomainError::new(
-                    RpcErrorCode::DaemonUnavailable,
-                    "broker exec observer failed",
-                ))),
-                known_terminal: None,
-            }),
-        )
-        .await;
-    }
-    if let Some(routes) = routes {
-        let mode = view.sessions.release_mode(&view.public_session_id);
-        if let Some(mode) = mode {
-            release_source(
-                &routes,
-                &identity,
-                &daemon_session_id,
-                mode,
-                view.sessions
-                    .cleanup_deadline(&view.public_session_id)
-                    .unwrap_or_else(cleanup_deadline),
-                &CancellationToken::new(),
-            )
-            .await;
-        }
-    }
-    view.cancel();
 }
 
 async fn capture_and_release(runtime: ExecRuntimeStart) -> bool {
@@ -2220,6 +2156,7 @@ async fn relay_stream(
 mod tests {
     use super::*;
     use crate::session_store::{SessionDelivery, TranscriptEndpoint};
+    use futures_util::FutureExt;
 
     #[tokio::test]
     async fn lazy_store_has_one_owner_after_waiter_cancellation_and_stops_with_observers() {
@@ -3854,15 +3791,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn panicked_runtime_initialization_publishes_failure_and_allows_retry() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
+    async fn panicked_runtime_initialization_closes_the_waiter_and_allows_retry() {
         let (_root, transcripts, view, _sessions) = context().await;
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let first_attempts = attempts.clone();
         let error = match transcripts
-            .get_or_start(&view.public_session_id, async move {
-                first_attempts.fetch_add(1, Ordering::Relaxed);
+            .get_or_start(&view.public_session_id, async {
                 panic!("test initialization panic")
             })
             .await
@@ -3871,28 +3803,41 @@ mod tests {
             Ok(_) => panic!("panicked initialization unexpectedly published a view"),
         };
         assert_eq!(error.wire_code(), "unavailable");
-        assert!(
-            transcripts
-                .wait_closed(&view.public_session_id, Duration::from_secs(2))
-                .await
+        assert_eq!(
+            error.message,
+            "exec runtime initialization ended before publication"
         );
+        assert_eq!(retry_observer_error(&transcripts, &view).await, "retry ran");
+    }
 
-        let retry_attempts = attempts.clone();
+    #[tokio::test]
+    async fn a_closed_observer_channel_does_not_reuse_its_published_view() {
+        let (_root, transcripts, view, _sessions) = context().await;
+        let (publish, ready) = watch::channel(None);
+        publish.send_replace(Some(Ok(view.clone())));
+        transcripts
+            .inner
+            .views
+            .lock()
+            .await
+            .insert(view.public_session_id.clone(), ready);
+        drop(publish);
+        assert_eq!(retry_observer_error(&transcripts, &view).await, "retry ran");
+    }
+
+    async fn retry_observer_error(transcripts: &ExecTranscripts, view: &ExecView) -> String {
         let retry = transcripts
-            .get_or_start(&view.public_session_id, async move {
-                retry_attempts.fetch_add(1, Ordering::Relaxed);
+            .get_or_start(&view.public_session_id, async {
                 Err(ExecInitializationFailure::retry(DomainError::new(
                     RpcErrorCode::DaemonUnavailable,
-                    "test endpoint remains unavailable",
+                    "retry ran",
                 )))
             })
             .await;
-        assert_eq!(attempts.load(Ordering::Relaxed), 2);
-        let retry_error = match retry {
-            Err(error) => error,
-            Ok(_) => panic!("retry initializer unexpectedly published a view"),
-        };
-        assert_eq!(retry_error.wire_code(), "unavailable");
+        match retry {
+            Err(error) => error.message,
+            Ok(_) => panic!("retry returned a previously published view"),
+        }
     }
 
     #[tokio::test]
