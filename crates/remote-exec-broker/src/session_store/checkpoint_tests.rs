@@ -50,7 +50,11 @@ async fn accepted_write_retains_the_directory_lock_after_the_store_is_dropped() 
     .await
     .expect("accepted write must finish and release the directory lock");
     let _new_owner = StateLock::acquire(root.path()).unwrap();
-    let saved = decode_store(&std::fs::read(root.path().join(STORE_FILE_NAME)).unwrap()).unwrap();
+    let saved = decode_store(
+        &std::fs::read(root.path().join(STORE_FILE_NAME)).unwrap(),
+        "broker-a",
+    )
+    .unwrap();
     assert_eq!(
         saved.sessions[&record.session_id].intent,
         Some(ExecCloseCause::Stopped)
@@ -76,7 +80,7 @@ async fn saved_snapshot_only_releases_waiters_for_its_own_generation() {
         store.snapshot(&record.session_id).unwrap().completion,
         Some(completion())
     );
-    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap()).unwrap();
+    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap(), "broker-a").unwrap();
     assert_eq!(
         saved.sessions[&record.session_id].intent,
         Some(ExecCloseCause::Stopped)
@@ -125,12 +129,12 @@ async fn cancelled_insertion_is_removed_after_its_in_flight_snapshot() {
     deletion.entered().await;
     // Cancellation cannot revoke an already accepted atomic replacement.
     // The following write is responsible for removing that older disk record.
-    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap()).unwrap();
+    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap(), "broker-a").unwrap();
     assert!(saved.sessions.contains_key(&record.session_id));
     assert!(store.snapshot(&record.session_id).is_none());
     drop(deletion);
     wait_saved(&store).await;
-    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap()).unwrap();
+    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap(), "broker-a").unwrap();
     assert!(!saved.sessions.contains_key(&record.session_id));
     store.shutdown().await.unwrap();
 }
@@ -200,7 +204,7 @@ async fn timed_out_insertion_does_not_cancel_the_writer_or_its_deletion() {
     assert!(store.snapshot(&record.session_id).is_none());
     drop(gate);
     wait_saved(&store).await;
-    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap()).unwrap();
+    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap(), "broker-a").unwrap();
     assert!(!saved.sessions.contains_key(&record.session_id));
     store.shutdown().await.unwrap();
 }
@@ -230,7 +234,7 @@ async fn cleanup_does_not_wait_for_io_but_shutdown_joins_the_final_checkpoint() 
     drop(gate);
     shutdown.await.unwrap();
     update.await.unwrap();
-    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap()).unwrap();
+    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap(), "broker-a").unwrap();
     assert!(saved.sessions.is_empty());
     // Repeated shutdown never creates another writer.
     store.shutdown().await.unwrap();
@@ -250,7 +254,7 @@ async fn shutdown_includes_capture_published_during_its_final_write() {
         .await
         .unwrap()
         .unwrap();
-    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap()).unwrap();
+    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap(), "broker-a").unwrap();
     assert_eq!(saved.sessions[&record.session_id].captured_through, 42);
 }
 
@@ -275,7 +279,7 @@ async fn failed_structural_checkpoint_keeps_state_and_native_error_until_recover
     assert_eq!(store.completion(&record.session_id), Some(completion()));
     std::fs::remove_dir(store.path.as_ref()).unwrap();
     wait_saved(&store).await;
-    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap()).unwrap();
+    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap(), "broker-a").unwrap();
     assert_eq!(
         saved.sessions[&record.session_id].intent,
         Some(ExecCloseCause::Stopped)
@@ -301,7 +305,7 @@ async fn structural_update_preempts_delivery_debounce_without_postponing_it() {
         .unwrap();
     drop(gate);
     update.await.unwrap();
-    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap()).unwrap();
+    let saved = decode_store(&std::fs::read(store.path.as_ref()).unwrap(), "broker-a").unwrap();
     assert_eq!(
         saved.sessions[&record.session_id].delivery,
         SessionDelivery::Pending(5)

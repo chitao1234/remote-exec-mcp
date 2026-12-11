@@ -5,9 +5,8 @@ use remote_exec_proto::generated::store_layouts::broker_sessions::{
     self as layout, DeliveryKind, EndpointKind,
 };
 use remote_exec_proto::id_tlv::extensions::ExtensionValue;
-use remote_exec_proto::id_tlv::store;
-#[cfg(test)]
 use remote_exec_proto::id_tlv::value::{self, Binary};
+use remote_exec_proto::id_tlv::{Reader, store};
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
     BrokerCompletion, ExecCloseCause, ExecReleaseMode, SourceOutcome, SourceTerminal,
@@ -247,25 +246,8 @@ impl SessionStore {
         let read_path = path.clone();
         let bytes = tokio::task::spawn_blocking(move || store::read_file(&read_path)).await?;
         let file = match bytes {
-            Ok(bytes) => {
-                let file = decode_store(&bytes).with_context(|| {
-                    format!("parsing broker session state `{}`", path.display())
-                })?;
-                anyhow::ensure!(
-                    file.broker_id == broker_id,
-                    "broker session state belongs to another broker"
-                );
-                for record in file.sessions.values() {
-                    record.validate().with_context(|| {
-                        format!(
-                            "invalid session `{}` in `{}`",
-                            record.session_id,
-                            path.display()
-                        )
-                    })?;
-                }
-                file
-            }
+            Ok(bytes) => decode_store(&bytes, broker_id)
+                .with_context(|| format!("parsing broker session state `{}`", path.display()))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 // A renamed store must never silently discard pre-migration state.
                 let legacy = path.with_extension("json");
@@ -870,7 +852,8 @@ fn session_view(session: &SessionRecord) -> layout::SessionRef<'_> {
         endpoint_daemon_id,
     }
 }
-fn restore_session(session: layout::Session) -> std::io::Result<SessionRecord> {
+fn decode_session(bytes: &[u8]) -> anyhow::Result<SessionRecord> {
+    let session = layout::Session::decode(bytes)?;
     let delivery = match session.delivery_kind {
         DeliveryKind::Pending => SessionDelivery::Pending(session.delivered_through),
         DeliveryKind::TerminalDelivered => {
@@ -880,26 +863,18 @@ fn restore_session(session: layout::Session) -> std::io::Result<SessionRecord> {
     let transcript_endpoint = match session.endpoint_kind {
         EndpointKind::EmbeddedLocal => TranscriptEndpoint::EmbeddedLocal,
         EndpointKind::Daemon => TranscriptEndpoint::Daemon {
-            daemon_id: session.endpoint_daemon_id.ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "daemon transcript endpoint has no daemon ID",
-                )
-            })?,
+            daemon_id: session
+                .endpoint_daemon_id
+                .context("daemon transcript endpoint has no daemon ID")?,
         },
     };
-    Ok(SessionRecord {
+    let record = SessionRecord {
         session_id: session.session_id,
         target: session.target,
         is_pty: match session.is_pty {
             0 => false,
             1 => true,
-            value => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("invalid stored PTY flag {value}"),
-                ));
-            }
+            value => anyhow::bail!("invalid stored PTY flag {value}"),
         },
         daemon_id: session.daemon_id,
         daemon_session_id: session.daemon_session_id,
@@ -910,11 +885,11 @@ fn restore_session(session: layout::Session) -> std::io::Result<SessionRecord> {
         intent: session.intent,
         last_used_order: session.last_used_order,
         transcript_endpoint,
-    })
-}
-#[cfg(test)]
-fn decode_session(bytes: &[u8]) -> std::io::Result<SessionRecord> {
-    restore_session(layout::Session::decode(bytes)?)
+    };
+    record
+        .validate()
+        .with_context(|| format!("invalid session `{}`", record.session_id))?;
+    Ok(record)
 }
 fn encode_store(file: &StoreFile) -> std::io::Result<Vec<u8>> {
     let sessions = file.sessions.values().map(session_view).collect::<Vec<_>>();
@@ -924,19 +899,59 @@ fn encode_store(file: &StoreFile) -> std::io::Result<Vec<u8>> {
     }
     .encode_file()
 }
-fn decode_store(bytes: &[u8]) -> std::io::Result<StoreFile> {
-    let (_, root) = layout::Root::decode_file(bytes)?;
+fn decode_store(bytes: &[u8], broker_id: &str) -> anyhow::Result<StoreFile> {
+    let (_, body) = store::decode_file(bytes, layout::MAGIC, layout::MAJOR)?;
+    // Finish decoding the outer record and array before interpreting any row.
+    // A row's payload can only be skipped once its boundaries are known.
+    let mut stored_broker_id = None;
+    let mut rows = None;
+    let mut reader = Reader::new(body);
+    while let Some(field) = reader.next_field().map_err(value::CodecError::from)? {
+        let slot = match field.id {
+            layout::Root::BROKER_ID => &mut stored_broker_id,
+            layout::Root::SESSIONS => &mut rows,
+            _ => continue,
+        };
+        anyhow::ensure!(
+            slot.replace(field.payload).is_none(),
+            "duplicate metadata field {}",
+            field.id
+        );
+    }
+    let stored_broker_id: String =
+        value::decode(stored_broker_id.context("missing broker ID")?, u16::MAX)?;
+    anyhow::ensure!(
+        stored_broker_id == broker_id,
+        "broker session state belongs to another broker"
+    );
+    let rows: Vec<Binary> = value::decode(rows.context("missing session array")?, u16::MAX)
+        .context("invalid session array framing")?;
     let mut sessions = BTreeMap::new();
-    for record in root.sessions {
-        let session = restore_session(record)?;
-        if sessions
-            .insert(session.session_id.clone(), session)
-            .is_some()
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "duplicate private session ID",
-            ));
+    for (index, row) in rows.into_iter().enumerate() {
+        let record = match decode_session(&row.0) {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(
+                    broker_id,
+                    index,
+                    error = format_args!("{error:#}"),
+                    "skipping invalid stored session"
+                );
+                continue;
+            }
+        };
+        match sessions.entry(record.session_id.clone()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(record);
+            }
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                tracing::warn!(
+                    broker_id,
+                    index,
+                    session_id = slot.key(),
+                    "skipping duplicate stored session"
+                );
+            }
         }
     }
     let cleanup_deadlines = sessions
@@ -958,7 +973,7 @@ fn decode_store(bytes: &[u8]) -> std::io::Result<StoreFile> {
         checkpoint: checkpoint::Checkpoint::default(),
         inserting: BTreeSet::new(),
         cleanup_deadlines,
-        broker_id: root.broker_id,
+        broker_id: stored_broker_id,
         next_use_order: sessions
             .values()
             .map(|record| record.last_used_order)
@@ -1158,28 +1173,63 @@ mod tests {
     async fn flush(store: &SessionStore) {
         store.flush_checkpoint().await.unwrap();
     }
+
     #[tokio::test]
-    async fn load_rejects_semantically_invalid_records_without_rewriting_the_file() {
-        for invalid in ["terminal_without_result", "delivery_ahead_of_capture"] {
-            let (dir, store, record) = store().await;
-            let path = dir.path().join(STORE_FILE_NAME);
-            let mut file = store.inner.lock().unwrap().clone();
-            let entry = file.sessions.get_mut(&record.session_id).unwrap();
-            match invalid {
-                "terminal_without_result" => entry.delivery = SessionDelivery::TerminalDelivered(0),
-                "delivery_ahead_of_capture" => entry.delivery = SessionDelivery::Pending(1),
-                _ => entry.session_id = "another-session".into(),
-            }
-            persist_file(&path, &file).unwrap();
-            let before = std::fs::read(&path).unwrap();
-            assert!(
-                SessionStore::load_unlocked_for_test(path.clone(), "broker-a", 64)
-                    .await
-                    .is_err(),
-                "{invalid}"
-            );
-            assert_eq!(std::fs::read(&path).unwrap(), before);
+    async fn load_skips_invalid_sessions_and_keeps_the_first_valid_duplicate() {
+        let (dir, store, first) = store().await;
+        store.shutdown().await.unwrap();
+        let path = dir.path().join(STORE_FILE_NAME);
+
+        let mut last = first.clone();
+        last.session_id = "sess_after_invalid_rows".into();
+        last.intent = Some(ExecCloseCause::Abandoned);
+        last.last_used_order = first.last_used_order + 1;
+        let mut missing_result = last.clone();
+        missing_result.delivery = SessionDelivery::TerminalDelivered(0);
+        let mut excess_delivery = last.clone();
+        excess_delivery.delivery = SessionDelivery::Pending(1);
+        let mut duplicate = first.clone();
+        duplicate.target = "discarded-target".into();
+        duplicate.last_used_order = last.last_used_order + 100;
+        let encode = |record| Binary(session_view(record).encode().unwrap());
+        let rows = vec![
+            encode(&first),
+            Binary(vec![0xff]),
+            encode(&missing_result),
+            encode(&duplicate),
+            encode(&excess_delivery),
+            encode(&last),
+        ];
+        let mut root = Record::default();
+        root.set(layout::Root::BROKER_ID, &"broker-a".to_owned())
+            .unwrap();
+        root.set(layout::Root::SESSIONS, &rows).unwrap();
+        let bytes =
+            store::encode_file(STORE_MAGIC, STORE_MAJOR, 0, &root.encode().unwrap()).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let loaded = SessionStore::load_unlocked_for_test(path.clone(), "broker-a", 64)
+            .await
+            .unwrap();
+        let restored_first = loaded.snapshot(&first.session_id).unwrap();
+        assert_eq!(restored_first.target, first.target);
+        let restored_last = loaded.snapshot(&last.session_id).unwrap();
+        assert_eq!(restored_last.delivery, SessionDelivery::Pending(0));
+        assert_eq!(restored_last.intent, last.intent);
+        {
+            let file = loaded.inner.lock().unwrap();
+            assert_eq!(file.sessions.len(), 2);
+            assert_eq!(file.next_use_order, last.last_used_order);
+            assert!(file.cleanup_deadlines.contains_key(&last.session_id));
         }
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        loaded
+            .set_intent(&first.session_id, ExecCloseCause::Stopped)
+            .await
+            .unwrap();
+        let (_, saved) = layout::Root::decode_file(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.sessions.len(), 2);
     }
 
     #[tokio::test]
@@ -1291,7 +1341,7 @@ mod tests {
             loop {
                 let file = std::fs::read(&path)
                     .ok()
-                    .and_then(|bytes| decode_store(&bytes).ok());
+                    .and_then(|bytes| decode_store(&bytes, "broker-a").ok());
                 if file
                     .and_then(|file| file.sessions.get(&record.session_id).cloned())
                     .is_some_and(|record| {
@@ -1467,7 +1517,12 @@ mod tests {
         store.capture(&record.session_id, 42);
         store.publish_delivered(&record.session_id, 21, false);
         // Include a different structural field, not a progress-field whitelist.
-        let finish = store.complete(&record.session_id, 42, completion());
+        let completion = BrokerCompletion::Captured(SourceTerminal {
+            final_offset: 42,
+            outcome: SourceOutcome::Exited(ProcessExit::Code(23)),
+            wall_time_ms: 12,
+        });
+        let finish = store.complete(&record.session_id, 42, completion.clone());
         tokio::pin!(finish);
         assert!(futures_util::FutureExt::now_or_never(finish.as_mut()).is_none());
         drop(gate);
@@ -1478,12 +1533,12 @@ mod tests {
         assert_eq!(store.inner.lock().unwrap().next_use_order, order);
         assert_eq!(snapshot.captured_through, 42);
         assert_eq!(snapshot.delivery, SessionDelivery::Pending(21));
-        assert_eq!(snapshot.completion, Some(completion()));
+        assert_eq!(snapshot.completion, Some(completion.clone()));
         store.shutdown().await.unwrap();
-        let file = decode_store(&std::fs::read(store.path.as_ref()).unwrap()).unwrap();
+        let file = decode_store(&std::fs::read(store.path.as_ref()).unwrap(), "broker-a").unwrap();
         assert_eq!(
             file.sessions[&record.session_id].completion,
-            Some(completion())
+            Some(completion)
         );
         assert_eq!(
             file.sessions[&record.session_id].delivery,
@@ -1688,7 +1743,7 @@ mod tests {
         root.set(3, &0u64).unwrap();
         let bytes =
             store::encode_file(STORE_MAGIC, STORE_MAJOR, 0, &root.encode().unwrap()).unwrap();
-        assert!(decode_store(&bytes).is_err());
+        assert!(decode_store(&bytes, "broker-a").is_err());
     }
     #[tokio::test]
     async fn concurrent_mutations_and_delivery_remain_monotonic() {
