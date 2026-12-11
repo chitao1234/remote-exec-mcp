@@ -178,6 +178,7 @@ rex_result rex_spawn(
         return runtime_test.spawn_result;
     }
     *out = runtime_test_proc(req->source);
+    rex_source_started(req->source);
     return REX_OK;
 }
 rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_error *err)

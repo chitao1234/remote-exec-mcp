@@ -182,6 +182,17 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
         } while (copied != 0U);
         if (result != REX_OK)
             break;
+        if (view.start == REX_START_FAILED) {
+            rex_log_line line;
+
+            rex_log_begin(&line, REX_LOG_ERROR, "self_test", "command start failed");
+            rex_log_result(&line, view.start_result);
+            rex_log_uint(&line, "native", view.start_native);
+            rex_log_flush(&line);
+            result = view.start_result == REX_ERR_TIMEOUT ? REX_ERR_TIMEOUT : REX_ERR_INVALID;
+            rex_error_set(err, result, "self-test command did not start");
+            break;
+        }
         if (view.capture == REX_CAPTURE_FAILED || view.capture == REX_CAPTURE_CANCELLED
             || view.process == REX_PROCESS_WAIT_FAILED) {
             rex_log_line line;

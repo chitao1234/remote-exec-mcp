@@ -22,6 +22,7 @@
 #include "rex/rex_platform.h"
 #include "rex/rex_source.h"
 #include "rex/rex_spawn.h"
+#include "rex/rex_time_raw.h"
 #include "test_port_shared.h"
 
 static int failures;
@@ -322,6 +323,20 @@ static void test_spawn_helper_failures(void)
     CHECK(strncmp(status, "Ecannot start shell", 19U) == 0);
 }
 
+static int wait_spawn_start(rex_source *source, rex_source_view *view)
+{
+    rex_time deadline = rex_time_add(rex_time_now(), rex_duration_ms(5000U));
+
+    for (;;) {
+        rex_source_read(source, 0U, NULL, 0U, view);
+        if (view->start != REX_START_PENDING)
+            return 1;
+        if (rex_time_reached(rex_time_now(), deadline))
+            return 0;
+        DosSleep(1U);
+    }
+}
+
 static void test_spawn_interrupt_retry(int interrupt_api)
 {
     rex_loop *loop = NULL;
@@ -348,6 +363,12 @@ static void test_spawn_interrupt_retry(int interrupt_api)
     CHECK(rex_spawn(spawner, &blocks, &request, 0U, &proc, &err) == REX_OK);
     rex_os2_test_interrupt_api(REX_OS2_TEST_INTERRUPT_NONE);
     CHECK(proc != NULL);
+    {
+        rex_source_view view;
+
+        CHECK(wait_spawn_start(source, &view));
+        CHECK(view.start == REX_START_OK);
+    }
     CHECK(rex_os2_test_interrupt_count() == interrupts_before + 1U);
     if (proc != NULL)
         rex_proc_release(proc);
@@ -386,12 +407,24 @@ static void test_spawn_stop_interrupt(int interrupt_api)
     rex_os2_test_interrupt_api(interrupt_api);
     result = rex_spawn(spawner, &blocks, &request, 0U, &proc, &err);
     rex_os2_test_interrupt_api(REX_OS2_TEST_INTERRUPT_NONE);
-    CHECK(result == REX_ERR_INTERRUPTED);
-    CHECK(proc == NULL);
+    if (interrupt_api == REX_OS2_TEST_INTERRUPT_STOP_WRITE) {
+        CHECK(result == REX_ERR_INTERRUPTED);
+        CHECK(proc == NULL);
+        CHECK(strcmp(err.message, "stop requested during OS/2 spawn") == 0);
+    } else {
+        rex_source_view view;
+
+        CHECK(result == REX_OK);
+        CHECK(proc != NULL);
+        CHECK(wait_spawn_start(source, &view));
+        CHECK(view.start == REX_START_FAILED);
+        CHECK(view.start_result == REX_ERR_INTERRUPTED);
+    }
     CHECK(rex_stop_requested());
-    CHECK(strcmp(err.message, "stop requested during OS/2 spawn") == 0);
     CHECK(rex_os2_test_interrupt_count() == interrupts_before + 1U);
     rex_stop_reset();
+    if (proc != NULL)
+        rex_proc_release(proc);
     if (source != NULL)
         rex_source_release(source);
     if (spawner != NULL)

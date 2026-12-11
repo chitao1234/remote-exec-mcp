@@ -228,9 +228,28 @@ static void test_spawn_timeout(void)
     request.spawn_timeout_ms = 50U;
     request.source = source;
     rex_spawn_test_delay_ms(500U);
-    CHECK(rex_spawn(spawner, &pool, &request, 1U, &proc, &err) == REX_ERR_TIMEOUT);
+    CHECK(rex_spawn(spawner, &pool, &request, 1U, &proc, &err) == REX_OK);
     rex_spawn_test_delay_ms(0U);
-    CHECK(proc == NULL);
+    CHECK(proc != NULL);
+    {
+        rex_source_view view;
+        rex_time deadline = rex_time_add(rex_time_now(), rex_duration_ms(2000U));
+
+        for (;;) {
+            rex_bool has_event = REX_FALSE;
+            rex_event event;
+
+            rex_source_read(source, 0U, NULL, 0U, &view);
+            if (view.start != REX_START_PENDING)
+                break;
+            if (rex_time_reached(rex_time_now(), deadline))
+                break;
+            CHECK(rex_loop_wait_event(loop, &event, 10U, &has_event) == REX_OK);
+        }
+        CHECK(view.start == REX_START_FAILED);
+        CHECK(view.start_result == REX_ERR_TIMEOUT);
+    }
+    rex_proc_release(proc);
     rex_source_release(source);
     close_runtime(loop, spawner);
     rex_block_pool_free(&pool);

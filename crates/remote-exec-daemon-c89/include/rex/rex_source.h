@@ -27,6 +27,12 @@ typedef enum {
     REX_SOURCE_ERROR_WAIT
 } rex_source_error_stage;
 
+typedef enum {
+    REX_START_PENDING = 0,
+    REX_START_OK,
+    REX_START_FAILED
+} rex_start_state;
+
 /* A snapshot of source facts, never a second mutable output ledger. */
 typedef struct {
     rex_u64 earliest_offset;
@@ -40,6 +46,10 @@ typedef struct {
     unsigned long native_error;
     int exit_code;
     int exit_signal;
+    /* Exec start is a separate fact from capture and process completion. */
+    rex_start_state start;
+    rex_result start_result;
+    unsigned long start_native;
 } rex_source_view;
 
 /* The loop's sole ready queue. Each source embeds its own reusable node. */
@@ -109,6 +119,10 @@ void rex_source_exited(
     rex_result wait_result,
     unsigned long native_error
 );
+/* Exec start is published once by the process owner. Later calls are ignored,
+   and the fact remains distinct from capture EOF and process exit. */
+void rex_source_started(rex_source *source);
+void rex_source_start_failed(rex_source *source, rex_result result, unsigned long native_error);
 /* Native cancellation ends capture and wakes its waiter, keeping output. */
 void rex_source_cancel(rex_source *source);
 /* Explicit abandonment also releases replay storage. The source record

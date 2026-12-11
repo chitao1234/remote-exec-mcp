@@ -95,6 +95,8 @@ exec_session *fixture_session(runtime_fixture *fixture)
     exec_session *session = create_session(&fixture->daemon, 0U, NULL);
 
     CHECK(session != NULL);
+    if (session != NULL)
+        rex_source_started(session->source);
     return session;
 }
 

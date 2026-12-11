@@ -275,11 +275,6 @@ static rex_result send_exec_response(
     return result;
 }
 
-static void fail_stream(link_state *link, exec_stream *stream)
-{
-    reverse_link_reset_stream(link, stream, "reverse");
-}
-
 rex_result reverse_exec_handle_open(
     daemon_state *daemon,
     link_state *link,
@@ -467,15 +462,7 @@ rex_result reverse_exec_handle_open(
         session,
         rex_time_add(rex_time_now(), rex_duration_ms((rex_u64)(core->config.request_timeout_ms)))
     );
-    result = send_exec_opened(daemon, link, session, err);
-    if (result == REX_ERR_AGAIN)
-        return REX_OK;
-    if (result != REX_OK) {
-        remove_session(daemon, session, EXEC_DISPOSE_TERMINATE);
-        fail_stream(link, stream);
-        return result;
-    }
-    session->state.attachment.opened = 1;
+    /* ExecOpened follows the start fact, not the fork. */
     return REX_OK;
 }
 
@@ -1152,6 +1139,9 @@ static rex_result send_session_output(
         return REX_OK;
     if (!reverse_link_has_mux(link))
         return REX_OK;
+    view = session_source(session);
+    if (view.start != REX_START_OK)
+        return REX_OK;
     if (!session->state.attachment.opened) {
         result = send_exec_opened(daemon, link, session, err);
         if (result == REX_ERR_AGAIN)
@@ -1305,6 +1295,43 @@ static rex_result send_session_output(
     return result;
 }
 
+static rex_result
+fail_started_session(daemon_state *daemon, link_state *link, exec_session *session, rex_error *err)
+{
+    rex_source_view view = session_source(session);
+    const char *kind;
+    const char *code;
+    char message[160];
+    rex_result result;
+
+    if (view.start_result == REX_ERR_TIMEOUT) {
+        kind = "timeout";
+        code = "request_timeout";
+        rex_strlcpy(message, "shell start timed out", sizeof(message));
+    } else if (view.start_result == REX_ERR_INVALID) {
+        kind = "invalid_input";
+        code = "bad_request";
+        if (view.start_native != 0UL)
+            rex_strlcpy(message, strerror((int)view.start_native), sizeof(message));
+        else
+            rex_strlcpy(message, "unable to start the shell", sizeof(message));
+    } else {
+        kind = "internal";
+        code = "internal_error";
+        rex_strlcpy(message, "unable to start the command", sizeof(message));
+    }
+    result = reverse_link_finish_stream_error(
+        daemon,
+        link,
+        session->state.attachment.stream_id,
+        kind,
+        code,
+        message,
+        err
+    );
+    return result == REX_ERR_AGAIN ? REX_OK : result;
+}
+
 rex_result
 reverse_exec_flush_sessions(daemon_state *daemon, rex_bool *made_progress, rex_error *err)
 {
@@ -1318,16 +1345,43 @@ reverse_exec_flush_sessions(daemon_state *daemon, rex_bool *made_progress, rex_e
     if (start == NULL)
         return REX_OK;
     session = start;
-    do {
+    for (;;) {
         rex_bool one = REX_FALSE;
+        rex_bool removed = REX_FALSE;
+
+        if (session == NULL)
+            break;
+        if (link != NULL && !session->state.attachment.opened
+            && session->state.attachment.stream_id != 0U) {
+            rex_source_view view = session_source(session);
+
+            if (view.start == REX_START_FAILED) {
+                if (reverse_link_stream_is_open(link, session->state.attachment.stream_id)) {
+                    result = fail_started_session(daemon, link, session, err);
+                    if (result != REX_OK)
+                        return result;
+                }
+                remove_session(daemon, session, EXEC_DISPOSE_TERMINATE);
+                *made_progress = REX_TRUE;
+                removed = REX_TRUE;
+            }
+        }
+        if (removed) {
+            start = daemon->exec.sessions;
+            session = start;
+            continue;
+        }
         result = send_session_output(daemon, link, session, &one, err);
         if (result != REX_OK)
             return result;
         if (one)
             *made_progress = REX_TRUE;
         session = (session->next != NULL) ? session->next : daemon->exec.sessions;
-    } while (session != NULL && session != start);
-    daemon->exec.flush_cursor = (start->next != NULL) ? start->next : daemon->exec.sessions;
+        if (session == NULL || session == start)
+            break;
+    }
+    daemon->exec.flush_cursor =
+        (start != NULL && start->next != NULL) ? start->next : daemon->exec.sessions;
     return REX_OK;
 }
 

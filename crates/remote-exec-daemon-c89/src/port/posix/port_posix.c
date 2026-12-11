@@ -187,6 +187,8 @@ struct rex_proc {
     pid_t pid;
     int stdin_fd;
     int output_fd;
+    int error_fd;
+    rex_u32 start_timeout_ms;
     pthread_t reader;
     pthread_t writer;
     rex_bool reader_started;
@@ -595,6 +597,15 @@ static void block_stop_signals(void)
     (void)pthread_sigmask(SIG_BLOCK, &set, NULL);
 }
 
+static rex_result read_exec_error(
+    int fd,
+    int *child_error,
+    rex_u32 timeout_ms,
+    rex_bool *has_error,
+    rex_bool *timed_out
+);
+static int await_exec(rex_proc *proc);
+
 static void *reader_main(void *argument)
 {
     rex_proc *proc = (rex_proc *)argument;
@@ -602,6 +613,14 @@ static void *reader_main(void *argument)
     rex_size finish_remaining = 0U;
 
     block_stop_signals();
+    if (!await_exec(proc)) {
+        if (proc->output_fd >= 0) {
+            if (close(proc->output_fd) != 0)
+                rex_posix_log_failure(__FILE__, __LINE__, "close(output_fd)", errno, 0UL);
+            proc->output_fd = -1;
+        }
+        return NULL;
+    }
     for (;;) {
         rex_block *block = NULL;
         ssize_t count = 0;
@@ -949,14 +968,20 @@ static rex_result read_exec_error(
         if (rex_stop_requested())
             return REX_ERR_INTERRUPTED;
         remaining = rex_duration_timeout_ms(rex_time_remaining(rex_time_now(), deadline));
+        if (remaining == 0U) {
+            *timed_out = REX_TRUE;
+            return REX_OK;
+        }
+        /* Poll in slices so a stop request wakes this worker even though it
+           blocks the process stop signals. */
+        if (remaining > 100U)
+            remaining = 100U;
         pfd.revents = 0;
         ready = poll(&pfd, 1, (int)remaining);
         if (ready > 0)
             break;
-        if (ready == 0) {
-            *timed_out = REX_TRUE;
-            return REX_OK;
-        }
+        if (ready == 0)
+            continue;
         if (errno != EINTR)
             return REX_ERR_IO;
     }
@@ -977,6 +1002,35 @@ static rex_result read_exec_error(
     }
     *has_error = (offset == sizeof(*child_error));
     return REX_OK;
+}
+
+static int await_exec(rex_proc *proc)
+{
+    int child_error = 0;
+    rex_bool has_error = REX_FALSE;
+    rex_bool timed_out = REX_FALSE;
+    rex_result result = read_exec_error(
+        proc->error_fd,
+        &child_error,
+        proc->start_timeout_ms,
+        &has_error,
+        &timed_out
+    );
+
+    close_fd(&proc->error_fd);
+    if (result == REX_OK && !has_error && !timed_out) {
+        rex_source_started(proc->source);
+        return 1;
+    }
+    if (result == REX_ERR_INTERRUPTED)
+        rex_source_start_failed(proc->source, REX_ERR_INTERRUPTED, 0UL);
+    else if (result != REX_OK)
+        rex_source_start_failed(proc->source, REX_ERR_IO, 0UL);
+    else if (timed_out)
+        rex_source_start_failed(proc->source, REX_ERR_TIMEOUT, 0UL);
+    else
+        rex_source_start_failed(proc->source, REX_ERR_INVALID, (unsigned long)child_error);
+    return 0;
 }
 
 rex_result rex_spawn(
@@ -1000,7 +1054,6 @@ rex_result rex_spawn(
     rex_result result = REX_ERR_IO;
     rex_bool mutex_ready = REX_FALSE;
     rex_bool condition_ready = REX_FALSE;
-    int child_error = 0;
 
     REX_UNUSED(token);
     if (out != NULL)
@@ -1081,34 +1134,6 @@ rex_result rex_spawn(
     close_fd(&stdin_pipe[0]);
     close_fd(&output_pipe[1]);
     close_fd(&error_pipe[1]);
-    {
-        rex_bool timed_out = REX_FALSE;
-        rex_bool has_error = REX_FALSE;
-        rex_result read_result = read_exec_error(
-            error_pipe[0],
-            &child_error,
-            req->spawn_timeout_ms,
-            &has_error,
-            &timed_out
-        );
-
-        if (read_result != REX_OK || has_error || timed_out) {
-            if (read_result == REX_ERR_INTERRUPTED) {
-                rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested");
-                result = REX_ERR_INTERRUPTED;
-            } else if (read_result != REX_OK) {
-                rex_error_set(err, REX_ERR_IO, "exec status read failed");
-            } else if (timed_out) {
-                rex_error_set(err, REX_ERR_TIMEOUT, "shell start timed out");
-                result = REX_ERR_TIMEOUT;
-            } else {
-                rex_error_set(err, REX_ERR_INVALID, strerror(child_error));
-                result = REX_ERR_INVALID;
-            }
-            goto failed;
-        }
-    }
-    close_fd(&error_pipe[0]);
 #if defined(REX_PORT_TEST)
     if (!spawn_test_should_fail(REX_POSIX_SPAWN_FAIL_ALLOC))
 #endif
@@ -1124,6 +1149,9 @@ rex_result rex_spawn(
     proc->pid = pid;
     proc->stdin_fd = stdin_pipe[1];
     proc->output_fd = output_pipe[0];
+    proc->error_fd = error_pipe[0];
+    proc->start_timeout_ms = req->spawn_timeout_ms;
+    error_pipe[0] = -1;
     rex_buf_init(&proc->stdin_queue);
     rex_buf_init(&proc->output_utf8);
     {
@@ -1209,6 +1237,17 @@ failed:
                 errno,
                 (unsigned long)pid
             );
+    }
+    if (proc != NULL && proc->error_fd >= 0) {
+        if (close(proc->error_fd) != 0)
+            rex_posix_log_failure(
+                __FILE__,
+                __LINE__,
+                "close(error_fd)",
+                errno,
+                (unsigned long)proc->error_fd
+            );
+        proc->error_fd = -1;
     }
     if (condition_ready)
         pthread_cond_destroy(&proc->cond);
@@ -1365,8 +1404,17 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
             errno,
             (unsigned long)proc->output_fd
         );
+    if (proc->error_fd >= 0 && close(proc->error_fd) != 0)
+        rex_posix_log_failure(
+            __FILE__,
+            __LINE__,
+            "close(error_fd)",
+            errno,
+            (unsigned long)proc->error_fd
+        );
     proc->stdin_fd = -1;
     proc->output_fd = -1;
+    proc->error_fd = -1;
     rex_buf_free(&proc->stdin_queue);
     rex_buf_free(&proc->output_utf8);
     rc = pthread_cond_destroy(&proc->cond);

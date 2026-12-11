@@ -522,6 +522,28 @@ void rex_source_exited(
     unlock_source(source->mutex);
 }
 
+void rex_source_started(rex_source *source)
+{
+    lock_source(source->mutex);
+    if (source->view.start == REX_START_PENDING) {
+        source->view.start = REX_START_OK;
+        notify_source(source);
+    }
+    unlock_source(source->mutex);
+}
+
+void rex_source_start_failed(rex_source *source, rex_result result, unsigned long native_error)
+{
+    lock_source(source->mutex);
+    if (source->view.start == REX_START_PENDING) {
+        source->view.start = REX_START_FAILED;
+        source->view.start_result = result;
+        source->view.start_native = native_error;
+        notify_source(source);
+    }
+    unlock_source(source->mutex);
+}
+
 void rex_source_cancel(rex_source *source)
 {
     lock_source(source->mutex);

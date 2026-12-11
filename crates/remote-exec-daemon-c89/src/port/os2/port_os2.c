@@ -49,6 +49,14 @@ typedef struct {
 #define SPAWN_WATCH_STARTED 1
 #define SPAWN_WATCH_FAILED (-1)
 
+typedef struct {
+    HFILE status_read;
+    spawn_watch watch;
+    HEV done;
+    int tid;
+    int started;
+} spawn_start_state;
+
 #if defined(REX_OS2_TEST)
 static int test_fail_watchdog;
 
@@ -186,6 +194,7 @@ struct rex_proc {
     PID pid;
     HFILE stdin_write;
     HFILE output_read;
+    spawn_start_state start;
     int reader_tid;
     int writer_tid;
     rex_bool reader_started;
@@ -491,6 +500,15 @@ static void stop_spawn_watch(spawn_watch *watch, HEV done, int tid, int started)
     thread = (TID)tid;
     wait_thread(&thread);
     close_event(done);
+}
+
+static void start_state_cleanup(spawn_start_state *start)
+{
+    stop_spawn_watch(&start->watch, start->done, start->tid, start->started);
+    start->started = SPAWN_WATCH_DISABLED;
+    start->done = 0U;
+    start->tid = -1;
+    rex_os2_close_handle(&start->status_read);
 }
 
 typedef struct {
@@ -824,6 +842,7 @@ static rex_result spawn_helper(
     PID *pid_out,
     HFILE *stdin_write_out,
     HFILE *output_read_out,
+    spawn_start_state *start_out,
     rex_error *err
 )
 {
@@ -843,7 +862,6 @@ static rex_result spawn_helper(
     char module[CCHMAXPATH];
     char object[CCHMAXPATH];
     char arguments[CCHMAXPATH + 128];
-    char status[256];
     const char *shell;
     const char *workdir;
     const char *command;
@@ -851,16 +869,18 @@ static rex_result spawn_helper(
     PTIB tib;
     PPIB pib;
     APIRET rc;
-    ULONG got = 0U;
-    ULONG status_len = 0U;
     rex_bool locked = REX_FALSE;
     exact_io_result io_result;
-    spawn_watch watch;
+    spawn_watch *watch = &start_out->watch;
     HEV watch_done = 0U;
     int watch_tid = -1;
     int watch_started = SPAWN_WATCH_DISABLED;
     rex_result result = REX_ERR_IO;
 
+    memset(start_out, 0, sizeof(*start_out));
+    start_out->status_read = REX_OS2_NO_HANDLE;
+    start_out->tid = -1;
+    start_out->started = SPAWN_WATCH_DISABLED;
     if (rex_stop_requested()) {
         rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested during OS/2 spawn");
         return REX_ERR_INTERRUPTED;
@@ -1008,11 +1028,11 @@ static rex_result spawn_helper(
     rex_os2_close_handle(&status_write);
     release_mutex(spawner->spawn_mutex);
     locked = REX_FALSE;
-    memset(&watch, 0, sizeof(watch));
+    memset(watch, 0, sizeof(*watch));
     if (rex_stop_requested())
         goto stop_requested;
     watch_started =
-        start_spawn_watch(&watch, *pid_out, &watch_done, &watch_tid, req->spawn_timeout_ms);
+        start_spawn_watch(watch, *pid_out, &watch_done, &watch_tid, req->spawn_timeout_ms);
     if (watch_started == SPAWN_WATCH_FAILED) {
         rex_error_set(err, REX_ERR_IO, "cannot start the spawn watchdog");
         rex_os2_kill_process_tree(*pid_out);
@@ -1044,66 +1064,25 @@ static rex_result spawn_helper(
 
     if (rex_stop_requested())
         goto stop_requested;
-    rc = read_spawn_status(status_read, status, 1U, &got);
-    if (rex_stop_requested())
-        goto stop_requested;
-    if (rc != NO_ERROR || got == 0U) {
-        if (watch.timed_out) {
-            rex_error_set(err, REX_ERR_TIMEOUT, "shell start timed out");
-            result = REX_ERR_TIMEOUT;
-        } else {
-            rex_error_set(err, REX_ERR_INVALID, "spawn helper exited before starting the shell");
-            result = REX_ERR_INVALID;
-        }
-        rex_os2_kill_process_tree(*pid_out);
-        reap_pid(*pid_out);
-        goto done;
-    }
-    status_len = 1U;
-    if (status[0] != 'K') {
-        for (;;) {
-            if (status_len >= sizeof(status))
-                break;
-            rc = read_spawn_status(
-                status_read,
-                status + status_len,
-                (ULONG)(sizeof(status) - status_len),
-                &got
-            );
-            if (rex_stop_requested())
-                goto stop_requested;
-            if (rc != NO_ERROR || got == 0U)
-                break;
-            status_len += got;
-        }
-        status[(status_len < (ULONG)sizeof(status)) ? status_len : (ULONG)sizeof(status) - 1U] =
-            '\0';
-        rex_error_set(err, REX_ERR_INVALID, status[0] == 'E' ? status + 1 : status);
-        result = REX_ERR_INVALID;
-        rex_os2_kill_process_tree(*pid_out);
-        reap_pid(*pid_out);
-        goto done;
-    }
-    rex_os2_close_handle(&status_read);
-    if (rex_stop_requested())
-        goto stop_requested;
-    if (watch.timed_out) {
-        rex_error_set(err, REX_ERR_TIMEOUT, "shell start timed out");
-        rex_os2_kill_process_tree(*pid_out);
-        reap_pid(*pid_out);
-        goto done;
-    }
     *stdin_write_out = stdin_write;
     *output_read_out = output_read;
     stdin_write = REX_OS2_NO_HANDLE;
     output_read = REX_OS2_NO_HANDLE;
+    start_out->status_read = status_read;
+    status_read = REX_OS2_NO_HANDLE;
+    start_out->done = watch_done;
+    start_out->tid = watch_tid;
+    start_out->started = watch_started;
+    watch_started = SPAWN_WATCH_DISABLED;
+    watch_done = 0U;
+    watch_tid = -1;
     result = REX_OK;
     goto done;
 
 stop_requested:
     rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested during OS/2 spawn");
     result = REX_ERR_INTERRUPTED;
-    stop_spawn_watch(&watch, watch_done, watch_tid, watch_started);
+    stop_spawn_watch(watch, watch_done, watch_tid, watch_started);
     watch_started = SPAWN_WATCH_DISABLED;
     rex_os2_kill_process_tree(*pid_out);
     rex_os2_close_handle(&request_read);
@@ -1121,7 +1100,7 @@ stop_requested:
     reap_pid(*pid_out);
 
 done:
-    stop_spawn_watch(&watch, watch_done, watch_tid, watch_started);
+    stop_spawn_watch(watch, watch_done, watch_tid, watch_started);
     rex_os2_close_handle(&request_read);
     rex_os2_close_handle(&request_write);
     rex_os2_close_handle(&stdin_client);
@@ -1421,6 +1400,61 @@ static rex_bool write_stdin_pipe(rex_proc *proc, const void *data, ULONG len)
     return REX_TRUE;
 }
 
+static int await_exec(rex_proc *proc)
+{
+    char status[256];
+    ULONG got = 0U;
+    ULONG status_len = 0U;
+    APIRET rc;
+    int started = 0;
+
+    if (proc->start.status_read == REX_OS2_NO_HANDLE) {
+        rex_source_start_failed(proc->source, REX_ERR_IO, 0UL);
+        return 0;
+    }
+    rc = read_spawn_status(proc->start.status_read, status, 1U, &got);
+    if (rc != NO_ERROR || got == 0U) {
+        if (proc->start.watch.timed_out)
+            rex_source_start_failed(proc->source, REX_ERR_TIMEOUT, 0UL);
+        else if (rex_stop_requested())
+            rex_source_start_failed(proc->source, REX_ERR_INTERRUPTED, 0UL);
+        else
+            rex_source_start_failed(proc->source, REX_ERR_INVALID, 0UL);
+    } else if (status[0] == 'K') {
+        rex_source_started(proc->source);
+        started = 1;
+    } else {
+        status_len = 1U;
+        for (;;) {
+            if (status_len >= sizeof(status))
+                break;
+            rc = read_spawn_status(
+                proc->start.status_read,
+                status + status_len,
+                (ULONG)(sizeof(status) - status_len),
+                &got
+            );
+            if (rex_stop_requested() || rc != NO_ERROR || got == 0U)
+                break;
+            status_len += got;
+        }
+        status[(status_len < (ULONG)sizeof(status)) ? status_len : (ULONG)sizeof(status) - 1U] =
+            '\0';
+        if (rex_stop_requested()) {
+            rex_source_start_failed(proc->source, REX_ERR_INTERRUPTED, 0UL);
+        } else {
+            rex_log_line line;
+
+            rex_log_begin(&line, REX_LOG_WARN, "spawn", "helper reported an error");
+            rex_log_str(&line, "message", status[0] == 'E' ? status + 1 : status);
+            rex_log_flush(&line);
+            rex_source_start_failed(proc->source, REX_ERR_INVALID, 0UL);
+        }
+    }
+    start_state_cleanup(&proc->start);
+    return started;
+}
+
 static void reader_main(void *argument)
 {
 #if defined(REX_PLATFORM_OS2)
@@ -1434,6 +1468,8 @@ static void reader_main(void *argument)
 #if defined(REX_PLATFORM_OS2)
     rex_crash_install(&crash_record);
 #endif
+    if (!await_exec(proc))
+        goto done;
     for (;;) {
         rex_block *block = NULL;
         ULONG got = 0U;
@@ -1575,6 +1611,7 @@ static void reader_main(void *argument)
             rex_source_finish(proc->source, REX_ERR_IO, REX_SOURCE_ERROR_READ, (unsigned long)rc);
         break;
     }
+done:
     rex_os2_close_handle(&proc->output_read);
     worker_done(proc);
 #if defined(REX_PLATFORM_OS2)
@@ -1899,6 +1936,9 @@ rex_result rex_spawn(
     rex_source_retain(proc->source);
     proc->stdin_write = REX_OS2_NO_HANDLE;
     proc->output_read = REX_OS2_NO_HANDLE;
+    proc->start.status_read = REX_OS2_NO_HANDLE;
+    proc->start.tid = -1;
+    proc->start.started = SPAWN_WATCH_DISABLED;
     proc->reader_tid = -1;
     proc->writer_tid = -1;
     result = convert_spawn_request(
@@ -1914,7 +1954,7 @@ rex_result rex_spawn(
         free(proc);
         return result;
     }
-    result = spawn_helper(spawner, &converted, &pid, &stdin_write, &output_read, err);
+    result = spawn_helper(spawner, &converted, &pid, &stdin_write, &output_read, &proc->start, err);
     free(converted_command);
     free(converted_workdir);
     free(converted_shell);
@@ -1930,6 +1970,7 @@ rex_result rex_spawn(
     rex_buf_init(&proc->stdin_queue);
     rc = DosCreateMutexSem(NULL, &proc->mutex, 0UL, FALSE);
     if (rc != NO_ERROR) {
+        start_state_cleanup(&proc->start);
         rex_os2_kill_process_tree(pid);
         reap_pid(pid);
         rex_os2_close_handle(&proc->stdin_write);
@@ -1942,6 +1983,7 @@ rex_result rex_spawn(
     rc = DosCreateEventSem(NULL, &proc->stdin_event, 0UL, FALSE);
     if (rc != NO_ERROR) {
         close_mutex(proc->mutex);
+        start_state_cleanup(&proc->start);
         rex_os2_kill_process_tree(pid);
         reap_pid(pid);
         rex_os2_close_handle(&proc->stdin_write);
@@ -1955,6 +1997,7 @@ rex_result rex_spawn(
     if (rc != NO_ERROR) {
         close_event(proc->stdin_event);
         close_mutex(proc->mutex);
+        start_state_cleanup(&proc->start);
         rex_os2_kill_process_tree(pid);
         reap_pid(pid);
         rex_os2_close_handle(&proc->stdin_write);
@@ -2000,6 +2043,7 @@ rex_result rex_spawn(
 
 setup_failed:
     /* No waiter or I/O worker has accepted ownership yet. */
+    start_state_cleanup(&proc->start);
     wait_destroy(proc->wait);
     close_event(proc->threads_done);
     close_event(proc->stdin_event);
@@ -2164,6 +2208,7 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
         port_log(REX_LOG_ERROR, "proc release abandoned");
         return;
     }
+    start_state_cleanup(&proc->start);
     rex_os2_close_handle(&proc->stdin_write);
     rex_os2_close_handle(&proc->output_read);
     rex_buf_free(&proc->stdin_queue);
