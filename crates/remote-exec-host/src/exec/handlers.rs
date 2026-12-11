@@ -840,12 +840,8 @@ mod tests {
             RpcErrorCode::ExecSessionLockTimeout.wire_value()
         );
         drop(held);
-        // Input uses its resolved native source, not LiveSession's legacy
-        // mutable read cursor or its mutex.
-        let held_session = state.sessions.lock("queued").await.unwrap();
         let control = prepare(Duration::from_secs(2)).await.unwrap();
         assert_eq!(control.finish().await.unwrap().daemon_session_id, "queued");
-        drop(held_session);
 
         state.sessions.evict("queued").await.unwrap();
     }

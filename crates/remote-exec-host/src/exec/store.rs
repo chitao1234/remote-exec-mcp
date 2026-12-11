@@ -1,9 +1,7 @@
 use std::collections::HashMap;
-use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex as TableMutex, MutexGuard};
 use std::time::Instant;
 
-use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
 use crate::HostRpcError;
@@ -11,18 +9,13 @@ use remote_exec_proto::rpc::RpcErrorCode;
 
 use super::session::{LiveSession, SessionOutput};
 
-type SharedSession = Arc<Mutex<LiveSession>>;
 const DEFAULT_SESSION_LIMIT: usize = 64;
 const WARNING_THRESHOLD_HEADROOM: usize = 4;
 const CONTROL_QUEUE_LIMIT: u32 = 64;
 
-fn session_matches(entry: &SessionEntry, session: &SharedSession) -> bool {
-    Arc::ptr_eq(&entry.session, session)
-}
-
-#[derive(Clone)]
 struct SessionEntry {
-    session: SharedSession,
+    // Store ownership keeps the process and its Drop cleanup owner alive.
+    _session: LiveSession,
     output: SessionOutput,
     owner: String,
     last_touched_at: Instant,
@@ -120,7 +113,6 @@ pub(crate) enum RetirementMode {
 pub struct InsertOutcome {
     pub crossed_warning_threshold: bool,
     pub warning_threshold: usize,
-    pub lease: SessionLease,
 }
 
 #[cfg(test)]
@@ -136,12 +128,6 @@ impl std::fmt::Display for SessionLimitReached {
 
 #[cfg(test)]
 impl std::error::Error for SessionLimitReached {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionLockError {
-    UnknownSession,
-    TimedOut,
-}
 
 /// Existing resource-owner identity; this value adds no owner registry.
 #[derive(Clone)]
@@ -225,13 +211,6 @@ impl Drop for SessionReservation {
 pub(crate) enum SessionAdmission {
     Reserved(SessionReservation),
     Retiring(ExecSourceRetirement, Option<RetirementWork>),
-}
-
-pub struct SessionLease {
-    inner: Arc<TableMutex<SessionTable>>,
-    session_id: String,
-    session: SharedSession,
-    guard: OwnedMutexGuard<LiveSession>,
 }
 
 impl SessionStore {
@@ -341,11 +320,6 @@ impl SessionStore {
         let warning_threshold = self.warning_threshold();
         let session_id_for_log = session_id.clone();
         let output = session.output_handle();
-        let shared_session = Arc::new(Mutex::new(session));
-        let guard = shared_session
-            .clone()
-            .try_lock_owned()
-            .expect("unpublished session lock");
         let mut table = self.table();
         let sessions = &mut table.sessions;
         let crossed_warning_threshold =
@@ -353,7 +327,7 @@ impl SessionStore {
         sessions.insert(
             session_id.clone(),
             SessionEntry {
-                session: shared_session.clone(),
+                _session: session,
                 output: output.clone(),
                 owner: reservation.owner.clone(),
                 last_touched_at: Instant::now(),
@@ -375,12 +349,6 @@ impl SessionStore {
         InsertOutcome {
             crossed_warning_threshold,
             warning_threshold,
-            lease: SessionLease {
-                inner: self.inner.clone(),
-                session_id,
-                session: shared_session,
-                guard,
-            },
         }
     }
 
@@ -531,24 +499,6 @@ impl SessionStore {
         self.table().pending_count()
     }
 
-    #[cfg(test)]
-    pub async fn eviction_candidate(&self, owner: &str) -> Option<(String, bool)> {
-        let table = self.table();
-        let sessions = &table.sessions;
-        if let Some((id, _)) = sessions
-            .iter()
-            .filter(|(_, entry)| entry.owner == owner && entry.output.state().finished())
-            .min_by_key(|(_, entry)| entry.last_touched_at)
-        {
-            return Some((id.clone(), true));
-        }
-        sessions
-            .iter()
-            .filter(|(_, entry)| entry.owner == owner)
-            .min_by_key(|(_, entry)| entry.last_touched_at)
-            .map(|(id, _)| (id.clone(), false))
-    }
-
     /// Select and claim under the source table lock. Concurrent requests for
     /// this owner wait on the same accepted retirement before claiming more work.
     #[cfg(test)]
@@ -661,64 +611,6 @@ impl SessionStore {
         }
     }
 
-    #[cfg(test)]
-    pub async fn terminate_session(&self, session_id: &str) -> anyhow::Result<bool> {
-        if let Some(output) = self.output(session_id).await {
-            output.stop_process().await?;
-        }
-        let mut session = self
-            .lock_with_timeout(session_id, std::time::Duration::from_secs(5))
-            .await
-            .map_err(|error| {
-                anyhow::anyhow!("failed to lock exec session for capacity eviction: {error:?}")
-            })?;
-        session.terminate().await?;
-        Ok(session
-            .output_handle()
-            .wait_finished(std::time::Duration::from_secs(10))
-            .await)
-    }
-
-    pub async fn lock(&self, session_id: &str) -> Option<SessionLease> {
-        let session = self.table().sessions.get(session_id)?.session.clone();
-        self.lock_if_current(session_id, session).await
-    }
-
-    pub async fn lock_with_timeout(
-        &self,
-        session_id: &str,
-        timeout: std::time::Duration,
-    ) -> Result<SessionLease, SessionLockError> {
-        let session = self
-            .table()
-            .sessions
-            .get(session_id)
-            .map(|entry| entry.session.clone())
-            .ok_or(SessionLockError::UnknownSession)?;
-        self.lock_if_current_with_timeout(session_id, session, timeout)
-            .await
-    }
-
-    #[cfg(test)]
-    async fn retire_if_finished(&self, session_id: &str) -> anyhow::Result<Option<SessionOutput>> {
-        let Some(output) = self.output(session_id).await else {
-            return Ok(None);
-        };
-        let Some(terminal) = output.state().terminal else {
-            return Ok(None);
-        };
-        if let Some((receipt, work)) = self
-            .claim_release(session_id, Some(terminal.final_offset), None)
-            .await?
-        {
-            if let Some(work) = work {
-                self.complete_retirement(work).await;
-            }
-            receipt.wait().await?;
-        }
-        Ok(Some(output))
-    }
-
     pub async fn ids_for_owner(&self, owner: &str) -> Vec<String> {
         self.table()
             .sessions
@@ -752,66 +644,6 @@ impl SessionStore {
         }
     }
 
-    async fn lock_if_current(
-        &self,
-        session_id: &str,
-        session: SharedSession,
-    ) -> Option<SessionLease> {
-        self.lock_if_current_after_guard(session_id, session.clone(), session.lock_owned().await)
-            .await
-    }
-
-    async fn lock_if_current_with_timeout(
-        &self,
-        session_id: &str,
-        session: SharedSession,
-        timeout: std::time::Duration,
-    ) -> Result<SessionLease, SessionLockError> {
-        let guard = tokio::time::timeout(timeout, session.clone().lock_owned())
-            .await
-            .map_err(|_| SessionLockError::TimedOut)?;
-        self.lock_if_current_after_guard(session_id, session, guard)
-            .await
-            .ok_or(SessionLockError::UnknownSession)
-    }
-
-    async fn lock_if_current_after_guard(
-        &self,
-        session_id: &str,
-        session: SharedSession,
-        guard: OwnedMutexGuard<LiveSession>,
-    ) -> Option<SessionLease> {
-        // Recheck the store entry after acquiring the session lock: the session may have been
-        // removed or replaced while we were waiting on the mutex, so the lease is valid only if
-        // the store still points at this exact session instance.
-        let is_current = self
-            .table()
-            .sessions
-            .get(session_id)
-            .is_some_and(|current| session_matches(current, &session));
-        if is_current {
-            self.touch_if_current(session_id, &session).await;
-            Some(SessionLease {
-                inner: self.inner.clone(),
-                session_id: session_id.to_string(),
-                session,
-                guard,
-            })
-        } else {
-            None
-        }
-    }
-
-    async fn touch_if_current(&self, session_id: &str, session: &SharedSession) {
-        let mut table = self.table();
-        let sessions = &mut table.sessions;
-        if let Some(entry) = sessions.get_mut(session_id) {
-            if session_matches(entry, session) {
-                entry.last_touched_at = Instant::now();
-            }
-        }
-    }
-
     fn warning_threshold(&self) -> usize {
         self.limit.saturating_sub(WARNING_THRESHOLD_HEADROOM)
     }
@@ -820,43 +652,6 @@ impl SessionStore {
 impl Default for SessionStore {
     fn default() -> Self {
         Self::new(DEFAULT_SESSION_LIMIT)
-    }
-}
-
-impl SessionLease {
-    pub async fn retire(self) -> bool {
-        let mut table = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let sessions = &mut table.sessions;
-        let is_current = sessions
-            .get(&self.session_id)
-            .is_some_and(|current| session_matches(current, &self.session));
-        if is_current {
-            if let Some(entry) = sessions.remove(&self.session_id) {
-                entry.removed.cancel();
-            }
-            tracing::info!(
-                session_id = %self.session_id,
-                open_sessions = sessions.len(),
-                "retired exec session"
-            );
-            true
-        } else {
-            false
-        }
-    }
-}
-
-impl Deref for SessionLease {
-    type Target = LiveSession;
-
-    fn deref(&self) -> &Self::Target {
-        &self.guard
-    }
-}
-
-impl DerefMut for SessionLease {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.guard
     }
 }
 
