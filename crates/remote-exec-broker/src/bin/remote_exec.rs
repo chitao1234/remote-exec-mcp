@@ -737,11 +737,11 @@ async fn run_command(client: &RemoteExecClient, command: Command, json: bool) ->
 async fn run_admin(connection: Connection, args: AdminCommandArgs, json: bool) -> CliResult<u8> {
     use remote_exec_broker::admin::{AdminCommand, PASSWORD_ENV};
 
-    if matches!(&connection, Connection::Config { .. }) {
+    let Connection::StreamableHttp { url } = connection else {
         return Err(CliError::usage(anyhow::anyhow!(
             "admin commands over the CLI require --broker-url; send the admin custom request through an active stdio MCP session"
         )));
-    }
+    };
 
     let command = match args {
         AdminCommandArgs::Status => AdminCommand::Status,
@@ -756,7 +756,7 @@ async fn run_admin(connection: Connection, args: AdminCommandArgs, json: bool) -
         },
     };
     let password = std::env::var(PASSWORD_ENV).ok();
-    let response = RemoteExecClient::admin(connection, password.as_deref(), command)
+    let response = RemoteExecClient::admin(&url, password.as_deref(), command)
         .await
         .map_err(CliError::connection)?;
     emit_admin_response(&response, json).map_err(CliError::usage)?;
@@ -960,7 +960,11 @@ async fn run_transfer_files(
         .context("resolving the current directory for local transfer paths")
         .map_err(CliError::usage)?;
     let input = transfer_files_input(args, &targets, Some(&local_cwd)).map_err(CliError::usage)?;
-    call_and_emit(client, "transfer_files", &input, json).await
+    let response = client
+        .call_tool("transfer_files", &input)
+        .await
+        .map_err(CliError::connection)?;
+    emit_and_status(&response, json)
 }
 
 async fn run_forward_ports(

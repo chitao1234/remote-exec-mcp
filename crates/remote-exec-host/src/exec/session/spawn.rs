@@ -185,11 +185,6 @@ fn open_replay(replay_root: &ReplayRoot) -> anyhow::Result<ReplayLog> {
     replay_root.open().context("failed to open exec replay log")
 }
 
-#[cfg(windows)]
-pub async fn windows_pty_debug_report(cmd: &SpawnCommand, cwd: &std::path::Path) -> String {
-    super::windows::debug_report(cmd, cwd).await
-}
-
 pub(super) fn spawn_pty(
     cmd: &SpawnCommand,
     cwd: &std::path::Path,

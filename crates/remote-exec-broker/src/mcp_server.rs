@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::request_context::RequestContext;
+use crate::request_context::{RequestContext, RequestContextSnapshot};
 use crate::tools::registry::BrokerTool;
 use remote_exec_proto::error::Error;
 use remote_exec_proto::rpc::RpcErrorCode;
@@ -107,19 +107,27 @@ impl ToolCallOutput {
 }
 
 pub fn tool_error(error: Error, include_structured_content: bool) -> CallToolResult {
-    let context = crate::request_context::current();
-    let error = render_tool_error(error, context.as_ref());
-    let mut result = error_content(error.render_text(), context.as_ref());
+    format_domain_error(
+        error,
+        include_structured_content,
+        crate::request_context::current().as_ref(),
+    )
+}
+
+fn format_domain_error(
+    error: Error,
+    include_structured_content: bool,
+    context: Option<&RequestContextSnapshot>,
+) -> CallToolResult {
+    let error = render_tool_error(error, context);
+    let mut result = error_content(error.render_text(), context);
     if include_structured_content {
         result.structured_content = Some(serde_json::json!({ "error": error }));
     }
     result
 }
 
-fn render_tool_error(
-    error: Error,
-    context: Option<&crate::request_context::RequestContextSnapshot>,
-) -> Error {
+fn render_tool_error(error: Error, context: Option<&RequestContextSnapshot>) -> Error {
     let mut error = crate::error_context::render(error);
     if let Some(context) = context {
         error.operation = Some(context.tool().to_string());
@@ -133,10 +141,7 @@ fn render_tool_error(
     error
 }
 
-fn error_content(
-    text: String,
-    context: Option<&crate::request_context::RequestContextSnapshot>,
-) -> CallToolResult {
+fn error_content(text: String, context: Option<&RequestContextSnapshot>) -> CallToolResult {
     let text = match context {
         Some(context) => format_correlated_error(&text, context),
         None => text,
@@ -147,19 +152,20 @@ fn error_content(
 fn format_tool_error_without_logging(
     err: anyhow::Error,
     include_structured_content: bool,
+    context: Option<&RequestContextSnapshot>,
 ) -> CallToolResult {
     if let Some(failure) = crate::error_context::transfer_failure(&err) {
-        return format_transfer_failure(failure, include_structured_content);
+        return format_transfer_failure(failure, include_structured_content, context);
     }
-    tool_error(extract_error(&err), include_structured_content)
+    format_domain_error(extract_error(&err), include_structured_content, context)
 }
 
 fn format_transfer_failure(
     failure: remote_exec_proto::transfer::TransferFailure,
     include_structured_content: bool,
+    context: Option<&RequestContextSnapshot>,
 ) -> CallToolResult {
-    let context = crate::request_context::current();
-    let error = render_tool_error(failure.cause, context.as_ref());
+    let error = render_tool_error(failure.cause, context);
     let cleanup_error = failure.cleanup_error.map(crate::error_context::render);
     let mut text = error.render_text();
     text.push('\n');
@@ -168,7 +174,7 @@ fn format_transfer_failure(
         text.push_str("\nBroker cleanup failed: ");
         text.push_str(&cleanup.render_text());
     }
-    let mut result = error_content(text, context.as_ref());
+    let mut result = error_content(text, context);
     if include_structured_content {
         result.structured_content = Some(serde_json::json!({
             "error": error,
@@ -329,7 +335,9 @@ pub(crate) async fn finish_scoped_tool_call_named(
 
         match result {
             Ok(output) => output.into_call_tool_result(include_structured_content),
-            Err(err) => format_tool_error_without_logging(err, include_structured_content),
+            Err(err) => {
+                format_tool_error_without_logging(err, include_structured_content, Some(&snapshot))
+            }
         }
     })
     .await
@@ -716,6 +724,7 @@ mod tests {
             error_text(format_tool_error_without_logging(
                 anyhow::anyhow!("daemon unavailable"),
                 true,
+                crate::request_context::current().as_ref(),
             ))
         })
         .await;
@@ -737,6 +746,7 @@ mod tests {
             error_text(format_tool_error_without_logging(
                 anyhow::anyhow!("bad list"),
                 true,
+                crate::request_context::current().as_ref(),
             ))
         })
         .await;
@@ -821,6 +831,7 @@ mod tests {
             format_tool_error_without_logging(
                 anyhow::Error::new(error).context("write_stdin failed"),
                 true,
+                crate::request_context::current().as_ref(),
             )
         })
         .await;

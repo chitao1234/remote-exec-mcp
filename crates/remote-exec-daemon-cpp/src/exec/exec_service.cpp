@@ -940,30 +940,12 @@ void ExecService::write_input_async(
                 work->carry.clear();
             }
             std::size_t valid = 0U;
-            while (valid < bytes.size()) {
-                const auto lead = static_cast<unsigned char>(bytes[valid]);
-                const auto width = utf8_text::sequence_length(lead);
-                if (!width)
-                    throw ExecRequestFailure(
-                        remote_exec::contract::RpcErrorCode::BadRequest,
-                        "exec input is not valid UTF-8",
-                        "stdin_utf8"
-                    );
-                for (std::size_t i = 1U; i < width && valid + i < bytes.size(); ++i)
-                    if (!utf8_text::is_valid_sequence_byte(
-                            lead,
-                            i,
-                            static_cast<unsigned char>(bytes[valid + i])
-                        ))
-                        throw ExecRequestFailure(
-                            remote_exec::contract::RpcErrorCode::BadRequest,
-                            "exec input is not valid UTF-8",
-                            "stdin_utf8"
-                        );
-                if (width > bytes.size() - valid)
-                    break;
-                valid += width;
-            }
+            if (!utf8_text::valid_prefix(bytes.data(), bytes.size(), &valid))
+                throw ExecRequestFailure(
+                    remote_exec::contract::RpcErrorCode::BadRequest,
+                    "exec input is not valid UTF-8",
+                    "stdin_utf8"
+                );
             work->carry.assign(bytes, valid, bytes.size() - valid);
             auto& chars = work->prepared->chars;
             chars.clear();

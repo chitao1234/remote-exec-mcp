@@ -699,7 +699,6 @@ void ExportStream::start_entry(const std::string& relative) {
 
 bool ExportStream::next(ExportStep* step, std::string* error) {
     (void)error;
-    check_stop(export_request_.stop);
     if (complete_) {
         return false;
     }

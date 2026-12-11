@@ -627,7 +627,6 @@ impl<S> Framed<S> {
         data: Bytes,
     ) -> Result<(), FrameError> {
         check_message_minor(message.kind(), self.protocol_minor())?;
-        check_message_minor(MessageKind::RawData, self.protocol_minor())?;
         let mut prefix = remote_exec_proto::envelope::encode_frame(message.kind(), message.body())
             .map_err(FrameError::Encode)?;
         prefix.extend(encode_header(MessageKind::RawData, data.len()).map_err(FrameError::Encode)?);

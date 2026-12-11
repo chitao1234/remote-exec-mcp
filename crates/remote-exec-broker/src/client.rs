@@ -70,33 +70,24 @@ impl RemoteExecClient {
     }
 
     pub async fn admin(
-        connection: Connection,
+        url: &str,
         password: Option<&str>,
         command: crate::admin::AdminCommand,
     ) -> anyhow::Result<crate::admin::AdminResponse> {
-        match connection {
-            Connection::Config { .. } => anyhow::bail!(
-                "--broker-config cannot attach to an active stdio MCP session; send the admin custom request through that session or use --broker-url"
-            ),
-            Connection::StreamableHttp { url } => {
-                let mut service = connect_streamable_http_service(&url, password).await?;
-                let params = crate::admin::AdminRequest {
-                    command,
-                    password: None,
-                };
-                let request = ClientRequest::CustomRequest(CustomRequest::new(
-                    crate::admin::CUSTOM_METHOD,
-                    Some(serde_json::to_value(params)?),
-                ));
-                let result = service.send_request(request).await?;
-                service.close().await?;
-                match result {
-                    ServerResult::CustomResult(CustomResult(value)) => {
-                        Ok(serde_json::from_value(value)?)
-                    }
-                    _ => anyhow::bail!("broker returned an unexpected admin response"),
-                }
-            }
+        let mut service = connect_streamable_http_service(url, password).await?;
+        let params = crate::admin::AdminRequest {
+            command,
+            password: None,
+        };
+        let request = ClientRequest::CustomRequest(CustomRequest::new(
+            crate::admin::CUSTOM_METHOD,
+            Some(serde_json::to_value(params)?),
+        ));
+        let result = service.send_request(request).await?;
+        service.close().await?;
+        match result {
+            ServerResult::CustomResult(CustomResult(value)) => Ok(serde_json::from_value(value)?),
+            _ => anyhow::bail!("broker returned an unexpected admin response"),
         }
     }
 

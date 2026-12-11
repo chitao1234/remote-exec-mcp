@@ -1291,8 +1291,6 @@ void MuxSession::on_rpc_timeout(std::uint32_t stream_id, const EventLoop::TimerK
         return;
     }
     cancel_forward_request(stream_id);
-    cancel_file_write(stream_id);
-    cancel_exec_input(stream_id);
     if (streams_[stream_id].interest)
         streams_[stream_id].interest->cancel();
     send_error(

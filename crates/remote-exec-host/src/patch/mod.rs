@@ -233,13 +233,7 @@ async fn add_file(
                     TextEncoding::Utf8
                 } else {
                     let mut original = authority.open_read(&resolved_path).await?;
-                    crate::text_file::probe_file_encoding(
-                        &mut original,
-                        true,
-                        MAX_PATCH_FILE_BYTES,
-                        None,
-                    )
-                    .await?
+                    crate::text_file::probe_file_encoding(&mut original, None).await?
                 }
             }
             Ok(_) => {

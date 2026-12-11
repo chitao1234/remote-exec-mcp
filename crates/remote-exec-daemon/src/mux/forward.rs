@@ -1,13 +1,11 @@
 //! Daemon-side yamux forwarding.
 
 use anyhow::Context as _;
-use futures_util::FutureExt;
 use remote_exec_proto::generated::messages::message as msg;
 use remote_exec_proto::message_codec;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
-use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
@@ -548,11 +546,7 @@ impl ForwardManager {
         let (bound_endpoint, listener) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(cancelled_registration()),
-            prepared = AssertUnwindSafe(prepare).catch_unwind() => match prepared {
-                Ok(result) => result?,
-                Err(payload) => return Err(DomainError::internal(RpcErrorCode::Internal,
-                    format!("forward preparation panicked: {}", remote_exec_util::panic_message(payload.as_ref())))),
-            },
+            prepared = prepare => prepared?,
         };
         let mut state = entry.state();
         if cancel.is_cancelled() || !matches!(&*state, ForwardState::Opening(_)) {
@@ -1981,19 +1975,23 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn preparation_panic_delivers_failure_and_releases_its_owned_slot() {
+    async fn preparation_panic_releases_its_owned_slot() {
         let manager = manager(1);
+        let task_manager = manager.clone();
         let error = tokio::time::timeout(
             Duration::from_secs(1),
-            manager.register_with(registration("panicked", ForwardRole::Listen), async {
-                panic!("accepted forward preparation panic");
+            tokio::spawn(async move {
+                task_manager
+                    .register_with(registration("panicked", ForwardRole::Listen), async {
+                        panic!("accepted forward preparation panic");
+                    })
+                    .await
             }),
         )
         .await
         .expect("accepted preparation must complete after panic")
         .unwrap_err();
-        assert_eq!(error.code.as_str(), RpcErrorCode::Internal.wire_value());
-        assert!(error.message.contains("accepted forward preparation panic"));
+        assert!(error.is_panic());
         let entry = manager
             .registry
             .entries

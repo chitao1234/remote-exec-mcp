@@ -538,20 +538,12 @@ pub(crate) async fn detect_file_encoding(
 }
 
 /// Select the encoding for a full replacement. Only the sampled source needs
-/// validation when autodetection is enabled, since its contents will be discarded.
+/// validation because the old contents will be discarded.
 pub(crate) async fn probe_file_encoding(
     file: &mut tokio::fs::File,
-    allow_autodetect: bool,
-    max_bytes: u64,
     cancel: Option<&CancellationToken>,
 ) -> Result<TextEncoding, TextFileError> {
     check_probe_cancel(cancel)?;
-    if !allow_autodetect {
-        file.rewind().await.map_err(TextFileError::Io)?;
-        decode_validated_reader(file, UTF_8, 0, max_bytes, cancel, true, |_| {}).await?;
-        file.rewind().await.map_err(TextFileError::Io)?;
-        return Ok(TextEncoding::Utf8);
-    }
     let sample = read_encoding_sample(file).await?;
     check_probe_cancel(cancel)?;
     let eof = sample.len() < ENCODING_SAMPLE_BYTES;
@@ -1125,9 +1117,7 @@ mod tests {
         ] {
             tokio::fs::write(&path, text.as_bytes()).await.unwrap();
             let mut file = tokio::fs::File::open(&path).await.unwrap();
-            let encoding = probe_file_encoding(&mut file, true, u64::MAX, None)
-                .await
-                .unwrap();
+            let encoding = probe_file_encoding(&mut file, None).await.unwrap();
             assert!(matches!(encoding, TextEncoding::Utf8));
             let mut prefix = [0; 3];
             file.read_exact(&mut prefix).await.unwrap();
@@ -1152,9 +1142,7 @@ mod tests {
             // This also forces code points across physical reads, independent
             // of whether the filesystem would normally return a full block.
             file.set_max_buf_size(7);
-            let detected = probe_file_encoding(&mut file, true, bytes.len() as u64, None)
-                .await
-                .unwrap();
+            let detected = probe_file_encoding(&mut file, None).await.unwrap();
             let expected = TextFile::from_bytes(bytes, true).unwrap();
             assert_eq!(
                 detected.encode_content(&text).unwrap(),
@@ -1164,32 +1152,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn strict_probe_rejects_binary_truncated_limit_and_disabled_detection() {
+    async fn strict_probe_rejects_binary_and_truncated_text() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("source");
-        for (bytes, autodetect, limit) in [
-            (vec![0xff, 0, 0xfe, 1, 0xfd, 2], true, 128),
-            (vec![0xff, 0xfe, b'x'], true, 128),
-            (
-                encode_text_for_encoding(SHIFT_JIS, "価格\n").unwrap(),
-                false,
-                128,
-            ),
-            (b"ordinary utf8".to_vec(), false, 4),
-        ] {
+        for bytes in [vec![0xff, 0, 0xfe, 1, 0xfd, 2], vec![0xff, 0xfe, b'x']] {
             tokio::fs::write(&path, bytes).await.unwrap();
             let mut file = tokio::fs::File::open(&path).await.unwrap();
-            assert!(
-                probe_file_encoding(&mut file, autodetect, limit, None)
-                    .await
-                    .is_err()
-            );
+            assert!(probe_file_encoding(&mut file, None).await.is_err());
         }
         let cancel = tokio_util::sync::CancellationToken::new();
         cancel.cancel();
         let mut file = tokio::fs::File::open(&path).await.unwrap();
         assert!(
-            matches!(probe_file_encoding(&mut file, true, 128, Some(&cancel)).await,
+            matches!(probe_file_encoding(&mut file, Some(&cancel)).await,
             Err(TextFileError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted)
         );
     }
@@ -1269,9 +1244,7 @@ mod tests {
         tokio::fs::write(&path, &original).await.unwrap();
         let mut file = tokio::fs::File::open(&path).await.unwrap();
         file.set_max_buf_size(7);
-        let encoding = probe_file_encoding(&mut file, true, u64::MAX, None)
-            .await
-            .unwrap();
+        let encoding = probe_file_encoding(&mut file, None).await.unwrap();
         assert!(
             matches!(encoding, TextEncoding::Detected { encoding, .. } if encoding == ISO_2022_JP)
         );
@@ -1326,9 +1299,7 @@ mod tests {
         tokio::fs::write(&path, &original).await.unwrap();
         let mut file = tokio::fs::File::open(&path).await.unwrap();
         file.set_max_buf_size(1);
-        let detected = probe_file_encoding(&mut file, true, original.len() as u64, None)
-            .await
-            .unwrap();
+        let detected = probe_file_encoding(&mut file, None).await.unwrap();
         assert!(
             matches!(&detected, TextEncoding::Detected { encoding, .. } if *encoding == GB18030)
         );

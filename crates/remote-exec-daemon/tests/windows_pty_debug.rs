@@ -155,20 +155,8 @@ fn raw_portable_pty_smoke(
 #[cfg(windows)]
 #[tokio::test]
 #[ignore = "manual Windows PTY diagnostics"]
-async fn windows_pty_debug_report_prints_backend_diagnostics() {
+async fn raw_windows_pty_backend_diagnostics() {
     let tempdir = tempfile::tempdir().unwrap();
-    let cmd = vec![
-        "cmd.exe".to_string(),
-        "/D".to_string(),
-        "/C".to_string(),
-        "echo hello & ping -n 30 127.0.0.1 >nul".to_string(),
-    ];
-    let spawn_cmd = remote_exec_daemon::exec::session::SpawnCommand::from_argv(&cmd).unwrap();
-
-    let report =
-        remote_exec_daemon::exec::session::windows_pty_debug_report(&spawn_cmd, tempdir.path())
-            .await;
-
     let normalized_env = [
         ("NO_COLOR", "1"),
         ("TERM", "dumb"),
@@ -180,7 +168,6 @@ async fn windows_pty_debug_report_prints_backend_diagnostics() {
     ];
     let env_removals = ["LANG", "LC_CTYPE", "LC_ALL"];
 
-    println!("{report}");
     println!(
         "raw portable-pty baseline: {}",
         raw_portable_pty_smoke(None, &[], &[], false, 300, false)
@@ -284,5 +271,4 @@ async fn windows_pty_debug_report_prints_backend_diagnostics() {
             .await;
         println!("daemon exec_write response: {poll:#?}");
     }
-    assert!(report.contains("Windows PTY diagnostics"));
 }

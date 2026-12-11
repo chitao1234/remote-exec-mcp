@@ -276,7 +276,6 @@ fn build_single_daemon_spec(
             .map(|san| parse_subject_alt_name(san))
             .collect::<anyhow::Result<Vec<_>>>()?;
     }
-    daemon.validate()?;
     Ok(daemon)
 }
 

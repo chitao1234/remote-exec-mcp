@@ -376,7 +376,7 @@ pub async fn open_file_write_cancellable(
             .open_read(&resolved)
             .await
             .map_err(|err| text_read_error(resolved.path(), TextFileError::Io(err)))?;
-        probe_file_encoding(&mut original, true, max_bytes, cancel)
+        probe_file_encoding(&mut original, cancel)
             .await
             .map_err(|err| text_read_error(resolved.path(), err))?
     };
