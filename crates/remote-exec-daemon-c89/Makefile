@@ -55,7 +55,8 @@ FS_SRCS = src/port/posix/fs_posix.c
 NET_SRCS = src/net/net_posix.c
 STOP_SRCS = src/port/posix/stop_posix.c
 NATIVE_SRCS = src/port/posix/native_posix.c
-PORT_SRCS = src/port/posix/port_posix.c src/port/posix/loop_posix.c \
+PORT_SRCS = src/port/posix/process_posix.c src/port/posix/loop_posix.c \
+	src/port/posix/platform_posix.c src/port/posix/time_posix.c \
 	$(NATIVE_SRCS) src/core/mutex_posix.c $(STOP_SRCS)
 ENC_SRCS =
 PEER_PROFILE = port-test
@@ -85,7 +86,9 @@ FS_SRCS = src/port/os2/fs_os2.c
 NET_SRCS = src/net/net_os2.c
 STOP_SRCS = src/port/os2/stop_os2.c
 NATIVE_SRCS = src/port/os2/native_os2.c
-PORT_SRCS = src/port/os2/port_os2.c src/port/os2/helper_os2.c \
+PORT_SRCS = src/port/os2/process_os2.c src/port/os2/helper_os2.c \
+	src/port/os2/loop_os2.c src/port/os2/pipe_os2.c \
+	src/port/os2/platform_os2.c src/port/os2/time_os2.c \
 	$(NATIVE_SRCS) src/core/mutex_os2.c $(STOP_SRCS)
 ENC_SRCS = src/port/os2/encoding_os2.c
 PEER_PROFILE = os2-test
@@ -218,8 +221,7 @@ POSIX_PORT_TEST_SRCS = \
 	src/core/log.c \
 	src/core/text.c \
 	src/core/utf8.c \
-	src/port/posix/port_posix.c src/port/posix/loop_posix.c src/port/posix/native_posix.c \
-	$(STOP_SRCS)
+	$(PORT_SRCS)
 
 MAIN_CLI_TEST_SRCS = tests/test_main_cli.c src/core/source.c src/core/time.c \
 	src/core/error.c src/core/buf.c src/core/text.c src/core/block.c src/core/log.c src/core/crash.c \
@@ -491,8 +493,7 @@ OS2_PORT_TEST_SRCS = tests/test_os2_port.c src/core/source.c src/core/time.c \
 	tests/test_port_shared.c \
 	src/core/error.c src/core/buf.c src/core/text.c src/core/block.c src/core/log.c \
 	src/core/crash.c src/core/utf8.c src/core/mutex_os2.c src/core/core.c src/core/config.c \
-	src/port/os2/fs_os2.c src/port/os2/port_os2.c src/port/os2/helper_os2.c \
-	src/port/os2/native_os2.c src/port/os2/encoding_os2.c
+	src/port/os2/fs_os2.c $(PORT_SRCS) src/port/os2/encoding_os2.c
 OS2_PORT_OBJS = $(patsubst %.c,$(OBJ_DIR)/port-test/%.o,\
 	$(filter-out $(OS2_PORT_HOOK_SRCS),$(OS2_PORT_TEST_SRCS))) \
 	$(patsubst %.c,$(OBJ_DIR)/os2-test/%.o,$(OS2_PORT_HOOK_SRCS))

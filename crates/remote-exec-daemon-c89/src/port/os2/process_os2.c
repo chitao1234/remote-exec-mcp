@@ -22,14 +22,10 @@
 #include "rex/rex_utf8.h"
 #include "helper_os2_internal.h"
 #include "native_os2_internal.h"
+#include "pipe_os2_internal.h"
 
 /* Stack painting across the peer suite peaked near 4 KiB in the reader
    thread; keep the normal thread stack with room to spare. */
-#define REX_OS2_THREAD_STACK (64U * 1024U)
-#define REX_OS2_PIPE_BYTES 4096U
-#define REX_OS2_OUTPUT_BYTES 16384U
-#define REX_OS2_WAIT_SLICE 100U
-#define REX_OS2_PIPE_NAME_BYTES 64U
 
 typedef enum {
     EXACT_IO_OK = 0,
@@ -65,28 +61,14 @@ void rex_spawn_test_fail_watchdog(int enabled)
     test_fail_watchdog = enabled;
 }
 
-static int test_fail_loop_event;
 static int test_fail_spawner_mutex;
-static int test_fail_api;
 static int test_fail_waiter;
 static int test_interrupt_api;
 static unsigned test_interrupt_count;
 
-void rex_os2_test_fail_loop_event(int enabled)
-{
-    test_fail_loop_event = enabled;
-}
-
 void rex_os2_test_fail_spawner_mutex(int enabled)
 {
     test_fail_spawner_mutex = enabled;
-}
-
-void rex_os2_test_fail_api(int which)
-{
-    test_fail_api = which;
-    rex_os2_helper_test_fail_api(which);
-    rex_os2_native_test_fail_api(which);
 }
 
 void rex_os2_test_fail_waiter(int enabled)
@@ -107,7 +89,6 @@ unsigned rex_os2_test_interrupt_count(void)
 
 #endif
 
-static void wait_thread(TID *tid);
 static void port_log(rex_log_level level, const char *message);
 static void port_log_pid(rex_log_level level, const char *message, unsigned long pid);
 
@@ -135,40 +116,6 @@ static void spawn_watchdog(void *argument)
 
 static char spawn_error_text[160];
 static char port_error_text[160];
-
-static void format_os2_error(char *out, rex_size capacity, const char *prefix, unsigned long code)
-{
-    rex_text text;
-    rex_text_init(&text, out, capacity);
-    if (!rex_text_append(&text, prefix) || !rex_text_append_ulong(&text, code)
-        || !rex_text_append(&text, ")"))
-        out[0] = '\0';
-}
-
-static void format_os2_error_pair(
-    char *out,
-    rex_size capacity,
-    const char *prefix,
-    unsigned long first,
-    unsigned long second
-)
-{
-    rex_text text;
-    rex_text_init(&text, out, capacity);
-    if (!rex_text_append(&text, prefix) || !rex_text_append_ulong(&text, first)
-        || !rex_text_append(&text, "/") || !rex_text_append_ulong(&text, second)
-        || !rex_text_append(&text, ")"))
-        out[0] = '\0';
-}
-
-struct rex_loop {
-    rex_source_queue sources;
-    HEV wake;
-    rex_bool handles_valid;
-    TID owner_tid;
-    rex_loop_reaper_fn reaper;
-    void *reaper_ctx;
-};
 
 struct rex_spawner {
     HMTX spawn_mutex;
@@ -215,74 +162,6 @@ struct rex_proc {
     rex_bool output_finish;
 };
 
-static void wait_thread(TID *tid)
-{
-    APIRET rc = DosWaitThread(tid, DCWW_WAIT);
-
-    if (rc != NO_ERROR)
-        rex_os2_log_failure(__FILE__, __LINE__, "DosWaitThread", rc, (unsigned long)*tid);
-}
-
-static TID current_tid(void)
-{
-    PTIB tib;
-    PPIB pib;
-
-    if (DosGetInfoBlocks(&tib, &pib) != NO_ERROR)
-        return (TID)0;
-    return (TID)tib->tib_ptib2->tib2_ultid;
-}
-
-static APIRET lock_mutex(HMTX mutex)
-{
-    APIRET rc;
-
-    do {
-        rc = DosRequestMutexSem(mutex, SEM_INDEFINITE_WAIT);
-    } while (rc == ERROR_INTERRUPT);
-    return rc;
-}
-
-static void release_mutex(HMTX mutex)
-{
-    APIRET rc = DosReleaseMutexSem(mutex);
-
-    if (rc != NO_ERROR)
-        rex_os2_log_failure(__FILE__, __LINE__, "DosReleaseMutexSem", rc, (unsigned long)mutex);
-}
-
-static void post_event(HEV event)
-{
-    APIRET rc = DosPostEventSem(event);
-
-    if (rc != NO_ERROR && rc != ERROR_ALREADY_POSTED)
-        rex_os2_log_failure(__FILE__, __LINE__, "DosPostEventSem", rc, (unsigned long)event);
-}
-
-static void close_mutex(HMTX mutex)
-{
-    APIRET rc = DosCloseMutexSem(mutex);
-
-    if (rc != NO_ERROR)
-        rex_os2_log_failure(__FILE__, __LINE__, "DosCloseMutexSem", rc, (unsigned long)mutex);
-}
-
-static void close_event(HEV event)
-{
-    APIRET rc = DosCloseEventSem(event);
-
-    if (rc != NO_ERROR)
-        rex_os2_log_failure(__FILE__, __LINE__, "DosCloseEventSem", rc, (unsigned long)event);
-}
-
-static void disconnect_pipe(HPIPE pipe)
-{
-    APIRET rc = DosDisConnectNPipe(pipe);
-
-    if (rc != NO_ERROR && rc != ERROR_PIPE_NOT_CONNECTED)
-        rex_os2_log_failure(__FILE__, __LINE__, "DosDisConnectNPipe", rc, (unsigned long)pipe);
-}
-
 static void reap_pid(PID pid)
 {
     RESULTCODES result_codes;
@@ -295,7 +174,7 @@ static void reap_pid(PID pid)
         APIRET rc;
 
 #if defined(REX_OS2_TEST)
-        if (test_fail_api == REX_OS2_TEST_FAIL_WAIT_CHILD)
+        if (rex_os2_test_fail_api_value() == REX_OS2_TEST_FAIL_WAIT_CHILD)
             rc = ERROR_INVALID_HANDLE;
         else
 #endif
@@ -328,11 +207,11 @@ static rex_bool proc_stopping(rex_proc *proc)
     rex_bool stopping = REX_FALSE;
     APIRET rc;
 
-    rc = lock_mutex(proc->mutex);
+    rc = rex_os2_lock_mutex(proc->mutex);
     if (rc != NO_ERROR)
         return REX_TRUE;
     stopping = proc->stopping;
-    release_mutex(proc->mutex);
+    rex_os2_release_mutex(proc->mutex);
     return stopping;
 }
 
@@ -342,9 +221,9 @@ static rex_bool proc_output_finish(rex_proc *proc)
 {
     rex_bool finish = REX_FALSE;
 
-    if (lock_mutex(proc->mutex) == NO_ERROR) {
+    if (rex_os2_lock_mutex(proc->mutex) == NO_ERROR) {
         finish = proc->output_finish;
-        release_mutex(proc->mutex);
+        rex_os2_release_mutex(proc->mutex);
     }
     return finish;
 }
@@ -353,21 +232,21 @@ void rex_proc_finish_output(rex_proc *proc)
 {
     if (proc == NULL)
         return;
-    if (lock_mutex(proc->mutex) == NO_ERROR) {
+    if (rex_os2_lock_mutex(proc->mutex) == NO_ERROR) {
         proc->output_finish = REX_TRUE;
-        release_mutex(proc->mutex);
+        rex_os2_release_mutex(proc->mutex);
     }
 }
 
 static void worker_done(rex_proc *proc)
 {
-    if (lock_mutex(proc->mutex) == NO_ERROR) {
+    if (rex_os2_lock_mutex(proc->mutex) == NO_ERROR) {
         if (proc->workers_running > 0U) {
             --proc->workers_running;
             if (proc->workers_running == 0U)
-                post_event(proc->threads_done);
+                rex_os2_post_event(proc->threads_done);
         }
-        release_mutex(proc->mutex);
+        rex_os2_release_mutex(proc->mutex);
     }
 }
 
@@ -377,10 +256,10 @@ static rex_bool wait_workers(rex_proc *proc)
         rex_bool done;
         APIRET rc;
 
-        if (lock_mutex(proc->mutex) != NO_ERROR)
+        if (rex_os2_lock_mutex(proc->mutex) != NO_ERROR)
             return REX_FALSE;
         done = proc->workers_running == 0U;
-        release_mutex(proc->mutex);
+        rex_os2_release_mutex(proc->mutex);
         if (done)
             return REX_TRUE;
         rc = DosWaitEventSem(proc->threads_done, SEM_INDEFINITE_WAIT);
@@ -405,7 +284,7 @@ static exact_io_result write_exact(HFILE handle, const void *data, ULONG len)
         if (rex_stop_requested())
             return EXACT_IO_INTERRUPTED;
 #if defined(REX_OS2_TEST)
-        if (test_fail_api == REX_OS2_TEST_FAIL_WRITE)
+        if (rex_os2_test_fail_api_value() == REX_OS2_TEST_FAIL_WRITE)
             return EXACT_IO_FAILED;
 #endif
         for (;;) {
@@ -438,25 +317,6 @@ static exact_io_result write_exact(HFILE handle, const void *data, ULONG len)
     return EXACT_IO_OK;
 }
 
-static rex_bool own_module_path(char *path, rex_size capacity, rex_error *err)
-{
-    PTIB tib;
-    PPIB pib;
-    APIRET rc;
-
-    rc = DosGetInfoBlocks(&tib, &pib);
-    if (rc != NO_ERROR) {
-        rex_error_set(err, REX_ERR_IO, "cannot query the daemon module");
-        return REX_FALSE;
-    }
-    rc = DosQueryModuleName((HMODULE)pib->pib_hmte, (ULONG)capacity, path);
-    if (rc != NO_ERROR) {
-        rex_error_set(err, REX_ERR_IO, "cannot query the daemon executable path");
-        return REX_FALSE;
-    }
-    return REX_TRUE;
-}
-
 static int start_spawn_watch(spawn_watch *watch, PID pid, HEV *done, int *tid, ULONG timeout_ms)
 {
     APIRET rc;
@@ -476,13 +336,13 @@ static int start_spawn_watch(spawn_watch *watch, PID pid, HEV *done, int *tid, U
     watch->finished = 0;
     watch->timed_out = 0;
 #if defined(REX_OS2_TEST)
-    if (test_fail_api == REX_OS2_TEST_FAIL_THREAD)
+    if (rex_os2_test_fail_api_value() == REX_OS2_TEST_FAIL_THREAD)
         *tid = -1;
     else
 #endif
         *tid = _beginthread(spawn_watchdog, NULL, REX_OS2_THREAD_STACK, watch);
     if (*tid == -1) {
-        close_event(*done);
+        rex_os2_close_event(*done);
         *done = 0;
         return SPAWN_WATCH_FAILED;
     }
@@ -496,10 +356,10 @@ static void stop_spawn_watch(spawn_watch *watch, HEV done, int tid, int started)
     if (started != SPAWN_WATCH_STARTED)
         return;
     watch->finished = 1;
-    post_event(done);
+    rex_os2_post_event(done);
     thread = (TID)tid;
-    wait_thread(&thread);
-    close_event(done);
+    rex_os2_wait_thread(&thread);
+    rex_os2_close_event(done);
 }
 
 static void start_state_cleanup(spawn_start_state *start)
@@ -509,305 +369,6 @@ static void start_state_cleanup(spawn_start_state *start)
     start->done = 0U;
     start->tid = -1;
     rex_os2_close_handle(&start->status_read);
-}
-
-typedef struct {
-    HPIPE server;
-    APIRET rc;
-    HEV done;
-    HEV started;
-    int cancelled;
-} np_connect_state;
-
-static void np_connect_thread(void *argument)
-{
-    np_connect_state *state = (np_connect_state *)argument;
-
-    state->rc = DosWaitEventSem(state->started, SEM_INDEFINITE_WAIT);
-    if (state->rc == NO_ERROR)
-        state->rc = state->cancelled ? ERROR_INTERRUPT : DosConnectNPipe(state->server);
-    post_event(state->done);
-    _endthread();
-}
-
-typedef struct {
-    char name[REX_OS2_PIPE_NAME_BYTES];
-    HFILE client;
-    APIRET rc;
-    HEV done;
-} np_client_state;
-
-static void np_client_thread(void *argument)
-{
-    np_client_state *state = (np_client_state *)argument;
-    ULONG action = 0U;
-    int attempt;
-
-    for (attempt = 0; attempt < 1000; ++attempt) {
-        state->rc = DosOpen(
-            state->name,
-            &state->client,
-            &action,
-            0UL,
-            FILE_NORMAL,
-            OPEN_ACTION_OPEN_IF_EXISTS,
-            OPEN_SHARE_DENYNONE | OPEN_ACCESS_READWRITE,
-            0UL
-        );
-        if (state->rc == NO_ERROR)
-            break;
-        if (state->rc != ERROR_PIPE_BUSY && state->rc != ERROR_PIPE_NOT_CONNECTED)
-            break;
-        DosSleep(1U);
-    }
-    post_event(state->done);
-    _endthread();
-}
-
-static rex_result
-make_pipe_names(char *stdin_name, char *output_name, rex_size capacity, rex_error *err)
-{
-    static rex_u64 next_sequence;
-    static ULONG process_epoch;
-    PTIB tib;
-    PPIB pib;
-    rex_u64 sequence;
-    ULONG epoch;
-    APIRET rc;
-    APIRET leave_rc;
-    rex_text text;
-
-    rc = DosGetInfoBlocks(&tib, &pib);
-    if (rc == NO_ERROR)
-        rc = DosEnterCritSec();
-    if (rc != NO_ERROR) {
-        rex_error_set(err, REX_ERR_IO, "cannot reserve named pipe identity");
-        return REX_ERR_IO;
-    }
-    /* Loops and their heap addresses can be reused while a detached child
-       still holds an old pipe client. Allocate names for the whole process,
-       independently of loop lifetime and caller tokens. */
-    if (next_sequence == 0U) {
-        rc = DosQuerySysInfo(
-            QSV_MS_COUNT,
-            QSV_MS_COUNT,
-            &process_epoch,
-            (ULONG)sizeof(process_epoch)
-        );
-    }
-    if (next_sequence == (rex_u64)-1) {
-        DosExitCritSec();
-        rex_error_set(err, REX_ERR_INTERNAL, "named pipe identity space exhausted");
-        return REX_ERR_INTERNAL;
-    }
-    sequence = rc == NO_ERROR ? ++next_sequence : 0U;
-    epoch = process_epoch;
-    leave_rc = DosExitCritSec();
-    if (rc != NO_ERROR || leave_rc != NO_ERROR) {
-        rex_error_set(err, REX_ERR_IO, "cannot reserve named pipe identity");
-        return REX_ERR_IO;
-    }
-    rex_text_init(&text, stdin_name, capacity);
-    if (!rex_text_append(&text, "\\pipe\\c89-")
-        || !rex_text_append_hex_ulong(&text, (unsigned long)pib->pib_ulpid, 8U, REX_FALSE)
-        || !rex_text_append_char(&text, '-')
-        || !rex_text_append_hex_ulong(&text, (unsigned long)epoch, 8U, REX_FALSE)
-        || !rex_text_append_char(&text, '-')
-        || !rex_text_append_hex_ulong(&text, (unsigned long)(sequence >> 32U), 8U, REX_FALSE)
-        || !rex_text_append_hex_ulong(&text, (unsigned long)sequence, 8U, REX_FALSE)
-        || !rex_text_append(&text, "-in"))
-        goto name_too_long;
-    rex_text_init(&text, output_name, capacity);
-    if (!rex_text_append(&text, "\\pipe\\c89-")
-        || !rex_text_append_hex_ulong(&text, (unsigned long)pib->pib_ulpid, 8U, REX_FALSE)
-        || !rex_text_append_char(&text, '-')
-        || !rex_text_append_hex_ulong(&text, (unsigned long)epoch, 8U, REX_FALSE)
-        || !rex_text_append_char(&text, '-')
-        || !rex_text_append_hex_ulong(&text, (unsigned long)(sequence >> 32U), 8U, REX_FALSE)
-        || !rex_text_append_hex_ulong(&text, (unsigned long)sequence, 8U, REX_FALSE)
-        || !rex_text_append(&text, "-out"))
-        goto name_too_long;
-    return REX_OK;
-
-name_too_long:
-    rex_error_set(err, REX_ERR_INVALID, "named pipe identity is too long");
-    return REX_ERR_INVALID;
-}
-
-static rex_result create_named_pipe(
-    const char *name,
-    ULONG access,
-    ULONG buffer_size,
-    HPIPE *server_out,
-    HFILE *client_out,
-    rex_error *err
-)
-{
-    HPIPE server = 0U;
-    HFILE client = REX_OS2_NO_HANDLE;
-    HEV done = 0U;
-    HEV started = 0U;
-    HEV client_done = 0U;
-    np_connect_state state;
-    np_client_state client_state;
-    TID thread;
-    TID client_thread;
-    APIRET rc;
-    int tid;
-    int client_tid;
-
-#if defined(REX_OS2_TEST)
-    if (test_fail_api == REX_OS2_TEST_FAIL_CREATE_PIPE)
-        rc = ERROR_NOT_ENOUGH_MEMORY;
-    else
-#endif
-        rc = DosCreateNPipe(
-            (char *)name,
-            &server,
-            access | NP_NOINHERIT,
-            NP_WAIT | NP_TYPE_BYTE | NP_READMODE_BYTE | 1U,
-            buffer_size,
-            buffer_size,
-            0UL
-        );
-    if (rc != NO_ERROR) {
-        rex_text text;
-        rex_text_init(&text, port_error_text, sizeof(port_error_text));
-        (void)rex_text_append(&text, "cannot create named pipe ");
-        (void)rex_text_append(&text, name);
-        (void)rex_text_append(&text, " (error ");
-        (void)rex_text_append_ulong(&text, (unsigned long)rc);
-        (void)rex_text_append(&text, ")");
-        rex_error_set(err, REX_ERR_IO, port_error_text);
-        return REX_ERR_IO;
-    }
-    rc = DosCreateEventSem(NULL, &done, 0UL, FALSE);
-    if (rc != NO_ERROR) {
-        rex_os2_close_handle((HFILE *)&server);
-        format_os2_error(
-            port_error_text,
-            sizeof(port_error_text),
-            "cannot create named pipe event (error ",
-            (unsigned long)rc
-        );
-        rex_error_set(err, REX_ERR_IO, port_error_text);
-        return REX_ERR_IO;
-    }
-    rc = DosCreateEventSem(NULL, &started, 0UL, FALSE);
-    if (rc != NO_ERROR) {
-        close_event(done);
-        rex_os2_close_handle((HFILE *)&server);
-        rex_error_set(err, REX_ERR_IO, "cannot create the named pipe start event");
-        return REX_ERR_IO;
-    }
-    rc = DosCreateEventSem(NULL, &client_done, 0UL, FALSE);
-    if (rc != NO_ERROR) {
-        close_event(started);
-        close_event(done);
-        rex_os2_close_handle((HFILE *)&server);
-        rex_error_set(err, REX_ERR_IO, "cannot create the named pipe client event");
-        return REX_ERR_IO;
-    }
-    memset(&state, 0, sizeof(state));
-    state.server = server;
-    state.done = done;
-    state.started = started;
-    memset(&client_state, 0, sizeof(client_state));
-    strncpy(client_state.name, name, sizeof(client_state.name) - 1U);
-    client_state.client = REX_OS2_NO_HANDLE;
-    client_state.done = client_done;
-#if defined(REX_OS2_TEST)
-    if (test_fail_api == REX_OS2_TEST_FAIL_NP_CONNECT_THREAD)
-        tid = -1;
-    else
-#endif
-        tid = _beginthread(np_connect_thread, NULL, REX_OS2_THREAD_STACK, &state);
-    if (tid == -1) {
-        close_event(started);
-        close_event(client_done);
-        close_event(done);
-        rex_os2_close_handle((HFILE *)&server);
-        rex_error_set(err, REX_ERR_IO, "cannot start named pipe threads");
-        return REX_ERR_IO;
-    }
-#if defined(REX_OS2_TEST)
-    if (test_fail_api == REX_OS2_TEST_FAIL_NP_CLIENT_THREAD)
-        client_tid = -1;
-    else
-#endif
-        client_tid = _beginthread(np_client_thread, NULL, REX_OS2_THREAD_STACK, &client_state);
-    if (client_tid == -1) {
-        state.cancelled = 1;
-        post_event(started);
-        thread = (TID)tid;
-        wait_thread(&thread);
-        close_event(started);
-        close_event(client_done);
-        close_event(done);
-        rex_os2_close_handle((HFILE *)&server);
-        rex_error_set(err, REX_ERR_IO, "cannot start named pipe threads");
-        return REX_ERR_IO;
-    }
-    post_event(started);
-    close_event(started);
-    rc = DosWaitEventSem(client_done, 5000UL);
-    if (rc != NO_ERROR || client_state.rc != NO_ERROR || client_state.client == REX_OS2_NO_HANDLE) {
-        disconnect_pipe(server);
-        rex_os2_close_handle((HFILE *)&server);
-        client_thread = (TID)client_tid;
-        wait_thread(&client_thread);
-        thread = (TID)tid;
-        wait_thread(&thread);
-        close_event(client_done);
-        close_event(done);
-        format_os2_error_pair(
-            port_error_text,
-            sizeof(port_error_text),
-            "cannot open named pipe client (error ",
-            (unsigned long)rc,
-            (unsigned long)client_state.rc
-        );
-        rex_error_set(err, REX_ERR_IO, port_error_text);
-        return REX_ERR_IO;
-    }
-    client = client_state.client;
-    rc = DosWaitEventSem(done, 5000UL);
-    if (rc != NO_ERROR || state.rc != NO_ERROR) {
-        rex_os2_close_handle(&client);
-        disconnect_pipe(server);
-        rex_os2_close_handle((HFILE *)&server);
-        thread = (TID)tid;
-        wait_thread(&thread);
-        close_event(client_done);
-        close_event(done);
-        format_os2_error_pair(
-            port_error_text,
-            sizeof(port_error_text),
-            "cannot connect named pipe (error ",
-            (unsigned long)rc,
-            (unsigned long)state.rc
-        );
-        rex_error_set(err, REX_ERR_IO, port_error_text);
-        return REX_ERR_IO;
-    }
-    close_event(client_done);
-    close_event(done);
-    rc = DosSetNPHState(server, NP_NOWAIT);
-    if (rc != NO_ERROR) {
-        rex_os2_close_handle(&client);
-        rex_os2_close_handle((HFILE *)&server);
-        format_os2_error(
-            port_error_text,
-            sizeof(port_error_text),
-            "cannot set named pipe nonblocking (error ",
-            (unsigned long)rc
-        );
-        rex_error_set(err, REX_ERR_IO, port_error_text);
-        return REX_ERR_IO;
-    }
-    *server_out = server;
-    *client_out = client;
-    return REX_OK;
 }
 
 static APIRET read_spawn_status(HFILE handle, void *buffer, ULONG capacity, ULONG *got)
@@ -893,7 +454,7 @@ static rex_result spawn_helper(
 
     rc = DosRequestMutexSem(spawner->spawn_mutex, SEM_INDEFINITE_WAIT);
     if (rc != NO_ERROR) {
-        format_os2_error(
+        rex_os2_format_error(
             port_error_text,
             sizeof(port_error_text),
             "cannot lock the spawn gate (error ",
@@ -908,13 +469,13 @@ static rex_result spawn_helper(
         result = REX_ERR_INTERRUPTED;
         goto done;
     }
-    if (!own_module_path(module, sizeof(module), err))
+    if (rex_platform_self_path(module, sizeof(module), err) != REX_OK)
         goto done;
     rc = DosCreatePipe(&request_read, &request_write, REX_OS2_PIPE_BYTES);
     if (rc == NO_ERROR)
         rc = DosCreatePipe(&status_read, &status_write, REX_OS2_PIPE_BYTES);
     if (rc != NO_ERROR) {
-        format_os2_error(
+        rex_os2_format_error(
             port_error_text,
             sizeof(port_error_text),
             "cannot create OS/2 process pipes (error ",
@@ -923,10 +484,10 @@ static rex_result spawn_helper(
         rex_error_set(err, REX_ERR_IO, port_error_text);
         goto done;
     }
-    result = make_pipe_names(stdin_name, output_name, sizeof(stdin_name), err);
+    result = rex_os2_make_pipe_names(stdin_name, output_name, sizeof(stdin_name), err);
     if (result != REX_OK)
         goto done;
-    result = create_named_pipe(
+    result = rex_os2_create_named_pipe(
         stdin_name,
         NP_ACCESS_DUPLEX,
         REX_OS2_PIPE_BYTES,
@@ -936,7 +497,7 @@ static rex_result spawn_helper(
     );
     if (result != REX_OK)
         goto done;
-    result = create_named_pipe(
+    result = rex_os2_create_named_pipe(
         output_name,
         NP_ACCESS_DUPLEX,
         REX_OS2_OUTPUT_BYTES,
@@ -993,7 +554,7 @@ static rex_result spawn_helper(
         goto done;
     }
 #if defined(REX_OS2_TEST)
-    if (test_fail_api == REX_OS2_TEST_FAIL_EXEC_PGM)
+    if (rex_os2_test_fail_api_value() == REX_OS2_TEST_FAIL_EXEC_PGM)
         rc = ERROR_NOT_ENOUGH_MEMORY;
     else
 #endif
@@ -1012,7 +573,7 @@ static rex_result spawn_helper(
             result = REX_ERR_INTERRUPTED;
             goto done;
         }
-        format_os2_error(
+        rex_os2_format_error(
             spawn_error_text,
             sizeof(spawn_error_text),
             "cannot start the OS/2 spawn helper (error ",
@@ -1026,7 +587,7 @@ static rex_result spawn_helper(
     rex_os2_close_handle(&stdin_client);
     rex_os2_close_handle(&output_client);
     rex_os2_close_handle(&status_write);
-    release_mutex(spawner->spawn_mutex);
+    rex_os2_release_mutex(spawner->spawn_mutex);
     locked = REX_FALSE;
     memset(watch, 0, sizeof(*watch));
     if (rex_stop_requested())
@@ -1114,69 +675,8 @@ done:
     rex_os2_close_handle(&status_read);
     rex_os2_close_handle(&status_write);
     if (locked)
-        release_mutex(spawner->spawn_mutex);
+        rex_os2_release_mutex(spawner->spawn_mutex);
     return result;
-}
-
-rex_result rex_loop_open(rex_loop **out, rex_error *err)
-{
-    rex_loop *loop;
-    rex_result result;
-    APIRET rc;
-
-    if (out == NULL) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid loop output");
-        return REX_ERR_INVALID;
-    }
-    loop = (rex_loop *)calloc(1U, sizeof(*loop));
-    if (loop == NULL) {
-        rex_error_set(err, REX_ERR_NOMEM, "loop allocation failed");
-        return REX_ERR_NOMEM;
-    }
-    result = rex_source_queue_init(&loop->sources, err);
-    if (result != REX_OK) {
-        free(loop);
-        return result;
-    }
-    rc = DosCreateEventSem(NULL, &loop->wake, 0UL, FALSE);
-#if defined(REX_OS2_TEST)
-    if (test_fail_loop_event)
-        rc = ERROR_NOT_ENOUGH_MEMORY;
-#endif
-    if (rc != NO_ERROR) {
-        rex_source_queue_free(&loop->sources);
-        free(loop);
-        format_os2_error(
-            port_error_text,
-            sizeof(port_error_text),
-            "cannot create OS/2 loop event (error ",
-            (unsigned long)rc
-        );
-        rex_error_set(err, REX_ERR_IO, port_error_text);
-        return REX_ERR_IO;
-    }
-    loop->handles_valid = REX_TRUE;
-    loop->owner_tid = current_tid();
-    *out = loop;
-    return REX_OK;
-}
-
-void rex_loop_close(rex_loop *loop)
-{
-    if (loop == NULL)
-        return;
-    rex_source_queue_free(&loop->sources);
-    if (loop->handles_valid)
-        close_event(loop->wake);
-    free(loop);
-}
-
-void rex_loop_set_reaper(rex_loop *loop, rex_loop_reaper_fn reaper, void *ctx)
-{
-    if (loop == NULL)
-        return;
-    loop->reaper = reaper;
-    loop->reaper_ctx = ctx;
 }
 
 rex_result rex_spawner_open(rex_spawner **out, rex_error *err)
@@ -1200,7 +700,7 @@ rex_result rex_spawner_open(rex_spawner **out, rex_error *err)
 #endif
     if (rc != NO_ERROR) {
         free(spawner);
-        format_os2_error(
+        rex_os2_format_error(
             port_error_text,
             sizeof(port_error_text),
             "cannot create OS/2 spawn mutex (error ",
@@ -1210,7 +710,7 @@ rex_result rex_spawner_open(rex_spawner **out, rex_error *err)
         return REX_ERR_IO;
     }
     spawner->spawn_handle_valid = REX_TRUE;
-    spawner->owner_tid = current_tid();
+    spawner->owner_tid = rex_os2_current_tid();
     *out = spawner;
     return REX_OK;
 }
@@ -1220,7 +720,7 @@ void rex_spawner_close(rex_spawner *spawner)
     if (spawner == NULL)
         return;
     if (spawner->spawn_handle_valid)
-        close_mutex(spawner->spawn_mutex);
+        rex_os2_close_mutex(spawner->spawn_mutex);
     free(spawner);
 }
 
@@ -1229,53 +729,6 @@ int rex_spawner_reap(void *ctx)
     /* OS/2 reaps each child in its own waiter thread. */
     REX_UNUSED(ctx);
     return 0;
-}
-
-const char *rex_platform_name(void)
-{
-    return "os2";
-}
-
-rex_result rex_platform_self_path(char *path, rex_size capacity, rex_error *err)
-{
-    if (path == NULL || capacity == 0U) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid self path buffer");
-        return REX_ERR_INVALID;
-    }
-    if (!own_module_path(path, capacity, err))
-        return (err != NULL && err->code != REX_OK) ? err->code : REX_ERR_IO;
-    return REX_OK;
-}
-
-rex_time rex_time_now(void)
-{
-    static rex_u32 last_raw;
-    static rex_u64 epoch_ms;
-    ULONG raw;
-    rex_time now;
-    APIRET rc;
-
-    raw = 0U;
-    rc = DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &raw, (ULONG)sizeof(raw));
-    if (rc != NO_ERROR)
-        rex_os2_log_failure(__FILE__, __LINE__, "DosQuerySysInfo", rc, 0UL);
-    DosEnterCritSec();
-    /* QSV_MS_COUNT is a 32-bit boot millisecond counter that wraps about
-       every 49.7 days. Extend it so deadlines keep increasing. */
-    now = rex_time_extend_u32((rex_u32)raw, &last_raw, &epoch_ms);
-    DosExitCritSec();
-    return now;
-}
-
-rex_source_queue *rex_loop_sources(rex_loop *loop)
-{
-    return loop != NULL ? &loop->sources : NULL;
-}
-
-void rex_loop_wake(rex_loop *loop)
-{
-    if (loop != NULL && loop->handles_valid)
-        post_event(loop->wake);
 }
 
 static rex_bool output_all_ascii(const rex_u8 *data, rex_size len)
@@ -1368,9 +821,9 @@ static rex_bool proc_stdin_abort(rex_proc *proc)
 {
     rex_bool abort = REX_FALSE;
 
-    if (lock_mutex(proc->mutex) == NO_ERROR) {
+    if (rex_os2_lock_mutex(proc->mutex) == NO_ERROR) {
         abort = proc->stdin_abort;
-        release_mutex(proc->mutex);
+        rex_os2_release_mutex(proc->mutex);
     }
     return abort;
 }
@@ -1642,7 +1095,7 @@ static void writer_main(void *argument)
         if (rc == NO_ERROR)
             DosResetEventSem(proc->stdin_event, &posted);
         rex_buf_init(&batch);
-        rc = lock_mutex(proc->mutex);
+        rc = rex_os2_lock_mutex(proc->mutex);
         if (rc != NO_ERROR)
             break;
         if (proc->stdin_queue.len != 0U) {
@@ -1651,7 +1104,7 @@ static void writer_main(void *argument)
         }
         batch_len = batch.len;
         closed = proc->stdin_closed;
-        release_mutex(proc->mutex);
+        rex_os2_release_mutex(proc->mutex);
 
         if (batch_len != 0U) {
             rex_bool ok = write_stdin_pipe(proc, batch.data, (ULONG)batch.len);
@@ -1681,10 +1134,10 @@ static void wait_free(rex_wait *wait)
     if (wait == NULL)
         return;
     if (wait->done_valid) {
-        close_event(wait->done);
+        rex_os2_close_event(wait->done);
         wait->done_valid = REX_FALSE;
     }
-    close_mutex(wait->mutex);
+    rex_os2_close_mutex(wait->mutex);
     free(wait);
 }
 
@@ -1702,7 +1155,7 @@ static rex_wait *wait_create(rex_proc *proc)
     }
     rc = DosCreateEventSem(NULL, &wait->done, 0UL, FALSE);
     if (rc != NO_ERROR) {
-        close_mutex(wait->mutex);
+        rex_os2_close_mutex(wait->mutex);
         free(wait);
         return NULL;
     }
@@ -1725,7 +1178,7 @@ static rex_bool wait_detach(rex_wait *wait)
 
     if (wait == NULL)
         return REX_TRUE;
-    rc = lock_mutex(wait->mutex);
+    rc = rex_os2_lock_mutex(wait->mutex);
     if (rc != NO_ERROR) {
         rex_os2_log_failure(__FILE__, __LINE__, "DosRequestMutexSem(wait)", rc, 0UL);
         return REX_FALSE;
@@ -1737,7 +1190,7 @@ static rex_bool wait_detach(rex_wait *wait)
         wait->refs = 0U;
         free_here = REX_TRUE;
     }
-    release_mutex(wait->mutex);
+    rex_os2_release_mutex(wait->mutex);
     if (free_here)
         wait_free(wait);
     return REX_TRUE;
@@ -1788,14 +1241,14 @@ static void waiter_main(void *argument)
     } else {
         code = 1;
     }
-    rc = lock_mutex(wait->mutex);
+    rc = rex_os2_lock_mutex(wait->mutex);
     if (rc == NO_ERROR) {
         rex_proc *proc = wait->proc;
 
         if (proc != NULL) {
-            if (wait_result == REX_OK && lock_mutex(proc->mutex) == NO_ERROR) {
+            if (wait_result == REX_OK && rex_os2_lock_mutex(proc->mutex) == NO_ERROR) {
                 proc->pid = 0U;
-                release_mutex(proc->mutex);
+                rex_os2_release_mutex(proc->mutex);
             }
             /* Holding the lease through publication prevents detach/free
                from racing the source's preallocated ready notification. */
@@ -1813,7 +1266,7 @@ static void waiter_main(void *argument)
             wait->refs = 0U;
             free_here = REX_TRUE;
         }
-        release_mutex(wait->mutex);
+        rex_os2_release_mutex(wait->mutex);
     } else {
         rex_os2_log_failure(__FILE__, __LINE__, "DosRequestMutexSem(wait)", rc, 0UL);
     }
@@ -1821,7 +1274,7 @@ static void waiter_main(void *argument)
     /* Completion means the child has been reaped and the waiter has finished
        all access to the process record. The owner still holds one reference
        until it observes this event and detaches. */
-    post_event(wait->done);
+    rex_os2_post_event(wait->done);
     if (free_here)
         wait_free(wait);
 #if defined(REX_PLATFORM_OS2)
@@ -1838,10 +1291,10 @@ static rex_bool start_thread(int *tid, void (*entry)(void *), void *argument)
 
 static rex_bool start_worker(rex_proc *proc, int *tid, void (*entry)(void *))
 {
-    if (lock_mutex(proc->mutex) != NO_ERROR)
+    if (rex_os2_lock_mutex(proc->mutex) != NO_ERROR)
         return REX_FALSE;
     ++proc->workers_running;
-    release_mutex(proc->mutex);
+    rex_os2_release_mutex(proc->mutex);
     if (!start_thread(tid, entry, proc)) {
         worker_done(proc);
         return REX_FALSE;
@@ -1920,7 +1373,7 @@ rex_result rex_spawn(
         rex_error_set(err, REX_ERR_INVALID, "invalid spawn request");
         return REX_ERR_INVALID;
     }
-    if (spawner->owner_tid != 0 && current_tid() != spawner->owner_tid) {
+    if (spawner->owner_tid != 0 && rex_os2_current_tid() != spawner->owner_tid) {
         rex_log_fatal_error("spawn", "spawn from non-owner thread");
         rex_error_set(err, REX_ERR_INVALID, "spawn must run on the spawner owner thread");
         return REX_ERR_INVALID;
@@ -1982,7 +1435,7 @@ rex_result rex_spawn(
     }
     rc = DosCreateEventSem(NULL, &proc->stdin_event, 0UL, FALSE);
     if (rc != NO_ERROR) {
-        close_mutex(proc->mutex);
+        rex_os2_close_mutex(proc->mutex);
         start_state_cleanup(&proc->start);
         rex_os2_kill_process_tree(pid);
         reap_pid(pid);
@@ -1995,8 +1448,8 @@ rex_result rex_spawn(
     }
     rc = DosCreateEventSem(NULL, &proc->threads_done, 0UL, FALSE);
     if (rc != NO_ERROR) {
-        close_event(proc->stdin_event);
-        close_mutex(proc->mutex);
+        rex_os2_close_event(proc->stdin_event);
+        rex_os2_close_mutex(proc->mutex);
         start_state_cleanup(&proc->start);
         rex_os2_kill_process_tree(pid);
         reap_pid(pid);
@@ -2045,9 +1498,9 @@ setup_failed:
     /* No waiter or I/O worker has accepted ownership yet. */
     start_state_cleanup(&proc->start);
     wait_destroy(proc->wait);
-    close_event(proc->threads_done);
-    close_event(proc->stdin_event);
-    close_mutex(proc->mutex);
+    rex_os2_close_event(proc->threads_done);
+    rex_os2_close_event(proc->stdin_event);
+    rex_os2_close_mutex(proc->mutex);
     rex_os2_close_handle(&proc->stdin_write);
     rex_os2_close_handle(&proc->output_read);
     rex_encoding_destroy(proc->encoding);
@@ -2067,27 +1520,27 @@ rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_
         rex_error_set(err, REX_ERR_INVALID, "invalid stdin submit");
         return REX_ERR_INVALID;
     }
-    rc = lock_mutex(proc->mutex);
+    rc = rex_os2_lock_mutex(proc->mutex);
     if (rc != NO_ERROR) {
         rex_error_set(err, REX_ERR_IO, "cannot lock the process mutex");
         return REX_ERR_IO;
     }
     if (proc->stdin_closed) {
-        release_mutex(proc->mutex);
+        rex_os2_release_mutex(proc->mutex);
         rex_error_set(err, REX_ERR_CLOSED, "stdin is closed");
         return REX_ERR_CLOSED;
     }
     /* The writer takes the whole queue as one batch. Refusing a second batch
        bounds pending stdin to one written and one queued slice. */
     if (proc->stdin_queue.len != 0U) {
-        release_mutex(proc->mutex);
+        rex_os2_release_mutex(proc->mutex);
         rex_error_set(err, REX_ERR_AGAIN, "stdin queue is full");
         return REX_ERR_AGAIN;
     }
     result = rex_buf_append(&proc->stdin_queue, data, len, err);
-    release_mutex(proc->mutex);
+    rex_os2_release_mutex(proc->mutex);
     if (result == REX_OK)
-        post_event(proc->stdin_event);
+        rex_os2_post_event(proc->stdin_event);
     return result;
 }
 
@@ -2095,11 +1548,11 @@ void rex_stdin_close(rex_proc *proc)
 {
     if (proc == NULL)
         return;
-    if (lock_mutex(proc->mutex) == NO_ERROR) {
+    if (rex_os2_lock_mutex(proc->mutex) == NO_ERROR) {
         proc->stdin_closed = REX_TRUE;
-        release_mutex(proc->mutex);
+        rex_os2_release_mutex(proc->mutex);
     }
-    post_event(proc->stdin_event);
+    rex_os2_post_event(proc->stdin_event);
 }
 
 static PID proc_terminate(rex_proc *proc)
@@ -2109,16 +1562,16 @@ static PID proc_terminate(rex_proc *proc)
 
     if (proc == NULL)
         return 0U;
-    rc = lock_mutex(proc->mutex);
+    rc = rex_os2_lock_mutex(proc->mutex);
     if (rc == NO_ERROR) {
         proc->stdin_closed = REX_TRUE;
         proc->stdin_abort = REX_TRUE;
         pid = proc->pid;
-        release_mutex(proc->mutex);
+        rex_os2_release_mutex(proc->mutex);
     } else {
         pid = proc->pid;
     }
-    post_event(proc->stdin_event);
+    rex_os2_post_event(proc->stdin_event);
     if (pid != 0U)
         rex_os2_kill_process_tree(pid);
     return pid;
@@ -2128,13 +1581,13 @@ static void proc_cancel_io(rex_proc *proc)
 {
     if (proc == NULL)
         return;
-    if (lock_mutex(proc->mutex) == NO_ERROR) {
+    if (rex_os2_lock_mutex(proc->mutex) == NO_ERROR) {
         proc->stopping = REX_TRUE;
         proc->stdin_closed = REX_TRUE;
         proc->stdin_abort = REX_TRUE;
-        release_mutex(proc->mutex);
+        rex_os2_release_mutex(proc->mutex);
     }
-    post_event(proc->stdin_event);
+    rex_os2_post_event(proc->stdin_event);
     rex_source_cancel(proc->source);
 }
 
@@ -2215,9 +1668,9 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
     rex_buf_free(&proc->output_carry);
     rex_encoding_destroy(proc->encoding);
     if (proc->handles_valid) {
-        close_event(proc->threads_done);
-        close_event(proc->stdin_event);
-        close_mutex(proc->mutex);
+        rex_os2_close_event(proc->threads_done);
+        rex_os2_close_event(proc->stdin_event);
+        rex_os2_close_mutex(proc->mutex);
     }
     rex_source_release(proc->source);
     free(proc);
@@ -2232,68 +1685,4 @@ void rex_proc_release(rex_proc *proc)
 void rex_proc_release_retired(rex_proc *proc)
 {
     proc_release_common(proc, REX_FALSE);
-}
-
-rex_result rex_loop_poll_event(rex_loop *loop, rex_event *event, rex_bool *has_event)
-{
-    if (has_event != NULL)
-        *has_event = REX_FALSE;
-    if (loop == NULL || event == NULL || has_event == NULL) {
-        rex_log_fatal_error("loop", "invalid poll arguments");
-        return REX_ERR_INVALID;
-    }
-    if (loop->owner_tid != 0 && current_tid() != loop->owner_tid) {
-        rex_log_fatal_error("loop", "poll from non-owner thread");
-        return REX_ERR_INVALID;
-    }
-    if (rex_source_queue_poll(&loop->sources, &event->source, &event->token)) {
-        *has_event = REX_TRUE;
-    }
-    return REX_OK;
-}
-
-rex_result
-rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms, rex_bool *has_event)
-{
-    APIRET rc;
-    ULONG count;
-    rex_result polled;
-    rex_u32 remaining = timeout_ms;
-
-    if (has_event != NULL)
-        *has_event = REX_FALSE;
-    if (loop == NULL || event == NULL || has_event == NULL) {
-        rex_log_fatal_error("loop", "invalid wait arguments");
-        return REX_ERR_INVALID;
-    }
-    for (;;) {
-        rex_u32 slice;
-
-        if (rex_stop_requested())
-            return REX_ERR_INTERRUPTED;
-        polled = rex_loop_poll_event(loop, event, has_event);
-        if (polled != REX_OK || *has_event)
-            return polled;
-        if (remaining == 0U)
-            return REX_OK;
-        slice = remaining > REX_OS2_WAIT_SLICE ? REX_OS2_WAIT_SLICE : remaining;
-        rc = DosWaitEventSem(loop->wake, (ULONG)slice);
-        if (rc == NO_ERROR) {
-            DosResetEventSem(loop->wake, &count);
-            continue;
-        }
-        if (rc == ERROR_TIMEOUT) {
-            if (remaining <= slice)
-                return REX_OK;
-            remaining -= slice;
-            continue;
-        }
-        if (rc == ERROR_INTERRUPT) {
-            if (rex_stop_requested())
-                return REX_ERR_INTERRUPTED;
-            continue;
-        }
-        rex_os2_log_failure(__FILE__, __LINE__, "DosWaitEventSem", rc, 0UL);
-        return REX_ERR_IO;
-    }
 }
