@@ -270,12 +270,7 @@ impl Stream {
 
     /// Observe reset/complete closure independently of stream reads.
     pub fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<()> {
-        let mut shared = self.shared();
-        if shared.state().is_closed() {
-            return Poll::Ready(());
-        }
-        shared.closed = Some(cx.waker().clone());
-        Poll::Pending
+        self.abort.poll_closed(cx)
     }
 
     /// Whether we are still waiting for the remote to acknowledge this stream.
@@ -515,21 +510,6 @@ impl Stream {
         Poll::Ready(Ok(length))
     }
 
-    /// Queue a range without copying its payload. Pending/error leaves `bytes`
-    /// untouched; success transfers exactly the returned prefix to the connection.
-    pub fn poll_write_owned(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &mut Bytes,
-    ) -> Poll<io::Result<usize>> {
-        let result = self.poll_send(cx, bytes.len(), |length| {
-            VecDeque::from([bytes.slice(..length)])
-        });
-        if let Poll::Ready(Ok(length)) = result {
-            let _ = bytes.split_to(length);
-        }
-        result
-    }
     /// Transfer ready ranges into one Yamux frame, including small protocol
     /// headers, without adding a tiny transport frame for each memory segment.
     pub fn poll_write_chunks(

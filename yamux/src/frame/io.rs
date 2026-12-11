@@ -62,7 +62,6 @@ enum WriteState {
         buffer: VecDeque<Bytes>,
         offset: usize,
     },
-    Poisoned,
 }
 
 impl fmt::Debug for WriteState {
@@ -80,7 +79,6 @@ impl fmt::Debug for WriteState {
                     buffer.len()
                 )
             }
-            WriteState::Poisoned => f.write_str("(WriteState::Poisoned)"),
         }
     }
 }
@@ -113,17 +111,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Sink<Frame<()>> for Io<T> {
                         }
                         *offset += n;
 
-                        if *offset > header.len() {
-                            let err = io::Error::other(format!(
-                                "Writer header returned invalid write count n={n}: {offset} > {} ",
-                                header.len(),
-                            ));
-
-                            this.write_state = WriteState::Poisoned;
-
-                            return Poll::Ready(Err(err));
-                        }
-
                         if *offset == header.len() {
                             if !buffer.is_empty() {
                                 let buffer = std::mem::take(buffer);
@@ -151,28 +138,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Sink<Frame<()>> for Io<T> {
                             }
                             *offset += n;
 
-                            if *offset > front.len() {
-                                let err = io::Error::other(format!(
-                                "Writer body returned invalid write count n={n}: {offset} > {} ",
-                                buffer.len(),
-                            ));
-
-                                this.write_state = WriteState::Poisoned;
-
-                                return Poll::Ready(Err(err));
-                            }
-
                             if *offset == front.len() {
                                 buffer.pop_front();
                                 *offset = 0;
                             }
                         }
                     }
-                }
-                WriteState::Poisoned => {
-                    return Poll::Ready(Err(io::Error::other(
-                        "Sink is in poisoned state due to previous write error",
-                    )));
                 }
             }
         }
