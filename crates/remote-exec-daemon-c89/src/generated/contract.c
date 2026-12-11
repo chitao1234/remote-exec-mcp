@@ -23,7 +23,7 @@ const char *rex_error_kind_name(rex_error_kind kind)
     return "";
 }
 
-#define REX_ERROR_SPEC_COUNT 68U
+#define REX_ERROR_SPEC_COUNT 69U
 
 static const rex_error_spec kErrorSpecs[] = {
     {"bad_request", REX_ERROR_KIND_INVALID_INPUT, REX_FALSE},
@@ -91,6 +91,7 @@ static const rex_error_spec kErrorSpecs[] = {
     {"file_old_string_ambiguous", REX_ERROR_KIND_CONFLICT, REX_FALSE},
     {"file_read_failed", REX_ERROR_KIND_INTERNAL, REX_FALSE},
     {"file_write_failed", REX_ERROR_KIND_INTERNAL, REX_FALSE},
+    {"file_permission_denied", REX_ERROR_KIND_PERMISSION_DENIED, REX_FALSE},
     {"transcript_not_found", REX_ERROR_KIND_NOT_FOUND, REX_FALSE},
     {"transcript_exists", REX_ERROR_KIND_CONFLICT, REX_FALSE},
     {"internal_error", REX_ERROR_KIND_INTERNAL, REX_FALSE},

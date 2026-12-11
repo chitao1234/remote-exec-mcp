@@ -52,6 +52,13 @@ rex_result reverse_exec_handle_write_start(
     rex_view body,
     rex_error *err
 );
+rex_result reverse_exec_handle_interrupt(
+    daemon_state *daemon,
+    link_state *link,
+    exec_stream *stream,
+    rex_view body,
+    rex_error *err
+);
 rex_result reverse_exec_send_control_reply(
     daemon_state *daemon,
     link_state *link,

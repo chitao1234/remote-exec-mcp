@@ -785,6 +785,7 @@ mod tests {
         let text = error_text(format_tool_error_without_logging(
             anyhow::Error::new(failure),
             true,
+            None,
         ));
 
         assert!(text.contains("Transfer phase: destination_open"), "{text}");

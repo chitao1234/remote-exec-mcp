@@ -118,9 +118,38 @@ static void read_utf8_bom_nul_and_failure(void)
     ff_remove(directory, path);
 }
 
+static void read_encoding_labels(void)
+{
+    static const char *accepted[] = {"utf-8", "UTF8", " ascii ", "US-ASCII"};
+    static const char *rejected[] = {"", "shift_jis", "utf-16le", "utf-32"};
+    char directory[256], path[300];
+    unsigned index;
+    ff_directory(directory, sizeof(directory));
+    snprintf(path, sizeof(path), "%s/file", directory);
+    ff_write(path, "one\ntwo\n", 8U);
+    for (index = 0U; index < REX_ARRAY_SIZE(accepted); ++index) {
+        rex_file_op *op = ff_read_encoding("file", directory, 1U, 1U, accepted[index]);
+        rex_buf output;
+        rex_buf_init(&output);
+        ff_collect(op, &output, 1U);
+        CHECK(!rex_file_op_failed(op));
+        CHECK(output.len != 0U && memcmp(output.data, "1: one", 6U) == 0);
+        rex_buf_free(&output);
+        rex_file_op_free(op);
+    }
+    for (index = 0U; index < REX_ARRAY_SIZE(rejected); ++index) {
+        rex_file_op *op = ff_read_encoding("file", directory, 1U, 1U, rejected[index]);
+        ff_finish(op, 1U);
+        ff_failure_encoding(op, rejected[index]);
+        rex_file_op_free(op);
+    }
+    ff_remove(directory, path);
+}
+
 static const test_case cases[] = {
     {"file_read_lines", read_lines},
     {"file_read_boundaries_and_backpressure", read_boundaries_and_backpressure},
-    {"file_read_utf8_bom_nul_and_failure", read_utf8_bom_nul_and_failure}
+    {"file_read_utf8_bom_nul_and_failure", read_utf8_bom_nul_and_failure},
+    {"file_read_encoding_labels", read_encoding_labels}
 };
 const test_case_group file_read_cases = {cases, REX_ARRAY_SIZE(cases)};

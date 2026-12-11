@@ -97,7 +97,13 @@ void ff_failure(rex_file_op *op, const char *code)
         fprintf(stderr, "expected %s got %s\n", code, rex_file_op_failure(op)->code);
     CHECK(strcmp(rex_file_op_failure(op)->code, code) == 0);
 }
-rex_file_op *ff_read(const char *path, const char *base, rex_u64 offset, rex_u64 limit)
+rex_file_op *ff_read_encoding(
+    const char *path,
+    const char *base,
+    rex_u64 offset,
+    rex_u64 limit,
+    const char *encoding
+)
 {
     rex_wire_FileReadRequest request;
     rex_file_op *op = NULL;
@@ -106,17 +112,58 @@ rex_file_op *ff_read(const char *path, const char *base, rex_u64 offset, rex_u64
     request.has_offset = REX_TRUE;
     request.offset = offset;
     request.limit = limit;
+    if (encoding != NULL) {
+        request.has_encoding = REX_TRUE;
+        request.encoding = ff_str(encoding);
+    }
     CHECK(rex_file_op_read_open(&op, &request, base, NULL) == REX_OK && op != NULL);
     return op;
 }
-rex_file_op *ff_write_open(const char *path, const char *base, rex_u64 length)
+rex_file_op *ff_read(const char *path, const char *base, rex_u64 offset, rex_u64 limit)
+{
+    return ff_read_encoding(path, base, offset, limit, NULL);
+}
+rex_file_op *
+ff_write_open_encoding(const char *path, const char *base, rex_u64 length, const char *encoding)
 {
     rex_wire_FileWriteStart request;
     rex_file_op *op = NULL;
     memset(&request, 0, sizeof(request));
     request.path = ff_str(path);
     request.content_bytes = length;
+    if (encoding != NULL) {
+        request.has_encoding = REX_TRUE;
+        request.encoding = ff_str(encoding);
+    }
     CHECK(rex_file_op_write_open(&op, &request, base, NULL) == REX_OK && op != NULL);
+    return op;
+}
+rex_file_op *ff_write_open(const char *path, const char *base, rex_u64 length)
+{
+    return ff_write_open_encoding(path, base, length, NULL);
+}
+rex_file_op *ff_edit_encoding(
+    const char *path,
+    const void *old,
+    rex_size old_len,
+    const void *replacement,
+    rex_size new_len,
+    rex_bool all,
+    const char *encoding
+)
+{
+    rex_wire_FileEditRequest request;
+    rex_file_op *op = NULL;
+    memset(&request, 0, sizeof(request));
+    request.path = ff_str(path);
+    request.old_string = ff_bytes(old, old_len);
+    request.new_string = ff_bytes(replacement, new_len);
+    request.replace_all = all;
+    if (encoding != NULL) {
+        request.has_encoding = REX_TRUE;
+        request.encoding = ff_str(encoding);
+    }
+    CHECK(rex_file_op_edit_open(&op, &request, NULL, NULL) == REX_OK && op != NULL);
     return op;
 }
 rex_file_op *ff_edit(
@@ -128,15 +175,15 @@ rex_file_op *ff_edit(
     rex_bool all
 )
 {
-    rex_wire_FileEditRequest request;
-    rex_file_op *op = NULL;
-    memset(&request, 0, sizeof(request));
-    request.path = ff_str(path);
-    request.old_string = ff_bytes(old, old_len);
-    request.new_string = ff_bytes(replacement, new_len);
-    request.replace_all = all;
-    CHECK(rex_file_op_edit_open(&op, &request, NULL, NULL) == REX_OK && op != NULL);
-    return op;
+    return ff_edit_encoding(path, old, old_len, replacement, new_len, all, NULL);
+}
+void ff_failure_encoding(rex_file_op *op, const char *encoding)
+{
+    const rex_file_failure *failure;
+    ff_failure(op, "bad_request");
+    failure = rex_file_op_failure(op);
+    CHECK(failure->reason != NULL && strcmp(failure->reason, "unsupported_text_encoding") == 0);
+    CHECK(failure->encoding != NULL && strcmp(failure->encoding, encoding) == 0);
 }
 void ff_feed(rex_file_op *op, const void *bytes, rex_size len, rex_size budget)
 {

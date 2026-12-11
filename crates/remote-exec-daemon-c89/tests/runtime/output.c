@@ -188,8 +188,7 @@ static void test_resume_eviction_while_blocked(void)
                or output. Both are real replies produced by the flush. */
             memset(&opened, 0, sizeof(opened));
             opened.daemon_session_id = str_of(session->id);
-            opened.daemon_instance_id.data = fixture.daemon.instance;
-            opened.daemon_instance_id.len = 16U;
+            opened.daemon_instance_id = str_of(fixture.daemon.instance_text);
             rex_buf_clear(&body);
             CHECK(rex_wire_ExecControlResponse_write(&body, &opened, 0U, NULL) == REX_OK);
             CHECK(

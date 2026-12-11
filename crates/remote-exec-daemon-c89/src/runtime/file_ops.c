@@ -185,6 +185,64 @@ void file_complete(rex_file_op *op)
     ++op->progress;
 }
 
+static int label_equals(const char *data, rex_size len, const char *expected)
+{
+    rex_size index;
+    rex_size expected_len = strlen(expected);
+
+    if (data == NULL || len != expected_len)
+        return 0;
+    for (index = 0U; index < len; ++index) {
+        char value = data[index];
+        if (value >= 'A' && value <= 'Z')
+            value = (char)(value - 'A' + 'a');
+        if (value != expected[index])
+            return 0;
+    }
+    return 1;
+}
+
+static rex_bool encoding_is_utf8(rex_str label)
+{
+    rex_size begin = 0U;
+    rex_size end = label.len;
+
+    if (label.data == NULL)
+        return REX_FALSE;
+    while (begin < end && (unsigned char)label.data[begin] <= 0x20U)
+        ++begin;
+    while (end > begin && (unsigned char)label.data[end - 1U] <= 0x20U)
+        --end;
+    label.data += begin;
+    label.len = end - begin;
+    return label_equals(label.data, label.len, "utf-8")
+           || label_equals(label.data, label.len, "utf8")
+           || label_equals(label.data, label.len, "ascii")
+           || label_equals(label.data, label.len, "us-ascii");
+}
+
+static void file_fail_unsupported_encoding(rex_file_op *op, rex_str label)
+{
+    rex_size length = label.len;
+
+    if (length >= sizeof(op->failure.encoding_storage))
+        length = sizeof(op->failure.encoding_storage) - 1U;
+    if (length != 0U && label.data != NULL)
+        memcpy(op->failure.encoding_storage, label.data, length);
+    op->failure.encoding_storage[length] = '\0';
+    op->failure.reason = "unsupported_text_encoding";
+    op->failure.encoding = op->failure.encoding_storage;
+    file_fail(op, "bad_request", "prepare", "unsupported text encoding", NULL);
+}
+
+static rex_bool apply_encoding(rex_file_op *op, rex_bool has_encoding, rex_str encoding)
+{
+    if (!has_encoding || encoding_is_utf8(encoding))
+        return REX_TRUE;
+    file_fail_unsupported_encoding(op, encoding);
+    return REX_FALSE;
+}
+
 void file_count_lines(const rex_u8 *bytes, rex_size len, rex_u64 *lines, rex_bool *last_newline)
 {
     rex_size index;
@@ -213,6 +271,8 @@ rex_result rex_file_op_read_open(
         file_fail(*out, "bad_request", "prepare", "read.limit must be greater than zero", NULL);
         return REX_OK;
     }
+    if (!apply_encoding(*out, request->has_encoding, request->encoding))
+        return REX_OK;
     start = request->has_offset && request->offset != 0U ? request->offset : 1U;
     (*out)->work.read.start = start;
     (*out)->work.read.end =
@@ -234,6 +294,8 @@ rex_result rex_file_op_write_open(
     result = open_operation(out, FILE_WRITE, request->path, workdir, err);
     if (result != REX_OK || (*out)->terminal)
         return result;
+    if (!apply_encoding(*out, request->has_encoding, request->encoding))
+        return REX_OK;
     (*out)->work.write.expected = request->content_bytes;
     if (request->content_bytes > REX_FILE_OP_MAX_SOURCE_BYTES)
         file_fail(*out, "file_too_large", "receive", "file content exceeds the 4 MiB limit", NULL);
@@ -255,6 +317,8 @@ rex_result rex_file_op_edit_open(
     if (result != REX_OK || (*out)->terminal)
         return result;
     op = *out;
+    if (!apply_encoding(op, request->has_encoding, request->encoding))
+        return REX_OK;
     op->work.edit.old_len = request->old_string.len;
     op->work.edit.new_len = request->new_string.len;
     op->work.edit.replace_all = request->replace_all;
@@ -298,7 +362,13 @@ static void prepare(rex_file_op *op)
         file_fail(op, "file_not_file", "metadata", "file path is not a regular file", NULL);
         return;
     }
-    if (op->kind != FILE_READ && meta.size > REX_FILE_OP_MAX_SOURCE_BYTES) {
+    if (op->kind == FILE_WRITE) {
+        /* A fixed UTF-8 overwrite discards the old bytes. Only the incoming
+           content is validated, so the old size and encoding do not matter. */
+        op->phase = FILE_OPEN_OUTPUT;
+        return;
+    }
+    if (op->kind == FILE_EDIT && meta.size > REX_FILE_OP_MAX_SOURCE_BYTES) {
         file_fail(op, "file_too_large", "prepare", "source file exceeds the 4 MiB limit", NULL);
         return;
     }
@@ -314,37 +384,7 @@ static void prepare(rex_file_op *op)
             return;
         }
     }
-    op->phase = op->kind == FILE_READ    ? FILE_READ_DATA
-                : op->kind == FILE_WRITE ? FILE_PROBE
-                                         : FILE_EDIT_LOAD;
-}
-
-static void probe(rex_file_op *op, rex_size *budget)
-{
-    rex_size got = 0U;
-    rex_size capacity = REX_MIN(*budget, (rex_size)REX_FILE_OP_INPUT_BYTES);
-    rex_fs_error error;
-    rex_result result = rex_fs_read(op->file, op->input, capacity, &got, &error);
-    *budget -= capacity;
-    ++op->progress;
-    if (result != REX_OK) {
-        file_fail(op, "file_read_failed", "read", "unable to probe existing file", &error);
-        return;
-    }
-    op->work.write.probed += got;
-    if (op->work.write.probed > REX_FILE_OP_MAX_SOURCE_BYTES) {
-        file_fail(op, "file_too_large", "prepare", "source file exceeds the 4 MiB limit", NULL);
-        return;
-    }
-    if (!rex_utf8_validator_feed(&op->utf8, op->input, got)
-        || (got == 0U && !rex_utf8_validator_finish(&op->utf8))) {
-        file_fail(op, "file_decode_failed", "decode", "existing file is not valid UTF-8", NULL);
-        return;
-    }
-    if (got == 0U && file_close(op, "prepare")) {
-        rex_utf8_validator_init(&op->utf8);
-        op->phase = FILE_OPEN_OUTPUT;
-    }
+    op->phase = op->kind == FILE_READ ? FILE_READ_DATA : FILE_EDIT_LOAD;
 }
 
 static void write_data(rex_file_op *op, rex_size *budget)
@@ -398,8 +438,6 @@ rex_result rex_file_op_step(rex_file_op *op, rex_size budget, rex_bool *made_pro
             --budget;
         } else if (op->phase == FILE_READ_DATA)
             file_read_step(op, &budget);
-        else if (op->phase == FILE_PROBE)
-            probe(op, &budget);
         else if (op->phase == FILE_OPEN_OUTPUT) {
             rex_fs_error error;
             --budget;

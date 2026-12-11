@@ -304,7 +304,7 @@ rex_result reverse_transfer_open(
                 stream_id,
                 link->protocol_minor,
                 core->config.daemon_id,
-                daemon->instance,
+                daemon->instance_text,
                 &open,
                 &limits,
                 err
@@ -321,7 +321,7 @@ rex_result reverse_transfer_open(
                 stream_id,
                 link->protocol_minor,
                 core->config.daemon_id,
-                daemon->instance,
+                daemon->instance_text,
                 &open,
                 &limits,
                 err

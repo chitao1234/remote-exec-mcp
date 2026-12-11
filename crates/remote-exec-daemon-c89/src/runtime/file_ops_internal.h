@@ -12,7 +12,6 @@ typedef enum {
 typedef enum {
     FILE_PREPARE,
     FILE_READ_DATA,
-    FILE_PROBE,
     FILE_OPEN_OUTPUT,
     FILE_WRITE_DATA,
     FILE_EDIT_LOAD,
@@ -47,7 +46,7 @@ struct rex_file_op {
             rex_wire_FileReadComplete result;
         } read;
         struct {
-            rex_u64 expected, received, probed;
+            rex_u64 expected, received;
             rex_u8 carry[4];
             rex_size carry_len;
             rex_bool last_newline;

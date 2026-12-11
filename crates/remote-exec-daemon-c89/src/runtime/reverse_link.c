@@ -547,8 +547,7 @@ build_welcome(daemon_state *daemon, link_state *link, rex_buf *body, rex_error *
     welcome.metadata.exec_yield_policy.write_stdin_input.max_ms = 30000U;
     welcome.metadata.target = str_of(core->config.target);
     welcome.metadata.daemon_id = str_of(core->config.daemon_id);
-    welcome.metadata.daemon_instance_id.data = daemon->instance;
-    welcome.metadata.daemon_instance_id.len = 16U;
+    welcome.metadata.daemon_instance_id = str_of(daemon->instance_text);
     welcome.metadata.identity.daemon_version = str_of(REX_BUILD_VERSION);
     welcome.metadata.identity.hostname = str_of(daemon->hostname);
     welcome.metadata.identity.platform = str_of(reverse_host_platform());
@@ -601,8 +600,7 @@ rex_result reverse_link_send_registration(
 
     memset(&registration, 0, sizeof(registration));
     registration.target = str_of(core->config.target);
-    registration.daemon_instance_id.data = daemon->instance;
-    registration.daemon_instance_id.len = 16U;
+    registration.daemon_instance_id = str_of(daemon->instance_text);
     rex_buf_init(&tlv);
     result = rex_wire_ReverseRegistration_write(&tlv, &registration, 0U, err);
     if (result != REX_OK) {
@@ -1074,6 +1072,10 @@ process_stream_input(daemon_state *daemon, link_state *link, exec_stream *stream
                     result = reverse_exec_handle_write_start(daemon, link, stream, body, err);
                     if (result != REX_OK)
                         return result;
+                } else if (kind == REX_MSG_EXEC_INTERRUPT_REQUEST) {
+                    result = reverse_exec_handle_interrupt(daemon, link, stream, body, err);
+                    if (result != REX_OK)
+                        return result;
                 } else if (kind == REX_MSG_FILE_READ_REQUEST || kind == REX_MSG_FILE_WRITE_START
                            || kind == REX_MSG_FILE_EDIT_REQUEST) {
                     result = reverse_file_open(daemon, link, stream, kind, body, err);
@@ -1529,7 +1531,7 @@ rex_result reverse_link_connect(daemon_state *daemon, link_state *link, rex_erro
         rex_log_line line;
         rex_log_begin(&line, REX_LOG_INFO, "reverse", "registered");
         rex_log_str(&line, "target", core->config.target);
-        rex_log_str(&line, "instance", daemon->instance);
+        rex_log_str(&line, "instance", daemon->instance_text);
         rex_log_flush(&line);
     }
     link->mux = rex_yamux_create(REX_YAMUX_MODE_SERVER, NULL, err);

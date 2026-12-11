@@ -892,6 +892,66 @@ static void test_reply_retries_do_not_repeat_operation(void)
     }
 }
 
+static void test_explicit_interrupt_rpc(void)
+{
+    runtime_fixture fixture;
+    exec_session *session;
+    exec_stream *stream;
+    rex_wire_ExecInterruptRequest request;
+    rex_buf body;
+    rex_u32 id;
+    rex_u32 unknown;
+
+    fixture_open(&fixture);
+    fixture.link.state = REVERSE_DONE;
+    session = fixture_session(&fixture);
+    session->proc = runtime_test_proc(session->source);
+    set_session_owner(&fixture, session);
+    runtime_test.interrupts = 0U;
+
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+    stream = open_stream(&fixture.link, id);
+    CHECK(stream != NULL);
+    memset(&request, 0, sizeof(request));
+    request.daemon_session_id = str_of(session->id);
+    rex_buf_init(&body);
+    CHECK(rex_wire_ExecInterruptRequest_write(&body, &request, 0U, NULL) == REX_OK);
+    CHECK(
+        rex_envelope_encode(
+            &stream->input,
+            REX_MSG_EXEC_INTERRUPT_REQUEST,
+            view_of(body.data, body.len),
+            NULL
+        )
+        == REX_OK
+    );
+    CHECK(process_stream_input(&fixture.daemon, &fixture.link, stream, NULL) == REX_OK);
+    CHECK(runtime_test.interrupts == 1U);
+    CHECK(stream->role == REVERSE_STREAM_REPLY);
+    check_response(&fixture, id, REX_MSG_EXEC_INTERRUPT_RESPONSE);
+    rex_buf_clear(&body);
+
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &unknown, NULL) == REX_OK);
+    stream = open_stream(&fixture.link, unknown);
+    CHECK(stream != NULL);
+    request.daemon_session_id = str_of("unknown");
+    CHECK(rex_wire_ExecInterruptRequest_write(&body, &request, 0U, NULL) == REX_OK);
+    CHECK(
+        rex_envelope_encode(
+            &stream->input,
+            REX_MSG_EXEC_INTERRUPT_REQUEST,
+            view_of(body.data, body.len),
+            NULL
+        )
+        == REX_OK
+    );
+    CHECK(process_stream_input(&fixture.daemon, &fixture.link, stream, NULL) == REX_OK);
+    CHECK(runtime_test.interrupts == 1U);
+    check_error_spec(&fixture, unknown, "not_found", "unknown_session", REX_FALSE);
+    rex_buf_free(&body);
+    fixture_close(&fixture);
+}
+
 static void test_input_reply_backpressure(void)
 {
     runtime_fixture fixture;
@@ -1036,6 +1096,7 @@ static const test_case cases[] = {
     {"exec.release_waiter_does_not_survive_link", test_release_waiter_does_not_survive_link},
     {"exec.release_source_reset_keeps_cleanup", test_release_source_reset_keeps_cleanup},
     {"exec.reply_retries_do_not_repeat_operation", test_reply_retries_do_not_repeat_operation},
+    {"exec.explicit_interrupt_rpc", test_explicit_interrupt_rpc},
     {"exec.input_reply_backpressure", test_input_reply_backpressure},
     {"exec.terminal_fin_on_full_queue", test_terminal_fin_on_full_queue},
     {"exec.shutdown_releases_source_ownership", test_shutdown_releases_source_ownership}

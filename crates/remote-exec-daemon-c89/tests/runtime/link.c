@@ -481,10 +481,12 @@ static void test_protocol_minor_negotiation(void)
         {0U, 0U, 0},
         {0U, 1U, 1},
         {1U, 1U, 1},
-        {0U, 9U, 2},
+        {0U, 9U, 3},
         {2U, 2U, 2},
-        {2U, 9U, 2},
-        {3U, 9U, -1},
+        {2U, 9U, 3},
+        {3U, 3U, 3},
+        {3U, 9U, 3},
+        {4U, 9U, -1},
         {1U, 0U, -1},
         {2U, 1U, -1}
     };

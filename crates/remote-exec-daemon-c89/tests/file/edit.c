@@ -93,6 +93,7 @@ static void edit_long_prefix_and_large_result(void)
     rex_u8 *replacement = (rex_u8 *)malloc(1100U);
     rex_file_op *op;
     rex_fs_meta meta;
+    unsigned index;
     CHECK(source != NULL && needle != NULL && replacement != NULL);
     ff_directory(directory, sizeof(directory));
     snprintf(path, sizeof(path), "%s/file", directory);
@@ -118,10 +119,16 @@ static void edit_long_prefix_and_large_result(void)
     ff_finish(op, 4096U);
     ff_failure(op, "file_too_large");
     rex_file_op_free(op);
-    op = ff_write_open(path, NULL, 1U);
+    op = ff_write_open(path, NULL, 0U);
+    rex_file_op_input_end(op);
     ff_finish(op, 4096U);
-    ff_failure(op, "file_too_large");
+    CHECK(!rex_file_op_failed(op));
+    ff_expect(path, "", 0U);
     rex_file_op_free(op);
+    memset(source, 'a', 65536U);
+    for (index = 1U; index < 65536U; index += 2U)
+        source[index] = '\n';
+    ff_write(path, source, 65536U);
     op = ff_read(path, NULL, 1U, 1U);
     {
         rex_buf output;
@@ -138,9 +145,38 @@ static void edit_long_prefix_and_large_result(void)
     ff_remove(directory, path);
 }
 
+static void edit_encoding_labels(void)
+{
+    static const char *accepted[] = {"utf-8", "UTF8", "ascii"};
+    static const char *rejected[] = {"", "shift_jis", "utf-16le"};
+    char directory[256], path[300];
+    unsigned index;
+    rex_file_op *op;
+    ff_directory(directory, sizeof(directory));
+    snprintf(path, sizeof(path), "%s/file", directory);
+    for (index = 0U; index < REX_ARRAY_SIZE(accepted); ++index) {
+        ff_write(path, "needle\n", 7U);
+        op = ff_edit_encoding(path, "needle", 6U, "edited", 6U, REX_FALSE, accepted[index]);
+        ff_finish(op, 1U);
+        CHECK(!rex_file_op_failed(op));
+        ff_expect(path, "edited\n", 7U);
+        rex_file_op_free(op);
+    }
+    for (index = 0U; index < REX_ARRAY_SIZE(rejected); ++index) {
+        ff_write(path, "needle\n", 7U);
+        op = ff_edit_encoding(path, "needle", 6U, "edited", 6U, REX_FALSE, rejected[index]);
+        ff_finish(op, 1U);
+        ff_failure_encoding(op, rejected[index]);
+        ff_expect(path, "needle\n", 7U);
+        rex_file_op_free(op);
+    }
+    ff_remove(directory, path);
+}
+
 static const test_case cases[] = {
     {"file_edit_exact_matches", edit_exact_matches},
     {"file_edit_independent_operations_and_nul", edit_independent_operations_and_nul},
-    {"file_edit_long_prefix_and_large_result", edit_long_prefix_and_large_result}
+    {"file_edit_long_prefix_and_large_result", edit_long_prefix_and_large_result},
+    {"file_edit_encoding_labels", edit_encoding_labels}
 };
 const test_case_group file_edit_cases = {cases, REX_ARRAY_SIZE(cases)};

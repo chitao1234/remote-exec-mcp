@@ -235,8 +235,7 @@ send_exec_opened(daemon_state *daemon, link_state *link, exec_session *session, 
 
     memset(&response, 0, sizeof(response));
     response.daemon_session_id = str_of(session->id);
-    response.daemon_instance_id.data = daemon->instance;
-    response.daemon_instance_id.len = 16U;
+    response.daemon_instance_id = str_of(daemon->instance_text);
     rex_buf_init(&body);
     result = rex_wire_ExecControlResponse_write(&body, &response, link->protocol_minor, err);
     if (result == REX_OK)
@@ -255,6 +254,7 @@ static rex_result send_exec_response(
     daemon_state *daemon,
     link_state *link,
     exec_stream *stream,
+    rex_message_kind kind,
     const char *session_id,
     rex_error *err
 )
@@ -266,12 +266,11 @@ static rex_result send_exec_response(
     memset(&response, 0, sizeof(response));
     if (session_id != NULL)
         response.daemon_session_id = str_of(session_id);
-    response.daemon_instance_id.data = daemon->instance;
-    response.daemon_instance_id.len = 16U;
+    response.daemon_instance_id = str_of(daemon->instance_text);
     rex_buf_init(&body);
     result = rex_wire_ExecControlResponse_write(&body, &response, link->protocol_minor, err);
     if (result == REX_OK)
-        result = finish_reply_body(daemon, link, stream, REX_MSG_EXEC_WRITE_RESPONSE, &body, err);
+        result = finish_reply_body(daemon, link, stream, kind, &body, err);
     rex_buf_free(&body);
     return result;
 }
@@ -740,6 +739,90 @@ rex_result reverse_exec_handle_stop(
     return reverse_exec_send_control_reply(daemon, link, stream, REX_MSG_EXEC_STOPPED, err);
 }
 
+rex_result reverse_exec_handle_interrupt(
+    daemon_state *daemon,
+    link_state *link,
+    exec_stream *stream,
+    rex_view body,
+    rex_error *err
+)
+{
+    rex_wire_ExecInterruptRequest request;
+    exec_session *session;
+    rex_result result;
+
+    rex_arena_reset(&link->arena);
+    memset(&request, 0, sizeof(request));
+    result = rex_wire_ExecInterruptRequest_decode(
+        body,
+        &request,
+        &link->arena,
+        link->protocol_minor,
+        err
+    );
+    if (result != REX_OK) {
+        rex_arena_reset(&link->arena);
+        return finish_stream_error(
+            daemon,
+            link,
+            stream,
+            "invalid_input",
+            "bad_request",
+            "invalid ExecInterruptRequest body",
+            err
+        );
+    }
+    session = find_owned_session(&daemon->exec, link, request.daemon_session_id);
+    if (session == NULL || session->proc == NULL
+        || reverse_exec_state_is_retiring(&session->state)) {
+        rex_arena_reset(&link->arena);
+        return finish_stream_error(
+            daemon,
+            link,
+            stream,
+            "not_found",
+            "unknown_session",
+            "Unknown daemon session",
+            err
+        );
+    }
+    if (session->state.source_phase == EXEC_SOURCE_STOPPING) {
+        rex_arena_reset(&link->arena);
+        return finish_stream_error(
+            daemon,
+            link,
+            stream,
+            "conflict",
+            "exec_session_closing",
+            "exec session is closing",
+            err
+        );
+    }
+    if (session->state.source_phase == EXEC_SOURCE_EXITED
+        || session->state.source_phase == EXEC_SOURCE_TERMINAL) {
+        rex_arena_reset(&link->arena);
+        return finish_stream_error(
+            daemon,
+            link,
+            stream,
+            "conflict",
+            "exec_session_exited",
+            "exec session has exited",
+            err
+        );
+    }
+    rex_proc_interrupt(session->proc);
+    rex_arena_reset(&link->arena);
+    return send_exec_response(
+        daemon,
+        link,
+        stream,
+        REX_MSG_EXEC_INTERRUPT_RESPONSE,
+        session->id,
+        err
+    );
+}
+
 rex_result reverse_exec_handle_write_start(
     daemon_state *daemon,
     link_state *link,
@@ -921,7 +1004,8 @@ finish_input_stream(daemon_state *daemon, link_state *link, exec_stream *stream,
         }
         rex_proc_interrupt(session->proc);
     }
-    result = send_exec_response(daemon, link, stream, session->id, err);
+    result =
+        send_exec_response(daemon, link, stream, REX_MSG_EXEC_WRITE_RESPONSE, session->id, err);
     return result;
 }
 

@@ -87,19 +87,27 @@ static void fill_hostname(daemon_state *daemon)
 
 static void make_instance(daemon_state *daemon)
 {
+    static const char hex[] = "0123456789abcdef";
     static unsigned long counter;
     unsigned long seed;
     unsigned index;
     rex_text text;
 
     ++counter;
-    seed = (unsigned long)rex_time_ms(rex_time_now()) + counter;
-    rex_text_init(&text, daemon->instance, sizeof(daemon->instance));
-    if (!rex_text_append(&text, "c89-inst-")
-        || !rex_text_append_ulong_padded(&text, seed % 10000000UL, 7U))
-        daemon->instance[0] = '\0';
-    for (index = 0U; index < 16U; ++index)
-        daemon->instance_id.value[index] = (rex_u8)daemon->instance[index];
+    seed = (unsigned long)rex_time_ms(rex_time_now()) + counter * 2654435761UL;
+    for (index = 0U; index < 16U; ++index) {
+        seed = seed * 1103515245UL + 12345UL;
+        daemon->instance_id.value[index] = (rex_u8)((seed >> 16U) & 0xFFU);
+    }
+    rex_text_init(&text, daemon->instance_text, sizeof(daemon->instance_text));
+    if (!rex_text_append(&text, "inst_"))
+        daemon->instance_text[0] = '\0';
+    for (index = 0U; index < 16U; ++index) {
+        rex_u8 value = daemon->instance_id.value[index];
+        if (!rex_text_append_char(&text, hex[value >> 4U])
+            || !rex_text_append_char(&text, hex[value & 0x0FU]))
+            daemon->instance_text[0] = '\0';
+    }
 }
 
 /* A lost output stream detaches only its delivery owner. The source and

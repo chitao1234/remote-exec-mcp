@@ -34,10 +34,15 @@ converted separately to the native codepage. Relative file paths use the
 configured `workdir`, or the daemon's current directory when it is unset.
 Write and edit update files directly; an I/O failure or interrupted operation
 can leave partial content. Missing parent directories are not created.
-Optional legacy file-encoding autodetection is not supported.
+The optional file-tool `encoding` request accepts only UTF-8 aliases
+(`utf-8`, `utf8`, `ascii`, `us-ascii`); any other label is rejected with
+`bad_request` and `unsupported_text_encoding`. Legacy encoding autodetection
+is not supported. A fixed UTF-8 write replaces old bytes without decoding the
+existing file.
 
-Daemon protocol 7.0 and 7.1 are negotiated per connection. Protocol 7.1 adds
-destination symlink follow/replace behavior for transfers; OS/2 paths use the
-same options, with no native symlink entries exposed by this backend.
+Daemon protocol 7.0 through 7.3 are negotiated per connection. Protocol 7.1
+adds destination symlink follow/replace behavior for transfers; OS/2 paths use
+the same options, with no native symlink entries exposed by this backend.
+Protocol 7.3 adds explicit file-tool encodings and the non-PTY interrupt RPC.
 
 Optional OS/2 debugger: `make supervisor`; see `tools/supervisor/README.md`.

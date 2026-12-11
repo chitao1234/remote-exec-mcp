@@ -153,6 +153,12 @@ static const rex_u32 kRequiredExecControlResponse[] = {
     REX_ID_EXEC_CONTROL_RESPONSE_DAEMON_SESSION_ID,
     REX_ID_EXEC_CONTROL_RESPONSE_DAEMON_INSTANCE_ID
 };
+static const rex_u32 kFieldsExecInterruptRequest[] = {
+    REX_ID_EXEC_INTERRUPT_REQUEST_DAEMON_SESSION_ID
+};
+static const rex_u32 kRequiredExecInterruptRequest[] = {
+    REX_ID_EXEC_INTERRUPT_REQUEST_DAEMON_SESSION_ID
+};
 static const rex_u32 kFieldsExecStartRequest[] = {
     REX_ID_EXEC_START_REQUEST_CMD,
     REX_ID_EXEC_START_REQUEST_WORKDIR,
@@ -263,7 +269,8 @@ static const rex_u32 kFieldsFileEditRequest[] = {
     REX_ID_FILE_EDIT_REQUEST_PATH,
     REX_ID_FILE_EDIT_REQUEST_OLD_STRING,
     REX_ID_FILE_EDIT_REQUEST_NEW_STRING,
-    REX_ID_FILE_EDIT_REQUEST_REPLACE_ALL
+    REX_ID_FILE_EDIT_REQUEST_REPLACE_ALL,
+    REX_ID_FILE_EDIT_REQUEST_ENCODING
 };
 static const rex_u32 kRequiredFileEditRequest[] = {
     REX_ID_FILE_EDIT_REQUEST_PATH,
@@ -291,7 +298,8 @@ static const rex_u32 kRequiredFileReadComplete[] = {
 static const rex_u32 kFieldsFileReadRequest[] = {
     REX_ID_FILE_READ_REQUEST_PATH,
     REX_ID_FILE_READ_REQUEST_OFFSET,
-    REX_ID_FILE_READ_REQUEST_LIMIT
+    REX_ID_FILE_READ_REQUEST_LIMIT,
+    REX_ID_FILE_READ_REQUEST_ENCODING
 };
 static const rex_u32 kRequiredFileReadRequest[] = {
     REX_ID_FILE_READ_REQUEST_PATH,
@@ -307,7 +315,8 @@ static const rex_u32 kRequiredFileWriteResponse[] = {
 };
 static const rex_u32 kFieldsFileWriteStart[] = {
     REX_ID_FILE_WRITE_START_PATH,
-    REX_ID_FILE_WRITE_START_CONTENT_BYTES
+    REX_ID_FILE_WRITE_START_CONTENT_BYTES,
+    REX_ID_FILE_WRITE_START_ENCODING
 };
 static const rex_u32 kRequiredFileWriteStart[] = {
     REX_ID_FILE_WRITE_START_PATH,
@@ -395,7 +404,8 @@ static const rex_u32 kRequiredImportOpen[] = {
 };
 static const rex_u32 kFieldsPatchApplyRequest[] = {
     REX_ID_PATCH_APPLY_REQUEST_PATCH,
-    REX_ID_PATCH_APPLY_REQUEST_WORKDIR
+    REX_ID_PATCH_APPLY_REQUEST_WORKDIR,
+    REX_ID_PATCH_APPLY_REQUEST_ENCODING
 };
 static const rex_u32 kRequiredPatchApplyRequest[] = {REX_ID_PATCH_APPLY_REQUEST_PATCH};
 static const rex_u32 kFieldsPatchApplyResponse[] = {
@@ -686,6 +696,12 @@ static const rex_u32 kRequiredWelcome[] = {
       sizeof(kFieldsExecControlResponse) / sizeof(kFieldsExecControlResponse[0]), \
       kRequiredExecControlResponse, \
       sizeof(kRequiredExecControlResponse) / sizeof(kRequiredExecControlResponse[0]), \
+      REX_TRUE) \
+    X(ExecInterruptRequest, \
+      kFieldsExecInterruptRequest, \
+      sizeof(kFieldsExecInterruptRequest) / sizeof(kFieldsExecInterruptRequest[0]), \
+      kRequiredExecInterruptRequest, \
+      sizeof(kRequiredExecInterruptRequest) / sizeof(kRequiredExecInterruptRequest[0]), \
       REX_TRUE) \
     X(ExecStartRequest, \
       kFieldsExecStartRequest, \
@@ -997,10 +1013,10 @@ static const rex_u32 kRequiredWelcome[] = {
       sizeof(kRequiredWelcome) / sizeof(kRequiredWelcome[0]), \
       REX_TRUE)
 
-#define REX_GENERATED_TLV_RECORD_COUNT 76U
-#define REX_GENERATED_REQUIRED_FIELD_COUNT 161U
+#define REX_GENERATED_TLV_RECORD_COUNT 77U
+#define REX_GENERATED_REQUIRED_FIELD_COUNT 162U
 
-#define REX_GENERATED_WIRE_CODEC_TEST_CASE_COUNT 97U
+#define REX_GENERATED_WIRE_CODEC_TEST_CASE_COUNT 98U
 #define REX_GENERATED_WIRE_CODEC_TEST_CASES(X) \
     X(Activate, (void)0, 0U) \
     X(Activated, (void)0, 0U) \
@@ -1045,6 +1061,7 @@ static const rex_u32 kRequiredWelcome[] = {
     X(ExecCloseCause, value = REX_WIRE_EXEC_CLOSE_CAUSE_CANCELLED;, 0U) \
     X(ExecWarning, (void)0, 0U) \
     X(ExecControlResponse, (void)0, 0U) \
+    X(ExecInterruptRequest, (void)0, 0U) \
     X(ExecStartRequest, (void)0, 0U) \
     X(ExecResume, (void)0, 0U) \
     X(ExecOpen, value.kind = REX_WIRE_EXEC_OPEN_KIND_START;, 0U) \

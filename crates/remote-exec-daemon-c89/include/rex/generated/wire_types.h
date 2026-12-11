@@ -758,6 +758,29 @@ rex_result rex_wire_ExecControlResponse_write(
     rex_error *err
 );
 
+/* ExecInterruptRequest */
+#define REX_ID_EXEC_INTERRUPT_REQUEST_DAEMON_SESSION_ID 1U
+#define REX_PRESENCE_EXEC_INTERRUPT_REQUEST_DAEMON_SESSION_ID 0U
+#define REX_SINCE_EXEC_INTERRUPT_REQUEST_DAEMON_SESSION_ID 0U
+typedef struct rex_wire_ExecInterruptRequest {
+    rex_str daemon_session_id;
+} rex_wire_ExecInterruptRequest;
+rex_result rex_wire_ExecInterruptRequest_decode(
+    rex_view bytes,
+    rex_wire_ExecInterruptRequest *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+);
+rex_size
+rex_wire_ExecInterruptRequest_size(const rex_wire_ExecInterruptRequest *value, rex_u16 minor);
+rex_result rex_wire_ExecInterruptRequest_write(
+    rex_buf *out,
+    const rex_wire_ExecInterruptRequest *value,
+    rex_u16 minor,
+    rex_error *err
+);
+
 /* ExecStartRequest */
 #define REX_ID_EXEC_START_REQUEST_CMD 1U
 #define REX_PRESENCE_EXEC_START_REQUEST_CMD 0U
@@ -1268,11 +1291,16 @@ rex_result rex_wire_ExportOpen_write(
 #define REX_ID_FILE_EDIT_REQUEST_REPLACE_ALL 4U
 #define REX_PRESENCE_FILE_EDIT_REQUEST_REPLACE_ALL 0U
 #define REX_SINCE_FILE_EDIT_REQUEST_REPLACE_ALL 0U
+#define REX_ID_FILE_EDIT_REQUEST_ENCODING 6U
+#define REX_PRESENCE_FILE_EDIT_REQUEST_ENCODING 1U
+#define REX_SINCE_FILE_EDIT_REQUEST_ENCODING 3U
 typedef struct rex_wire_FileEditRequest {
     rex_str path;
     rex_str old_string;
     rex_str new_string;
     rex_bool replace_all;
+    rex_bool has_encoding;
+    rex_str encoding;
 } rex_wire_FileEditRequest;
 rex_result rex_wire_FileEditRequest_decode(
     rex_view bytes,
@@ -1356,11 +1384,16 @@ rex_result rex_wire_FileReadComplete_write(
 #define REX_ID_FILE_READ_REQUEST_LIMIT 3U
 #define REX_PRESENCE_FILE_READ_REQUEST_LIMIT 0U
 #define REX_SINCE_FILE_READ_REQUEST_LIMIT 0U
+#define REX_ID_FILE_READ_REQUEST_ENCODING 5U
+#define REX_PRESENCE_FILE_READ_REQUEST_ENCODING 1U
+#define REX_SINCE_FILE_READ_REQUEST_ENCODING 3U
 typedef struct rex_wire_FileReadRequest {
     rex_str path;
     rex_bool has_offset;
     rex_u64 offset;
     rex_u64 limit;
+    rex_bool has_encoding;
+    rex_str encoding;
 } rex_wire_FileReadRequest;
 rex_result rex_wire_FileReadRequest_decode(
     rex_view bytes,
@@ -1410,9 +1443,14 @@ rex_result rex_wire_FileWriteResponse_write(
 #define REX_ID_FILE_WRITE_START_CONTENT_BYTES 2U
 #define REX_PRESENCE_FILE_WRITE_START_CONTENT_BYTES 0U
 #define REX_SINCE_FILE_WRITE_START_CONTENT_BYTES 0U
+#define REX_ID_FILE_WRITE_START_ENCODING 4U
+#define REX_PRESENCE_FILE_WRITE_START_ENCODING 1U
+#define REX_SINCE_FILE_WRITE_START_ENCODING 3U
 typedef struct rex_wire_FileWriteStart {
     rex_str path;
     rex_u64 content_bytes;
+    rex_bool has_encoding;
+    rex_str encoding;
 } rex_wire_FileWriteStart;
 rex_result rex_wire_FileWriteStart_decode(
     rex_view bytes,
@@ -1966,10 +2004,15 @@ rex_result rex_wire_InstanceId_write(
 #define REX_ID_PATCH_APPLY_REQUEST_WORKDIR 2U
 #define REX_PRESENCE_PATCH_APPLY_REQUEST_WORKDIR 1U
 #define REX_SINCE_PATCH_APPLY_REQUEST_WORKDIR 0U
+#define REX_ID_PATCH_APPLY_REQUEST_ENCODING 3U
+#define REX_PRESENCE_PATCH_APPLY_REQUEST_ENCODING 1U
+#define REX_SINCE_PATCH_APPLY_REQUEST_ENCODING 3U
 typedef struct rex_wire_PatchApplyRequest {
     rex_str patch;
     rex_bool has_workdir;
     rex_str workdir;
+    rex_bool has_encoding;
+    rex_str encoding;
 } rex_wire_PatchApplyRequest;
 rex_result rex_wire_PatchApplyRequest_decode(
     rex_view bytes,

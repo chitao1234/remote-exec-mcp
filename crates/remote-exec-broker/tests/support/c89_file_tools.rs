@@ -85,6 +85,50 @@ pub async fn check_workflow(broker: &BrokerProcess, target_name: &str, workdir: 
     assert!(read.text_output().contains("1: gamma\n2: beta\n3: gamma"));
     assert!(read.text_output().contains("EOF reached, file has 4 lines"));
 
+    let encoded = broker
+        .call_tool(
+            "write",
+            &json!({"target":target_name,"file_path":"encoded.txt","content":"encoded\n","encoding":"UTF-8"}),
+        )
+        .await
+        .unwrap();
+    assert!(!encoded.is_error, "{}", encoded.text_output());
+
+    let read_encoded = broker
+        .call_tool(
+            "read",
+            &json!({"target":target_name,"file_path":"encoded.txt","encoding":"ascii"}),
+        )
+        .await
+        .unwrap();
+    assert!(!read_encoded.is_error, "{}", read_encoded.text_output());
+    assert!(read_encoded.text_output().contains("1: encoded"));
+
+    let unsupported = broker
+        .call_tool(
+            "write",
+            &json!({"target":target_name,"file_path":"encoded.txt","content":"x","encoding":"shift_jis"}),
+        )
+        .await
+        .unwrap();
+    assert!(unsupported.is_error);
+    assert_eq!(
+        unsupported.structured_content["error"]["code"],
+        "bad_request"
+    );
+    assert_eq!(
+        unsupported.structured_content["error"]["details"]["reason"],
+        "unsupported_text_encoding"
+    );
+    assert_eq!(
+        unsupported.structured_content["error"]["details"]["encoding"],
+        "shift_jis"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workdir.join("encoded.txt")).unwrap(),
+        "encoded\n"
+    );
+
     let missing = broker
         .call_tool(
             "read",

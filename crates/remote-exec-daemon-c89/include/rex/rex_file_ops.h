@@ -13,7 +13,10 @@ typedef struct rex_file_op rex_file_op;
 typedef struct {
     const char *code;
     const char *phase;
+    const char *reason;
+    const char *encoding;
     char message[256];
+    char encoding_storage[128];
     rex_bool has_cause;
     rex_fs_error cause;
 } rex_file_failure;

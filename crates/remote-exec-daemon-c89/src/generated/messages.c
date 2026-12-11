@@ -212,6 +212,20 @@ static const rex_message_info kMessages[] = {
      8388608ULL,
      REX_PAYLOAD_EXEC_CONTROL_RESPONSE,
      REX_MESSAGE_ENCODING_TLV},
+    {REX_MSG_EXEC_INTERRUPT_REQUEST,
+     67U,
+     "ExecInterruptRequest",
+     3U,
+     8388608ULL,
+     REX_PAYLOAD_EXEC_INTERRUPT_REQUEST,
+     REX_MESSAGE_ENCODING_TLV},
+    {REX_MSG_EXEC_INTERRUPT_RESPONSE,
+     68U,
+     "ExecInterruptResponse",
+     3U,
+     8388608ULL,
+     REX_PAYLOAD_EXEC_CONTROL_RESPONSE,
+     REX_MESSAGE_ENCODING_TLV},
     {REX_MSG_PATCH_APPLY_REQUEST,
      38U,
      "PatchApplyRequest",
@@ -368,7 +382,7 @@ static const rex_message_info kMessages[] = {
      REX_MESSAGE_ENCODING_TLV},
 };
 
-#define REX_MESSAGE_COUNT 54U
+#define REX_MESSAGE_COUNT 56U
 
 rex_bool rex_message_kind_from_id(rex_u8 id, rex_message_kind *out)
 {

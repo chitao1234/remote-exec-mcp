@@ -20,7 +20,16 @@ void ff_step(rex_file_op *op, rex_size budget);
 void ff_finish(rex_file_op *op, rex_size budget);
 void ff_failure(rex_file_op *op, const char *code);
 rex_file_op *ff_read(const char *path, const char *base, rex_u64 offset, rex_u64 limit);
+rex_file_op *ff_read_encoding(
+    const char *path,
+    const char *base,
+    rex_u64 offset,
+    rex_u64 limit,
+    const char *encoding
+);
 rex_file_op *ff_write_open(const char *path, const char *base, rex_u64 length);
+rex_file_op *
+ff_write_open_encoding(const char *path, const char *base, rex_u64 length, const char *encoding);
 rex_file_op *ff_edit(
     const char *path,
     const void *old,
@@ -29,6 +38,16 @@ rex_file_op *ff_edit(
     rex_size new_len,
     rex_bool all
 );
+rex_file_op *ff_edit_encoding(
+    const char *path,
+    const void *old,
+    rex_size old_len,
+    const void *replacement,
+    rex_size new_len,
+    rex_bool all,
+    const char *encoding
+);
+void ff_failure_encoding(rex_file_op *op, const char *encoding);
 void ff_feed(rex_file_op *op, const void *bytes, rex_size len, rex_size budget);
 void ff_collect(rex_file_op *op, rex_buf *output, rex_size budget);
 

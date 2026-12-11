@@ -56,7 +56,6 @@ fn c_type(ty: &TypeRef) -> Result<String> {
         TypeRef::Vec(inner) if matches!(**inner, TypeRef::U8) => "rex_blob".to_string(),
         TypeRef::Vec(_) => "rex_vec".to_string(),
         TypeRef::Named(name) => format!("rex_wire_{name}"),
-        TypeRef::Json => bail!("JSON fields have no TLV codec"),
     })
 }
 
@@ -64,14 +63,12 @@ fn element_type(ty: &TypeRef) -> Result<String> {
     match ty {
         TypeRef::Bytes(_) => bail!("byte arrays cannot be vector elements"),
         TypeRef::Vec(_) => bail!("nested vectors are not supported by the C emitter"),
-        TypeRef::Json => bail!("JSON fields have no TLV codec"),
         other => c_type(other),
     }
 }
 
 fn blocked_type(ty: &TypeRef, blocked: &BTreeSet<String>) -> bool {
     match ty {
-        TypeRef::Json => true,
         TypeRef::Named(name) => blocked.contains(name),
         TypeRef::Vec(inner) => blocked_type(inner, blocked),
         _ => false,
@@ -532,7 +529,6 @@ fn size_expr(ty: &TypeRef, expr: &str, minor: &str) -> Result<String> {
         }
         TypeRef::Vec(inner) if matches!(**inner, TypeRef::U8) => format!("({}).len", expr),
         TypeRef::Vec(_) => bail!("vector size requires statement generation"),
-        TypeRef::Json => bail!("JSON fields have no TLV codec"),
     })
 }
 
@@ -601,7 +597,6 @@ fn write_expr(out: &mut String, ty: &TypeRef, expr: &str, minor: &str, indent: &
             format!("rex_buf_append(out, ({}).data, ({}).len, err)", expr, expr)
         }
         TypeRef::Vec(_) => bail!("vector write requires statement generation"),
-        TypeRef::Json => bail!("JSON fields have no TLV codec"),
     };
     out.push_str(&format!(
         "{indent}result = {statement};\n{indent}if (result != REX_OK) return result;\n"
@@ -675,7 +670,6 @@ fn decode_expr(ty: &TypeRef, view: &str, target: &str, minor: &str) -> Result<St
             format!("rex_wire_blob_decode({view}, &({target}), arena, err)")
         }
         TypeRef::Vec(_) => bail!("vector decode requires statement generation"),
-        TypeRef::Json => bail!("JSON fields have no TLV codec"),
     })
 }
 

@@ -44,10 +44,11 @@ static void write_preflight_and_partial_errors(void)
     ff_directory(directory, sizeof(directory));
     snprintf(path, sizeof(path), "%s/file", directory);
     ff_write(path, bad, sizeof(bad));
-    op = ff_write_open(path, NULL, 1U);
+    op = ff_write_open(path, NULL, 0U);
+    rex_file_op_input_end(op);
     ff_finish(op, 1U);
-    ff_failure(op, "file_decode_failed");
-    ff_expect(path, bad, sizeof(bad));
+    CHECK(!rex_file_op_failed(op));
+    ff_expect(path, "", 0U);
     rex_file_op_free(op);
     ff_write(path, "original", 8U);
     op = ff_write_open(path, NULL, sizeof(tail));
@@ -100,9 +101,47 @@ static void write_cancel_and_close_failure(void)
     ff_remove(directory, path);
 }
 
+static void write_encoding_labels_and_overwrite(void)
+{
+    static const rex_u8 invalid[] = {0xffU, 0xfeU, 'x'};
+    static const char *accepted[] = {"utf-8", "ASCII", " us-ascii "};
+    static const char *rejected[] = {"", "shift_jis", "utf-16le"};
+    char directory[256], path[300];
+    unsigned index;
+    rex_file_op *op;
+    ff_directory(directory, sizeof(directory));
+    snprintf(path, sizeof(path), "%s/file", directory);
+    ff_write(path, invalid, sizeof(invalid));
+    op = ff_write_open(path, NULL, 4U);
+    ff_feed(op, "new\n", 4U, 4U);
+    rex_file_op_input_end(op);
+    ff_finish(op, 4U);
+    CHECK(!rex_file_op_failed(op));
+    ff_expect(path, "new\n", 4U);
+    rex_file_op_free(op);
+    for (index = 0U; index < REX_ARRAY_SIZE(accepted); ++index) {
+        op = ff_write_open_encoding(path, NULL, 0U, accepted[index]);
+        rex_file_op_input_end(op);
+        ff_finish(op, 1U);
+        CHECK(!rex_file_op_failed(op));
+        ff_expect(path, "", 0U);
+        rex_file_op_free(op);
+    }
+    ff_write(path, "keep", 4U);
+    for (index = 0U; index < REX_ARRAY_SIZE(rejected); ++index) {
+        op = ff_write_open_encoding(path, NULL, 0U, rejected[index]);
+        ff_finish(op, 1U);
+        ff_failure_encoding(op, rejected[index]);
+        ff_expect(path, "keep", 4U);
+        rex_file_op_free(op);
+    }
+    ff_remove(directory, path);
+}
+
 static const test_case cases[] = {
     {"file_write_split_utf8_and_fin", write_split_utf8_and_fin},
     {"file_write_preflight_and_partial_errors", write_preflight_and_partial_errors},
-    {"file_write_cancel_and_close_failure", write_cancel_and_close_failure}
+    {"file_write_cancel_and_close_failure", write_cancel_and_close_failure},
+    {"file_write_encoding_labels_and_overwrite", write_encoding_labels_and_overwrite}
 };
 const test_case_group file_write_cases = {cases, REX_ARRAY_SIZE(cases)};

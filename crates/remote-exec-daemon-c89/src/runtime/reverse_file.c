@@ -334,6 +334,49 @@ static const char *file_system_kind(rex_fs_reason reason)
     }
 }
 
+/* Extension maps are a count followed by key/value entries. Only string
+   values are needed: unsupported encoding reports use reason and encoding. */
+static rex_result
+append_string_detail(rex_buf *out, const char *key, const char *value, rex_error *err)
+{
+    rex_size key_len = strlen(key);
+    rex_size value_len = strlen(value);
+    rex_result result = rex_uvarint_write(out, (rex_u64)key_len, err);
+
+    if (result == REX_OK)
+        result = rex_buf_append(out, key, key_len, err);
+    if (result == REX_OK)
+        result = rex_buf_append_u8(out, 5U, err);
+    if (result == REX_OK)
+        result = rex_uvarint_write(out, (rex_u64)value_len, err);
+    if (result == REX_OK)
+        result = rex_buf_append(out, value, value_len, err);
+    return result;
+}
+
+static rex_result
+build_error_details(const rex_file_failure *failure, rex_buf *details, rex_error *err)
+{
+    rex_u64 count = 0U;
+    rex_result result;
+
+    if (failure->reason != NULL)
+        ++count;
+    if (failure->encoding != NULL)
+        ++count;
+    rex_buf_init(details);
+    if (count == 0U)
+        return REX_OK;
+    result = rex_uvarint_write(details, count, err);
+    if (result == REX_OK && failure->reason != NULL)
+        result = append_string_detail(details, "reason", failure->reason, err);
+    if (result == REX_OK && failure->encoding != NULL)
+        result = append_string_detail(details, "encoding", failure->encoding, err);
+    if (result != REX_OK)
+        rex_buf_free(details);
+    return result;
+}
+
 static rex_result
 file_terminal(daemon_state *daemon, link_state *link, reverse_file_request *request, rex_error *err)
 {
@@ -343,6 +386,7 @@ file_terminal(daemon_state *daemon, link_state *link, reverse_file_request *requ
         const rex_file_failure *failure = rex_file_op_failure(request->operation);
         const rex_error_spec *spec = rex_error_spec_by_wire(failure->code);
         rex_wire_ErrorReply reply;
+        rex_buf details;
         memset(&reply, 0, sizeof(reply));
         reply.kind = str_of(spec != NULL ? rex_error_kind_name(spec->kind) : "internal");
         reply.code = str_of(failure->code);
@@ -354,11 +398,17 @@ file_terminal(daemon_state *daemon, link_state *link, reverse_file_request *requ
             reply.system.has_os_code = failure->cause.native != 0;
             reply.system.os_code = failure->cause.native;
         }
+        result = build_error_details(failure, &details, err);
+        if (result != REX_OK)
+            return result;
+        reply.details.data = details.data;
+        reply.details.len = details.len;
         request->output_kind = REX_MSG_ERROR;
         size = rex_wire_ErrorReply_size(&reply, link->protocol_minor);
         result = reverse_link_begin_message(&request->output, size, err);
         if (result == REX_OK)
             result = rex_wire_ErrorReply_write(&request->output, &reply, link->protocol_minor, err);
+        rex_buf_free(&details);
     } else if (request->kind == REX_MSG_FILE_READ_REQUEST) {
         const rex_wire_FileReadComplete *reply = rex_file_op_read_result(request->operation);
         request->output_kind = REX_MSG_FILE_READ_COMPLETE;

@@ -178,7 +178,7 @@ struct link_state {
 
 typedef struct {
     rex_core *core;
-    char instance[17];
+    char instance_text[40];
     char hostname[64];
     rex_wire_InstanceId instance_id;
     unsigned long session_counter;
