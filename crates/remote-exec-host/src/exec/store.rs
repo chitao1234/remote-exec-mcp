@@ -111,10 +111,8 @@ pub(crate) struct RetirementWork {
 
 #[derive(Clone, Copy)]
 pub(crate) enum RetirementMode {
-    /// Stop and preserve the last output attachment until it sees completion.
-    Capacity,
-    /// The broker has saved the exact terminal boundary.
-    Committed,
+    /// Preserve the last output attachment until capture completion.
+    PreserveOutput,
     /// Recovery/output rights were explicitly abandoned.
     Abandon,
 }
@@ -505,7 +503,7 @@ impl SessionStore {
         };
         entry.retirement = Some(receipt.clone());
         let mode = if committed_offset.is_some() {
-            RetirementMode::Committed
+            RetirementMode::PreserveOutput
         } else {
             entry.output.request_stop();
             RetirementMode::Abandon
@@ -591,7 +589,7 @@ impl SessionStore {
             Some(RetirementWork {
                 receipt,
                 source: entry.reference(),
-                mode: RetirementMode::Capacity,
+                mode: RetirementMode::PreserveOutput,
             }),
         ))
     }

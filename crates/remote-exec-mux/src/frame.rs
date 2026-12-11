@@ -756,10 +756,6 @@ macro_rules! frame_read_impl {
                 if !end {
                     return Poll::Ready(Err(FrameError::Unusable));
                 }
-                if let Err(error) = check_message_minor(kind, minor) {
-                    this.receive.failed = true;
-                    return Poll::Ready(Err(error));
-                }
                 Poll::Ready(Ok((kind, body)))
             }
             fn poll_frame_piece(
