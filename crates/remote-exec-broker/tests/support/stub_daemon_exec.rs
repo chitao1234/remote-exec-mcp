@@ -663,7 +663,7 @@ pub(super) async fn transcript(
                     return Ok(());
                 }
                 store
-                    .append(&open.public_session_id, header.from_offset, &bytes)
+                    .append(&open.public_session_id, header.from_offset, bytes)
                     .await?;
                 state
                     .transcript_append_calls

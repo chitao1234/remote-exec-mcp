@@ -178,10 +178,7 @@ pub(crate) async fn serve(
                 if !check_active(&ownership, &broker_id, &cancel, &mut guard, &mut stream).await {
                     break;
                 }
-                let appended = match store
-                    .append(&session_id, header.from_offset, &payload)
-                    .await
-                {
+                let appended = match store.append(&session_id, header.from_offset, payload).await {
                     Ok(appended) => appended,
                     Err(error) => {
                         reject_store(&mut guard, &mut stream, "transcript_append", error).await;

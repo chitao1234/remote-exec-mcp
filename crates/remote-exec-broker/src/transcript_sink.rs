@@ -210,12 +210,9 @@ impl RemoteTranscriptSink {
     pub(crate) async fn append(
         &self,
         from_offset: u64,
-        bytes: &[u8],
+        bytes: bytes::Bytes,
     ) -> anyhow::Result<TranscriptLocation> {
-        self.queue_append(from_offset, bytes::Bytes::copy_from_slice(bytes))
-            .await?
-            .wait()
-            .await
+        self.queue_append(from_offset, bytes).await?.wait().await
     }
 
     pub(crate) async fn queue_append(

@@ -12,7 +12,7 @@ use remote_exec_proto::wire_contract::{BrokerCompletion, SourceOutcome, Transcri
 // Rust and C++ use separate private layouts. Retention age is recovered from
 // filesystem mtimes rather than a second persisted clock.
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Mutex;
 
 pub use super::transcript_config::TranscriptConfig;
@@ -73,8 +73,6 @@ struct Entry {
     removed: bool,
     // A failed structural checkpoint is retried before any further payload.
     checkpoint_pending: bool,
-    // Present only while accepted file work may outlive its waiting future.
-    pending_append_end: Option<u64>,
     // A damaged persisted archive remains owned by this entry until retention
     // removes its files. Its offsets cannot be used for reads or quota math.
     load_failure: Option<ArchiveLoadFailure>,
@@ -91,35 +89,29 @@ struct ArchiveLoadFailure {
 /// There is no file mutex nested inside the archive operation mutex.
 #[derive(Debug)]
 enum TranscriptOutput {
-    Open(tokio::fs::File),
+    Open(std::fs::File),
     Failed(std::io::ErrorKind, String),
 }
 
 impl TranscriptOutput {
-    async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+
         let result = match self {
-            Self::Open(file) => match file.write_all(bytes).await {
-                Ok(()) => file.flush().await,
-                Err(error) => Err(error),
-            },
+            Self::Open(file) => file.write_all(bytes),
             Self::Failed(kind, message) => return Err(std::io::Error::new(*kind, message.clone())),
         };
-        self.observe(result)
-    }
-
-    async fn flush(&mut self) -> std::io::Result<()> {
-        let result = match self {
-            Self::Open(file) => file.flush().await,
-            Self::Failed(kind, message) => return Err(std::io::Error::new(*kind, message.clone())),
-        };
-        self.observe(result)
-    }
-
-    fn observe(&mut self, result: std::io::Result<()>) -> std::io::Result<()> {
         if let Err(error) = &result {
             *self = Self::Failed(error.kind(), error.to_string());
         }
         result
+    }
+
+    fn check(&self) -> std::io::Result<()> {
+        match self {
+            Self::Open(_) => Ok(()),
+            Self::Failed(kind, message) => Err(std::io::Error::new(*kind, message.clone())),
+        }
     }
 }
 
@@ -404,7 +396,6 @@ impl TranscriptStore {
                         output: None,
                         removed: false,
                         checkpoint_pending: false,
-                        pending_append_end: None,
                         load_failure: None,
                     },
                     self.root.retained.clone(),
@@ -428,7 +419,6 @@ impl TranscriptStore {
         if let Some(failure) = &entry.load_failure {
             return Err(std::io::Error::new(failure.kind, failure.message.clone()));
         }
-        entry = self.recover_pending_append(archive.clone(), entry).await?;
         if std::fs::metadata(&entry.path)
             .is_ok_and(|metadata| metadata.len() != physical_bytes(&entry))
         {
@@ -463,7 +453,7 @@ impl TranscriptStore {
                     "transcript file does not match its cursor",
                 ));
             }
-            entry.output = Some(TranscriptOutput::Open(file));
+            entry.output = Some(TranscriptOutput::Open(file.into_std().await));
         }
         if entry.checkpoint_pending {
             entry = self.checkpoint_owned(archive, entry, None).await?;
@@ -530,7 +520,7 @@ impl TranscriptStore {
                         result => break result?,
                     }
                 };
-                entry.output = Some(TranscriptOutput::Open(tokio::fs::File::from_std(file)));
+                entry.output = Some(TranscriptOutput::Open(file));
                 entry.checkpoint_pending = true;
                 checkpoint_entry(&mut entry)
             })();
@@ -617,7 +607,6 @@ impl TranscriptStore {
         if let Some(failure) = &entry.load_failure {
             return Err(std::io::Error::new(failure.kind, failure.message.clone()));
         }
-        let entry = self.recover_pending_append(archive.clone(), entry).await?;
         if entry.total_bytes != entry.earliest_offset || entry.seal.is_some() {
             return Ok(());
         }
@@ -631,67 +620,61 @@ impl TranscriptStore {
         &self,
         id: &str,
         from_offset: u64,
-        bytes: &[u8],
+        bytes: impl AsRef<[u8]> + Send + 'static,
     ) -> std::io::Result<TranscriptAppendResult> {
         let (archive, mut entry) = self.continue_owned(id, from_offset).await?;
-        let mut rotations = Vec::new();
-        let through_offset;
-        let earliest_offset;
-        {
-            if entry.seal.is_some() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "cannot append to a sealed transcript",
-                ));
-            }
-            if from_offset > entry.total_bytes {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "transcript append starts past the current end",
-                ));
-            }
-            let skip = (entry.total_bytes - from_offset).min(bytes.len() as u64) as usize;
-            if skip < bytes.len() {
-                // If this waiting future is cancelled, the owned Tokio file
-                // can still finish a write. Reconcile that physical prefix
-                // before another operation retries this logical range.
-                entry.pending_append_end = Some(entry.total_bytes + (bytes.len() - skip) as u64);
-                let result = entry
-                    .output
-                    .as_mut()
-                    .expect("opened archive")
-                    .write(&bytes[skip..])
-                    .await;
-                if let Err(error) = result {
-                    entry.pending_append_end = None;
-                    archive.publish(&entry);
-                    return Err(error);
-                }
-                entry.total_bytes = entry.pending_append_end.take().expect("accepted append");
-            }
-            entry.last_touched_ms = now_ms();
-            if retained_bytes(&entry) > self.root.config.per_session_bytes {
-                let low =
-                    self.root.config.per_session_bytes - self.root.config.per_session_bytes / 4;
-                let target = self
-                    .aligned_offset(
-                        &entry,
-                        logical_payload_offset(&entry, retained_bytes(&entry) - low),
-                    )
-                    .await?;
-                let (owner, freed_bytes) = self.compact(archive.clone(), entry, target).await?;
-                entry = owner;
-                rotations.push(TranscriptRotation {
-                    broker_id: self.broker_id.to_string(),
-                    session_id: id.to_string(),
-                    freed_bytes,
-                    removed: false,
-                });
-            }
-            archive.publish(&entry);
-            through_offset = entry.total_bytes;
-            earliest_offset = entry.earliest_offset;
+        if entry.seal.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot append to a sealed transcript",
+            ));
         }
+        if from_offset > entry.total_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "transcript append starts past the current end",
+            ));
+        }
+        let len = bytes.as_ref().len();
+        let skip = (entry.total_bytes - from_offset).min(len as u64) as usize;
+        if skip < len {
+            let archive = archive.clone();
+            // The file worker advances the cursor before it releases the
+            // operation lock, even if the caller has stopped waiting.
+            entry = tokio::task::spawn_blocking(move || {
+                let bytes = &bytes.as_ref()[skip..];
+                let result = entry.output.as_mut().expect("opened archive").write(bytes);
+                if result.is_ok() {
+                    entry.total_bytes += bytes.len() as u64;
+                    entry.last_touched_ms = now_ms();
+                }
+                archive.publish(&entry);
+                result.map(|_| entry)
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+        } else {
+            entry.last_touched_ms = now_ms();
+            archive.publish(&entry);
+        }
+        let mut rotations = Vec::new();
+        let retained = retained_bytes(&entry);
+        if retained > self.root.config.per_session_bytes {
+            let low = self.root.config.per_session_bytes - self.root.config.per_session_bytes / 4;
+            let target = self
+                .aligned_offset(&entry, logical_payload_offset(&entry, retained - low))
+                .await?;
+            let (owner, freed_bytes) = self.compact(archive, entry, target).await?;
+            entry = owner;
+            rotations.push(TranscriptRotation {
+                broker_id: self.broker_id.to_string(),
+                session_id: id.to_string(),
+                freed_bytes,
+                removed: false,
+            });
+        }
+        let through_offset = entry.total_bytes;
+        let earliest_offset = entry.earliest_offset;
         drop(entry);
         match self.maintain_if_due().await {
             Ok(maintenance) => rotations.extend(maintenance),
@@ -718,7 +701,6 @@ impl TranscriptStore {
         if let Some(failure) = &entry.load_failure {
             return Err(std::io::Error::new(failure.kind, failure.message.clone()));
         }
-        entry = self.recover_pending_append(archive.clone(), entry).await?;
         if entry.removed {
             return Ok(0);
         }
@@ -748,8 +730,7 @@ impl TranscriptStore {
         max_bytes: usize,
     ) -> std::io::Result<TranscriptReadChunk> {
         let archive = self.find(id).await?;
-        let mut entry = archive.operation.clone().lock_owned().await;
-        entry = self.recover_pending_append(archive.clone(), entry).await?;
+        let entry = archive.operation.clone().lock_owned().await;
         if entry.removed {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -759,12 +740,8 @@ impl TranscriptStore {
         if let Some(failure) = &entry.load_failure {
             return Err(std::io::Error::new(failure.kind, failure.message.clone()));
         }
-        if let Some(output) = &mut entry.output {
-            let result = output.flush().await;
-            if result.is_err() {
-                archive.publish(&entry);
-            }
-            result?;
+        if let Some(output) = &entry.output {
+            output.check()?;
         }
         let mut from = from_offset.clamp(entry.earliest_offset, entry.total_bytes);
         for gap in &entry.gaps {
@@ -819,8 +796,8 @@ impl TranscriptStore {
                 "transcript gap is not contiguous with the logical end",
             ));
         }
-        if let Some(output) = &mut entry.output {
-            output.flush().await?;
+        if let Some(output) = &entry.output {
+            output.check()?;
         }
         if to_offset > entry.total_bytes {
             let from = entry.total_bytes;
@@ -856,8 +833,7 @@ impl TranscriptStore {
 
     pub async fn offsets(&self, id: &str) -> std::io::Result<(u64, u64)> {
         let archive = self.find(id).await?;
-        let mut entry = archive.operation.clone().lock_owned().await;
-        entry = self.recover_pending_append(archive.clone(), entry).await?;
+        let entry = archive.operation.clone().lock_owned().await;
         if entry.removed {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -903,8 +879,8 @@ impl TranscriptStore {
                 ));
             }
         }
-        if let Some(output) = &mut entry.output {
-            output.flush().await?;
+        if let Some(output) = &entry.output {
+            output.check()?;
         }
         entry.last_touched_ms = now_ms();
         self.checkpoint_owned(archive, entry, Some(seal.clone()))
@@ -933,15 +909,11 @@ impl TranscriptStore {
         if target <= entry.earliest_offset {
             return Ok((entry, 0));
         }
-        if let Some(output) = &mut entry.output {
-            if let Err(error) = output.flush().await {
-                archive.publish(&entry);
-                return Err(error);
-            }
+        if let Some(output) = &entry.output {
+            output.check()?;
         }
-        // No pending Tokio operation remains. Closing the writer before the
-        // worker starts also permits replacement on Windows. Once submitted,
-        // the worker owns this very guard until data, mapping and checkpoint
+        // Closing the writer before the worker starts permits replacement on
+        // Windows. The worker owns this guard until data, mapping and checkpoint
         // are complete, even if its waiting caller is cancelled.
         entry.output.take();
         let (entry, result) = tokio::task::spawn_blocking(move || {
@@ -1108,14 +1080,6 @@ impl TranscriptStore {
                 break;
             };
             let entry = archive.operation.clone().lock_owned().await;
-            let entry = match self.recover_pending_append(archive.clone(), entry).await {
-                Ok(entry) => entry,
-                Err(error) => {
-                    archive.maintenance_failed(id, "recover before quota rotation", &error);
-                    failed.insert(id.clone());
-                    continue;
-                }
-            };
             if entry.removed {
                 continue;
             }
@@ -1191,7 +1155,6 @@ impl TranscriptStore {
             };
             let result: std::io::Result<Option<TranscriptRotation>> = async {
                 let entry = archive.operation.clone().lock_owned().await;
-                let entry = self.recover_pending_append(archive.clone(), entry).await?;
                 if total.load(Relaxed) <= target_bytes {
                     return Ok(None);
                 }
@@ -1473,7 +1436,6 @@ impl TranscriptStore {
             output: None,
             removed: false,
             checkpoint_pending: false,
-            pending_append_end: None,
             load_failure: Some(ArchiveLoadFailure {
                 kind: error.kind(),
                 message: error.to_string(),
@@ -1506,30 +1468,6 @@ impl TranscriptStore {
             .count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
-    }
-
-    async fn recover_pending_append(
-        &self,
-        archive: Arc<Archive>,
-        mut entry: tokio::sync::OwnedMutexGuard<Entry>,
-    ) -> std::io::Result<tokio::sync::OwnedMutexGuard<Entry>> {
-        let Some(end) = entry.pending_append_end else {
-            return Ok(entry);
-        };
-        if let Some(output) = &mut entry.output {
-            if let Err(error) = output.flush().await {
-                archive.publish(&entry);
-                return Err(error);
-            }
-        }
-        let (entry, result) = tokio::task::spawn_blocking(move || {
-            let result = recover_append_tail(&mut entry, end);
-            archive.publish(&entry);
-            (entry, result)
-        })
-        .await
-        .map_err(std::io::Error::other)?;
-        result.map(|_| entry)
     }
 
     async fn checkpoint_owned(
@@ -1657,23 +1595,6 @@ fn missing_payload(error: std::io::Error) -> std::io::Error {
     } else {
         error
     }
-}
-
-fn recover_append_tail(entry: &mut Entry, end: u64) -> std::io::Result<()> {
-    let actual = complete_utf8_tail(&entry.path, std::fs::metadata(&entry.path)?.len())?;
-    let saved = physical_bytes(entry);
-    if actual < saved || actual - saved > end - entry.total_bytes {
-        let error = std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "interrupted transcript write changed an unexpected range",
-        );
-        entry.output = Some(TranscriptOutput::Failed(error.kind(), error.to_string()));
-        return Err(error);
-    }
-    entry.total_bytes += actual - saved;
-    entry.pending_append_end = None;
-    entry.last_touched_ms = now_ms();
-    Ok(())
 }
 
 // This worker runs under the archive's existing operation guard. A cancelled
@@ -1818,7 +1739,6 @@ fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
         output: None,
         removed: false,
         checkpoint_pending: false,
-        pending_append_end: None,
         load_failure: None,
     })
 }
@@ -2855,20 +2775,15 @@ mod tests {
     async fn failed_archive(
         store: &TranscriptStore,
         id: &str,
-        bytes: &[u8],
+        bytes: &'static [u8],
     ) -> super::TranscriptOpenResult {
         let opened = store.create_session(id).await.unwrap();
-        let readonly = tokio::fs::File::from_std(std::fs::File::open(&opened.path).unwrap());
+        let readonly = std::fs::File::open(&opened.path).unwrap();
         store.find(id).await.unwrap().operation.lock().await.output =
             Some(super::TranscriptOutput::Open(readonly));
-        assert!(store.append(id, 0, bytes).await.is_err());
-        assert!(
-            store
-                .seal(id, &completed_seal(bytes.len() as u64))
-                .await
-                .is_err(),
-            "the actual deferred write failure must remain observable"
-        );
+        let error = store.append(id, 0, bytes).await.unwrap_err();
+        let seal_error = store.seal(id, &completed_seal(0)).await.unwrap_err();
+        assert_eq!(seal_error.to_string(), error.to_string());
         opened
     }
 
@@ -3173,11 +3088,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn seal_waits_for_pending_output_and_retains_a_real_deferred_write_error() {
+    async fn failed_append_prevents_sealing_and_reading() {
         let root = tempfile::tempdir().unwrap();
         let store = open(config(root.path())).await.unwrap();
         let opened = store.create_session("output-fault").await.unwrap();
-        let readonly = tokio::fs::File::from_std(std::fs::File::open(&opened.path).unwrap());
+        let readonly = std::fs::File::open(&opened.path).unwrap();
         store
             .find("output-fault")
             .await
@@ -3186,13 +3101,15 @@ mod tests {
             .lock()
             .await
             .output = Some(super::TranscriptOutput::Open(readonly));
-        assert!(store.append("output-fault", 0, b"pending").await.is_err());
-        let seal = completed_seal(7);
-        assert!(store.seal("output-fault", &seal).await.is_err());
-        assert!(
-            store.seal("output-fault", &seal).await.is_err(),
-            "observing a deferred error once cannot make a later seal succeed"
-        );
+        let error = store
+            .append("output-fault", 0, b"pending")
+            .await
+            .unwrap_err();
+        let seal = completed_seal(0);
+        let seal_error = store.seal("output-fault", &seal).await.unwrap_err();
+        assert_eq!(seal_error.to_string(), error.to_string());
+        let read_error = store.read("output-fault", 0, 7).await.unwrap_err();
+        assert_eq!(read_error.to_string(), error.to_string());
         assert!(
             store
                 .open_session("output-fault")
@@ -3420,7 +3337,7 @@ mod tests {
         let store = open(config(root.path())).await.unwrap();
         store.create_session("s1").await.unwrap();
         let rotations = store
-            .append("s1", 0, "aé".repeat(20).as_bytes())
+            .append("s1", 0, "aé".repeat(20).into_bytes())
             .await
             .unwrap()
             .rotations;
@@ -3746,7 +3663,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_a_pending_append_cannot_duplicate_its_physical_prefix() {
+    fn cancelling_an_append_waiter_keeps_the_file_owner_until_cursor_update() {
         use std::future::Future;
         use std::task::Poll;
 
@@ -3759,6 +3676,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let store = open(config(root.path())).await.unwrap();
             let opened = store.create_session("cancelled").await.unwrap();
+            let archive = store.find("cancelled").await.unwrap();
             // Hold the sole blocking worker so the owned file write is really
             // pending when its waiting future is cancelled, independent of disk
             // speed and scheduler timing. Dropping release also unblocks on panic.
@@ -3768,8 +3686,13 @@ mod tests {
             let result = std::future::poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx))).await;
             assert!(result.is_pending());
             drop(write);
+            assert!(archive.operation.try_lock().is_err());
             release.send(()).unwrap();
             blocker.await.unwrap();
+            assert_eq!(
+                store.offsets("cancelled").await.unwrap(),
+                (0, payload.len() as u64)
+            );
             store.append("cancelled", 0, payload).await.unwrap();
             assert_eq!(
                 store.offsets("cancelled").await.unwrap(),
@@ -3946,66 +3869,6 @@ mod tests {
             assert_eq!(store.root.count.load(Relaxed), 1);
             assert_eq!(std::fs::read(recreated.path).unwrap(), b"new text");
             assert_eq!(store.offsets("remove-cancel").await.unwrap(), (0, 8));
-        });
-    }
-
-    #[test]
-    fn cancelling_interrupted_tail_repair_cannot_truncate_a_later_append() {
-        use std::future::Future;
-        use std::io::Write;
-        use std::task::Poll;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let root = tempfile::tempdir().unwrap();
-            let store = open(config(root.path())).await.unwrap();
-            let opened = store.create_session("repair-cancel").await.unwrap();
-            store.append("repair-cancel", 0, b"good").await.unwrap();
-            // Model an accepted append stopped inside its final UTF-8 character.
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(&opened.path)
-                .unwrap()
-                .write_all(b"tail\xe2\x82")
-                .unwrap();
-            let archive = store.find("repair-cancel").await.unwrap();
-            let mut owner = archive.operation.clone().lock_owned().await;
-            owner.pending_append_end = Some(11);
-            let (release, blocker) = hold_file_worker();
-            let mut repair = Box::pin(store.recover_pending_append(archive.clone(), owner));
-            let result = std::future::poll_fn(|cx| Poll::Ready(repair.as_mut().poll(cx))).await;
-            assert!(result.is_pending());
-            drop(repair);
-            assert!(
-                archive.operation.try_lock().is_err(),
-                "accepted truncation owns its file until its mapping is repaired"
-            );
-            release.send(()).unwrap();
-            blocker.await.unwrap();
-
-            // Retrying the original range keeps the complete prefix and adds
-            // its missing character only after the abandoned repair finishes.
-            store
-                .append("repair-cancel", 4, "tail€".as_bytes())
-                .await
-                .unwrap();
-            store.append("repair-cancel", 11, b"!").await.unwrap();
-            assert_eq!(store.offsets("repair-cancel").await.unwrap(), (0, 12));
-            assert_eq!(
-                std::fs::read(&opened.path).unwrap(),
-                "goodtail€!".as_bytes()
-            );
-            drop(store);
-            let reopened = open(config(root.path())).await.unwrap();
-            assert_eq!(reopened.offsets("repair-cancel").await.unwrap(), (0, 12));
-            assert_eq!(
-                reopened.read("repair-cancel", 0, 99).await.unwrap(),
-                "goodtail€!".as_bytes()
-            );
         });
     }
 

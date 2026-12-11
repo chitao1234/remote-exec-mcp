@@ -311,9 +311,10 @@ impl ExecView {
     }
     #[cfg(test)]
     async fn append(&self, from: u64, text: &str) -> anyhow::Result<()> {
-        self.append_bytes(from, text.as_bytes()).await
+        self.append_bytes(from, bytes::Bytes::copy_from_slice(text.as_bytes()))
+            .await
     }
-    async fn append_bytes(&self, from: u64, text: &[u8]) -> anyhow::Result<()> {
+    async fn append_bytes(&self, from: u64, text: bytes::Bytes) -> anyhow::Result<()> {
         let _capture = self.capture_lock.lock().await;
         let through = self.received();
         anyhow::ensure!(from <= through, "exec output is missing an explicit gap");
@@ -321,7 +322,7 @@ impl ExecView {
         if skip == text.len() {
             return Ok(());
         }
-        let text = &text[skip..];
+        let text = if skip == 0 { text } else { text.slice(skip..) };
         let saved = match &self.transcript {
             ViewTranscript::Memory => Ok(self
                 .cache
@@ -329,19 +330,19 @@ impl ExecView {
                 .unwrap_or_else(|p| p.into_inner())
                 .earliest),
             ViewTranscript::Local(store) => store
-                .append(&self.public_session_id, through, text)
+                .append(&self.public_session_id, through, text.clone())
                 .await
                 .map(|result| result.earliest_offset)
                 .map_err(anyhow::Error::from),
             ViewTranscript::Remote(sink) => sink
-                .append(through, text)
+                .append(through, text.clone())
                 .await
                 .map(|result| result.earliest_offset),
         };
         let earliest = saved.map_err(|error| {
             archive_operation_error(&self.transcript, error, None, RpcErrorCode::FileWriteFailed)
         })?;
-        self.publish_append(through, text);
+        self.publish_append(through, &text);
         self.observe_retention(earliest);
         Ok(())
     }
@@ -2116,7 +2117,7 @@ async fn relay_stream(
                         receipt,
                     });
                 } else {
-                    view.append_bytes(from_offset, &text).await?;
+                    view.append_bytes(from_offset, text).await?;
                     submitted = view.received();
                     stream.saved(submitted);
                 }
