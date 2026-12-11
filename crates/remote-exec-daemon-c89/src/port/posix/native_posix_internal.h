@@ -15,5 +15,7 @@ void rex_posix_log_failure(
 void rex_posix_fail(rex_error *err, const char *stage);
 rex_result rex_posix_set_nonblocking(int fd, rex_error *err);
 rex_result rex_posix_set_cloexec(int fd, rex_error *err);
+/* Returns the read end of the process stop wake pipe, or -1 before install. */
+int rex_posix_stop_fd(void);
 
 #endif

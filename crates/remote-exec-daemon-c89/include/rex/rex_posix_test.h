@@ -15,6 +15,7 @@
 #define REX_POSIX_SPAWN_FAIL_NONBLOCKING 8
 void rex_posix_spawn_test_fail(int api, unsigned occurrence);
 void rex_posix_native_test_fail(int cloexec, unsigned occurrence);
+void rex_posix_loop_test_before_poll(void (*hook)(void));
 unsigned rex_posix_spawn_test_pipe_count(void);
 int rex_posix_spawn_test_pipe_fds_closed(void);
 #endif

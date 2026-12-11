@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "rex/rex_loop.h"
+#include "rex/rex_posix_test.h"
 #include "rex/rex_time_raw.h"
 #include "native_posix_internal.h"
 
@@ -154,11 +155,36 @@ rex_result rex_loop_poll_event(rex_loop *loop, rex_event *event, rex_bool *has_e
     return REX_OK;
 }
 
+static void drain_fd(int fd)
+{
+    char drain[64];
+
+    for (;;) {
+        ssize_t count = read(fd, drain, sizeof(drain));
+
+        if (count > 0)
+            continue;
+        if (count < 0 && errno == EINTR)
+            continue;
+        break;
+    }
+}
+
+#if defined(REX_PORT_TEST)
+static void (*loop_test_before_poll)(void);
+
+void rex_posix_loop_test_before_poll(void (*hook)(void))
+{
+    loop_test_before_poll = hook;
+}
+#endif
+
 rex_result
 rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms, rex_bool *has_event)
 {
-    struct pollfd pfd;
-    char drain[64];
+    struct pollfd pfds[2];
+    nfds_t nfds;
+    int stop_fd;
     int result;
     rex_result polled;
 
@@ -179,20 +205,37 @@ rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms, rex_bo
        Poll promptly on the fork owner while it owns live children. */
     if (loop->pending_children && timeout_ms > 10U)
         timeout_ms = 10U;
-    pfd.fd = loop->wake_read;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
+    stop_fd = rex_posix_stop_fd();
+    pfds[0].fd = loop->wake_read;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    pfds[1].fd = stop_fd;
+    pfds[1].events = POLLIN;
+    pfds[1].revents = 0;
+    nfds = stop_fd >= 0 ? 2U : 1U;
     {
         rex_time deadline = rex_time_add(rex_time_now(), rex_duration_ms(timeout_ms));
 
         for (;;) {
             rex_u32 remaining;
 
-            if (rex_stop_requested())
+            if (rex_stop_requested()) {
+                if (stop_fd >= 0)
+                    drain_fd(stop_fd);
                 return REX_ERR_INTERRUPTED;
+            }
+#if defined(REX_PORT_TEST)
+            if (loop_test_before_poll != NULL) {
+                void (*hook)(void) = loop_test_before_poll;
+
+                loop_test_before_poll = NULL;
+                hook();
+            }
+#endif
             remaining = rex_duration_timeout_ms(rex_time_remaining(rex_time_now(), deadline));
-            pfd.revents = 0;
-            result = poll(&pfd, 1, (int)remaining);
+            pfds[0].revents = 0;
+            pfds[1].revents = 0;
+            result = poll(pfds, nfds, (int)remaining);
             if (result >= 0)
                 break;
             if (errno != EINTR) {
@@ -201,16 +244,16 @@ rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms, rex_bo
             }
         }
     }
+    if (rex_stop_requested()) {
+        if (stop_fd >= 0)
+            drain_fd(stop_fd);
+        return REX_ERR_INTERRUPTED;
+    }
     if (result == 0)
         return rex_loop_poll_event(loop, event, has_event);
-    for (;;) {
-        ssize_t count = read(loop->wake_read, drain, sizeof(drain));
-
-        if (count > 0)
-            continue;
-        if (count < 0 && errno == EINTR)
-            continue;
-        break;
-    }
+    if ((pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0)
+        drain_fd(loop->wake_read);
+    if (nfds == 2U && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0)
+        drain_fd(stop_fd);
     return rex_loop_poll_event(loop, event, has_event);
 }

@@ -173,6 +173,35 @@ static void test_stop_interrupts_wait(int signal_number)
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void stop_before_poll_hook(void)
+{
+    rex_stop_request();
+}
+
+static void test_stop_before_poll(void)
+{
+    rex_loop *loop = NULL;
+    rex_event event;
+    rex_bool has_event = REX_FALSE;
+    rex_error err;
+    rex_result result;
+
+    rex_error_clear(&err);
+    CHECK(rex_stop_install(&err) == REX_OK);
+    rex_stop_reset();
+    CHECK(rex_loop_open(&loop, &err) == REX_OK);
+    if (loop == NULL)
+        return;
+    /* Request stop after the loop checks its flag but before poll blocks. */
+    rex_posix_loop_test_before_poll(stop_before_poll_hook);
+    memset(&event, 0, sizeof(event));
+    result = rex_loop_wait_event(loop, &event, 5000U, &has_event);
+    CHECK(result == REX_ERR_INTERRUPTED);
+    CHECK(rex_stop_requested());
+    rex_loop_close(loop);
+    rex_stop_reset();
+}
+
 static void test_spawn_timeout(void)
 {
     rex_loop *loop = NULL;
@@ -380,6 +409,7 @@ int main(void)
     CHECK(rex_stop_install(&err) == REX_OK);
     test_stop_interrupts_wait(SIGTERM);
     test_stop_interrupts_wait(SIGINT);
+    test_stop_before_poll();
     test_spawn_timeout();
     test_spawn_failure_cleanup();
     test_loop_setup_failure();
