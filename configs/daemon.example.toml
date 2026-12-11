@@ -140,7 +140,7 @@ ca_pem = "/etc/remote-exec/ca.pem"
 # These waits do not extend ordinary request timeouts.
 #[yield_time.exec_command]
 #default_ms = 10000
-#max_ms = 30000
+#max_ms = 300000
 #min_ms = 250
 
 #[yield_time.write_stdin_poll]
@@ -150,7 +150,7 @@ ca_pem = "/etc/remote-exec/ca.pem"
 
 #[yield_time.write_stdin_input]
 #default_ms = 250
-#max_ms = 30000
+#max_ms = 300000
 #min_ms = 250
 
 # --- Filesystem path rules ---

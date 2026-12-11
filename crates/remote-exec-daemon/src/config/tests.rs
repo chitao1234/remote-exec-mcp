@@ -359,6 +359,10 @@ fn yield_time_defaults_preserve_existing_behavior() {
         250
     );
     assert_eq!(
+        config.resolve_ms(YieldTimeOperation::ExecCommand, Some(400_000)),
+        300_000
+    );
+    assert_eq!(
         config.resolve_ms(YieldTimeOperation::WriteStdinPoll, None),
         5_000
     );
@@ -376,7 +380,7 @@ fn yield_time_defaults_preserve_existing_behavior() {
     );
     assert_eq!(
         config.resolve_ms(YieldTimeOperation::WriteStdinInput, Some(100_000)),
-        30_000
+        100_000
     );
 }
 
