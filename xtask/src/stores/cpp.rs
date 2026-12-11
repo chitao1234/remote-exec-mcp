@@ -124,7 +124,7 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
     .unwrap();
     if *name == store.root {
         writeln!(out, "static bool decode_file(const std::string& bytes, std::uint16_t* minor, {name}* out, std::string* error);").unwrap();
-        out.push_str("std::string encode_file(std::uint16_t minor) const;\n");
+        out.push_str("std::string encode_file() const;\n");
     }
     out.push_str("};\n");
     writeln!(out, "struct {name}Ref {{").unwrap();
@@ -133,7 +133,7 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
     }
     out.push_str("std::vector<std::uint8_t> encode() const;\n");
     if *name == store.root {
-        out.push_str("std::string encode_file(std::uint16_t minor) const;\n");
+        out.push_str("std::string encode_file() const;\n");
     }
     out.push_str("};\n");
     writeln!(out, "inline bool {name}::decode(id_tlv::View bytes, {name}* out, std::string* error) {{\nid_tlv::Reader reader(bytes.data, bytes.size);\n{name} value;").unwrap();
@@ -203,8 +203,14 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
         writeln!(out, "inline bool {name}::decode_file(const std::string& bytes, std::uint16_t* minor, {name}* out, std::string* error) {{\nid_tlv::View body;\nif (!id_tlv::store::decode_file(bytes, MAGIC, MAJOR, minor, &body, error)) return false;\nif (!decode(body, out, error)) return false;").unwrap();
         out.push_str("return true;\n}\n");
         for class in [name.clone(), format!("{name}Ref")] {
-            writeln!(out, "inline std::string {class}::encode_file(std::uint16_t minor) const {{\nauto body = encode();").unwrap();
-            out.push_str("return id_tlv::store::encode_file(MAGIC, MAJOR, minor, body);\n}\n");
+            writeln!(
+                out,
+                "inline std::string {class}::encode_file() const {{\nauto body = encode();"
+            )
+            .unwrap();
+            out.push_str(
+                "return id_tlv::store::encode_file(MAGIC, MAJOR, CURRENT_MINOR, body);\n}\n",
+            );
         }
     }
 }

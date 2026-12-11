@@ -5,32 +5,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use super::{Model, OrderedItem, TypeRef, order, tlv};
+use super::{Model, tlv};
 use crate::{Contract, MessageEncoding, MessageSpec};
 
 pub(super) fn validate(contract: &Contract, model: &Model, schema: &tlv::Schema) -> Result<()> {
-    // Use the same supported shapes as the typed codec renderer, including
-    // nested dependencies. A named type with a JSON child has no TLV codec.
-    let mut encodable = BTreeSet::new();
-    for item in order(model)? {
-        let supported = |ty: &TypeRef| encodable_type(ty, &encodable);
-        let (name, supported) = match item {
-            OrderedItem::Struct(item) => (
-                &item.name,
-                item.fields.iter().all(|field| supported(&field.ty)),
-            ),
-            OrderedItem::Enum(item) => (
-                &item.name,
-                item.variants
-                    .iter()
-                    .all(|variant| variant.payload.as_ref().is_none_or(supported)),
-            ),
-        };
-        if supported {
-            encodable.insert(name.as_str());
-        }
-    }
-
     let mut messages = BTreeMap::new();
     for message in &contract.message {
         if messages.insert(message.name.as_str(), message).is_some() {
@@ -74,9 +52,6 @@ pub(super) fn validate(contract: &Contract, model: &Model, schema: &tlv::Schema)
         if model.rust_modules.get(name).copied() != Some(module) {
             bail!("{}: unknown payload type {payload}", message.name);
         }
-        if !encodable.contains(name) {
-            bail!("{}: payload {payload} has no typed TLV codec", message.name);
-        }
         let since = schema
             .introduction_minor(name)
             .with_context(|| format!("{}: payload has no ID-TLV schema", message.name))?;
@@ -116,15 +91,6 @@ pub(super) fn validate(contract: &Contract, model: &Model, schema: &tlv::Schema)
         bail!("a message cannot be both an RPC request and an RPC response");
     }
     Ok(())
-}
-
-fn encodable_type(ty: &TypeRef, names: &BTreeSet<&str>) -> bool {
-    match ty {
-        TypeRef::Json => false,
-        TypeRef::Named(name) => names.contains(name.as_str()),
-        TypeRef::Vec(inner) => encodable_type(inner, names),
-        _ => true,
-    }
 }
 
 pub(super) fn generate(
@@ -597,14 +563,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_unknown_wrong_module_and_noncodec_payloads() {
-        let (mut contract, mut model, schema) = setup();
+    fn rejects_missing_unknown_and_wrong_module_payloads() {
+        let (mut contract, model, schema) = setup();
         let index = contract
             .message
             .iter()
             .position(|message| message.name == "FileReadRequest")
             .unwrap();
-        let original = contract.message[index].clone();
         for bad in [
             None,
             Some("rpc::Missing".into()),
@@ -613,15 +578,6 @@ mod tests {
             contract.message[index].payload = bad;
             assert!(validate(&contract, &model, &schema).is_err());
         }
-        contract.message[index] = original;
-        model
-            .structs
-            .iter_mut()
-            .find(|item| item.name == "FileReadRequest")
-            .unwrap()
-            .fields[0]
-            .ty = TypeRef::Json;
-        assert!(validate(&contract, &model, &schema).is_err());
     }
 
     #[test]

@@ -66,7 +66,6 @@ struct Field {
 enum Presence {
     Required,
     Optional,
-    Defaulted,
 }
 
 pub fn generate(root: &Path, check: bool) -> Result<bool> {
@@ -101,13 +100,6 @@ fn load(root: &Path) -> Result<Schema> {
 }
 
 fn validate(schema: &mut Schema) -> Result<()> {
-    // The small external type vocabulary must exist in the real generated wire
-    // model and implement exactly the codec/equality traits store preservation
-    // uses. A renamed/removed wire type fails to compile this generator.
-    fn wire_value<T: remote_exec_proto::id_tlv::value::Value + PartialEq>() {}
-    wire_value::<remote_exec_proto::wire_contract::BrokerCompletion>();
-    wire_value::<remote_exec_proto::wire_contract::ExecCloseCause>();
-    wire_value::<remote_exec_proto::wire_contract::TranscriptSeal>();
     if schema.store.is_empty() {
         bail!("private-store schema has no stores");
     }
@@ -186,11 +178,6 @@ fn validate(schema: &mut Schema) -> Result<()> {
                     && !types.contains(base)
                 {
                     bail!("{name}.{}: unknown field type {base}", field.name);
-                }
-                if field.presence == Presence::Defaulted
-                    && !(array || matches!(base, "string" | "u64" | "u8"))
-                {
-                    bail!("{name}.{}: unsupported defaulted type", field.name);
                 }
             }
             record.fields.sort_by_key(|field| field.id);

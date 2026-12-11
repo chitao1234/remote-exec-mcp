@@ -153,7 +153,7 @@ struct Root {
         Root* out,
         std::string* error
     );
-    std::string encode_file(std::uint16_t minor) const;
+    std::string encode_file() const;
 };
 struct RootRef {
     const std::string& id;
@@ -163,7 +163,7 @@ struct RootRef {
     const std::vector<GapRef>& gaps;
     std::uint8_t gap_markers;
     std::vector<std::uint8_t> encode() const;
-    std::string encode_file(std::uint16_t minor) const;
+    std::string encode_file() const;
 };
 inline bool Root::decode(id_tlv::View bytes, Root* out, std::string* error) {
     id_tlv::Reader reader(bytes.data, bytes.size);
@@ -331,13 +331,13 @@ inline bool Root::decode_file(
         return false;
     return true;
 }
-inline std::string Root::encode_file(std::uint16_t minor) const {
+inline std::string Root::encode_file() const {
     auto body = encode();
-    return id_tlv::store::encode_file(MAGIC, MAJOR, minor, body);
+    return id_tlv::store::encode_file(MAGIC, MAJOR, CURRENT_MINOR, body);
 }
-inline std::string RootRef::encode_file(std::uint16_t minor) const {
+inline std::string RootRef::encode_file() const {
     auto body = encode();
-    return id_tlv::store::encode_file(MAGIC, MAJOR, minor, body);
+    return id_tlv::store::encode_file(MAGIC, MAJOR, CURRENT_MINOR, body);
 }
 } // namespace cpp_transcript
 } // namespace store_layouts

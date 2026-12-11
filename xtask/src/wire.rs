@@ -91,7 +91,6 @@ enum TypeRef {
     I32,
     I64,
     F64,
-    Json,
     Blob,
     Extensions,
     Bytes(usize),
@@ -278,16 +277,12 @@ fn parse_struct(item: &syn::ItemStruct) -> Result<StructDef> {
                             | TypeRef::I32
                             | TypeRef::I64
                             | TypeRef::F64
-                            | TypeRef::Json
                             | TypeRef::Extensions
                     )
                 {
                     bail!(
                         "{name}.{field_name}: serde(default) is only supported on Option, Vec, and scalar fields"
                     );
-                }
-                if contains_option(&ty) {
-                    bail!("{name}.{field_name}: nested Option is not supported");
                 }
                 fields.push(FieldDef {
                     name: field_name,
@@ -313,9 +308,6 @@ fn parse_struct(item: &syn::ItemStruct) -> Result<StructDef> {
             }
             let field = unnamed.unnamed.first().context("missing newtype field")?;
             let ty = parse_type(&field.ty)?;
-            if contains_option(&ty) {
-                bail!("{name}: optional newtype is not supported");
-            }
             Ok(StructDef {
                 name,
                 docs: type_docs,
@@ -712,7 +704,7 @@ impl Usage {
             TypeRef::I32 => self.i32 = true,
             TypeRef::I64 => self.i64 = true,
             TypeRef::F64 => self.f64 = true,
-            TypeRef::Json | TypeRef::Extensions => {}
+            TypeRef::Extensions => {}
             TypeRef::Blob => self.u8 = true,
             TypeRef::Bytes(_) => self.bytes = true,
             TypeRef::Vec(inner) => self.scan_type(inner),
@@ -1147,7 +1139,6 @@ fn decode_scalar(ty: &TypeRef, value: &str, target: &str, label: &str) -> String
         TypeRef::I64 => format!(
             "if (!decode_i64({value}, &{target}, \"{label}\", error)) {{\n    return false;\n}}"
         ),
-        TypeRef::Json => format!("{target} = {value};"),
         TypeRef::Extensions => format!(
             "if (!id_tlv::extension_json::from_json_object({value}, &{target}, error)) return false;"
         ),
@@ -1177,7 +1168,7 @@ fn encode_scalar(ty: &TypeRef, source: &str) -> String {
         | TypeRef::I32
         | TypeRef::I64
         | TypeRef::F64 => source.to_string(),
-        TypeRef::Json | TypeRef::Blob => source.to_string(),
+        TypeRef::Blob => source.to_string(),
         TypeRef::Extensions => format!("id_tlv::extension_json::to_json({source})"),
         TypeRef::Bytes(_) => format!("encode_hex({source})"),
         TypeRef::Named(_) => format!("encode({source})"),
@@ -1196,7 +1187,6 @@ fn cpp_type(ty: &TypeRef) -> String {
         TypeRef::I32 => "std::int32_t".to_string(),
         TypeRef::I64 => "std::int64_t".to_string(),
         TypeRef::F64 => "double".to_string(),
-        TypeRef::Json => "Json".to_string(),
         TypeRef::Blob => "std::vector<std::uint8_t>".to_string(),
         TypeRef::Extensions => "remote_exec::id_tlv::Extensions".to_string(),
         TypeRef::Bytes(size) => format!("std::array<std::uint8_t, {size}>"),
@@ -1231,7 +1221,7 @@ fn parse_type(ty: &Type) -> Result<TypeRef> {
                 "i32" => TypeRef::I32,
                 "i64" => TypeRef::I64,
                 "f64" => TypeRef::F64,
-                "Value" => TypeRef::Json,
+                "Value" => bail!("JSON values do not have a generated wire codec"),
                 "Binary" => TypeRef::Blob,
                 "Extensions" => TypeRef::Extensions,
                 "usize" | "isize" => bail!("platform-sized integers are not supported"),
@@ -1281,13 +1271,6 @@ fn split_option(ty: &Type) -> Option<&Type> {
         return None;
     }
     generic_arg(&segment.arguments).ok()
-}
-
-fn contains_option(ty: &TypeRef) -> bool {
-    match ty {
-        TypeRef::Vec(inner) => contains_option(inner),
-        _ => false,
-    }
 }
 
 fn is_public(vis: &Visibility) -> bool {
@@ -1405,6 +1388,12 @@ fn quote_type(ty: &Type) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_values_are_not_supported_wire_types() {
+        let ty = syn::parse_str::<Type>("serde_json::Value").unwrap();
+        assert!(parse_type(&ty).is_err());
+    }
 
     #[test]
     fn tagged_payload_dependencies_precede_their_owner_and_generate_checked_accessors() {

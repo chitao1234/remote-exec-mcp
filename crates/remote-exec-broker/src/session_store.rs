@@ -922,7 +922,7 @@ fn encode_store(file: &StoreFile) -> std::io::Result<Vec<u8>> {
         broker_id: &file.broker_id,
         sessions: &sessions,
     }
-    .encode_file(layout::CURRENT_MINOR)
+    .encode_file()
 }
 fn decode_store(bytes: &[u8]) -> std::io::Result<StoreFile> {
     let (_, root) = layout::Root::decode_file(bytes)?;

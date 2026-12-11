@@ -6,7 +6,6 @@ use super::*;
 #[derive(Clone, Copy, Default)]
 pub(super) struct CodecPolicy {
     pub(super) owned_payload: Option<&'static str>,
-    pub(super) stream_payload: Option<&'static str>,
     pub(super) rust_view: bool,
     pub(super) cpp_view: bool,
 }
@@ -29,7 +28,6 @@ fn codec_policy(name: &str) -> CodecPolicy {
 
 fn blocked_type(ty: &TypeRef, blocked: &BTreeSet<String>) -> bool {
     match ty {
-        TypeRef::Json => true,
         TypeRef::Named(name) => blocked.contains(name),
         TypeRef::Vec(inner) => blocked_type(inner, blocked),
         _ => false,
@@ -131,14 +129,11 @@ pub(super) fn render_with_policy(
             OrderedItem::Struct(item) => {
                 let policy = policy(name);
                 let spec = &schema.structs[name];
-                for payload in [policy.owned_payload, policy.stream_payload]
-                    .into_iter()
-                    .flatten()
-                {
+                if let Some(payload) = policy.owned_payload {
                     validate_payload(item, spec, payload)?;
                 }
                 render_rust_struct(&mut rust, item, &schema.structs[name], &path);
-                render_cpp_struct(&mut cpp, item, spec, policy.stream_payload);
+                render_cpp_struct(&mut cpp, item, spec);
                 if let Some(payload) = policy.owned_payload {
                     render_owned_struct(
                         &mut rust,
@@ -283,7 +278,6 @@ fn rust_owned_type(ty: &TypeRef, model: &Model) -> String {
         TypeRef::I32 => "i32".into(),
         TypeRef::I64 => "i64".into(),
         TypeRef::F64 => "f64".into(),
-        TypeRef::Json => unreachable!("JSON fields have no production codec"),
     }
 }
 
@@ -674,12 +668,7 @@ fn cpp_method(out: &mut String, method: &str, ret: &str, output: bool) {
         out.push_str("(void)error;\n");
     }
 }
-fn render_cpp_struct(
-    out: &mut String,
-    item: &StructDef,
-    spec: &StructSchema,
-    stream_payload: Option<&str>,
-) {
+fn render_cpp_struct(out: &mut String, item: &StructDef, spec: &StructSchema) {
     cpp_start(out, &item.name);
     cpp_method(out, "check", "bool", false);
     minor_check(out, spec.since_minor, true);
@@ -751,40 +740,6 @@ fn render_cpp_struct(
     cpp_method(out, "read", "bool", false);
     render_cpp_read(out, item, spec, false);
     out.push_str("}\n");
-    if let Some(payload) = stream_payload {
-        // Prefix/suffix retain the normal field order; the runtime supplies
-        // independently owned payload blocks between them.
-        for (method, before) in [
-            ("write_stream_prefix", true),
-            ("write_stream_suffix", false),
-        ] {
-            out.push_str(&format!("static void {method}(std::vector<std::uint8_t>* out, const Type& value, std::uint64_t payload_bytes, std::uint16_t minor) {{\n(void)out; (void)value; (void)payload_bytes; (void)minor;\n"));
-            let mut seen = false;
-            for field in sorted_fields(item, spec) {
-                let slot = &spec.fields[&field.name];
-                if field.name == payload {
-                    if before {
-                        out.push_str(&format!(
-                            "write_uvarint(out, {}U); write_uvarint(out, payload_bytes);\n",
-                            slot.id
-                        ));
-                    }
-                    seen = true;
-                } else if before != seen {
-                    cpp_field_block(
-                        out,
-                        field,
-                        slot,
-                        &format!("field(out, {}U, @VALUE@, minor);", slot.id),
-                    );
-                }
-            }
-            if !before {
-                render_cpp_legacy_fields(out, spec);
-            }
-            out.push_str("}\n");
-        }
-    }
     out.push_str("};\n");
 }
 fn render_cpp_legacy_fields(out: &mut String, spec: &StructSchema) {

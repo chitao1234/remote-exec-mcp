@@ -345,8 +345,8 @@ pub mod broker_sessions {
             let value = Self::decode(body)?;
             Ok((minor, value))
         }
-        pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+        pub fn encode_file(&self) -> io::Result<Vec<u8>> {
+            store::encode_file(MAGIC, MAJOR, CURRENT_MINOR, &self.encode()?)
         }
     }
     impl RootRef<'_> {
@@ -361,8 +361,8 @@ pub mod broker_sessions {
             value::field(&mut body, 2, &sessions, 0);
             Ok(body)
         }
-        pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+        pub fn encode_file(&self) -> io::Result<Vec<u8>> {
+            store::encode_file(MAGIC, MAJOR, CURRENT_MINOR, &self.encode()?)
         }
     }
 }
@@ -578,8 +578,8 @@ pub mod cpp_transcript {
             let value = Self::decode(body)?;
             Ok((minor, value))
         }
-        pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+        pub fn encode_file(&self) -> io::Result<Vec<u8>> {
+            store::encode_file(MAGIC, MAJOR, CURRENT_MINOR, &self.encode()?)
         }
     }
     impl RootRef<'_> {
@@ -600,8 +600,8 @@ pub mod cpp_transcript {
             value::field(&mut body, 8, &self.gap_markers, u16::MAX);
             Ok(body)
         }
-        pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+        pub fn encode_file(&self) -> io::Result<Vec<u8>> {
+            store::encode_file(MAGIC, MAJOR, CURRENT_MINOR, &self.encode()?)
         }
     }
 }
@@ -817,8 +817,8 @@ pub mod rust_transcript {
             let value = Self::decode(body)?;
             Ok((minor, value))
         }
-        pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+        pub fn encode_file(&self) -> io::Result<Vec<u8>> {
+            store::encode_file(MAGIC, MAJOR, CURRENT_MINOR, &self.encode()?)
         }
     }
     impl RootRef<'_> {
@@ -839,8 +839,8 @@ pub mod rust_transcript {
             value::field(&mut body, 8, &self.gap_markers, u16::MAX);
             Ok(body)
         }
-        pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+        pub fn encode_file(&self) -> io::Result<Vec<u8>> {
+            store::encode_file(MAGIC, MAJOR, CURRENT_MINOR, &self.encode()?)
         }
     }
 }
@@ -891,8 +891,8 @@ pub mod transcript_owner {
             let value = Self::decode(body)?;
             Ok((minor, value))
         }
-        pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+        pub fn encode_file(&self) -> io::Result<Vec<u8>> {
+            store::encode_file(MAGIC, MAJOR, CURRENT_MINOR, &self.encode()?)
         }
     }
     impl RootRef<'_> {
@@ -901,8 +901,8 @@ pub mod transcript_owner {
             value::field(&mut body, 1, self.broker_id, u16::MAX);
             Ok(body)
         }
-        pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+        pub fn encode_file(&self) -> io::Result<Vec<u8>> {
+            store::encode_file(MAGIC, MAJOR, CURRENT_MINOR, &self.encode()?)
         }
     }
 }
@@ -935,7 +935,7 @@ mod baseline_tests {
             sessions: vec![session],
         };
         let expected = b"REXSESS\0\x02\0\0\0\x01\x01b\x02\x23\x01\x21\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x0f\x01\0";
-        assert_eq!(root.encode_file(0).unwrap(), expected);
+        assert_eq!(root.encode_file().unwrap(), expected);
         let (minor, decoded) = Root::decode_file(expected).unwrap();
         assert_eq!(minor, 0);
         assert_eq!(decoded, root);
@@ -960,7 +960,7 @@ mod baseline_tests {
         };
         let rust_bytes = b"\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0e\x01\x0c\x01\x01\x03\x02\x01\x08\x03\x01\x03\x04\x01\x2a\x08\x01\x01";
         assert_eq!(rust.encode().unwrap(), rust_bytes);
-        let rust_file = rust.encode_file(rust_transcript::CURRENT_MINOR).unwrap();
+        let rust_file = rust.encode_file().unwrap();
         let (minor, decoded) = rust_transcript::Root::decode_file(&rust_file).unwrap();
         assert_eq!(minor, rust_transcript::CURRENT_MINOR);
         assert_eq!(decoded, rust);
@@ -979,7 +979,7 @@ mod baseline_tests {
         };
         let cpp_bytes = b"\x01\x01s\x02\x01\x09\x03\x01\0\x07\x10\x01\x0e\x01\x01\x03\x02\x01\x08\x03\x03gap\x04\x01\x2a\x08\x01\x01";
         assert_eq!(cpp.encode().unwrap(), cpp_bytes);
-        let cpp_file = cpp.encode_file(cpp_transcript::CURRENT_MINOR).unwrap();
+        let cpp_file = cpp.encode_file().unwrap();
         let (minor, decoded) = cpp_transcript::Root::decode_file(&cpp_file).unwrap();
         assert_eq!(minor, cpp_transcript::CURRENT_MINOR);
         assert_eq!(decoded, cpp);

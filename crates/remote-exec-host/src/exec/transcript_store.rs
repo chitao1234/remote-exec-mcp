@@ -1743,7 +1743,7 @@ fn encode_entry(entry: &Entry) -> std::io::Result<Vec<u8>> {
         gaps: &gaps,
         gap_markers: 1,
     }
-    .encode_file(layout::CURRENT_MINOR)
+    .encode_file()
 }
 fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
     let (schema_minor, record) = layout::Root::decode_file(bytes)?;
@@ -2064,7 +2064,7 @@ fn prepare_layout(
             let bytes = owner_layout::RootRef {
                 broker_id: &broker_id.to_string(),
             }
-            .encode_file(owner_layout::CURRENT_MINOR)?;
+            .encode_file()?;
             crate::state_lock::write_atomic(&owner_path, &bytes)?;
         }
         return Ok(vec![(root.to_path_buf(), broker_id.to_string())]);

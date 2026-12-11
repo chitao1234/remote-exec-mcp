@@ -203,7 +203,7 @@ fn transcript_owner_store_matches_its_private_file_vector() {
     let owner = Root {
         broker_id: "broker-a".into(),
     };
-    assert_eq!(owner.encode_file(0).unwrap(), bytes);
+    assert_eq!(owner.encode_file().unwrap(), bytes);
     assert_eq!(Root::decode_file(bytes).unwrap(), (0, owner));
 
     let wrong_major = b"REXTOWN\0\x02\x00\x00\x00\x01\x08broker-a";

@@ -1400,7 +1400,7 @@ bool TranscriptStore::persist(Entry& entry, std::string* error) const {
                 gaps,
                 1U
             }
-                .encode_file(layout::CURRENT_MINOR);
+                .encode_file();
     } catch (...) {
         return failed(
             error,
