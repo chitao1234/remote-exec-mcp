@@ -239,7 +239,6 @@ pub(super) fn generate_minor_fixture(root: &Path, check: bool) -> Result<bool> {
                 owned_payload: Some("text"),
                 rust_view: true,
                 cpp_view: true,
-                ..Default::default()
             },
             _ => Default::default(),
         },

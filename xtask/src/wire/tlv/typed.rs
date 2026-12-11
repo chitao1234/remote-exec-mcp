@@ -16,7 +16,6 @@ fn codec_policy(name: &str) -> CodecPolicy {
             owned_payload: Some("text"),
             rust_view: true,
             cpp_view: true,
-            ..Default::default()
         },
         "FileEditRequest" | "PatchApplyRequest" => CodecPolicy {
             cpp_view: true,
