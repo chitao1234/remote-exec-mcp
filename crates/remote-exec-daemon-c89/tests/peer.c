@@ -4183,9 +4183,9 @@ static void test_direct_retention(peer *self)
 
 static void test_direct_rotation(peer *self)
 {
-    peer candidate;
-    peer empty_identity;
-    peer foreign_owner;
+    /* These connections are sequential. Reuse their storage so nested I/O
+       fits the OS/2 main stack, including its receive buffer. */
+    peer connection;
     char connection_id[PEER_MAX_ID];
     char foreign_connection_id[PEER_MAX_ID];
     char command[PEER_PATH_BYTES * 2U];
@@ -4214,28 +4214,28 @@ static void test_direct_rotation(peer *self)
     if (!send_takeover(self, first_stream))
         return;
 
-    init_connection_peer(&empty_identity, self);
-    if (!connect_daemon(&empty_identity))
+    init_connection_peer(&connection, self);
+    if (!connect_daemon(&connection))
         goto done_empty_identity;
-    empty_identity.mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
-    if (empty_identity.mux == NULL) {
+    connection.mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
+    if (connection.mux == NULL) {
         NOTE("cannot create empty-identity yamux client");
         goto done_empty_identity;
     }
-    CHECK_INT(self, "empty broker identity rejected", 1, reject_empty_broker_id(&empty_identity));
+    CHECK_INT(self, "empty broker identity rejected", 1, reject_empty_broker_id(&connection));
 done_empty_identity:
-    release_connection_peer(&empty_identity);
+    release_connection_peer(&connection);
 
-    init_connection_peer(&foreign_owner, self);
-    if (!connect_daemon(&foreign_owner))
+    init_connection_peer(&connection, self);
+    if (!connect_daemon(&connection))
         goto done_foreign_owner;
-    foreign_owner.mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
-    if (foreign_owner.mux == NULL) {
+    connection.mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
+    if (connection.mux == NULL) {
         NOTE("cannot create foreign-owner yamux client");
         goto done_foreign_owner;
     }
     if (!handshake_control_as(
-            &foreign_owner,
+            &connection,
             &control_id,
             PEER_BROKER_FOREIGN,
             foreign_connection_id,
@@ -4246,20 +4246,20 @@ done_empty_identity:
         self,
         "foreign broker release rejected",
         1,
-        exec_release_abandon_error(&foreign_owner, session_id, "unauthorized")
+        exec_release_abandon_error(&connection, session_id, "unauthorized")
     );
 done_foreign_owner:
-    release_connection_peer(&foreign_owner);
+    release_connection_peer(&connection);
 
-    init_connection_peer(&candidate, self);
-    if (!connect_daemon(&candidate))
+    init_connection_peer(&connection, self);
+    if (!connect_daemon(&connection))
         goto done;
-    candidate.mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
-    if (candidate.mux == NULL) {
+    connection.mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
+    if (connection.mux == NULL) {
         NOTE("cannot create the rotation yamux client");
         goto done;
     }
-    if (!handshake_control(&candidate, &control_id, connection_id, sizeof(connection_id)))
+    if (!handshake_control(&connection, &control_id, connection_id, sizeof(connection_id)))
         goto done;
     CHECK_INT(
         self,
@@ -4267,20 +4267,20 @@ done_foreign_owner:
         1,
         strcmp(connection_id, self->connection_id) != 0
     );
-    if (!resume_exec(&candidate, session_id, 0U, &stream, opened_id, sizeof(opened_id)))
+    if (!resume_exec(&connection, session_id, 0U, &stream, opened_id, sizeof(opened_id)))
         goto done;
     CHECK_TEXT(self, "rotation resume session id", session_id, opened_id);
     rex_buf_init(&output);
-    if (read_exec_result(&candidate, stream, &output, &terminal, error_code, sizeof(error_code))) {
+    if (read_exec_result(&connection, stream, &output, &terminal, error_code, sizeof(error_code))) {
         CHECK_INT(self, "rotation output length", (long)PEER_RESUME_BYTES, (long)output.len);
         check_pattern_range(self, "rotation replay", (const rex_u8 *)output.data, output.len, 0U);
-        exec_release_committed(&candidate, session_id, terminal.final_offset);
+        exec_release_committed(&connection, session_id, terminal.final_offset);
     }
     rex_buf_free(&output);
     snprintf(self->connection_id, sizeof(self->connection_id), "%s", connection_id);
 
 done:
-    release_connection_peer(&candidate);
+    release_connection_peer(&connection);
 }
 
 static void test_direct_output_disconnect(peer *self)
@@ -8465,6 +8465,11 @@ int main(int argc, char **argv)
 #if defined(REX_PLATFORM_OS2)
     /* --exit/--bytes helpers also return through CRT process teardown. */
     EXCEPTIONREGISTRATIONRECORD record;
+#endif
+
+    /* Failure diagnostics must survive a blocked child cleanup. */
+    setvbuf(stderr, NULL, _IONBF, 0);
+#if defined(REX_PLATFORM_OS2)
     rex_crash_install(&record);
 #endif
     rex_stop_reset();
