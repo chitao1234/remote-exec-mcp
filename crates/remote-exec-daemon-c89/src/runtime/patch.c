@@ -84,8 +84,8 @@ typedef enum {
 typedef enum {
     MATCH_IDLE,
     MATCH_SEEK_CONTEXT,
+    MATCH_PREFIX,
     MATCH_SCAN,
-    MATCH_VERIFY,
     MATCH_EOF
 } patch_match_phase;
 
@@ -95,6 +95,8 @@ typedef struct {
     rex_u32 start;
     rex_u32 candidate;
     rex_u32 verify;
+    rex_u32 prefix_at;
+    rex_u32 scan_at;
     rex_u32 limit;
     rex_u32 frontier;
     rex_u32 hunk_at;
@@ -121,6 +123,7 @@ struct rex_patch_op {
     patch_slice environment;
 
     char *workdir;
+    char *display_workdir;
     char *encoding_label;
     char *native_path;
     char *native_dest;
@@ -130,6 +133,7 @@ struct rex_patch_op {
     rex_u32 action_index;
     rex_buf source;
     rex_buf offsets;
+    rex_buf prefix;
     rex_u32 source_count;
     rex_bool source_sentinel;
     rex_size index_at;
@@ -281,6 +285,20 @@ static void patch_fail(rex_file_op *file, const char *code, const char *reason, 
     file->failure.reason = reason;
     file_fail(file, code, "patch", message, NULL);
     file->patch->terminal = REX_TRUE;
+}
+
+static void patch_fail_encoding(rex_file_op *file, rex_str label)
+{
+    rex_size length = label.data != NULL ? label.len : 0U;
+    rex_size index;
+
+    if (length >= sizeof(file->failure.encoding_storage))
+        length = sizeof(file->failure.encoding_storage) - 1U;
+    for (index = 0U; index < length && label.data[index] != '\0'; ++index)
+        file->failure.encoding_storage[index] = label.data[index];
+    file->failure.encoding_storage[index] = '\0';
+    file->failure.encoding = file->failure.encoding_storage;
+    patch_fail(file, "bad_request", "unsupported_text_encoding", "unsupported text encoding");
 }
 
 static void patch_fail_fs(
@@ -691,6 +709,355 @@ static char *patch_native_path(rex_file_op *file, patch_slice slice)
     return native;
 }
 
+static int patch_display_separator(rex_u8 value)
+{
+#if defined(REX_PLATFORM_OS2)
+    return value == (rex_u8)'/' || value == (rex_u8)'\\';
+#else
+    return value == (rex_u8)'/';
+#endif
+}
+
+static rex_result patch_normalize_relative(rex_view path, rex_bool clamp_parent, rex_buf *out)
+{
+    rex_size *starts;
+    rex_size at = 0U, count = 0U;
+    rex_result result = REX_OK;
+
+    if (path.len > (REX_SIZE_MAX / sizeof(*starts)) - 1U)
+        return REX_ERR_NOMEM;
+    starts = (rex_size *)malloc((path.len + 1U) * sizeof(*starts));
+    if (starts == NULL)
+        return REX_ERR_NOMEM;
+    while (at < path.len && result == REX_OK) {
+        rex_size begin, length;
+
+        while (at < path.len && patch_display_separator(path.data[at]))
+            ++at;
+        begin = at;
+        while (at < path.len && !patch_display_separator(path.data[at]))
+            ++at;
+        length = at - begin;
+        if (length == 0U)
+            continue;
+        if (length == 1U && path.data[begin] == (rex_u8)'.')
+            continue;
+        if (length == 2U && path.data[begin] == (rex_u8)'.'
+            && path.data[begin + 1U] == (rex_u8)'.') {
+            int previous_parent = 0;
+
+            if (count != 0U) {
+                rex_size previous = starts[count - 1U];
+                previous_parent = out->len - previous == 2U && out->data[previous] == (rex_u8)'.'
+                                  && out->data[previous + 1U] == (rex_u8)'.';
+            }
+            if (count != 0U && !previous_parent) {
+                rex_size truncate = starts[--count];
+                out->len = truncate == 0U ? 0U : truncate - 1U;
+            } else if (!clamp_parent) {
+                if (out->len != 0U)
+                    result = rex_buf_append_u8(out, (rex_u8)'/', NULL);
+                if (result == REX_OK) {
+                    starts[count++] = out->len;
+                    result = rex_buf_append(out, path.data + begin, length, NULL);
+                }
+            }
+            continue;
+        }
+        if (out->len != 0U)
+            result = rex_buf_append_u8(out, (rex_u8)'/', NULL);
+        if (result == REX_OK) {
+            starts[count++] = out->len;
+            result = rex_buf_append(out, path.data + begin, length, NULL);
+        }
+    }
+    if (result == REX_OK && out->len == 0U && !clamp_parent)
+        result = rex_buf_append_u8(out, (rex_u8)'.', NULL);
+    free(starts);
+    return result;
+}
+
+static int patch_absolute_root(rex_view path, rex_size *root_len)
+{
+#if defined(REX_PLATFORM_OS2)
+    if (path.len >= 2U && patch_display_separator(path.data[0])
+        && patch_display_separator(path.data[1])) {
+        rex_size at = 2U, begin;
+        unsigned part;
+        for (part = 0U; part < 2U; ++part) {
+            while (at < path.len && patch_display_separator(path.data[at]))
+                ++at;
+            begin = at;
+            while (at < path.len && !patch_display_separator(path.data[at]))
+                ++at;
+            if (at == begin)
+                return 0;
+        }
+        *root_len = at;
+        return 1;
+    }
+    if (path.len >= 3U && path.data[1] == (rex_u8)':' && patch_display_separator(path.data[2])) {
+        *root_len = 3U;
+        return 1;
+    }
+#endif
+    if (path.len != 0U && patch_display_separator(path.data[0])) {
+        *root_len = 1U;
+        return 1;
+    }
+    return 0;
+}
+
+static int
+patch_absolute_roots_equal(rex_view left, rex_size left_root, rex_view right, rex_size right_root)
+{
+#if defined(REX_PLATFORM_OS2)
+    if (left.len >= 2U && right.len >= 2U && patch_display_separator(left.data[0])
+        && patch_display_separator(left.data[1]) && patch_display_separator(right.data[0])
+        && patch_display_separator(right.data[1])) {
+        rex_size left_at = 2U, right_at = 2U, index;
+        unsigned part;
+        for (part = 0U; part < 2U; ++part) {
+            rex_size left_begin, right_begin, left_len, right_len;
+            while (left_at < left_root && patch_display_separator(left.data[left_at]))
+                ++left_at;
+            while (right_at < right_root && patch_display_separator(right.data[right_at]))
+                ++right_at;
+            left_begin = left_at;
+            right_begin = right_at;
+            while (left_at < left_root && !patch_display_separator(left.data[left_at]))
+                ++left_at;
+            while (right_at < right_root && !patch_display_separator(right.data[right_at]))
+                ++right_at;
+            left_len = left_at - left_begin;
+            right_len = right_at - right_begin;
+            if (left_len != right_len)
+                return 0;
+            for (index = 0U; index < left_len; ++index) {
+                rex_u8 a = left.data[left_begin + index];
+                rex_u8 b = right.data[right_begin + index];
+                if (a >= 'A' && a <= 'Z')
+                    a = (rex_u8)(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z')
+                    b = (rex_u8)(b - 'A' + 'a');
+                if (a != b)
+                    return 0;
+            }
+        }
+        return 1;
+    }
+    if (left_root == 3U && right_root == 3U) {
+        rex_u8 a = left.data[0], b = right.data[0];
+        if (a >= 'A' && a <= 'Z')
+            a = (rex_u8)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z')
+            b = (rex_u8)(b - 'A' + 'a');
+        return a == b && left.data[1] == right.data[1];
+    }
+#else
+    (void)left;
+    (void)right;
+#endif
+    return left_root == 1U && right_root == 1U;
+}
+
+static rex_result patch_normalize_absolute(rex_view path, rex_size root_len, rex_buf *out)
+{
+    rex_view remainder;
+    rex_result result;
+#if defined(REX_PLATFORM_OS2)
+    if (path.len >= 2U && patch_display_separator(path.data[0])
+        && patch_display_separator(path.data[1])) {
+        rex_size at = 2U, begin;
+        unsigned part;
+        result = rex_buf_append(out, "//", 2U, NULL);
+        for (part = 0U; part < 2U && result == REX_OK; ++part) {
+            while (at < root_len && patch_display_separator(path.data[at]))
+                ++at;
+            begin = at;
+            while (at < root_len && !patch_display_separator(path.data[at]))
+                ++at;
+            if (at != begin) {
+                if (part != 0U)
+                    result = rex_buf_append_u8(out, (rex_u8)'/', NULL);
+                if (result == REX_OK)
+                    result = rex_buf_append(out, path.data + begin, at - begin, NULL);
+            }
+        }
+        if (result == REX_OK && root_len < path.len)
+            result = rex_buf_append_u8(out, (rex_u8)'/', NULL);
+    } else if (root_len == 3U) {
+        result = rex_buf_append(out, path.data, 2U, NULL);
+        if (result == REX_OK)
+            result = rex_buf_append_u8(out, (rex_u8)'/', NULL);
+    } else
+#endif
+        result = rex_buf_append_u8(out, (rex_u8)'/', NULL);
+    if (result != REX_OK)
+        return result;
+    remainder.data = path.data + root_len;
+    remainder.len = path.len - root_len;
+    {
+        rex_buf components;
+        rex_buf_init(&components);
+        result = patch_normalize_relative(remainder, REX_TRUE, &components);
+        if (result == REX_OK && components.len != 0U)
+            result = rex_buf_append(out, components.data, components.len, NULL);
+        rex_buf_free(&components);
+    }
+    return result;
+}
+
+static int patch_next_component(rex_view path, rex_size *at, rex_view *component)
+{
+    rex_size begin;
+    while (*at < path.len && path.data[*at] == (rex_u8)'/')
+        ++*at;
+    if (*at == path.len)
+        return 0;
+    begin = *at;
+    while (*at < path.len && path.data[*at] != (rex_u8)'/')
+        ++*at;
+    component->data = path.data + begin;
+    component->len = *at - begin;
+    return 1;
+}
+
+static int patch_display_component_equal(rex_view left, rex_view right)
+{
+    rex_size index;
+    if (left.len != right.len)
+        return 0;
+    for (index = 0U; index < left.len; ++index) {
+        rex_u8 a = left.data[index], b = right.data[index];
+#if defined(REX_PLATFORM_OS2)
+        if (a >= 'A' && a <= 'Z')
+            a = (rex_u8)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z')
+            b = (rex_u8)(b - 'A' + 'a');
+#endif
+        if (a != b)
+            return 0;
+    }
+    return 1;
+}
+
+static rex_result patch_relative_display(rex_view base, rex_view path, rex_buf *out)
+{
+    rex_buf base_parts, path_parts;
+    rex_view base_view, path_view, base_part, path_part;
+    rex_size base_root, path_root, base_at = 0U, path_at = 0U;
+    rex_result result;
+
+    if (!patch_absolute_root(base, &base_root) || !patch_absolute_root(path, &path_root)
+        || !patch_absolute_roots_equal(base, base_root, path, path_root))
+        return REX_ERR_UNSUPPORTED;
+    rex_buf_init(&base_parts);
+    rex_buf_init(&path_parts);
+    base_view.data = base.data + base_root;
+    base_view.len = base.len - base_root;
+    path_view.data = path.data + path_root;
+    path_view.len = path.len - path_root;
+    result = patch_normalize_relative(base_view, REX_TRUE, &base_parts);
+    if (result == REX_OK)
+        result = patch_normalize_relative(path_view, REX_TRUE, &path_parts);
+    if (result != REX_OK) {
+        rex_buf_free(&base_parts);
+        rex_buf_free(&path_parts);
+        return result;
+    }
+    base_view.data = base_parts.data;
+    base_view.len = base_parts.len;
+    path_view.data = path_parts.data;
+    path_view.len = path_parts.len;
+    while (1) {
+        rex_size previous_base = base_at, previous_path = path_at;
+        int have_base = patch_next_component(base_view, &base_at, &base_part);
+        int have_path = patch_next_component(path_view, &path_at, &path_part);
+        if (!have_base || !have_path || !patch_display_component_equal(base_part, path_part)) {
+            base_at = previous_base;
+            path_at = previous_path;
+            break;
+        }
+    }
+    result = REX_OK;
+    while (patch_next_component(base_view, &base_at, &base_part)) {
+        if (out->len != 0U)
+            result = rex_buf_append_u8(out, (rex_u8)'/', NULL);
+        if (result == REX_OK)
+            result = rex_buf_append(out, "..", 2U, NULL);
+        if (result != REX_OK)
+            break;
+    }
+    while (result == REX_OK && patch_next_component(path_view, &path_at, &path_part)) {
+        if (out->len != 0U)
+            result = rex_buf_append_u8(out, (rex_u8)'/', NULL);
+        if (result == REX_OK)
+            result = rex_buf_append(out, path_part.data, path_part.len, NULL);
+    }
+    if (result == REX_OK && out->len == 0U)
+        result = rex_buf_append_u8(out, (rex_u8)'.', NULL);
+    rex_buf_free(&base_parts);
+    rex_buf_free(&path_parts);
+    return result;
+}
+
+/* Responses use normalized paths relative to the selected workdir whenever
+   both paths share a filesystem root. */
+static int patch_display_path(rex_file_op *file, patch_slice source, patch_slice *display)
+{
+    rex_patch_op *patch = file->patch;
+    rex_view path = patch_view(&patch->text, source.off, source.len);
+    rex_view base;
+    rex_buf normalized;
+    rex_size path_root = 0U, base_root = 0U;
+    rex_size base_len = patch->display_workdir != NULL ? strlen(patch->display_workdir) : 0U;
+    rex_result result;
+    int has_path_root;
+    int has_base_root = 0;
+    rex_bool absolute = path.len != 0U
+                        && (path.data[0] == (rex_u8)'/'
+#if defined(REX_PLATFORM_OS2)
+                            || path.data[0] == (rex_u8)'\\'
+                            || (path.len > 1U && path.data[1] == (rex_u8)':')
+#endif
+                        );
+    rex_bool relative = absolute ? REX_FALSE : REX_TRUE;
+
+    rex_buf_init(&normalized);
+    if (relative)
+        result = patch_normalize_relative(path, REX_FALSE, &normalized);
+    else {
+        has_path_root = patch_absolute_root(path, &path_root);
+        base.data = (const rex_u8 *)patch->display_workdir;
+        base.len = base_len;
+        if (has_path_root && base_len != 0U)
+            has_base_root = patch_absolute_root(base, &base_root);
+        if (!has_path_root) {
+            *display = source;
+            rex_buf_free(&normalized);
+            return 1;
+        }
+        result =
+            has_base_root ? patch_relative_display(base, path, &normalized) : REX_ERR_UNSUPPORTED;
+        if (result == REX_ERR_UNSUPPORTED) {
+            rex_buf_clear(&normalized);
+            result = patch_normalize_absolute(path, path_root, &normalized);
+        }
+    }
+    if (result == REX_OK) {
+        display->off = (rex_u32)patch->text.len;
+        display->len = (rex_u32)normalized.len;
+        result = rex_buf_append(&patch->text, normalized.data, normalized.len, NULL);
+    }
+    rex_buf_free(&normalized);
+    if (result != REX_OK) {
+        patch_fail(file, "patch_failed", "internal_error", "patch display path allocation failed");
+        return 0;
+    }
+    return 1;
+}
+
 static int patch_mkdir_one(rex_file_op *file, const char *path)
 {
     rex_fs_error error;
@@ -837,6 +1204,15 @@ static void patch_read_step(rex_file_op *file, rex_size *budget)
         file_text_read(file, budget);
         if (file->terminal)
             return;
+        if (file->text.invalid) {
+            patch_fail(
+                file,
+                "file_decode_failed",
+                "decode",
+                "file is not valid in the requested encoding"
+            );
+            return;
+        }
     }
     if (file->text.finished) {
         if (!file_close(file, "read"))
@@ -977,6 +1353,30 @@ static void patch_match_span(rex_patch_op *op, rex_u32 begin, rex_u32 end, int c
     op->match.phase = MATCH_IDLE;
 }
 
+/* Build one KMP prefix table per whitespace-matching mode. Each comparison
+   consumes step budget, including fallback comparisons. */
+static int patch_match_prepare(rex_file_op *file, const patch_hunk *hunk)
+{
+    rex_patch_op *patch = file->patch;
+    rex_size bytes = (rex_size)hunk->old_count * sizeof(rex_u32);
+    rex_u32 *prefix;
+
+    if (hunk->old_count == 0U)
+        return 1;
+    if (bytes / sizeof(rex_u32) != hunk->old_count
+        || rex_buf_reserve(&patch->prefix, bytes, NULL) != REX_OK) {
+        patch_fail(file, "patch_failed", "internal_error", "patch matcher allocation failed");
+        return 0;
+    }
+    patch->prefix.len = bytes;
+    prefix = (rex_u32 *)patch->prefix.data;
+    prefix[0] = 0U;
+    patch->match.prefix_at = 1U;
+    patch->match.verify = 0U;
+    patch->match.phase = MATCH_PREFIX;
+    return 1;
+}
+
 static void patch_match_step(rex_file_op *file, rex_size *budget)
 {
     rex_patch_op *patch = file->patch;
@@ -1002,6 +1402,14 @@ static void patch_match_step(rex_file_op *file, rex_size *budget)
             match->span.begin = match->span.end = match->frontier;
             match->span.consume_context = REX_FALSE;
             match->phase = hunk->context.len != 0U ? MATCH_SEEK_CONTEXT : MATCH_SCAN;
+            if (hunk->context.len == 0U && hunk->old_count != 0U && !hunk->eof) {
+                if (hunk->old_count > patch_content_lines(patch)) {
+                    patch_fail(file, "patch_failed", "hunk_not_found", "patch hunk was not found");
+                    return;
+                }
+                if (!patch_match_prepare(file, hunk))
+                    return;
+            }
             continue;
         }
         hunk = patch_hunk_at(patch, action->hunk_first + match->hunk_at);
@@ -1027,10 +1435,14 @@ static void patch_match_step(rex_file_op *file, rex_size *budget)
             pattern = patch_view(&patch->text, hunk->context.off, hunk->context.len);
             if (patch_match_line(line, pattern, match->mode)) {
                 match->start = match->candidate;
-                match->candidate = match->start;
                 match->mode = 0U;
                 match->verify = 0U;
                 match->phase = MATCH_SCAN;
+                if (hunk->old_count != 0U && !hunk->eof) {
+                    match->scan_at = match->start;
+                    if (!patch_match_prepare(file, hunk))
+                        return;
+                }
             } else {
                 ++match->candidate;
             }
@@ -1060,49 +1472,61 @@ static void patch_match_step(rex_file_op *file, rex_size *budget)
                 match->candidate = content - hunk->old_count;
                 continue;
             }
-            if (match->candidate > content - hunk->old_count) {
+            if (!patch_source_line(patch, match->scan_at, &line)) {
                 ++match->mode;
-                match->candidate = match->start;
-                match->verify = 0U;
-                --*budget;
-                ++file->progress;
                 if (match->mode > 2U) {
                     patch_fail(file, "patch_failed", "hunk_not_found", "patch hunk was not found");
                     return;
                 }
+                if (!patch_match_prepare(file, hunk))
+                    return;
+                --*budget;
+                ++file->progress;
                 continue;
             }
-            if (!patch_source_line(patch, match->candidate, &line)) {
-                patch_fail(file, "patch_failed", "hunk_not_found", "patch hunk was not found");
-                return;
-            }
-            pattern = patch_pattern_line(patch, &patch->old_lines, hunk->old_first);
-            if (patch_match_line(line, pattern, match->mode)) {
-                match->verify = 1U;
-                match->phase = MATCH_VERIFY;
-            } else {
-                ++match->candidate;
+            pattern = patch_pattern_line(patch, &patch->old_lines, hunk->old_first + match->verify);
+            {
+                rex_u32 *prefix = (rex_u32 *)patch->prefix.data;
+                if (patch_match_line(line, pattern, match->mode)) {
+                    ++match->scan_at;
+                    ++match->verify;
+                    if (match->verify == hunk->old_count)
+                        patch_match_span(
+                            patch,
+                            match->scan_at - hunk->old_count,
+                            match->scan_at,
+                            0
+                        );
+                } else if (match->verify != 0U)
+                    match->verify = prefix[match->verify - 1U];
+                else
+                    ++match->scan_at;
             }
             --*budget;
             ++file->progress;
             continue;
         }
 
-        if (match->phase == MATCH_VERIFY) {
-            if (match->verify >= hunk->old_count) {
-                patch_match_span(patch, match->candidate, match->candidate + hunk->old_count, 0);
+        if (match->phase == MATCH_PREFIX) {
+            rex_u32 *prefix = (rex_u32 *)patch->prefix.data;
+
+            if (match->prefix_at >= hunk->old_count) {
+                match->scan_at = match->start;
+                match->verify = 0U;
+                match->phase = MATCH_SCAN;
                 continue;
             }
-            if (!patch_source_line(patch, match->candidate + match->verify, &line)) {
-                patch_fail(file, "patch_failed", "hunk_not_found", "patch hunk was not found");
-                return;
-            }
+            line = patch_pattern_line(patch, &patch->old_lines, hunk->old_first + match->prefix_at);
             pattern = patch_pattern_line(patch, &patch->old_lines, hunk->old_first + match->verify);
             if (patch_match_line(line, pattern, match->mode)) {
                 ++match->verify;
-            } else {
-                match->phase = MATCH_SCAN;
-                ++match->candidate;
+                prefix[match->prefix_at] = match->verify;
+                ++match->prefix_at;
+            } else if (match->verify != 0U)
+                match->verify = prefix[match->verify - 1U];
+            else {
+                prefix[match->prefix_at] = 0U;
+                ++match->prefix_at;
             }
             --*budget;
             ++file->progress;
@@ -1435,11 +1859,15 @@ static void patch_append_summary(rex_file_op *file)
 {
     rex_patch_op *patch = file->patch;
     patch_action *action = patch_action_at(patch, patch->action_index);
-    patch_slice display =
+    patch_slice requested =
         action->kind == PATCH_UPDATE && action->move_to.len != 0U ? action->move_to : action->path;
+    patch_slice display;
     const char *prefix =
         action->kind == PATCH_ADD ? "A " : (action->kind == PATCH_DELETE ? "D " : "M ");
     char newline = '\n';
+
+    if (!patch_display_path(file, requested, &display))
+        return;
 
     if (patch->summary.len != 0U && rex_buf_append(&patch->summary, &newline, 1U, NULL) != REX_OK) {
         patch_fail(file, "patch_failed", "internal_error", "patch summary allocation failed");
@@ -1654,6 +2082,7 @@ rex_result rex_file_op_patch_open(
     rex_buf_init(&patch->spans);
     rex_buf_init(&patch->source);
     rex_buf_init(&patch->offsets);
+    rex_buf_init(&patch->prefix);
     rex_buf_init(&patch->output);
     rex_buf_init(&patch->summary);
     rex_buf_init(&patch->response);
@@ -1705,6 +2134,19 @@ rex_result rex_file_op_patch_open(
 
         workdir_view.data = (const rex_u8 *)request->workdir.data;
         workdir_view.len = request->workdir.len;
+        if (request->workdir.data == NULL
+            || memchr(request->workdir.data, 0, request->workdir.len) != NULL) {
+            patch_fail(file, "bad_request", "invalid_action", "invalid patch workdir");
+            *out = file;
+            return REX_OK;
+        }
+        patch->display_workdir = patch_copy_text(workdir_view);
+        if (patch->display_workdir == NULL) {
+            patch_free(file);
+            free(file);
+            rex_error_set(err, REX_ERR_NOMEM, "patch workdir display allocation failed");
+            return REX_ERR_NOMEM;
+        }
         utf8 = patch_copy_text(workdir_view);
 
         if (utf8 == NULL) {
@@ -1742,14 +2184,34 @@ rex_result rex_file_op_patch_open(
             rex_error_set(err, REX_ERR_NOMEM, "patch workdir allocation failed");
             return REX_ERR_NOMEM;
         }
+        if (rex_utf8_valid((const rex_u8 *)patch->workdir, strlen(patch->workdir))) {
+            patch->display_workdir = patch_copy_cstr(patch->workdir);
+            if (patch->display_workdir == NULL) {
+                patch_free(file);
+                free(file);
+                rex_error_set(err, REX_ERR_NOMEM, "patch workdir display allocation failed");
+                return REX_ERR_NOMEM;
+            }
+        }
     }
-    if (request->has_encoding && request->encoding.len != 0U) {
+    if (request->has_encoding) {
         rex_str label;
 
         rex_view encoding_view;
 
         encoding_view.data = (const rex_u8 *)request->encoding.data;
         encoding_view.len = request->encoding.len;
+        if (request->encoding.len != 0U
+            && (request->encoding.data == NULL
+                || memchr(request->encoding.data, 0, request->encoding.len) != NULL)) {
+            rex_str invalid_label;
+
+            invalid_label.data = request->encoding.data;
+            invalid_label.len = request->encoding.len;
+            patch_fail_encoding(file, invalid_label);
+            *out = file;
+            return REX_OK;
+        }
         patch->encoding_label = patch_copy_text(encoding_view);
         if (patch->encoding_label == NULL) {
             patch_free(file);
@@ -1763,19 +2225,7 @@ rex_result rex_file_op_patch_open(
         if (result == REX_OK)
             result = rex_text_codec_open(&file->encoder, label, REX_TRUE, NULL);
         if (result == REX_ERR_UNSUPPORTED) {
-            rex_size length = label.len;
-
-            if (length >= sizeof(file->failure.encoding_storage))
-                length = sizeof(file->failure.encoding_storage) - 1U;
-            memcpy(file->failure.encoding_storage, label.data, length);
-            file->failure.encoding_storage[length] = '\0';
-            file->failure.encoding = file->failure.encoding_storage;
-            patch_fail(
-                file,
-                "bad_request",
-                "unsupported_text_encoding",
-                "unsupported text encoding"
-            );
+            patch_fail_encoding(file, label);
         } else if (result != REX_OK) {
             patch_fail(file, "patch_failed", "internal_error", "text converter creation failed");
         }
@@ -1807,6 +2257,7 @@ void patch_free(rex_file_op *file)
     rex_buf_free(&patch->spans);
     rex_buf_free(&patch->source);
     rex_buf_free(&patch->offsets);
+    rex_buf_free(&patch->prefix);
     rex_buf_free(&patch->output);
     rex_buf_free(&patch->summary);
     rex_buf_free(&patch->response);
@@ -1814,6 +2265,7 @@ void patch_free(rex_file_op *file)
     rex_buf_free(&patch->updated_strings);
     patch_free_paths(patch);
     free(patch->workdir);
+    free(patch->display_workdir);
     free(patch->encoding_label);
     free(patch);
 }
@@ -1869,6 +2321,8 @@ rex_result patch_build_error_details(const rex_file_op *file, rex_buf *details, 
         return REX_OK;
     if (file->failure.reason != NULL)
         ++count;
+    if (file->failure.encoding != NULL)
+        ++count;
     if (patch->updated.len != 0U)
         ++count;
     if (count == 0U)
@@ -1880,6 +2334,13 @@ rex_result patch_build_error_details(const rex_file_op *file, rex_buf *details, 
         value.data = (const rex_u8 *)file->failure.reason;
         value.len = strlen(file->failure.reason);
         result = patch_detail_string(details, "reason", value, err);
+    }
+    if (result == REX_OK && file->failure.encoding != NULL) {
+        rex_view value;
+
+        value.data = (const rex_u8 *)file->failure.encoding;
+        value.len = strlen(file->failure.encoding);
+        result = patch_detail_string(details, "encoding", value, err);
     }
     if (result == REX_OK && patch->updated.len != 0U) {
         rex_buf payload;

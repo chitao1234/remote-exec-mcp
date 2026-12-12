@@ -1,5 +1,6 @@
 #include "../support/runtime_fixture.h"
 #include "../../src/runtime/reverse_file_internal.h"
+#include "../../src/runtime/patch_internal.h"
 #include "rex/rex_fs.h"
 
 static void file_fixture_write(const char *path, const void *data, rex_size length)
@@ -426,10 +427,165 @@ static void test_malformed_write_is_a_stream_error(void)
     fixture_close(&fixture);
 }
 
+static int file_bytes_contain(const rex_buf *buffer, const char *text)
+{
+    rex_size length = strlen(text), index;
+
+    if (length > buffer->len)
+        return 0;
+    for (index = 0U; index <= buffer->len - length; ++index)
+        if (memcmp(buffer->data + index, text, length) == 0)
+            return 1;
+    return 0;
+}
+
+static void test_patch_decode_failure_and_request_validation(void)
+{
+    static const rex_u8 invalid[] = {0xffU};
+    static const char patch_text[] =
+        "*** Begin Patch\n*** Update File: PINVAL.TXT\n@@\n-old\n+new\n*** End Patch\n";
+    static const rex_u8 nul_workdir[] = {'x', 0U, 'y'};
+    static const rex_u8 nul_encoding[] = {'u', 't', 'f', '-', '8', 0U, 'x'};
+    rex_wire_PatchApplyRequest request;
+    rex_file_op *operation = NULL;
+    rex_buf details;
+    rex_error error;
+    unsigned turns;
+    rex_bool progress;
+
+    file_fixture_write("PINVAL.TXT", invalid, sizeof(invalid));
+    memset(&request, 0, sizeof(request));
+    request.patch = str_of(patch_text);
+    request.has_encoding = REX_TRUE;
+    request.encoding = str_of("utf-8");
+    CHECK(rex_file_op_patch_open(&operation, &request, "", 0U, REX_TRUE, &error) == REX_OK);
+    for (turns = 0U; turns < 64U && !rex_file_op_done(operation); ++turns)
+        CHECK(rex_file_op_step(operation, 32U, &progress) == REX_OK);
+    CHECK(turns < 64U && rex_file_op_done(operation));
+    CHECK(rex_file_op_failed(operation));
+    CHECK(strcmp(rex_file_op_failure(operation)->code, "file_decode_failed") == 0);
+    rex_file_op_free(operation);
+    CHECK(rex_fs_unlink("PINVAL.TXT", NULL) == REX_OK);
+
+    memset(&request, 0, sizeof(request));
+    request.patch = str_of("*** Begin Patch\n*** End Patch\n");
+    request.has_encoding = REX_TRUE;
+    request.encoding = str_of("");
+    operation = NULL;
+    CHECK(rex_file_op_patch_open(&operation, &request, "", 0U, REX_TRUE, &error) == REX_OK);
+    CHECK(rex_file_op_done(operation) && rex_file_op_failed(operation));
+    CHECK(strcmp(rex_file_op_failure(operation)->code, "bad_request") == 0);
+    CHECK(strcmp(rex_file_op_failure(operation)->reason, "unsupported_text_encoding") == 0);
+    CHECK(rex_file_op_failure(operation)->encoding != NULL);
+    CHECK(strcmp(rex_file_op_failure(operation)->encoding, "") == 0);
+    rex_buf_init(&details);
+    CHECK(patch_build_error_details(operation, &details, &error) == REX_OK);
+    CHECK(file_bytes_contain(&details, "reason"));
+    CHECK(file_bytes_contain(&details, "encoding"));
+    rex_buf_free(&details);
+    rex_file_op_free(operation);
+
+    memset(&request, 0, sizeof(request));
+    request.patch = str_of("*** Begin Patch\n*** End Patch\n");
+    request.has_workdir = REX_TRUE;
+    request.workdir.data = (char *)nul_workdir;
+    request.workdir.len = sizeof(nul_workdir);
+    operation = NULL;
+    CHECK(rex_file_op_patch_open(&operation, &request, "", 0U, REX_TRUE, &error) == REX_OK);
+    CHECK(rex_file_op_done(operation) && rex_file_op_failed(operation));
+    CHECK(strcmp(rex_file_op_failure(operation)->code, "bad_request") == 0);
+    rex_file_op_free(operation);
+
+    memset(&request, 0, sizeof(request));
+    request.patch = str_of("*** Begin Patch\n*** End Patch\n");
+    request.has_encoding = REX_TRUE;
+    request.encoding.data = (char *)nul_encoding;
+    request.encoding.len = sizeof(nul_encoding);
+    operation = NULL;
+    CHECK(rex_file_op_patch_open(&operation, &request, "", 0U, REX_TRUE, &error) == REX_OK);
+    CHECK(rex_file_op_done(operation) && rex_file_op_failed(operation));
+    CHECK(strcmp(rex_file_op_failure(operation)->reason, "unsupported_text_encoding") == 0);
+    CHECK(strcmp(rex_file_op_failure(operation)->encoding, "utf-8") == 0);
+    rex_file_op_free(operation);
+}
+
+static void test_patch_repeated_prefix_matching_is_stepped_linearly(void)
+{
+    enum {
+        SOURCE_LINES = 2048U,
+        PATTERN_LINES = 1024U
+    };
+    static const char patch_head[] = "*** Begin Patch\n*** Update File: PKMP.TXT\n@@\n";
+    static const char patch_tail[] = "-b\n+x\n*** End Patch\n";
+    rex_u8 source[SOURCE_LINES * 2U];
+    rex_wire_PatchApplyRequest request;
+    rex_file_op *operation = NULL;
+    rex_buf patch;
+    rex_error error;
+    rex_size index;
+    unsigned turns;
+    rex_bool progress;
+
+    for (index = 0U; index < SOURCE_LINES; ++index) {
+        source[index * 2U] = (rex_u8)'a';
+        source[index * 2U + 1U] = (rex_u8)'\n';
+    }
+    file_fixture_write("PKMP.TXT", source, sizeof(source));
+    rex_buf_init(&patch);
+    CHECK(rex_buf_append(&patch, patch_head, sizeof(patch_head) - 1U, NULL) == REX_OK);
+    for (index = 1U; index < PATTERN_LINES; ++index)
+        CHECK(rex_buf_append(&patch, "-a\n", 3U, NULL) == REX_OK);
+    CHECK(rex_buf_append(&patch, patch_tail, sizeof(patch_tail) - 1U, NULL) == REX_OK);
+    memset(&request, 0, sizeof(request));
+    request.patch.data = (char *)patch.data;
+    request.patch.len = patch.len;
+    CHECK(rex_file_op_patch_open(&operation, &request, "", 0U, REX_TRUE, &error) == REX_OK);
+    for (turns = 0U; turns < 512U && !rex_file_op_done(operation); ++turns)
+        CHECK(rex_file_op_step(operation, 256U, &progress) == REX_OK);
+    CHECK(rex_file_op_done(operation));
+    CHECK(rex_file_op_failed(operation));
+    CHECK(strcmp(rex_file_op_failure(operation)->reason, "hunk_not_found") == 0);
+    CHECK(turns < 512U);
+    rex_file_op_free(operation);
+    rex_buf_free(&patch);
+    CHECK(rex_fs_unlink("PKMP.TXT", NULL) == REX_OK);
+}
+
+static void test_patch_response_paths_are_normalized(void)
+{
+    static const char patch_text[] =
+        "*** Begin Patch\n*** Add File: ./PVIEW.TXT\n+created\n*** End Patch\n";
+    rex_wire_PatchApplyRequest request;
+    rex_file_op *operation = NULL;
+    const rex_wire_PatchApplyResponse *response;
+    rex_str *updated;
+    rex_error error;
+    rex_bool progress;
+    unsigned turns;
+
+    memset(&request, 0, sizeof(request));
+    request.patch = str_of(patch_text);
+    CHECK(rex_file_op_patch_open(&operation, &request, "", 0U, REX_TRUE, &error) == REX_OK);
+    for (turns = 0U; turns < 64U && !rex_file_op_done(operation); ++turns)
+        CHECK(rex_file_op_step(operation, 64U, &progress) == REX_OK);
+    CHECK(rex_file_op_done(operation) && !rex_file_op_failed(operation));
+    response = rex_file_op_patch_result(operation);
+    CHECK(response != NULL && response->updated_paths.count == 1U);
+    updated = (rex_str *)response->updated_paths.items;
+    CHECK(text_is(updated[0], "PVIEW.TXT"));
+    rex_file_op_free(operation);
+    CHECK(rex_fs_unlink("PVIEW.TXT", NULL) == REX_OK);
+}
+
 static const test_case cases[] = {
     {"file.write_fragmented_credit_and_fin", test_write_fragmented_credit_and_fin},
     {"file.read_fin_and_response_backpressure", test_read_fin_and_response_backpressure},
     {"file.interleaved_edits_and_stream_isolation", test_interleaved_edits_and_stream_isolation},
-    {"file.malformed_write_is_a_stream_error", test_malformed_write_is_a_stream_error}
+    {"file.malformed_write_is_a_stream_error", test_malformed_write_is_a_stream_error},
+    {"file.patch_decode_failure_and_request_validation",
+     test_patch_decode_failure_and_request_validation},
+    {"file.patch_repeated_prefix_matching_is_stepped_linearly",
+     test_patch_repeated_prefix_matching_is_stepped_linearly},
+    {"file.patch_response_paths_are_normalized", test_patch_response_paths_are_normalized}
 };
 const test_case_group runtime_file_cases = {cases, sizeof(cases) / sizeof(cases[0])};
