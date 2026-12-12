@@ -129,6 +129,7 @@ rex_result reverse_transfer_process_input(
     rex_transfer *transfer = reverse_transfer_find(link, stream_id);
     rex_buf *input = reverse_link_stream_input(link, stream_id);
     rex_result result;
+    rex_bool made_progress = REX_FALSE;
 
     REX_UNUSED(daemon);
     if (transfer == NULL || input == NULL) {
@@ -140,11 +141,13 @@ rex_result reverse_transfer_process_input(
         input,
         REVERSE_TRANSFER_FRAMES_PER_TURN,
         rex_time_now(),
+        &made_progress,
         err
     );
 
     if (result != REX_OK)
         return reverse_transfer_stream_failed(link, stream_id, err);
+    REX_UNUSED(made_progress);
     return REX_OK;
 }
 
@@ -210,14 +213,15 @@ rex_result reverse_transfer_flush(
         {
             rex_buf *input = reverse_link_stream_input(link, transfer_stream);
 
-            if (input != NULL && input->len != 0U) {
-                rex_size before = input->len;
+            if (input != NULL) {
+                rex_bool transfer_progress = REX_FALSE;
 
                 result = rex_transfer_process(
                     transfer,
                     input,
                     REVERSE_TRANSFER_FRAMES_PER_TURN,
                     now,
+                    &transfer_progress,
                     err
                 );
                 if (result == REX_ERR_INTERRUPTED)
@@ -233,11 +237,23 @@ rex_result reverse_transfer_flush(
                     *made_progress = REX_TRUE;
                     continue;
                 }
-                if (input->len < before)
+                if (transfer_progress)
                     *made_progress = REX_TRUE;
             }
         }
-        result = rex_transfer_flush(transfer, REVERSE_TRANSFER_FLUSH_BYTES, now, err);
+        {
+            rex_bool transfer_progress = REX_FALSE;
+
+            result = rex_transfer_flush(
+                transfer,
+                REVERSE_TRANSFER_FLUSH_BYTES,
+                now,
+                &transfer_progress,
+                err
+            );
+            if (transfer_progress)
+                *made_progress = REX_TRUE;
+        }
         if (result == REX_ERR_INTERRUPTED)
             return result;
         if (result != REX_OK) {

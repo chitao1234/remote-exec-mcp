@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "rex/rex_fs_test.h"
+#include "rex/rex_time_raw.h"
 
 #include "cases.h"
 #include "../support/transfer_fixture.h"
@@ -202,6 +203,67 @@ static void test_export_plan_budget(void)
     tf_remove_tree(directory);
 }
 
+static void test_export_excluded_walk_yields(void)
+{
+    char directory[200], path[256], leaf[16];
+    tf_peer peer;
+    rex_wire_ExportOpen open;
+    rex_str source, exclude;
+    rex_wire_Roots roots;
+    rex_arena arena;
+    rex_wire_TransferComplete complete;
+    rex_bool made_progress = REX_FALSE;
+    unsigned index;
+
+    tf_reset_faults();
+    tf_tempdir(directory, sizeof(directory));
+    for (index = 0U; index < 40U; ++index) {
+        snprintf(leaf, sizeof(leaf), "f%02u", index);
+        snprintf(path, sizeof(path), "%s/%s", directory, leaf);
+        tf_write_file(path, "");
+    }
+    tf_peer_init(&peer);
+    memset(&open, 0, sizeof(open));
+    source = tf_str(directory);
+    exclude = tf_str("f*");
+    open.sources.items = &source;
+    open.sources.count = 1U;
+    open.exclude.items = &exclude;
+    open.exclude.count = 1U;
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+    CHECK(tf_open_export(&peer, &open) == REX_OK);
+    CHECK(tf_flush(&peer) == REX_OK);
+    rex_arena_init(&arena);
+    CHECK(
+        rex_wire_Roots_decode(tf_last(&peer, REX_MSG_ROOTS), &roots, &arena, peer.minor, NULL)
+        == REX_OK
+    );
+    CHECK(roots.roots.count == 1U);
+    {
+        rex_str name = ((rex_wire_Root *)roots.roots.items)[0].name;
+
+        CHECK(name.len < sizeof(peer.root_names[0]));
+        memcpy(peer.root_names[0], name.data, name.len);
+        peer.root_names[0][name.len] = '\0';
+    }
+    peer.roots = 1U;
+    rex_arena_reset(&arena);
+    tf_accept_export(&peer);
+
+    CHECK(
+        rex_transfer_flush(peer.transfer, 65536U, rex_time_from_ms(1U), &made_progress, NULL)
+        == REX_OK
+    );
+    CHECK(made_progress && tf_count(&peer, REX_MSG_TRANSFER_COMPLETE) == 0U);
+    tf_drain(&peer);
+    rex_arena_init(&arena);
+    tf_summary(&peer, &complete, &arena);
+    CHECK(complete.entries == 1U);
+    rex_arena_reset(&arena);
+    tf_peer_free(&peer);
+    tf_remove_tree(directory);
+}
+
 static const test_case cases[] = {
     {"export_flow_control_and_size_change", test_export_flow_control_and_size_change},
     {"export_read_failure", test_export_read_failure},
@@ -209,6 +271,7 @@ static const test_case cases[] = {
     {"export_peer_error", test_export_peer_error},
     {"export_entry_limit", test_export_entry_limit},
     {"export_plan_budget", test_export_plan_budget},
+    {"export_excluded_walk_yields", test_export_excluded_walk_yields},
 };
 
 const test_case_group transfer_export_cases = {cases, REX_ARRAY_SIZE(cases)};

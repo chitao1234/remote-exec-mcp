@@ -338,7 +338,9 @@ void tf_accept_export(tf_peer *peer)
 
 rex_result tf_flush(tf_peer *peer)
 {
-    return rex_transfer_flush(peer->transfer, 65536U, rex_time_from_ms(1U), NULL);
+    rex_bool made_progress = REX_FALSE;
+
+    return rex_transfer_flush(peer->transfer, 65536U, rex_time_from_ms(1U), &made_progress, NULL);
 }
 
 void tf_drain(tf_peer *peer)
@@ -354,12 +356,29 @@ rex_result tf_process_body(tf_peer *peer, rex_message_kind kind, const rex_buf *
     rex_buf input;
     rex_view view;
     rex_result result;
+    unsigned turn;
 
     view.data = body->data;
     view.len = body->len;
     rex_buf_init(&input);
     CHECK(rex_envelope_encode(&input, kind, view, NULL) == REX_OK);
-    result = rex_transfer_process(peer->transfer, &input, 4U, rex_time_from_ms(1U), NULL);
+    result = REX_OK;
+    for (turn = 0U; turn < 4096U && input.len != 0U; ++turn) {
+        rex_bool made_progress = REX_FALSE;
+
+        result = rex_transfer_process(
+            peer->transfer,
+            &input,
+            4U,
+            rex_time_from_ms(1U),
+            &made_progress,
+            NULL
+        );
+        if (result != REX_OK || input.len == 0U)
+            break;
+        if (!made_progress)
+            break;
+    }
     rex_buf_free(&input);
     return result;
 }

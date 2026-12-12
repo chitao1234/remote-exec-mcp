@@ -226,6 +226,7 @@ static void test_terminal_snapshot_uses_reserved_storage(void)
         rex_arena arena;
         rex_buf body, input;
         rex_view view;
+        rex_bool made_progress = REX_FALSE;
         tf_peer_init(&peer);
         tf_begin_file_import(&peer, path, 0U);
         CHECK(tf_end_entry(&peer) == REX_OK);
@@ -251,7 +252,15 @@ static void test_terminal_snapshot_uses_reserved_storage(void)
         rex_buf_test_fail_alloc(1);
         rex_arena_test_fail_alloc(1);
         CHECK(
-            rex_transfer_process(peer.transfer, &input, 4U, rex_time_from_ms(1U), NULL) == REX_OK
+            rex_transfer_process(
+                peer.transfer,
+                &input,
+                4U,
+                rex_time_from_ms(1U),
+                &made_progress,
+                NULL
+            )
+            == REX_OK
         );
         CHECK(tf_flush(&peer) == REX_OK);
         rex_buf_test_fail_alloc(0);

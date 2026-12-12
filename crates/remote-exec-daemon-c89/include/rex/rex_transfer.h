@@ -65,7 +65,9 @@ rex_result rex_transfer_import_open(
     const rex_transfer_limits *limits,
     rex_error *err
 );
-/* The caller retains input; complete frames are consumed synchronously.
+/* The caller retains input; handled complete frames are consumed. An import
+   removal step may yield with its initiating frame still at the head.
+   made_progress reports consumed frames or work stepped.
    Operation failures are queued as typed terminal replies, including the
    destination's partial outcome. OK may mean such a reply is pending.
    These rules also apply to expire. Non-OK means protocol progress cannot
@@ -76,10 +78,16 @@ rex_result rex_transfer_process(
     rex_buf *input,
     unsigned max_frames,
     rex_time now,
+    rex_bool *made_progress,
     rex_error *err
 );
-rex_result
-rex_transfer_flush(rex_transfer *transfer, rex_size budget, rex_time now, rex_error *err);
+rex_result rex_transfer_flush(
+    rex_transfer *transfer,
+    rex_size budget,
+    rex_time now,
+    rex_bool *made_progress,
+    rex_error *err
+);
 rex_result rex_transfer_expire(rex_transfer *transfer, rex_time now, rex_error *err);
 void rex_transfer_touch(rex_transfer *transfer, rex_time now);
 int rex_transfer_finished(const rex_transfer *transfer);

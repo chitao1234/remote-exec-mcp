@@ -23,6 +23,8 @@
 #define RT_MAX_EXCLUDES 64U
 #define RT_PLAN_BYTES (64U * 1024U)
 #define RT_WINDOW_MARGIN 64U
+#define RT_EXPORT_STEPS_PER_FLUSH 32U
+#define RT_IMPORT_REMOVE_ITEMS_PER_STEP 32U
 
 #if defined(REX_PORT_TEST)
 static int test_terminal_kind;
@@ -115,6 +117,11 @@ typedef struct {
 } rt_dir_mode;
 
 typedef struct {
+    rex_fs_dir *dir;
+    char *path;
+} rt_remove_frame;
+
+typedef struct {
     char *source_endpoint_id;
     unsigned root_plan_count;
     rex_wire_TransferSymlinkMode symlink_mode;
@@ -148,6 +155,10 @@ typedef struct {
     rt_dir_mode *dir_modes;
     unsigned dir_mode_count;
     unsigned dir_mode_capacity;
+    rt_remove_frame *remove_frames;
+    unsigned remove_depth;
+    unsigned remove_capacity;
+    int remove_active;
 } rt_import_state;
 
 struct rex_transfer {
@@ -582,6 +593,59 @@ static void rt_close_dirs(rex_transfer *transfer)
     }
 }
 
+static void rt_import_remove_clear(rex_transfer *transfer)
+{
+    rt_import_state *state;
+
+    if (transfer->side != RT_SIDE_IMPORT)
+        return;
+    state = &transfer->work.import;
+    while (state->remove_depth > 0U) {
+        rt_remove_frame *frame;
+
+        --state->remove_depth;
+        frame = &state->remove_frames[state->remove_depth];
+        if (frame->dir != NULL)
+            rt_cleanup_dir(transfer, frame->dir);
+        frame->dir = NULL;
+        free(frame->path);
+        frame->path = NULL;
+    }
+    free(state->remove_frames);
+    state->remove_frames = NULL;
+    state->remove_capacity = 0U;
+    state->remove_active = 0;
+}
+
+static rex_result rt_import_remove_reserve(rex_transfer *transfer, unsigned required)
+{
+    rt_import_state *state = &transfer->work.import;
+    unsigned capacity = state->remove_capacity;
+    rt_remove_frame *frames;
+    rex_size bytes;
+
+    if (required <= capacity)
+        return REX_OK;
+    if (capacity == 0U)
+        capacity = 8U;
+    while (capacity < required) {
+        if (capacity > (unsigned)-1 / 2U) {
+            capacity = required;
+            break;
+        }
+        capacity *= 2U;
+    }
+    bytes = (rex_size)capacity * sizeof(rt_remove_frame);
+    if (capacity != 0U && bytes / sizeof(rt_remove_frame) != (rex_size)capacity)
+        return REX_ERR_NOMEM;
+    frames = (rt_remove_frame *)realloc(state->remove_frames, bytes);
+    if (frames == NULL)
+        return REX_ERR_NOMEM;
+    state->remove_frames = frames;
+    state->remove_capacity = capacity;
+    return REX_OK;
+}
+
 static void rt_queue_raw(rex_transfer *transfer, const void *data, rex_size len)
 {
     transfer->pending_active = 1;
@@ -896,10 +960,12 @@ static void rt_finish_error(rex_transfer *transfer, rex_wire_ErrorReply *error, 
         rex_log_result(&log, result);
         rex_log_flush(&log);
     }
-    if (transfer->side == RT_SIDE_IMPORT)
+    if (transfer->side == RT_SIDE_IMPORT) {
+        rt_import_remove_clear(transfer);
         rt_import_apply_modes(transfer);
-    else
+    } else {
         rt_close_dirs(transfer);
+    }
     transfer->pending_active = 0;
     transfer->pending_data = NULL;
     transfer->pending_len = 0U;
@@ -2141,30 +2207,22 @@ static rex_result rt_ensure_dir(rex_transfer *transfer, const char *path)
     return REX_OK;
 }
 
-static rex_result rt_remove_tree(rex_transfer *transfer, const char *path)
+static rex_result rt_remove_tree_start(rex_transfer *transfer, const char *path, int *deferred)
 {
     rex_fs_meta meta;
     rex_fs_error fs_error;
+    rt_import_state *state = &transfer->work.import;
 
+    *deferred = 0;
     rex_fs_error_clear(&fs_error);
-    if (rex_fs_lstat(path, &meta, &fs_error) != REX_OK) {
-        if (fs_error.reason == REX_FS_REASON_NOT_FOUND)
-            return REX_OK;
-        return rt_operation_failure(
-            transfer,
-            REX_ERR_IO,
-            "internal_error",
-            "destination_remove",
-            path,
-            &fs_error
-        );
-    }
-    if (meta.kind == REX_FS_KIND_DIRECTORY) {
-        rex_fs_dir *dir = NULL;
-        char name[512];
-        int has_entry = 0;
+    {
+        rex_result result = rex_fs_lstat(path, &meta, &fs_error);
 
-        if (rex_fs_opendir(path, &dir, &fs_error) != REX_OK)
+        if (result == REX_ERR_INTERRUPTED)
+            return result;
+        if (result != REX_OK) {
+            if (fs_error.reason == REX_FS_REASON_NOT_FOUND)
+                return REX_OK;
             return rt_operation_failure(
                 transfer,
                 REX_ERR_IO,
@@ -2173,19 +2231,63 @@ static rex_result rt_remove_tree(rex_transfer *transfer, const char *path)
                 path,
                 &fs_error
             );
-        for (;;) {
-            char *child;
-            rex_fs_meta child_meta;
-            rex_result result;
-            rex_size path_len;
-            rex_size name_len;
-            rex_size child_capacity;
-            rex_text child_text;
+        }
+    }
+    if (meta.kind != REX_FS_KIND_DIRECTORY) {
+        rex_result result;
 
-            rex_fs_error_clear(&fs_error);
-            if (rex_fs_readdir(dir, name, sizeof(name), &child_meta, &has_entry, &fs_error)
-                != REX_OK) {
-                rt_cleanup_dir(transfer, dir);
+        rex_fs_error_clear(&fs_error);
+        result = rex_fs_unlink(path, &fs_error);
+        if (result == REX_ERR_INTERRUPTED)
+            return result;
+        if (result != REX_OK)
+            return rt_operation_failure(
+                transfer,
+                REX_ERR_IO,
+                "internal_error",
+                "destination_remove",
+                path,
+                &fs_error
+            );
+        state->destination_changed = 1;
+        return REX_OK;
+    }
+    if (state->remove_active || state->remove_depth != 0U)
+        return REX_ERR_INTERNAL;
+    {
+        rex_fs_dir *dir = NULL;
+        char *path_copy;
+
+        if (rt_import_remove_reserve(transfer, 1U) != REX_OK)
+            return rt_operation_failure(
+                transfer,
+                REX_ERR_NOMEM,
+                "internal_error",
+                "destination_remove",
+                path,
+                NULL
+            );
+        path_copy = (char *)malloc(strlen(path) + 1U);
+        if (path_copy == NULL)
+            return rt_operation_failure(
+                transfer,
+                REX_ERR_NOMEM,
+                "internal_error",
+                "destination_remove",
+                path,
+                NULL
+            );
+        strcpy(path_copy, path);
+        rex_fs_error_clear(&fs_error);
+        {
+            rex_result result = rex_fs_opendir(path, &dir, &fs_error);
+
+            if (result == REX_ERR_INTERRUPTED) {
+                free(path_copy);
+                return result;
+            }
+            if (result != REX_OK) {
+                free(path_copy);
                 return rt_operation_failure(
                     transfer,
                     REX_ERR_IO,
@@ -2195,83 +2297,191 @@ static rex_result rt_remove_tree(rex_transfer *transfer, const char *path)
                     &fs_error
                 );
             }
-            if (!has_entry)
-                break;
-            path_len = strlen(path);
-            name_len = strlen(name);
-            if (path_len > transfer->path_cap - 2U
-                || name_len > transfer->path_cap - path_len - 2U) {
-                rt_cleanup_dir(transfer, dir);
+        }
+        state->remove_frames[0].dir = dir;
+        state->remove_frames[0].path = path_copy;
+        state->remove_depth = 1U;
+        state->remove_active = 1;
+    }
+    *deferred = 1;
+    return REX_OK;
+}
+
+static rex_result rt_remove_tree_step(rex_transfer *transfer)
+{
+    rt_import_state *state = &transfer->work.import;
+    unsigned items = 0U;
+
+    while (state->remove_depth > 0U && items < RT_IMPORT_REMOVE_ITEMS_PER_STEP) {
+        rt_remove_frame *frame = &state->remove_frames[state->remove_depth - 1U];
+        char name[512];
+        rex_fs_meta child_meta;
+        rex_fs_error fs_error;
+        int has_entry = 0;
+
+        rex_fs_error_clear(&fs_error);
+        {
+            rex_result result =
+                rex_fs_readdir(frame->dir, name, sizeof(name), &child_meta, &has_entry, &fs_error);
+
+            if (result == REX_ERR_INTERRUPTED)
+                return result;
+            if (result != REX_OK)
+                return rt_operation_failure(
+                    transfer,
+                    REX_ERR_IO,
+                    "internal_error",
+                    "destination_remove",
+                    frame->path,
+                    &fs_error
+                );
+        }
+        ++items;
+        if (!has_entry) {
+            rex_fs_dir *dir = frame->dir;
+            rex_result result;
+
+            frame->dir = NULL;
+            result = rex_fs_close_dir(dir, &fs_error);
+            if (result == REX_ERR_INTERRUPTED)
+                return result;
+            if (result != REX_OK)
+                return rt_operation_failure(
+                    transfer,
+                    REX_ERR_IO,
+                    "internal_error",
+                    "destination_remove",
+                    frame->path,
+                    &fs_error
+                );
+            rex_fs_error_clear(&fs_error);
+            result = rex_fs_rmdir(frame->path, &fs_error);
+            if (result == REX_ERR_INTERRUPTED)
+                return result;
+            if (result != REX_OK)
+                return rt_operation_failure(
+                    transfer,
+                    REX_ERR_IO,
+                    "internal_error",
+                    "destination_remove",
+                    frame->path,
+                    &fs_error
+                );
+            state->destination_changed = 1;
+            free(frame->path);
+            frame->path = NULL;
+            --state->remove_depth;
+            continue;
+        }
+        {
+            rex_size path_len = strlen(frame->path);
+            rex_size name_len = strlen(name);
+            rex_size separator =
+                path_len != 0U && !rt_is_separator(frame->path[path_len - 1U]) ? 1U : 0U;
+            rex_size child_capacity;
+            char *child;
+            rex_text child_text;
+
+            if (path_len >= transfer->path_cap || separator > transfer->path_cap - path_len
+                || name_len >= transfer->path_cap - path_len - separator) {
                 return rt_operation_failure(
                     transfer,
                     REX_ERR_INVALID,
                     "transfer_limit_exceeded",
                     "destination_remove",
-                    path,
+                    frame->path,
                     NULL
                 );
             }
-            child_capacity = path_len + name_len + 2U;
+            child_capacity = path_len + separator + name_len + 1U;
             child = (char *)malloc(child_capacity);
-            if (child == NULL) {
-                rt_cleanup_dir(transfer, dir);
-                return REX_ERR_NOMEM;
-            }
+            if (child == NULL)
+                return rt_operation_failure(
+                    transfer,
+                    REX_ERR_NOMEM,
+                    "internal_error",
+                    "destination_remove",
+                    frame->path,
+                    NULL
+                );
             rex_text_init(&child_text, child, child_capacity);
-            if (!rex_text_append(&child_text, path)
-                || !rex_text_append_char(&child_text, rt_separator())
+            if (!rex_text_append(&child_text, frame->path)
+                || (separator != 0U && !rex_text_append_char(&child_text, rt_separator()))
                 || !rex_text_append(&child_text, name)) {
                 free(child);
-                rt_cleanup_dir(transfer, dir);
                 return rt_operation_failure(
                     transfer,
                     REX_ERR_INVALID,
                     "transfer_limit_exceeded",
                     "destination_remove",
-                    path,
+                    frame->path,
                     NULL
                 );
             }
-            result = rt_remove_tree(transfer, child);
-            free(child);
-            if (result != REX_OK) {
-                rt_cleanup_dir(transfer, dir);
-                return result;
+            if (child_meta.kind == REX_FS_KIND_DIRECTORY) {
+                rex_fs_dir *child_dir = NULL;
+                const char *parent_path = frame->path;
+                rex_result result;
+
+                if (rt_import_remove_reserve(transfer, state->remove_depth + 1U) != REX_OK) {
+                    free(child);
+                    return rt_operation_failure(
+                        transfer,
+                        REX_ERR_NOMEM,
+                        "internal_error",
+                        "destination_remove",
+                        parent_path,
+                        NULL
+                    );
+                }
+                rex_fs_error_clear(&fs_error);
+                result = rex_fs_opendir(child, &child_dir, &fs_error);
+                if (result == REX_ERR_INTERRUPTED) {
+                    free(child);
+                    return result;
+                }
+                if (result != REX_OK) {
+                    free(child);
+                    return rt_operation_failure(
+                        transfer,
+                        REX_ERR_IO,
+                        "internal_error",
+                        "destination_remove",
+                        parent_path,
+                        &fs_error
+                    );
+                }
+                state->remove_frames[state->remove_depth].dir = child_dir;
+                state->remove_frames[state->remove_depth].path = child;
+                ++state->remove_depth;
+            } else {
+                rex_result result;
+
+                rex_fs_error_clear(&fs_error);
+                result = rex_fs_unlink(child, &fs_error);
+                if (result == REX_ERR_INTERRUPTED) {
+                    free(child);
+                    return result;
+                }
+                if (result != REX_OK) {
+                    free(child);
+                    return rt_operation_failure(
+                        transfer,
+                        REX_ERR_IO,
+                        "internal_error",
+                        "destination_remove",
+                        frame->path,
+                        &fs_error
+                    );
+                }
+                free(child);
+                state->destination_changed = 1;
             }
         }
-        if (rex_fs_close_dir(dir, &fs_error) != REX_OK)
-            return rt_operation_failure(
-                transfer,
-                REX_ERR_IO,
-                "internal_error",
-                "destination_remove",
-                path,
-                &fs_error
-            );
-        rex_fs_error_clear(&fs_error);
-        if (rex_fs_rmdir(path, &fs_error) != REX_OK)
-            return rt_operation_failure(
-                transfer,
-                REX_ERR_IO,
-                "internal_error",
-                "destination_remove",
-                path,
-                &fs_error
-            );
-        transfer->work.import.destination_changed = 1;
-        return REX_OK;
     }
-    rex_fs_error_clear(&fs_error);
-    if (rex_fs_unlink(path, &fs_error) != REX_OK)
-        return rt_operation_failure(
-            transfer,
-            REX_ERR_IO,
-            "internal_error",
-            "destination_remove",
-            path,
-            &fs_error
-        );
-    transfer->work.import.destination_changed = 1;
+    if (state->remove_depth == 0U) {
+        state->remove_active = 0;
+    }
     return REX_OK;
 }
 
@@ -2406,11 +2616,14 @@ rt_import_record_dir_mode(rex_transfer *transfer, const char *path, int has_mode
     return REX_OK;
 }
 
-static rex_result rt_import_root_start(rex_transfer *transfer, const rex_wire_RootStart *start)
+static rex_result
+rt_import_root_start(rex_transfer *transfer, const rex_wire_RootStart *start, int *deferred)
 {
     rt_root *root;
     rex_result result;
     unsigned index = start->root_index;
+
+    *deferred = 0;
 
     if (index >= transfer->root_count)
         return rt_destination_failure(
@@ -2447,16 +2660,17 @@ static rex_result rt_import_root_start(rex_transfer *transfer, const rex_wire_Ro
 
         if (committed != REX_OK)
             return committed;
+        transfer->work.import.current_root_set = 0;
+    }
+    if (transfer->work.import.overwrite == REX_WIRE_TRANSFER_OVERWRITE_REPLACE) {
+        result = rt_remove_tree_start(transfer, root->local_path, deferred);
+
+        if (result != REX_OK || *deferred)
+            return result;
     }
     transfer->work.import.current_root = index;
     transfer->work.import.current_root_set = 1;
     root->side.import.started = 1;
-    if (transfer->work.import.overwrite == REX_WIRE_TRANSFER_OVERWRITE_REPLACE) {
-        rex_result removed = rt_remove_tree(transfer, root->local_path);
-
-        if (removed != REX_OK)
-            return removed;
-    }
     result = rt_import_ensure_parent(transfer, root->local_path, 1);
     if (result != REX_OK)
         return result;
@@ -2614,12 +2828,15 @@ rt_import_build_full_path(rex_transfer *transfer, const rex_str *rel_utf8, char 
     return REX_OK;
 }
 
-static rex_result rt_import_begin_entry(rex_transfer *transfer, const rex_wire_EntryStart *entry)
+static rex_result
+rt_import_begin_entry(rex_transfer *transfer, const rex_wire_EntryStart *entry, int *deferred)
 {
     char *path = NULL;
     rex_fs_meta meta;
     rex_fs_error fs_error;
     rex_result result;
+
+    *deferred = 0;
 
     if (!transfer->work.import.current_root_set
         || entry->root_index != transfer->work.import.current_root)
@@ -2686,8 +2903,8 @@ static rex_result rt_import_begin_entry(rex_transfer *transfer, const rex_wire_E
                     "transfer_destination_exists",
                     "transfer destination entry conflicts with a directory"
                 );
-            result = rt_remove_tree(transfer, path);
-            if (result != REX_OK)
+            result = rt_remove_tree_start(transfer, path, deferred);
+            if (result != REX_OK || *deferred)
                 return result;
             transfer->work.import.destination_changed = 1;
         }
@@ -2977,11 +3194,18 @@ static rex_result rt_import_peer_error(rex_transfer *transfer, rex_view body, re
     return REX_OK;
 }
 
-static rex_result
-rt_import_frame(rex_transfer *transfer, rex_message_kind kind, rex_view body, rex_error *err)
+static rex_result rt_import_frame(
+    rex_transfer *transfer,
+    rex_message_kind kind,
+    rex_view body,
+    int *deferred,
+    rex_error *err
+)
 {
     rex_arena arena;
     rex_result result = REX_OK;
+
+    *deferred = 0;
 
     if (kind == REX_MSG_ERROR)
         return rt_import_peer_error(transfer, body, err);
@@ -3001,7 +3225,7 @@ rt_import_frame(rex_transfer *transfer, rex_message_kind kind, rex_view body, re
         if (result != REX_OK)
             result = rt_decode_failure(transfer, result, "invalid transfer root start");
         else
-            result = rt_import_root_start(transfer, &start);
+            result = rt_import_root_start(transfer, &start, deferred);
         rex_arena_reset(&arena);
         return result;
     }
@@ -3014,7 +3238,7 @@ rt_import_frame(rex_transfer *transfer, rex_message_kind kind, rex_view body, re
         if (result != REX_OK)
             result = rt_decode_failure(transfer, result, "invalid transfer entry start");
         else
-            result = rt_import_begin_entry(transfer, &entry);
+            result = rt_import_begin_entry(transfer, &entry, deferred);
         rex_arena_reset(&arena);
         return result;
     }
@@ -3062,17 +3286,32 @@ rex_result rex_transfer_process(
     rex_buf *input,
     unsigned max_frames,
     rex_time now,
+    rex_bool *made_progress,
     rex_error *err
 )
 {
     unsigned processed = 0U;
 
-    if (transfer == NULL || input == NULL)
+    if (transfer == NULL || input == NULL || made_progress == NULL)
         return REX_ERR_INVALID;
     rex_error_clear(err);
+    *made_progress = REX_FALSE;
     if (transfer->phase == RT_PHASE_UNSENDABLE) {
         rex_error_set(err, transfer->terminal_error, "cannot encode transfer terminal reply");
         return transfer->terminal_error;
+    }
+    if (transfer->side == RT_SIDE_IMPORT && transfer->work.import.remove_active) {
+        rex_result result = rt_remove_tree_step(transfer);
+
+        *made_progress = REX_TRUE;
+        rt_set_deadline(transfer, now);
+        if (result == REX_ERR_INTERRUPTED)
+            return result;
+        if (result != REX_OK)
+            return rt_operation_result(transfer, result, "destination_remove", err);
+        /* The frame that started removal remains at the head of input. Let
+           the next turn replay it after the owned traversal has completed. */
+        return REX_OK;
     }
     while (processed < max_frames && rt_receives_input(transfer)) {
         rex_message_kind kind;
@@ -3081,6 +3320,7 @@ rex_result rex_transfer_process(
         rex_envelope_status status;
         rex_result result;
         rex_view input_view;
+        int deferred = 0;
 
         input_view.data = (const rex_u8 *)input->data;
         input_view.len = input->len;
@@ -3117,13 +3357,19 @@ rex_result rex_transfer_process(
                 );
             }
         } else {
-            result = rt_import_frame(transfer, kind, body, err);
+            result = rt_import_frame(transfer, kind, body, &deferred, err);
         }
         if (result == REX_ERR_INTERRUPTED)
             return result;
         if (result != REX_OK)
             return rt_operation_result(transfer, result, "receive", err);
+        if (deferred) {
+            *made_progress = REX_TRUE;
+            rt_set_deadline(transfer, now);
+            return REX_OK;
+        }
         rex_buf_consume(input, consumed);
+        *made_progress = REX_TRUE;
         rt_set_deadline(transfer, now);
         ++processed;
     }
@@ -3134,16 +3380,25 @@ rex_result rex_transfer_process(
     return REX_OK;
 }
 
-rex_result rex_transfer_flush(rex_transfer *transfer, rex_size budget, rex_time now, rex_error *err)
+rex_result rex_transfer_flush(
+    rex_transfer *transfer,
+    rex_size budget,
+    rex_time now,
+    rex_bool *made_progress,
+    rex_error *err
+)
 {
     rex_result result;
     rex_size used = 0U;
+    unsigned steps = 0U;
 
-    if (transfer == NULL)
+    if (transfer == NULL || made_progress == NULL)
         return REX_ERR_INVALID;
     rex_error_clear(err);
+    *made_progress = REX_FALSE;
     while (transfer->phase != RT_PHASE_DONE) {
         rex_size before;
+        rt_phase phase_before;
         int progress = 0;
 
         if (transfer->phase == RT_PHASE_UNSENDABLE) {
@@ -3159,20 +3414,8 @@ rex_result rex_transfer_flush(rex_transfer *transfer, rex_size budget, rex_time 
             if (transfer->pending_active)
                 return REX_OK;
             used += length;
+            *made_progress = REX_TRUE;
             if (transfer->phase == RT_PHASE_DONE)
-                break;
-            if (transfer->after_send != RT_AFTER_NONE) {
-                result = rt_export_after_send(transfer);
-                if (result == REX_ERR_INTERRUPTED)
-                    return result;
-                if (result != REX_OK) {
-                    result = rt_operation_result(transfer, result, "source_read", err);
-                    if (result != REX_OK)
-                        return result;
-                }
-                continue;
-            }
-            if (used >= budget)
                 break;
             continue;
         }
@@ -3180,8 +3423,26 @@ rex_result rex_transfer_flush(rex_transfer *transfer, rex_size budget, rex_time 
             break;
         if (transfer->side == RT_SIDE_IMPORT)
             break;
+        if (used >= budget || steps >= RT_EXPORT_STEPS_PER_FLUSH)
+            break;
+        if (transfer->after_send != RT_AFTER_NONE) {
+            result = rt_export_after_send(transfer);
+            ++steps;
+            *made_progress = REX_TRUE;
+            if (result == REX_ERR_INTERRUPTED)
+                return result;
+            if (result != REX_OK) {
+                result = rt_operation_result(transfer, result, "source_read", err);
+                if (result != REX_OK)
+                    return result;
+            }
+            rt_set_deadline(transfer, now);
+            continue;
+        }
         before = transfer->bytes;
+        phase_before = transfer->phase;
         result = rt_export_step(transfer, &progress, err);
+        ++steps;
         if (result == REX_ERR_INTERRUPTED)
             return result;
         if (result != REX_OK) {
@@ -3190,13 +3451,16 @@ rex_result rex_transfer_flush(rex_transfer *transfer, rex_size budget, rex_time 
                 return result;
         }
         rt_set_deadline(transfer, now);
+        if (progress || transfer->bytes != before || transfer->pending_active
+            || transfer->phase != phase_before)
+            *made_progress = REX_TRUE;
         if (transfer->pending_active)
             continue;
         if (transfer->phase == RT_PHASE_DONE)
             break;
         if (transfer->bytes == before && !progress)
             break;
-        if (used >= budget)
+        if (used >= budget || steps >= RT_EXPORT_STEPS_PER_FLUSH)
             break;
     }
     return REX_OK;
@@ -3256,6 +3520,7 @@ void rex_transfer_abort(rex_transfer *transfer)
     if (transfer->side == RT_SIDE_EXPORT) {
         rt_close_dirs(transfer);
     } else if (transfer->side == RT_SIDE_IMPORT) {
+        rt_import_remove_clear(transfer);
         rt_import_apply_modes(transfer);
     }
     if (transfer->side == RT_SIDE_IMPORT && transfer->work.import.dir_modes != NULL) {

@@ -1,7 +1,9 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include "rex/rex_envelope.h"
 #include "rex/rex_fs_test.h"
+#include "rex/rex_time_raw.h"
 
 #include "cases.h"
 #include "../support/transfer_fixture.h"
@@ -137,6 +139,87 @@ static void test_replace_partial_removal(void)
     tf_partial(&error, REX_WIRE_DESTINATION_STATE_PARTIAL, 0U);
     CHECK(tf_details_contain(error.details, "destination_remove"));
     rex_arena_reset(&arena);
+    tf_peer_free(&peer);
+    tf_remove_tree(directory);
+}
+
+static void test_replace_removal_yields_between_steps(void)
+{
+    char directory[200], root[256], path[300], leaf[16];
+    tf_peer peer;
+    rex_wire_RootStart start;
+    rex_buf body, input;
+    rex_view view;
+    rex_bool made_progress = REX_FALSE;
+    unsigned index;
+    unsigned turn;
+    unsigned remaining;
+
+    tf_reset_faults();
+    tf_tempdir(directory, sizeof(directory));
+    snprintf(root, sizeof(root), "%s/root", directory);
+    tf_mkdir(root);
+    for (index = 0U; index < 48U; ++index) {
+        snprintf(leaf, sizeof(leaf), "f%02u", index);
+        snprintf(path, sizeof(path), "%s/%s", root, leaf);
+        tf_write_file(path, "x");
+    }
+    tf_peer_init(&peer);
+    tf_import(&peer, root, REX_WIRE_TRANSFER_OVERWRITE_REPLACE, 1U, REX_WIRE_ROOT_KIND_DIRECTORY);
+    memset(&start, 0, sizeof(start));
+    start.root_index = 0U;
+    start.name = tf_str(peer.root_names[0]);
+    rex_buf_init(&body);
+    rex_buf_init(&input);
+    CHECK(rex_wire_RootStart_write(&body, &start, peer.minor, NULL) == REX_OK);
+    view.data = body.data;
+    view.len = body.len;
+    CHECK(rex_envelope_encode(&input, REX_MSG_ROOT_START, view, NULL) == REX_OK);
+
+    CHECK(
+        rex_transfer_process(peer.transfer, &input, 4U, rex_time_from_ms(1U), &made_progress, NULL)
+        == REX_OK
+    );
+    CHECK(made_progress && input.len != 0U && tf_exists(root));
+    for (index = 0U; index < 48U; ++index) {
+        snprintf(leaf, sizeof(leaf), "f%02u", index);
+        snprintf(path, sizeof(path), "%s/%s", root, leaf);
+        CHECK(tf_exists(path));
+    }
+
+    made_progress = REX_FALSE;
+    CHECK(
+        rex_transfer_process(peer.transfer, &input, 4U, rex_time_from_ms(2U), &made_progress, NULL)
+        == REX_OK
+    );
+    CHECK(made_progress && input.len != 0U);
+    remaining = 0U;
+    for (index = 0U; index < 48U; ++index) {
+        snprintf(leaf, sizeof(leaf), "f%02u", index);
+        snprintf(path, sizeof(path), "%s/%s", root, leaf);
+        if (tf_exists(path))
+            ++remaining;
+    }
+    CHECK(remaining != 0U && remaining < 48U);
+
+    for (turn = 0U; turn < 8U && input.len != 0U; ++turn) {
+        made_progress = REX_FALSE;
+        CHECK(
+            rex_transfer_process(
+                peer.transfer,
+                &input,
+                4U,
+                rex_time_from_ms(3U + turn),
+                &made_progress,
+                NULL
+            )
+            == REX_OK
+        );
+        CHECK(made_progress);
+    }
+    CHECK(input.len == 0U && !tf_exists(root));
+    rex_buf_free(&body);
+    rex_buf_free(&input);
     tf_peer_free(&peer);
     tf_remove_tree(directory);
 }
@@ -430,6 +513,7 @@ static const test_case cases[] = {
     {"import_close_failure_backpressure", test_import_close_failure_backpressure},
     {"short_write_preserves_primary_error", test_short_write_preserves_primary_error},
     {"replace_partial_removal", test_replace_partial_removal},
+    {"replace_removal_yields_between_steps", test_replace_removal_yields_between_steps},
     {"committed_root_survives_peer_failure", test_committed_root_survives_peer_failure},
     {"import_limits", test_import_limits},
     {"destination_normalization_and_parents", test_destination_normalization_and_parents},
