@@ -16,6 +16,7 @@
 
 #if defined(REX_PLATFORM_OS2)
 #include <direct.h>
+#include <process.h>
 #define runner_mkdir(path) mkdir(path)
 #else
 #include <sys/types.h>
@@ -24,7 +25,9 @@
 #endif
 
 #include "rex/rex_block.h"
+#include "rex/rex_buf.h"
 #include "rex/rex_runtime.h"
+#include "rex/rex_time_raw.h"
 
 #define RUNNER_MAX_TESTS 32
 #define RUNNER_LINE_BYTES 1024
@@ -35,6 +38,7 @@
 #define RUNNER_OUTPUT_GRACE_MS 1000U
 #define RUNNER_POLL_MS 100U
 #define RUNNER_TAIL_BYTES 8192U
+#define RUNNER_CAPTURE_BYTES (64U * 1024U)
 #define RUNNER_BLOCK_BYTES 16384U
 #define RUNNER_BLOCK_COUNT 8U
 #define RUNNER_MANIFEST "tests.txt"
@@ -54,6 +58,7 @@ typedef struct {
     int interrupted;
     int logged;
     rex_result error;
+    rex_buf capture;
 } runner_outcome;
 
 static void usage(const char *program)
@@ -261,12 +266,18 @@ static int prepare_log_dir(char *out, rex_size capacity, char separator)
     return stat(out, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR;
 }
 
-static int
-make_log_path(const char *log_dir, char separator, const char *name, char *out, rex_size capacity)
+static int make_log_path(
+    const char *log_dir,
+    char separator,
+    const char *name,
+    const char *run_id,
+    char *out,
+    rex_size capacity
+)
 {
-    char file_name[RUNNER_NAME_BYTES + 8U];
+    char file_name[RUNNER_NAME_BYTES + 80U];
 
-    snprintf(file_name, sizeof(file_name), "%s.log", name);
+    snprintf(file_name, sizeof(file_name), "%s.%s.log", name, run_id);
     return build_path(log_dir, file_name, separator, out, capacity);
 }
 
@@ -316,6 +327,36 @@ static void print_log_tail(const char *path)
     fflush(stderr);
 }
 
+static void print_capture_tail(const rex_buf *capture)
+{
+    const rex_u8 *data;
+    rex_size length;
+    rex_size index;
+    int line_start = 1;
+
+    if (capture == NULL || capture->len == 0U)
+        return;
+    data = capture->data;
+    length = capture->len;
+    if (length > RUNNER_TAIL_BYTES) {
+        data += length - RUNNER_TAIL_BYTES;
+        length = RUNNER_TAIL_BYTES;
+        fputs("    ...\n", stderr);
+    }
+    for (index = 0U; index < length; ++index) {
+        if (line_start) {
+            fputs("    ", stderr);
+            line_start = 0;
+        }
+        fputc(data[index], stderr);
+        if (data[index] == (rex_u8)'\n')
+            line_start = 1;
+    }
+    if (!line_start)
+        fputc('\n', stderr);
+    fflush(stderr);
+}
+
 static int outcome_failed(const runner_outcome *outcome)
 {
     return outcome->interrupted || outcome->timed_out || outcome->error != REX_OK
@@ -350,8 +391,14 @@ static void print_outcome(const runner_outcome *outcome)
     fflush(stdout);
 }
 
-static rex_result
-capture_log(rex_source *source, rex_u64 *cursor, FILE **log, rex_source_view *view, rex_size budget)
+static rex_result capture_log(
+    rex_source *source,
+    rex_u64 *cursor,
+    FILE **log,
+    rex_buf *capture,
+    rex_source_view *view,
+    rex_size budget
+)
 {
     char scratch[4096];
     rex_size copied;
@@ -369,6 +416,16 @@ capture_log(rex_source *source, rex_u64 *cursor, FILE **log, rex_source_view *vi
             if (*log != NULL && fwrite(scratch, 1U, copied, *log) != copied) {
                 fclose(*log);
                 *log = NULL;
+            }
+            if (capture != NULL) {
+                if (capture->len + copied > RUNNER_CAPTURE_BYTES) {
+                    rex_size drop = capture->len + copied - RUNNER_CAPTURE_BYTES;
+                    if (drop > capture->len)
+                        drop = capture->len;
+                    rex_buf_consume(capture, drop);
+                }
+                if (rex_buf_append(capture, scratch, copied, NULL) != REX_OK)
+                    rex_buf_clear(capture);
             }
             *cursor += copied;
             used += copied;
@@ -445,7 +502,7 @@ static void run_one(
         rex_bool has_event = REX_FALSE;
         rex_result waited;
 
-        result = capture_log(source, &cursor, &log, &view, 64U * 1024U);
+        result = capture_log(source, &cursor, &log, &outcome->capture, &view, 64U * 1024U);
         if (result != REX_OK) {
             outcome->error = result;
             break;
@@ -499,7 +556,7 @@ static void run_one(
     }
 
     rex_proc_release(proc);
-    result = capture_log(source, &cursor, &log, &view, REX_SIZE_MAX);
+    result = capture_log(source, &cursor, &log, &outcome->capture, &view, REX_SIZE_MAX);
     if (result != REX_OK && outcome->error == REX_OK)
         outcome->error = result;
     if (!finished && view.process == REX_PROCESS_EXITED) {
@@ -529,6 +586,7 @@ int main(int argc, char **argv)
     rex_block_pool pool;
     rex_error error;
     char log_dir[RUNNER_PATH_BYTES];
+    char run_id[64];
     char separator;
     int logs_enabled = 1;
     int list_only = 0;
@@ -623,6 +681,13 @@ int main(int argc, char **argv)
         fprintf(stderr, "run-tests: cannot prepare a log directory\n");
     }
 
+    snprintf(
+        run_id,
+        sizeof(run_id),
+        "%lu-%lu",
+        (unsigned long)getpid(),
+        (unsigned long)rex_time_ms(rex_time_now())
+    );
     started = rex_time_now();
     for (index = 0U; index < selected_count; ++index) {
         const runner_test *test = &tests[selected[index]];
@@ -633,7 +698,14 @@ int main(int argc, char **argv)
         printf("[ RUN] %s\n", test->name);
         fflush(stdout);
         if (logs_enabled && log_dir[0] != '\0') {
-            if (!make_log_path(log_dir, separator, test->name, log_path, sizeof(log_path))) {
+            if (!make_log_path(
+                    log_dir,
+                    separator,
+                    test->name,
+                    run_id,
+                    log_path,
+                    sizeof(log_path)
+                )) {
                 log_path[0] = '\0';
                 logs_enabled = 0;
             }
@@ -644,13 +716,17 @@ int main(int argc, char **argv)
             interrupted = 1;
         if (!outcome_failed(&outcome)) {
             ++passed;
+            rex_buf_free(&outcome.capture);
             continue;
         }
         ++failed;
-        if (outcome.logged) {
+        if (outcome.capture.len != 0U)
+            print_capture_tail(&outcome.capture);
+        else if (outcome.logged)
             print_log_tail(log_path);
+        if (outcome.logged)
             fprintf(stderr, "    log: %s\n", log_path);
-        }
+        rex_buf_free(&outcome.capture);
         if (interrupted)
             break;
     }
