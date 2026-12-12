@@ -54,4 +54,5 @@ void ff_collect(rex_file_op *op, rex_buf *output, rex_size budget);
 extern const test_case_group file_read_cases;
 extern const test_case_group file_write_cases;
 extern const test_case_group file_edit_cases;
+extern const test_case_group file_encoding_cases;
 #endif

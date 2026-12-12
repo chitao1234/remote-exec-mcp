@@ -1,57 +1,53 @@
 #include "file_ops_internal.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 static void load_source(rex_file_op *op, rex_size *budget)
 {
-    rex_size got = 0U, capacity;
-    rex_fs_error error;
-    rex_result result;
-    if (op->work.edit.source_len == op->work.edit.source_cap) {
-        rex_size cap = op->work.edit.source_cap;
-        rex_u8 *next;
-        if (cap >= REX_FILE_OP_MAX_SOURCE_BYTES + 1U) {
-            file_fail(op, "file_too_large", "read", "source file exceeds the 4 MiB limit", NULL);
+    rex_size count;
+    file_text_read(op, budget);
+    if (op->terminal)
+        return;
+    count = op->input_len - op->input_at;
+    if (count != 0U) {
+        rex_size needed = op->work.edit.source_len + count;
+        if (needed < count) {
+            file_fail(op, "internal_error", "read", "edit source length overflow", NULL);
             return;
         }
-        cap = cap < (REX_FILE_OP_MAX_SOURCE_BYTES + 1U) / 2U ? cap * 2U
-                                                             : REX_FILE_OP_MAX_SOURCE_BYTES + 1U;
-        next = (rex_u8 *)realloc(op->work.edit.source, cap);
-        if (next == NULL) {
-            file_fail(op, "internal_error", "read", "file source allocation failed", NULL);
-            return;
+        if (needed > op->work.edit.source_cap) {
+            rex_size capacity = REX_MAX(needed, op->work.edit.source_cap * 2U);
+            rex_u8 *next = (rex_u8 *)realloc(op->work.edit.source, capacity);
+            if (next == NULL) {
+                file_fail(op, "internal_error", "read", "file source allocation failed", NULL);
+                return;
+            }
+            op->work.edit.source = next;
+            op->work.edit.source_cap = capacity;
         }
-        op->work.edit.source = next;
-        op->work.edit.source_cap = cap;
+        memcpy(op->work.edit.source + op->work.edit.source_len, op->input + op->input_at, count);
+        op->work.edit.source_len += count;
+        op->input_at = op->input_len = 0U;
+        ++op->progress;
     }
-    capacity = REX_MIN(*budget, op->work.edit.source_cap - op->work.edit.source_len);
-    result = rex_fs_read(
-        op->file,
-        op->work.edit.source + op->work.edit.source_len,
-        capacity,
-        &got,
-        &error
-    );
-    if (result == REX_ERR_INTERRUPTED)
-        return;
-    *budget -= capacity;
-    ++op->progress;
-    if (result != REX_OK) {
-        file_fail(op, "file_read_failed", "read", "unable to read edit source", &error);
+    if (op->text.invalid) {
+        file_fail(
+            op,
+            "file_decode_failed",
+            "decode",
+            "edit source is not valid in the requested encoding",
+            NULL
+        );
         return;
     }
-    if (!rex_utf8_validator_feed(&op->utf8, op->work.edit.source + op->work.edit.source_len, got)
-        || (got == 0U && !rex_utf8_validator_finish(&op->utf8))) {
-        file_fail(op, "file_decode_failed", "decode", "edit source is not valid UTF-8", NULL);
-        return;
-    }
-    op->work.edit.source_len += got;
-    if (op->work.edit.source_len > REX_FILE_OP_MAX_SOURCE_BYTES) {
-        file_fail(op, "file_too_large", "read", "source file exceeds the 4 MiB limit", NULL);
-        return;
-    }
-    if (got == 0U && file_close(op, "read"))
+    if (op->text.finished && file_close(op, "read")) {
+        rex_text_codec_free(op->decoder);
+        op->decoder = NULL;
+        if (!file_text_reset(op))
+            return;
         op->phase = FILE_EDIT_MATCH;
+    }
 }
 
 /* A rolling fingerprint skips unequal windows with constant auxiliary
@@ -140,32 +136,57 @@ static void preflight(rex_file_op *op, rex_size *budget)
             op->work.edit.needle_hash = op->work.edit.window_hash = 0U;
             op->work.edit.match_at = 0U;
             op->work.edit.search_advance = REX_FALSE;
-            op->phase = FILE_OPEN_OUTPUT;
+            op->phase = op->encoder != NULL ? FILE_EDIT_VALIDATE : FILE_OPEN_OUTPUT;
             ++op->progress;
         }
+    }
+}
+
+/* Validate only replacement text before truncation, using the same encoder
+   implementation as the write path. Retained source stays one UTF-8 owner. */
+static void validate_replacement(rex_file_op *op, rex_size *budget)
+{
+    rex_size used = 0U, written = 0U;
+    rex_size at = op->work.edit.validate_at;
+    rex_text_status status = rex_text_codec_step(
+        op->encoder,
+        op->work.edit.new_text + at,
+        op->work.edit.new_len - at,
+        &used,
+        op->text.bytes,
+        sizeof(op->text.bytes),
+        &written,
+        REX_TRUE
+    );
+    op->work.edit.validate_at += used;
+    *budget -= REX_MIN(*budget, REX_MAX(used, 1U));
+    ++op->progress;
+    if (status == REX_TEXT_INVALID)
+        file_fail(
+            op,
+            "file_write_failed",
+            "encode",
+            "replacement cannot be represented in the requested encoding",
+            NULL
+        );
+    else if (status == REX_TEXT_DONE) {
+        if (!file_text_reset(op))
+            return;
+        op->phase = FILE_OPEN_OUTPUT;
     }
 }
 
 static void
 write_piece(rex_file_op *op, const rex_u8 *bytes, rex_size len, rex_size *budget, rex_size *cursor)
 {
-    rex_size count = REX_MIN(*budget, len), written = 0U;
-    rex_fs_error error;
-    rex_result result;
-    if (count == 0U)
+    rex_size used = 0U;
+    file_text_write(op, bytes, len, &used, REX_FALSE, budget);
+    if (op->terminal)
         return;
-    result = rex_fs_write(op->file, bytes, count, &written, &error);
-    if (result == REX_ERR_INTERRUPTED)
-        return;
-    *budget -= count;
-    ++op->progress;
-    if (result != REX_OK || written == 0U) {
-        file_fail(op, "file_write_failed", "write", "unable to write edited file", &error);
-        return;
-    }
-    op->work.edit.has_output = REX_TRUE;
-    file_count_lines(bytes, written, &op->work.edit.result.line_count, &op->work.edit.last_newline);
-    *cursor += written;
+    if (used != 0U)
+        op->work.edit.has_output = REX_TRUE;
+    file_count_lines(bytes, used, &op->work.edit.result.line_count, &op->work.edit.last_newline);
+    *cursor += used;
 }
 
 static void write_result(rex_file_op *op, rex_size *budget)
@@ -218,10 +239,13 @@ static void write_result(rex_file_op *op, rex_size *budget)
             &op->work.edit.emit_at
         );
     } else {
+        rex_size used = 0U;
+        file_text_write(op, NULL, 0U, &used, REX_TRUE, budget);
+        if (op->terminal || !file_text_write_finished(op))
+            return;
         if (op->work.edit.has_output && !op->work.edit.last_newline)
             ++op->work.edit.result.line_count;
         file_complete(op);
-        --*budget;
     }
 }
 
@@ -231,6 +255,8 @@ void file_edit_step(rex_file_op *op, rex_size *budget)
         load_source(op, budget);
     else if (op->phase == FILE_EDIT_MATCH)
         preflight(op, budget);
+    else if (op->phase == FILE_EDIT_VALIDATE)
+        validate_replacement(op, budget);
     else if (op->phase == FILE_EDIT_OUTPUT)
         write_result(op, budget);
 }

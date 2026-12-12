@@ -51,6 +51,7 @@ endef
 EXE =
 SYS_STAMP =
 SYS_LIBS =
+TEXT_CODEC_SRCS = src/core/text_codec.c src/port/posix/text_codec_posix.c
 FS_SRCS = src/port/posix/fs_posix.c
 NET_SRCS = src/net/net_posix.c
 STOP_SRCS = src/port/posix/stop_posix.c
@@ -83,6 +84,7 @@ endef
 EXE = .exe
 SYS_STAMP = $(OS2TK_INCLUDE)/.stamp
 SYS_LIBS = $(OS2TK)/lib/so32dll.lib $(OS2TK)/lib/tcp32dll.lib $(OS2TK)/lib/libconv.lib
+TEXT_CODEC_SRCS = src/core/text_codec.c src/port/os2/text_codec_os2.c
 FS_SRCS = src/port/os2/fs_os2.c
 NET_SRCS = src/net/net_os2.c
 STOP_SRCS = src/port/os2/stop_os2.c
@@ -124,7 +126,8 @@ WIRE_SRCS = \
 	src/generated/wire_tlv.c
 
 MUX_SRCS = src/mux/yamux.c
-FILE_OP_SRCS = src/runtime/file_ops.c src/runtime/file_read.c src/runtime/file_edit.c
+FILE_OP_SRCS = src/runtime/file_ops.c src/runtime/file_read.c src/runtime/file_edit.c \
+	src/runtime/file_text.c $(TEXT_CODEC_SRCS)
 RUNTIME_SRCS = src/runtime/reverse.c src/runtime/reverse_link.c src/runtime/reverse_startup.c \
 	src/runtime/reverse_transport.c src/runtime/reverse_exec.c \
 	src/runtime/reverse_transfer.c src/runtime/transfer.c \
@@ -177,7 +180,7 @@ TRANSFER_TEST_SRCS = tests/test_transfer.c tests/support/test_case.c \
 	$(WIRE_SRCS) $(FS_SRCS) $(ENC_SRCS) $(STOP_SRCS) $(NATIVE_SRCS)
 
 FILE_TEST_SRCS = tests/test_file_tools.c tests/file/read.c tests/file/write.c \
-	tests/file/edit.c tests/support/file_fixture.c tests/support/test_case.c \
+	tests/file/edit.c tests/file/encoding.c tests/support/file_fixture.c tests/support/test_case.c \
 	$(FILE_OP_SRCS) src/core/error.c src/core/buf.c src/core/text.c src/core/utf8.c \
 	src/core/log.c src/core/time.c $(FS_SRCS) $(ENC_SRCS) $(STOP_SRCS) $(NATIVE_SRCS)
 

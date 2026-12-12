@@ -185,42 +185,6 @@ void file_complete(rex_file_op *op)
     ++op->progress;
 }
 
-static int label_equals(const char *data, rex_size len, const char *expected)
-{
-    rex_size index;
-    rex_size expected_len = strlen(expected);
-
-    if (data == NULL || len != expected_len)
-        return 0;
-    for (index = 0U; index < len; ++index) {
-        char value = data[index];
-        if (value >= 'A' && value <= 'Z')
-            value = (char)(value - 'A' + 'a');
-        if (value != expected[index])
-            return 0;
-    }
-    return 1;
-}
-
-static rex_bool encoding_is_utf8(rex_str label)
-{
-    rex_size begin = 0U;
-    rex_size end = label.len;
-
-    if (label.data == NULL)
-        return REX_FALSE;
-    while (begin < end && (unsigned char)label.data[begin] <= 0x20U)
-        ++begin;
-    while (end > begin && (unsigned char)label.data[end - 1U] <= 0x20U)
-        --end;
-    label.data += begin;
-    label.len = end - begin;
-    return label_equals(label.data, label.len, "utf-8")
-           || label_equals(label.data, label.len, "utf8")
-           || label_equals(label.data, label.len, "ascii")
-           || label_equals(label.data, label.len, "us-ascii");
-}
-
 static void file_fail_unsupported_encoding(rex_file_op *op, rex_str label)
 {
     rex_size length = label.len;
@@ -237,10 +201,19 @@ static void file_fail_unsupported_encoding(rex_file_op *op, rex_str label)
 
 static rex_bool apply_encoding(rex_file_op *op, rex_bool has_encoding, rex_str encoding)
 {
-    if (!has_encoding || encoding_is_utf8(encoding))
+    rex_result result = REX_OK;
+    op->text.status = REX_TEXT_INPUT;
+    if (!has_encoding)
         return REX_TRUE;
-    file_fail_unsupported_encoding(op, encoding);
-    return REX_FALSE;
+    if (op->kind != FILE_WRITE)
+        result = rex_text_codec_open(&op->decoder, encoding, REX_FALSE, NULL);
+    if (result == REX_OK && op->kind != FILE_READ)
+        result = rex_text_codec_open(&op->encoder, encoding, REX_TRUE, NULL);
+    if (result == REX_ERR_UNSUPPORTED)
+        file_fail_unsupported_encoding(op, encoding);
+    else if (result != REX_OK)
+        file_fail(op, "internal_error", "prepare", "unable to create text converter", NULL);
+    return result == REX_OK;
 }
 
 void file_count_lines(const rex_u8 *bytes, rex_size len, rex_u64 *lines, rex_bool *last_newline)
@@ -363,7 +336,7 @@ static void prepare(rex_file_op *op)
         return;
     }
     if (op->kind == FILE_WRITE) {
-        /* A fixed UTF-8 overwrite discards the old bytes. Only the incoming
+        /* A fixed-encoding overwrite discards the old bytes. Only the incoming
            content is validated, so the old size and encoding do not matter. */
         op->phase = FILE_OPEN_OUTPUT;
         return;
@@ -390,20 +363,10 @@ static void prepare(rex_file_op *op)
 static void write_data(rex_file_op *op, rex_size *budget)
 {
     rex_size available = op->input_len - op->input_at;
+    rex_size used = 0U;
     if (available != 0U) {
-        rex_size count = REX_MIN(available, *budget), written = 0U;
-        rex_fs_error error;
-        rex_result result =
-            rex_fs_write(op->file, op->input + op->input_at, count, &written, &error);
-        if (result == REX_ERR_INTERRUPTED)
-            return;
-        *budget -= count;
-        ++op->progress;
-        if (result != REX_OK || written == 0U) {
-            file_fail(op, "file_write_failed", "write", "unable to write file content", &error);
-            return;
-        }
-        op->input_at += written;
+        file_text_write(op, op->input + op->input_at, available, &used, REX_FALSE, budget);
+        op->input_at += used;
         if (op->input_at == op->input_len)
             op->input_at = op->input_len = 0U;
     } else if (op->input_end) {
@@ -418,10 +381,15 @@ static void write_data(rex_file_op *op, rex_size *budget)
             );
             return;
         }
+        file_text_write(op, NULL, 0U, &used, REX_TRUE, budget);
+        if (op->terminal || !file_text_write_finished(op))
+            return;
         if (op->work.write.received != 0U && !op->work.write.last_newline)
             ++op->work.write.result.line_count;
         file_complete(op);
-        --*budget;
+    } else {
+        /* An encoded suffix can remain after its UTF-8 input was consumed. */
+        file_text_write(op, NULL, 0U, &used, REX_FALSE, budget);
     }
 }
 
@@ -579,6 +547,8 @@ void rex_file_op_free(rex_file_op *op)
         free(op->work.edit.old_text);
         free(op->work.edit.new_text);
     }
+    rex_text_codec_free(op->decoder);
+    rex_text_codec_free(op->encoder);
     free(op->path);
     free(op);
 }

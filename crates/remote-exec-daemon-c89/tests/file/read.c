@@ -121,7 +121,7 @@ static void read_utf8_bom_nul_and_failure(void)
 static void read_encoding_labels(void)
 {
     static const char *accepted[] = {"utf-8", "UTF8", " ascii ", "US-ASCII"};
-    static const char *rejected[] = {"", "shift_jis", "utf-16le", "utf-32"};
+    static const char *rejected[] = {"", "no-such-codec", "utf-8//ignore", "utf-8//translit"};
     char directory[256], path[300];
     unsigned index;
     ff_directory(directory, sizeof(directory));

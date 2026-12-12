@@ -111,30 +111,27 @@ void file_read_step(rex_file_op *op, rex_size *budget)
             break;
         }
         if (op->input_at == op->input_len) {
-            rex_size got = 0U, capacity = REX_MIN(*budget, (rex_size)REX_FILE_OP_INPUT_BYTES);
-            rex_fs_error error;
-            rex_result result = rex_fs_read(op->file, op->input, capacity, &got, &error);
-            if (result == REX_ERR_INTERRUPTED)
+            file_text_read(op, budget);
+            if (op->terminal)
                 return;
-            *budget -= capacity;
-            ++op->progress;
-            if (result != REX_OK) {
-                file_fail(op, "file_read_failed", "read", "unable to read file", &error);
+            if (op->input_len != 0U)
+                continue;
+            if (op->work.read.line > op->work.read.end && op->text.invalid) {
+                finish(op, REX_FALSE);
                 return;
             }
-            op->input_at = 0U;
-            op->input_len = got;
-            if (got == 0U) {
-                if (!rex_utf8_validator_finish(&op->utf8))
-                    file_fail(
-                        op,
-                        "file_decode_failed",
-                        "decode",
-                        "file ends in incomplete UTF-8",
-                        NULL
-                    );
-                else
-                    finish(op, REX_TRUE);
+            if (op->text.invalid) {
+                file_fail(
+                    op,
+                    "file_decode_failed",
+                    "decode",
+                    "file is not valid in the requested encoding",
+                    NULL
+                );
+                return;
+            }
+            if (op->text.finished) {
+                finish(op, REX_TRUE);
                 return;
             }
             continue;

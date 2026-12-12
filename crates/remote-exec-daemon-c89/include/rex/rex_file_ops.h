@@ -44,7 +44,8 @@ rex_result rex_file_op_edit_open(
     rex_error *err
 );
 
-/* A step scans/copies/writes at most budget bytes. REX_OK includes a business
+/* A step advances text conversion and file I/O in bounded blocks, using budget
+   as a work allowance rather than an exact count of bytes. REX_OK includes a business
    failure after all owned descriptors have been closed. No internal locks,
    workers or timers are used. Caller serializes calls to this one operation. */
 rex_result rex_file_op_step(rex_file_op *op, rex_size budget, rex_bool *made_progress);

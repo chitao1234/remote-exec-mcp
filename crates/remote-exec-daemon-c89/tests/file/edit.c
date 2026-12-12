@@ -148,7 +148,7 @@ static void edit_long_prefix_and_large_result(void)
 static void edit_encoding_labels(void)
 {
     static const char *accepted[] = {"utf-8", "UTF8", "ascii"};
-    static const char *rejected[] = {"", "shift_jis", "utf-16le"};
+    static const char *rejected[] = {"", "no-such-codec", "utf-8//ignore"};
     char directory[256], path[300];
     unsigned index;
     rex_file_op *op;

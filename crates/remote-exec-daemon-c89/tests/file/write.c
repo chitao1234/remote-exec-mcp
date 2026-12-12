@@ -105,7 +105,7 @@ static void write_encoding_labels_and_overwrite(void)
 {
     static const rex_u8 invalid[] = {0xffU, 0xfeU, 'x'};
     static const char *accepted[] = {"utf-8", "ASCII", " us-ascii "};
-    static const char *rejected[] = {"", "shift_jis", "utf-16le"};
+    static const char *rejected[] = {"", "no-such-codec", "utf-8//ignore"};
     char directory[256], path[300];
     unsigned index;
     rex_file_op *op;

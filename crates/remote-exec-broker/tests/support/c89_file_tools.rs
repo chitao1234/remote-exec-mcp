@@ -107,7 +107,7 @@ pub async fn check_workflow(broker: &BrokerProcess, target_name: &str, workdir: 
     let unsupported = broker
         .call_tool(
             "write",
-            &json!({"target":target_name,"file_path":"encoded.txt","content":"x","encoding":"shift_jis"}),
+            &json!({"target":target_name,"file_path":"encoded.txt","content":"x","encoding":"no-such-codec"}),
         )
         .await
         .unwrap();
@@ -122,12 +122,58 @@ pub async fn check_workflow(broker: &BrokerProcess, target_name: &str, workdir: 
     );
     assert_eq!(
         unsupported.structured_content["error"]["details"]["encoding"],
-        "shift_jis"
+        "no-such-codec"
     );
     assert_eq!(
         std::fs::read_to_string(workdir.join("encoded.txt")).unwrap(),
         "encoded\n"
     );
+
+    let encoded_path = "utf16.txt";
+    let encoded_text = "中文😀\n";
+    let encoded = broker
+        .call_tool(
+            "write",
+            &json!({
+                "target": target_name, "file_path": encoded_path,
+                "content": encoded_text, "encoding": "utf-16le"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!encoded.is_error, "{}", encoded.text_output());
+    let expected: Vec<u8> = encoded_text
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert_eq!(std::fs::read(workdir.join(encoded_path)).unwrap(), expected);
+    let read = broker
+        .call_tool(
+            "read",
+            &json!({
+                "target": target_name, "file_path": encoded_path, "encoding": "utf-16le"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!read.is_error, "{}", read.text_output());
+    assert!(read.text_output().contains("1: 中文😀"));
+    let edit = broker
+        .call_tool(
+            "edit",
+            &json!({
+                "target": target_name, "file_path": encoded_path, "encoding": "utf-16le",
+                "old_string": "中文", "new_string": "changed"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!edit.is_error, "{}", edit.text_output());
+    let expected: Vec<u8> = "changed😀\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert_eq!(std::fs::read(workdir.join(encoded_path)).unwrap(), expected);
 
     let missing = broker
         .call_tool(

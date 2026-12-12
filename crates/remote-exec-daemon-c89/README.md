@@ -29,16 +29,30 @@ Reverse and direct modes, exec with replay/resume, file transfer, and the read,
 write, and edit file tools. Plain TCP.
 No TLS, PTY, forwarding, apply_patch, transcript, or sandbox.
 
-File tools use strict UTF-8 content on both platforms. OS/2 filenames are
-converted separately to the native codepage. Relative file paths use the
-configured `workdir`, or the daemon's current directory when it is unset.
-Write and edit update files directly; an I/O failure or interrupted operation
-can leave partial content. Missing parent directories are not created.
-The optional file-tool `encoding` request accepts only UTF-8 aliases
-(`utf-8`, `utf8`, `ascii`, `us-ascii`); any other label is rejected with
-`bad_request` and `unsupported_text_encoding`. Legacy encoding autodetection
-is not supported. A fixed UTF-8 write replaces old bytes without decoding the
-existing file.
+File tools use UTF-8 for requests and replies. The optional `encoding` field
+selects the file's source encoding for read, output encoding for write, and both
+source and output encoding for edit. Omitting it uses strict UTF-8. There is no
+encoding detection, including BOM-based selection. BOM characters already in
+content are preserved; writes do not add a BOM automatically.
+
+Conversions use OS/2 ULS or the POSIX system `iconv` implementation. Native names
+such as `IBM-950` are accepted when supported by that backend. Common names also
+have platform mappings: on OS/2, `gb2312`, `gbk`, and `gb18030` select `IBM-1381`;
+`shift_jis`/`cp932` select `IBM-943`; `big5` selects `IBM-950`;
+`windows-1252` selects `IBM-1252`. UTF-16LE and UTF-16BE are supported;
+`utf-16` means little endian. The `ascii` and `us-ascii` aliases retain their
+existing UTF-8 meaning. Available encodings and character mappings depend on
+the target system; OS/2 stateful EBCDIC converters are unsupported. Unknown
+encodings report `bad_request` with reason `unsupported_text_encoding`.
+Malformed input and unrepresentable characters fail without replacement or
+transliteration.
+
+OS/2 filenames are converted separately to the native codepage. Relative file
+paths use the configured `workdir`, or the daemon's current directory when it
+is unset. Write and edit update files directly; an I/O failure or interrupted
+operation can leave partial content. Edit checks that replacement text can be
+encoded before opening the file for output. Missing parent directories are not
+created. A fixed-encoding write replaces old bytes without decoding them.
 
 Daemon protocol 7.0 through 7.3 are negotiated per connection. Protocol 7.1
 adds destination symlink follow/replace behavior for transfers; OS/2 paths use

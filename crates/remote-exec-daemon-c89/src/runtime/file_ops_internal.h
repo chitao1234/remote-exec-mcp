@@ -3,6 +3,7 @@
 
 #include "rex/rex_file_ops.h"
 #include "rex/rex_utf8.h"
+#include "rex/rex_text_codec.h"
 
 typedef enum {
     FILE_READ,
@@ -17,8 +18,16 @@ typedef enum {
     FILE_EDIT_LOAD,
     FILE_EDIT_MATCH,
     FILE_EDIT_OUTPUT,
+    FILE_EDIT_VALIDATE,
     FILE_TERMINAL
 } file_phase;
+
+typedef struct {
+    rex_u8 bytes[REX_FILE_OP_INPUT_BYTES];
+    rex_size at, len;
+    rex_text_status status;
+    rex_bool eof, finished, invalid;
+} file_text;
 
 struct rex_file_op {
     file_kind kind;
@@ -31,6 +40,8 @@ struct rex_file_op {
     rex_bool input_end;
     rex_u64 progress;
     rex_utf8_validator utf8;
+    rex_text_codec *decoder, *encoder;
+    file_text text;
     rex_u8 input[REX_FILE_OP_INPUT_BYTES];
     rex_size input_at;
     rex_size input_len;
@@ -63,6 +74,7 @@ struct rex_file_op {
             rex_bool search_advance;
             unsigned segment;
             rex_size emit_at, match_at, replacement_at;
+            rex_size validate_at;
             rex_bool last_newline, has_output;
             rex_wire_FileEditResponse result;
         } edit;
@@ -81,5 +93,10 @@ void file_complete(rex_file_op *op);
 void file_read_step(rex_file_op *op, rex_size *budget);
 void file_edit_step(rex_file_op *op, rex_size *budget);
 void file_count_lines(const rex_u8 *bytes, rex_size len, rex_u64 *lines, rex_bool *last_newline);
+
+void file_text_read(rex_file_op *, rex_size *budget);
+void file_text_write(rex_file_op *, const rex_u8 *, rex_size, rex_size *, rex_bool, rex_size *);
+rex_bool file_text_write_finished(const rex_file_op *);
+rex_bool file_text_reset(rex_file_op *);
 
 #endif
