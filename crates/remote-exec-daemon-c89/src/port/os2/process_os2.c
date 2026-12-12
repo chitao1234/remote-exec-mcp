@@ -402,15 +402,13 @@ static rex_result spawn_helper(
     HFILE request_read = REX_OS2_NO_HANDLE;
     HFILE request_write = REX_OS2_NO_HANDLE;
     HFILE stdin_client = REX_OS2_NO_HANDLE;
-    HFILE stdin_write = REX_OS2_NO_HANDLE;
     HFILE output_client = REX_OS2_NO_HANDLE;
     HFILE output_read = REX_OS2_NO_HANDLE;
-    HPIPE stdin_server = 0U;
     HPIPE output_server = 0U;
     HFILE status_read = REX_OS2_NO_HANDLE;
     HFILE status_write = REX_OS2_NO_HANDLE;
+    ULONG action = 0U;
     rex_helper_request request;
-    char stdin_name[REX_OS2_PIPE_NAME_BYTES];
     char output_name[REX_OS2_PIPE_NAME_BYTES];
     char module[CCHMAXPATH];
     char object[CCHMAXPATH];
@@ -476,19 +474,29 @@ static rex_result spawn_helper(
         rex_error_set(err, REX_ERR_IO, port_error_text);
         goto done;
     }
-    result = rex_os2_make_pipe_names(stdin_name, output_name, sizeof(stdin_name), err);
+    result = rex_os2_make_pipe_name(output_name, sizeof(output_name), err);
     if (result != REX_OK)
         goto done;
-    result = rex_os2_create_named_pipe(
-        stdin_name,
-        NP_ACCESS_DUPLEX,
-        REX_OS2_PIPE_BYTES,
-        &stdin_server,
+    rc = DosOpen(
+        (PSZ) "NUL",
         &stdin_client,
-        err
+        &action,
+        0UL,
+        FILE_NORMAL,
+        OPEN_ACTION_OPEN_IF_EXISTS,
+        OPEN_SHARE_DENYNONE | OPEN_ACCESS_READONLY,
+        0UL
     );
-    if (result != REX_OK)
+    if (rc != NO_ERROR) {
+        rex_os2_format_error(
+            port_error_text,
+            sizeof(port_error_text),
+            "cannot open NUL stdin (error ",
+            (unsigned long)rc
+        );
+        rex_error_set(err, REX_ERR_IO, port_error_text);
         goto done;
+    }
     result = rex_os2_create_named_pipe(
         output_name,
         NP_ACCESS_DUPLEX,
@@ -500,9 +508,7 @@ static rex_result spawn_helper(
     if (result != REX_OK)
         goto done;
     result = REX_ERR_IO;
-    stdin_write = (HFILE)stdin_server;
     output_read = (HFILE)output_server;
-    stdin_server = 0U;
     output_server = 0U;
     if (rex_os2_set_inheritable(request_read, REX_TRUE, err) != REX_OK
         || rex_os2_set_inheritable(status_write, REX_TRUE, err) != REX_OK
@@ -617,7 +623,6 @@ static rex_result spawn_helper(
 
     if (rex_stop_requested())
         goto stop_requested;
-    rex_os2_close_handle(&stdin_write);
     *output_read_out = output_read;
     output_read = REX_OS2_NO_HANDLE;
     start_out->status_read = status_read;
@@ -641,12 +646,9 @@ stop_requested:
     rex_os2_close_handle(&request_write);
     rex_os2_close_handle(&stdin_client);
     rex_os2_close_handle(&output_client);
-    rex_os2_close_handle(&stdin_write);
     rex_os2_close_handle(&output_read);
     rex_os2_close_handle(&status_read);
     rex_os2_close_handle(&status_write);
-    if (stdin_server != 0U)
-        rex_os2_close_handle((HFILE *)&stdin_server);
     if (output_server != 0U)
         rex_os2_close_handle((HFILE *)&output_server);
     reap_pid(*pid_out);
@@ -657,10 +659,7 @@ done:
     rex_os2_close_handle(&request_write);
     rex_os2_close_handle(&stdin_client);
     rex_os2_close_handle(&output_client);
-    rex_os2_close_handle(&stdin_write);
     rex_os2_close_handle(&output_read);
-    if (stdin_server != 0U)
-        rex_os2_close_handle((HFILE *)&stdin_server);
     if (output_server != 0U)
         rex_os2_close_handle((HFILE *)&output_server);
     rex_os2_close_handle(&status_read);

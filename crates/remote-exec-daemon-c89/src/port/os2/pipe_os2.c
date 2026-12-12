@@ -86,8 +86,7 @@ static void np_client_thread(void *argument)
     _endthread();
 }
 
-rex_result
-rex_os2_make_pipe_names(char *stdin_name, char *output_name, rex_size capacity, rex_error *err)
+rex_result rex_os2_make_pipe_name(char *name, rex_size capacity, rex_error *err)
 {
     static rex_u64 next_sequence;
     static ULONG process_epoch;
@@ -129,17 +128,7 @@ rex_os2_make_pipe_names(char *stdin_name, char *output_name, rex_size capacity, 
         rex_error_set(err, REX_ERR_IO, "cannot reserve named pipe identity");
         return REX_ERR_IO;
     }
-    rex_text_init(&text, stdin_name, capacity);
-    if (!rex_text_append(&text, "\\pipe\\c89-")
-        || !rex_text_append_hex_ulong(&text, (unsigned long)pib->pib_ulpid, 8U, REX_FALSE)
-        || !rex_text_append_char(&text, '-')
-        || !rex_text_append_hex_ulong(&text, (unsigned long)epoch, 8U, REX_FALSE)
-        || !rex_text_append_char(&text, '-')
-        || !rex_text_append_hex_ulong(&text, (unsigned long)(sequence >> 32U), 8U, REX_FALSE)
-        || !rex_text_append_hex_ulong(&text, (unsigned long)sequence, 8U, REX_FALSE)
-        || !rex_text_append(&text, "-in"))
-        goto name_too_long;
-    rex_text_init(&text, output_name, capacity);
+    rex_text_init(&text, name, capacity);
     if (!rex_text_append(&text, "\\pipe\\c89-")
         || !rex_text_append_hex_ulong(&text, (unsigned long)pib->pib_ulpid, 8U, REX_FALSE)
         || !rex_text_append_char(&text, '-')

@@ -355,12 +355,11 @@ static void test_spawn_failure_cleanup(void)
 {
     run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_PIPE, 1U, 0U);
     run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_PIPE, 2U, 2U);
-    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_PIPE, 3U, 4U);
-    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_FORK, 1U, 6U);
-    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_PTHREAD_CREATE, 1U, 6U);
-    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_ALLOC, 1U, 6U);
-    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_MUTEX, 1U, 6U);
-    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_CLOEXEC, 1U, 6U); /* close-on-exec before fork */
+    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_FORK, 1U, 4U);
+    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_PTHREAD_CREATE, 1U, 4U);
+    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_ALLOC, 1U, 4U);
+    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_MUTEX, 1U, 4U);
+    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_CLOEXEC, 1U, 4U); /* close-on-exec before fork */
 }
 
 static void test_loop_setup_failure(void)

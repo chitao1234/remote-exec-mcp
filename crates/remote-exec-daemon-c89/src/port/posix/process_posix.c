@@ -845,7 +845,7 @@ rex_result rex_spawn(
     rex_error *err
 )
 {
-    int stdin_pipe[2] = {-1, -1};
+    int stdin_fd = -1;
     int output_pipe[2] = {-1, -1};
     int error_pipe[2] = {-1, -1};
     const char *shell;
@@ -881,8 +881,9 @@ rex_result rex_spawn(
     argv[argc++] = (char *)req->command;
     argv[argc] = NULL;
 
-    if (spawn_pipe(stdin_pipe) != 0) {
-        rex_posix_fail(err, "stdin pipe creation failed");
+    stdin_fd = open("/dev/null", O_RDONLY);
+    if (stdin_fd < 0) {
+        rex_posix_fail(err, "stdin open failed");
         goto failed;
     }
     if (spawn_pipe(output_pipe) != 0) {
@@ -893,9 +894,7 @@ rex_result rex_spawn(
         rex_posix_fail(err, "exec status pipe creation failed");
         goto failed;
     }
-    if (rex_posix_set_cloexec(stdin_pipe[0], err) != REX_OK
-        || rex_posix_set_cloexec(stdin_pipe[1], err) != REX_OK
-        || rex_posix_set_cloexec(output_pipe[0], err) != REX_OK
+    if (rex_posix_set_cloexec(output_pipe[0], err) != REX_OK
         || rex_posix_set_cloexec(output_pipe[1], err) != REX_OK
         || rex_posix_set_cloexec(error_pipe[0], err) != REX_OK
         || rex_posix_set_cloexec(error_pipe[1], err) != REX_OK)
@@ -916,12 +915,12 @@ rex_result rex_spawn(
         if (spawn_test_delay_ms != 0U)
             usleep(spawn_test_delay_ms * 1000U);
 #endif
-        if (dup2(stdin_pipe[0], STDIN_FILENO) < 0 || dup2(output_pipe[1], STDOUT_FILENO) < 0
+        if (dup2(stdin_fd, STDIN_FILENO) < 0 || dup2(output_pipe[1], STDOUT_FILENO) < 0
             || dup2(output_pipe[1], STDERR_FILENO) < 0) {
             child_fail(error_pipe[1], 126);
         }
-        close(stdin_pipe[0]);
-        close(stdin_pipe[1]);
+        if (stdin_fd > STDIN_FILENO)
+            close(stdin_fd);
         close(output_pipe[0]);
         close(output_pipe[1]);
         if (req->workdir != NULL && req->workdir[0] != '\0') {
@@ -933,8 +932,7 @@ rex_result rex_spawn(
     }
     if (setpgid(pid, pid) != 0 && errno != EACCES)
         rex_posix_log_failure(__FILE__, __LINE__, "setpgid(parent)", errno, (unsigned long)pid);
-    close_fd(&stdin_pipe[0]);
-    close_fd(&stdin_pipe[1]);
+    close_fd(&stdin_fd);
     close_fd(&output_pipe[1]);
     close_fd(&error_pipe[1]);
 #if defined(REX_PORT_TEST)
@@ -991,8 +989,7 @@ rex_result rex_spawn(
 failed:
     /* The child is not in the spawner list yet. Preserve the original error
        and synchronously reclaim every successful startup step here. */
-    close_fd(&stdin_pipe[0]);
-    close_fd(&stdin_pipe[1]);
+    close_fd(&stdin_fd);
     close_fd(&output_pipe[0]);
     close_fd(&output_pipe[1]);
     close_fd(&error_pipe[0]);
