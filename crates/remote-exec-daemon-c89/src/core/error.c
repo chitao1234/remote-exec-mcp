@@ -1,14 +1,6 @@
 #include "rex/rex_error.h"
 #include "rex/rex_buf.h"
 
-void rex_error_clear(rex_error *err)
-{
-    if (err == NULL)
-        return;
-    err->code = REX_OK;
-    err->message[0] = '\0';
-}
-
 void rex_error_set(rex_error *err, rex_result code, const char *message)
 {
     if (err == NULL)

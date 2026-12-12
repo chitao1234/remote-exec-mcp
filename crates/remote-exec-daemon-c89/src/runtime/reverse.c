@@ -29,22 +29,6 @@
 #include "reverse_transport_internal.h"
 #include "reverse_step_internal.h"
 
-rex_view view_of(const void *data, rex_size len)
-{
-    rex_view view;
-    view.data = (const rex_u8 *)data;
-    view.len = len;
-    return view;
-}
-
-rex_str str_of(const char *value)
-{
-    rex_str text;
-    text.data = (char *)value;
-    text.len = strlen(value);
-    return text;
-}
-
 const char *reverse_host_arch(void)
 {
 #if defined(REX_PLATFORM_OS2)

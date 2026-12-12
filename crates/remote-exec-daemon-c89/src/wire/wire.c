@@ -30,12 +30,6 @@ static rex_size rex_align_up(rex_size value, rex_size align)
     return (value + align - 1U) & ~(align - 1U);
 }
 
-void rex_arena_init(rex_arena *arena)
-{
-    if (arena != NULL)
-        arena->head = NULL;
-}
-
 void rex_arena_reset(rex_arena *arena)
 {
     rex_arena_block *block;
@@ -123,13 +117,6 @@ void *rex_arena_alloc(rex_arena *arena, rex_size size, rex_size align, rex_error
     block->next = arena->head;
     arena->head = block;
     return block->data;
-}
-
-void rex_tlv_reader_init(rex_tlv_reader *reader, rex_view bytes)
-{
-    reader->data = bytes.data;
-    reader->len = bytes.len;
-    reader->offset = 0U;
 }
 
 rex_uvarint_status rex_uvarint_read_incremental(
@@ -287,18 +274,6 @@ rex_tlv_result rex_tlv_next(rex_tlv_reader *reader, rex_tlv_field *field, rex_er
     field->payload = reader->data + reader->offset;
     reader->offset += field->len;
     return REX_TLV_FIELD;
-}
-
-rex_u64 rex_zigzag_encode(rex_i64 value)
-{
-    return ((rex_u64)value << 1U) ^ (rex_u64) - (value < 0);
-}
-
-rex_i64 rex_zigzag_decode(rex_u64 value)
-{
-    if ((value & 1U) != 0U)
-        return -1 - (rex_i64)(value >> 1U);
-    return (rex_i64)(value >> 1U);
 }
 
 static rex_result

@@ -27,6 +27,13 @@ typedef int rex_bool;
 #define REX_U64_C(x) ((rex_u64)(x##ULL))
 #define REX_UNUSED(x) ((void)(x))
 #define REX_ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+
+/* Header-local helpers: static inline where the compiler supports it. */
+#if defined(__WATCOMC__) || defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
+#define REX_INLINE static __inline
+#else
+#define REX_INLINE static
+#endif
 #define REX_SIZE_MAX ((rex_size) - 1)
 #define REX_MIN(a, b) ((a) < (b) ? (a) : (b))
 #define REX_MAX(a, b) ((a) > (b) ? (a) : (b))

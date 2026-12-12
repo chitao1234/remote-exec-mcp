@@ -26,7 +26,14 @@ typedef struct {
     char message[256];
 } rex_error;
 
-void rex_error_clear(rex_error *err);
+REX_INLINE void rex_error_clear(rex_error *err)
+{
+    if (err == NULL)
+        return;
+    err->code = REX_OK;
+    err->message[0] = '\0';
+}
+
 void rex_error_set(rex_error *err, rex_result code, const char *message);
 const char *rex_result_name(rex_result code);
 

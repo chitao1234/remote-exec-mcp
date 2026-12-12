@@ -38,7 +38,12 @@ typedef struct {
     rex_arena_block *head;
 } rex_arena;
 
-void rex_arena_init(rex_arena *arena);
+REX_INLINE void rex_arena_init(rex_arena *arena)
+{
+    if (arena != NULL)
+        arena->head = NULL;
+}
+
 void rex_arena_reset(rex_arena *arena);
 void *rex_arena_alloc(rex_arena *arena, rex_size size, rex_size align, rex_error *err);
 
@@ -60,7 +65,13 @@ typedef enum {
     REX_TLV_FIELD = 1
 } rex_tlv_result;
 
-void rex_tlv_reader_init(rex_tlv_reader *reader, rex_view bytes);
+REX_INLINE void rex_tlv_reader_init(rex_tlv_reader *reader, rex_view bytes)
+{
+    reader->data = bytes.data;
+    reader->len = bytes.len;
+    reader->offset = 0U;
+}
+
 rex_tlv_result rex_tlv_next(rex_tlv_reader *reader, rex_tlv_field *field, rex_error *err);
 
 rex_size rex_uvarint_size(rex_u64 value);
@@ -82,8 +93,17 @@ rex_uvarint_status rex_uvarint_read_incremental(
 rex_result
 rex_uvarint_read(const rex_u8 *data, rex_size len, rex_size *offset, rex_u64 *out, rex_error *err);
 rex_result rex_uvarint_decode(rex_view bytes, rex_u64 *out, rex_error *err);
-rex_u64 rex_zigzag_encode(rex_i64 value);
-rex_i64 rex_zigzag_decode(rex_u64 value);
+REX_INLINE rex_u64 rex_zigzag_encode(rex_i64 value)
+{
+    return ((rex_u64)value << 1U) ^ (rex_u64) - (value < 0);
+}
+
+REX_INLINE rex_i64 rex_zigzag_decode(rex_u64 value)
+{
+    if ((value & 1U) != 0U)
+        return -1 - (rex_i64)(value >> 1U);
+    return (rex_i64)(value >> 1U);
+}
 
 rex_result rex_wire_u8_decode(rex_view bytes, rex_u8 *out, rex_error *err);
 rex_result rex_wire_u16_decode(rex_view bytes, rex_u16 *out, rex_error *err);

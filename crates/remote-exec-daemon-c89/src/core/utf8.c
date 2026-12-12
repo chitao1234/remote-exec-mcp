@@ -1,33 +1,5 @@
 #include "rex/rex_utf8.h"
 
-rex_size rex_utf8_sequence_length(rex_u8 first)
-{
-    if (first < 0x80U)
-        return 1U;
-    if (first >= 0xC2U && first <= 0xDFU)
-        return 2U;
-    if (first >= 0xE0U && first <= 0xEFU)
-        return 3U;
-    if (first >= 0xF0U && first <= 0xF4U)
-        return 4U;
-    return 0U;
-}
-
-rex_bool rex_utf8_sequence_byte(rex_u8 first, rex_size offset, rex_u8 next)
-{
-    if (offset > 1U)
-        return (next & 0xC0U) == 0x80U;
-    if (first == 0xE0U)
-        return next >= 0xA0U && next <= 0xBFU;
-    if (first == 0xEDU)
-        return next >= 0x80U && next <= 0x9FU;
-    if (first == 0xF0U)
-        return next >= 0x90U && next <= 0xBFU;
-    if (first == 0xF4U)
-        return next >= 0x80U && next <= 0x8FU;
-    return (next & 0xC0U) == 0x80U;
-}
-
 void rex_utf8_validator_init(rex_utf8_validator *validator)
 {
     validator->first = 0U;

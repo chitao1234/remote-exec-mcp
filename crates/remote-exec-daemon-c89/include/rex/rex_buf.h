@@ -10,13 +10,41 @@ typedef struct {
     rex_size cap;
 } rex_buf;
 
-void rex_buf_init(rex_buf *buf);
+REX_INLINE void rex_buf_init(rex_buf *buf)
+{
+    if (buf == NULL)
+        return;
+    buf->base = NULL;
+    buf->data = NULL;
+    buf->len = 0U;
+    buf->cap = 0U;
+}
+
 void rex_buf_free(rex_buf *buf);
 rex_result rex_buf_reserve(rex_buf *buf, rex_size cap, rex_error *err);
 rex_result rex_buf_append(rex_buf *buf, const void *data, rex_size len, rex_error *err);
 rex_result rex_buf_append_u8(rex_buf *buf, rex_u8 value, rex_error *err);
-void rex_buf_consume(rex_buf *buf, rex_size len);
-void rex_buf_clear(rex_buf *buf);
+
+REX_INLINE void rex_buf_consume(rex_buf *buf, rex_size len)
+{
+    if (buf == NULL || len == 0U)
+        return;
+    if (len >= buf->len) {
+        buf->data = buf->base;
+        buf->len = 0U;
+        return;
+    }
+    buf->data += len;
+    buf->len -= len;
+}
+
+REX_INLINE void rex_buf_clear(rex_buf *buf)
+{
+    if (buf != NULL) {
+        buf->data = buf->base;
+        buf->len = 0U;
+    }
+}
 
 rex_size rex_strlcpy(char *dst, const char *src, rex_size cap);
 

@@ -19,16 +19,6 @@ static rex_size buf_offset(const rex_buf *buf)
     return (rex_size)(buf->data - buf->base);
 }
 
-void rex_buf_init(rex_buf *buf)
-{
-    if (buf == NULL)
-        return;
-    buf->base = NULL;
-    buf->data = NULL;
-    buf->len = 0;
-    buf->cap = 0;
-}
-
 void rex_buf_free(rex_buf *buf)
 {
     if (buf == NULL)
@@ -100,27 +90,6 @@ rex_result rex_buf_append(rex_buf *buf, const void *data, rex_size len, rex_erro
 rex_result rex_buf_append_u8(rex_buf *buf, rex_u8 value, rex_error *err)
 {
     return rex_buf_append(buf, &value, 1U, err);
-}
-
-void rex_buf_consume(rex_buf *buf, rex_size len)
-{
-    if (buf == NULL || len == 0U)
-        return;
-    if (len >= buf->len) {
-        buf->data = buf->base;
-        buf->len = 0;
-        return;
-    }
-    buf->data += len;
-    buf->len -= len;
-}
-
-void rex_buf_clear(rex_buf *buf)
-{
-    if (buf != NULL) {
-        buf->data = buf->base;
-        buf->len = 0;
-    }
 }
 
 rex_size rex_strlcpy(char *dst, const char *src, rex_size cap)

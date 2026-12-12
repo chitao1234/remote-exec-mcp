@@ -3,14 +3,32 @@
 
 #include "reverse_internal.h"
 
+#include <string.h>
+
+REX_INLINE rex_view view_of(const void *data, rex_size len)
+{
+    rex_view view;
+
+    view.data = (const rex_u8 *)data;
+    view.len = len;
+    return view;
+}
+
+REX_INLINE rex_str str_of(const char *value)
+{
+    rex_str text;
+
+    text.data = (char *)value;
+    text.len = strlen(value);
+    return text;
+}
+
 /* Dispatch an already decoded mux event on the link owner. */
 rex_result reverse_link_handle_event(daemon_state *, link_state *, rex_yamux_event *, rex_error *);
 #if defined(REX_RUNTIME_TEST)
 int reverse_test_broker_allowed(const rex_config *, rex_str);
 #endif
 rex_result reverse_link_pump(daemon_state *, link_state *, rex_bool *, rex_error *);
-rex_view view_of(const void *data, rex_size len);
-rex_str str_of(const char *value);
 exec_stream *find_stream(link_state *link, rex_u32 id);
 void clear_stream(exec_stream *stream);
 void reverse_link_clear_session_streams(link_state *link, exec_session *session);
