@@ -47,9 +47,6 @@ static void close_runtime(rex_loop *loop, rex_spawner *spawner)
 
 static void test_capture_utf8_stream(void)
 {
-    static const unsigned char input[] = "plain\0\xc2\xa2\xe2\x82\xac\xf0\x9f\x98\x80"
-                                         "\xff\xfe\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80"
-                                         "\xe2\x82";
     static const unsigned char expected[] = "plain\0\xc2\xa2\xe2\x82\xac\xf0\x9f\x98\x80"
                                             "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd"
                                             "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd"
@@ -83,14 +80,13 @@ static void test_capture_utf8_stream(void)
             goto done;
         memset(&request, 0, sizeof(request));
         request.shell = "/bin/sh";
-        request.command = "cat";
+        request.command = "printf 'plain\\000\\302\\242\\342\\202\\254\\360\\237\\230\\200"
+                          "\\377\\376\\300\\257\\355\\240\\200\\364\\220\\200\\200\\342\\202'";
         request.workdir = "/tmp";
         request.source = source;
         CHECK(rex_spawn(spawner, &pool, &request, 1U, &proc, &error) == REX_OK);
         if (proc == NULL)
             goto done;
-        CHECK(rex_stdin_submit(proc, input, sizeof(input) - 1U, &error) == REX_OK);
-        rex_stdin_close(proc);
         deadline = rex_time_add(rex_time_now(), rex_duration_ms(5000U));
         for (;;) {
             rex_size count = rex_source_read(
@@ -309,9 +305,9 @@ static void run_spawn_failure_case(int api, unsigned occurrence, unsigned expect
     request.spawn_timeout_ms = 2000U;
     request.source = source;
 
-    if (api == REX_POSIX_SPAWN_FAIL_CLOEXEC || api == REX_POSIX_SPAWN_FAIL_NONBLOCKING) {
+    if (api == REX_POSIX_SPAWN_FAIL_CLOEXEC) {
         rex_posix_spawn_test_fail(REX_POSIX_SPAWN_FAIL_NONE, 0U);
-        rex_posix_native_test_fail(api == REX_POSIX_SPAWN_FAIL_CLOEXEC, occurrence);
+        rex_posix_native_test_fail(1, occurrence);
     } else {
         rex_posix_spawn_test_fail(api, occurrence);
     }
@@ -338,7 +334,6 @@ static void run_spawn_failure_case(int api, unsigned occurrence, unsigned expect
     CHECK(rex_spawn(spawner, &pool, &request, 2U, &proc, &error) == REX_OK);
     CHECK(proc != NULL);
     if (proc != NULL) {
-        rex_stdin_close(proc);
         CHECK(wait_for_spawn_exit(loop, success_source, &cursor, &view));
         CHECK(view.result == REX_OK && view.exit_code == 0);
         CHECK(view.capture == REX_CAPTURE_EOF && view.process == REX_PROCESS_EXITED);
@@ -363,16 +358,9 @@ static void test_spawn_failure_cleanup(void)
     run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_PIPE, 3U, 4U);
     run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_FORK, 1U, 6U);
     run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_PTHREAD_CREATE, 1U, 6U);
-    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_PTHREAD_CREATE, 2U, 6U);
     run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_ALLOC, 1U, 6U);
     run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_MUTEX, 1U, 6U);
-    run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_CONDITION, 1U, 6U);
     run_spawn_failure_case(REX_POSIX_SPAWN_FAIL_CLOEXEC, 1U, 6U); /* close-on-exec before fork */
-    run_spawn_failure_case(
-        REX_POSIX_SPAWN_FAIL_NONBLOCKING,
-        1U,
-        6U
-    ); /* nonblocking stdin after fork */
 }
 
 static void test_loop_setup_failure(void)

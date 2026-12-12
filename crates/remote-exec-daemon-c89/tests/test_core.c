@@ -369,8 +369,6 @@ static void test_fake_backend_contract(void)
     rex_proc_release(NULL);
     rex_proc_interrupt(NULL);
     rex_proc_kill(NULL);
-    rex_stdin_close(NULL);
-    CHECK(rex_stdin_submit(NULL, "x", 1U, &error) == REX_ERR_UNSUPPORTED);
 
     CHECK(rex_loop_open(&loop, &error) == REX_OK);
     CHECK(rex_spawner_open(&spawner, &error) == REX_OK);

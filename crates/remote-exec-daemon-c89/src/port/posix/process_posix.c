@@ -139,22 +139,15 @@ struct rex_proc {
     rex_block_pool *blocks;
     rex_source *source;
     pid_t pid;
-    int stdin_fd;
     int output_fd;
     int error_fd;
     rex_u32 start_timeout_ms;
     pthread_t reader;
-    pthread_t writer;
     rex_bool reader_started;
-    rex_bool writer_started;
     pthread_mutex_t mutex;
-    pthread_cond_t cond;
-    rex_buf stdin_queue;
     rex_buf output_utf8;
     rex_u8 output_carry[4];
     rex_size output_carry_len;
-    rex_bool stdin_closed;
-    rex_bool stdin_abort;
     rex_bool stopping;
     rex_bool output_finish;
 };
@@ -173,30 +166,6 @@ static void proc_unlock(rex_proc *proc)
 
     if (rc != 0)
         rex_posix_log_failure(__FILE__, __LINE__, "pthread_mutex_unlock", rc, 0UL);
-}
-
-static void proc_cond_wait(rex_proc *proc)
-{
-    int rc = pthread_cond_wait(&proc->cond, &proc->mutex);
-
-    if (rc != 0)
-        rex_posix_log_failure(__FILE__, __LINE__, "pthread_cond_wait", rc, 0UL);
-}
-
-static void proc_cond_broadcast(rex_proc *proc)
-{
-    int rc = pthread_cond_broadcast(&proc->cond);
-
-    if (rc != 0)
-        rex_posix_log_failure(__FILE__, __LINE__, "pthread_cond_broadcast", rc, 0UL);
-}
-
-static void proc_cond_signal(rex_proc *proc)
-{
-    int rc = pthread_cond_signal(&proc->cond);
-
-    if (rc != 0)
-        rex_posix_log_failure(__FILE__, __LINE__, "pthread_cond_signal", rc, 0UL);
 }
 
 static void proc_mutex_destroy(rex_proc *proc)
@@ -472,75 +441,6 @@ void rex_proc_finish_output(rex_proc *proc)
     proc_unlock(proc);
 }
 
-static rex_bool proc_stdin_abort(rex_proc *proc)
-{
-    rex_bool abort;
-
-    proc_lock(proc);
-    abort = proc->stdin_abort;
-    proc_unlock(proc);
-    return abort;
-}
-
-static int write_batch(rex_proc *proc, const rex_u8 *data, rex_size len)
-{
-    rex_size offset = 0U;
-
-    while (offset < len) {
-        struct pollfd pfd;
-        int ready;
-        ssize_t written;
-
-        if (proc_is_stopping(proc) || proc_stdin_abort(proc))
-            return 0;
-        pfd.fd = proc->stdin_fd;
-        pfd.events = POLLOUT;
-        pfd.revents = 0;
-        do {
-            ready = poll(&pfd, 1, 100);
-        } while (ready < 0 && errno == EINTR);
-        if (ready < 0) {
-            rex_posix_log_failure(
-                __FILE__,
-                __LINE__,
-                "poll(stdin)",
-                errno,
-                (unsigned long)proc->stdin_fd
-            );
-            return 0;
-        }
-        if (ready == 0)
-            continue;
-        written = write(proc->stdin_fd, data + offset, len - offset);
-        if (written < 0) {
-            if (errno == EINTR)
-                continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                continue;
-            rex_posix_log_failure(
-                __FILE__,
-                __LINE__,
-                "write(stdin)",
-                errno,
-                (unsigned long)proc->stdin_fd
-            );
-            return 0;
-        }
-        if (written == 0) {
-            rex_posix_log_failure(
-                __FILE__,
-                __LINE__,
-                "write(stdin)",
-                EIO,
-                (unsigned long)proc->stdin_fd
-            );
-            return 0;
-        }
-        offset += (rex_size)written;
-    }
-    return 1;
-}
-
 static void block_stop_signals(void)
 {
     sigset_t set;
@@ -699,48 +599,6 @@ static void *reader_main(void *argument)
     return NULL;
 }
 
-static void *writer_main(void *argument)
-{
-    rex_proc *proc = (rex_proc *)argument;
-
-    block_stop_signals();
-    for (;;) {
-        rex_buf batch;
-        rex_bool closed;
-
-        rex_buf_init(&batch);
-        proc_lock(proc);
-        while (!proc->stdin_closed && proc->stdin_queue.len == 0)
-            proc_cond_wait(proc);
-        if (proc->stdin_queue.len != 0U) {
-            batch = proc->stdin_queue;
-            rex_buf_init(&proc->stdin_queue);
-        }
-        closed = proc->stdin_closed;
-        proc_unlock(proc);
-
-        if (batch.len != 0U) {
-            int ok = write_batch(proc, batch.data, batch.len);
-            rex_buf_free(&batch);
-            if (!ok) {
-                proc_lock(proc);
-                proc->stdin_closed = REX_TRUE;
-                proc_unlock(proc);
-                closed = REX_TRUE;
-            }
-        }
-        if (closed && batch.len == 0U) {
-            if (proc->stdin_fd >= 0) {
-                if (close(proc->stdin_fd) != 0)
-                    rex_posix_log_failure(__FILE__, __LINE__, "close(stdin_fd)", errno, 0UL);
-                proc->stdin_fd = -1;
-            }
-            break;
-        }
-    }
-    return NULL;
-}
-
 static void kill_group(pid_t pid)
 {
     if (pid <= 0)
@@ -773,10 +631,7 @@ static void proc_terminate(rex_proc *proc)
     if (proc == NULL)
         return;
     proc_lock(proc);
-    proc->stdin_closed = REX_TRUE;
-    proc->stdin_abort = REX_TRUE;
     pid = proc->pid;
-    proc_cond_broadcast(proc);
     proc_unlock(proc);
     kill_group(pid);
 }
@@ -787,9 +642,6 @@ static void proc_cancel_io(rex_proc *proc)
         return;
     proc_lock(proc);
     proc->stopping = REX_TRUE;
-    proc->stdin_closed = REX_TRUE;
-    proc->stdin_abort = REX_TRUE;
-    proc_cond_broadcast(proc);
     proc_unlock(proc);
     rex_source_cancel(proc->source);
 }
@@ -802,10 +654,7 @@ static void proc_cancel(rex_proc *proc)
         return;
     proc_lock(proc);
     proc->stopping = REX_TRUE;
-    proc->stdin_closed = REX_TRUE;
-    proc->stdin_abort = REX_TRUE;
     pid = proc->pid;
-    proc_cond_broadcast(proc);
     proc_unlock(proc);
     kill_group(pid);
     rex_source_cancel(proc->source);
@@ -1007,7 +856,6 @@ rex_result rex_spawn(
     rex_proc *proc = NULL;
     rex_result result = REX_ERR_IO;
     rex_bool mutex_ready = REX_FALSE;
-    rex_bool condition_ready = REX_FALSE;
 
     REX_UNUSED(token);
     if (out != NULL)
@@ -1086,6 +934,7 @@ rex_result rex_spawn(
     if (setpgid(pid, pid) != 0 && errno != EACCES)
         rex_posix_log_failure(__FILE__, __LINE__, "setpgid(parent)", errno, (unsigned long)pid);
     close_fd(&stdin_pipe[0]);
+    close_fd(&stdin_pipe[1]);
     close_fd(&output_pipe[1]);
     close_fd(&error_pipe[1]);
 #if defined(REX_PORT_TEST)
@@ -1101,12 +950,10 @@ rex_result rex_spawn(
     proc->blocks = blocks;
     proc->source = req->source;
     proc->pid = pid;
-    proc->stdin_fd = stdin_pipe[1];
     proc->output_fd = output_pipe[0];
     proc->error_fd = error_pipe[0];
     proc->start_timeout_ms = req->spawn_timeout_ms;
     error_pipe[0] = -1;
-    rex_buf_init(&proc->stdin_queue);
     rex_buf_init(&proc->output_utf8);
     {
         int rc;
@@ -1123,36 +970,11 @@ rex_result rex_spawn(
             goto failed;
         }
         mutex_ready = REX_TRUE;
-#if defined(REX_PORT_TEST)
-        if (spawn_test_should_fail(REX_POSIX_SPAWN_FAIL_CONDITION))
-            rc = EAGAIN;
-        else
-#endif
-            rc = pthread_cond_init(&proc->cond, NULL);
-        if (rc != 0) {
-            format_posix_error("process condition init failed (error ", rc);
-            rex_error_set(err, REX_ERR_IO, posix_error_text);
-            goto failed;
-        }
-        condition_ready = REX_TRUE;
     }
-    if (rex_posix_set_nonblocking(proc->stdin_fd, err) != REX_OK)
-        goto failed;
     /* Publication transfers child/fd cleanup to the registered proc. */
     rex_source_retain(proc->source);
     proc->next = spawner->processes;
     spawner->processes = proc;
-    {
-        int rc = spawn_pthread_create(&proc->writer, NULL, writer_main, proc);
-        if (rc != 0) {
-            proc_cancel(proc);
-            format_posix_error("stdin thread creation failed (error ", rc);
-            rex_error_set(err, REX_ERR_IO, posix_error_text);
-            rex_proc_release(proc);
-            return REX_ERR_IO;
-        }
-    }
-    proc->writer_started = REX_TRUE;
     {
         int rc = spawn_pthread_create(&proc->reader, NULL, reader_main, proc);
         if (rc != 0) {
@@ -1203,50 +1025,10 @@ failed:
             );
         proc->error_fd = -1;
     }
-    if (condition_ready)
-        pthread_cond_destroy(&proc->cond);
     if (mutex_ready)
         proc_mutex_destroy(proc);
     free(proc);
     return result;
-}
-
-rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_error *err)
-{
-    rex_result result;
-
-    if (proc == NULL || (data == NULL && len != 0U)) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid stdin submit");
-        return REX_ERR_INVALID;
-    }
-    proc_lock(proc);
-    if (proc->stdin_closed) {
-        proc_unlock(proc);
-        rex_error_set(err, REX_ERR_CLOSED, "stdin is closed");
-        return REX_ERR_CLOSED;
-    }
-    /* The writer takes the whole queue as one batch. Refusing a second batch
-       bounds pending stdin to one written and one queued slice. */
-    if (proc->stdin_queue.len != 0U) {
-        proc_unlock(proc);
-        rex_error_set(err, REX_ERR_AGAIN, "stdin queue is full");
-        return REX_ERR_AGAIN;
-    }
-    result = rex_buf_append(&proc->stdin_queue, data, len, err);
-    if (result == REX_OK)
-        proc_cond_signal(proc);
-    proc_unlock(proc);
-    return result;
-}
-
-void rex_stdin_close(rex_proc *proc)
-{
-    if (proc == NULL)
-        return;
-    proc_lock(proc);
-    proc->stdin_closed = REX_TRUE;
-    proc_cond_broadcast(proc);
-    proc_unlock(proc);
 }
 
 void rex_proc_interrupt(rex_proc *proc)
@@ -1297,13 +1079,6 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
         proc_cancel(proc);
     else
         proc_cancel_io(proc);
-    if (proc->writer_started) {
-        rc = pthread_join(proc->writer, NULL);
-        if (rc != 0) {
-            rex_posix_log_failure(__FILE__, __LINE__, "pthread_join(writer)", rc, 0UL);
-            joined = REX_FALSE;
-        }
-    }
     if (proc->reader_started) {
         rc = pthread_join(proc->reader, NULL);
         if (rc != 0) {
@@ -1342,14 +1117,6 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
         proc->pid = 0;
     }
     unlink_proc(proc);
-    if (proc->stdin_fd >= 0 && close(proc->stdin_fd) != 0)
-        rex_posix_log_failure(
-            __FILE__,
-            __LINE__,
-            "close(stdin_fd)",
-            errno,
-            (unsigned long)proc->stdin_fd
-        );
     if (proc->output_fd >= 0 && close(proc->output_fd) != 0)
         rex_posix_log_failure(
             __FILE__,
@@ -1366,14 +1133,9 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
             errno,
             (unsigned long)proc->error_fd
         );
-    proc->stdin_fd = -1;
     proc->output_fd = -1;
     proc->error_fd = -1;
-    rex_buf_free(&proc->stdin_queue);
     rex_buf_free(&proc->output_utf8);
-    rc = pthread_cond_destroy(&proc->cond);
-    if (rc != 0)
-        rex_posix_log_failure(__FILE__, __LINE__, "pthread_cond_destroy", rc, 0UL);
     rc = pthread_mutex_destroy(&proc->mutex);
     if (rc != 0)
         rex_posix_log_failure(__FILE__, __LINE__, "pthread_mutex_destroy", rc, 0UL);

@@ -27,8 +27,10 @@
 #define peer_mkdir(path) mkdir(path)
 #define peer_rmdir(path) rmdir(path)
 #else
+#include <errno.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 #define peer_mkdir(path) mkdir((path), 0755)
 #define peer_rmdir(path) rmdir(path)
@@ -109,6 +111,7 @@ typedef struct {
     int os2;
     const char *shell;
     const char *long_command;
+    char long_command_storage[PEER_PATH_BYTES + 32U];
     char self_command[PEER_PATH_BYTES];
     char daemon_command[PEER_PATH_BYTES];
 } peer_environment;
@@ -3358,7 +3361,6 @@ static int start_daemon(peer *self, const char *workdir, const char *config)
     request.shell = self->environment.shell;
     request.command = command;
     request.workdir = (workdir != NULL && workdir[0] != '\0') ? workdir : NULL;
-    request.stdin_timeout_ms = 1000U;
     request.spawn_timeout_ms = PEER_SPAWN_TIMEOUT_MS;
     {
         rex_error error;
@@ -8276,7 +8278,6 @@ static int program_main(int argc, char **argv)
     self.environment.shell = self.environment.os2 ? "cmd.exe" : "/bin/sh";
     if (!select_utf8_probe(self.utf8_probe, sizeof(self.utf8_probe)))
         self.utf8_probe[0] = '\0';
-    self.environment.long_command = self.environment.os2 ? "pause" : "sleep 30";
     separator = self.environment.os2 ? '\\' : '/';
     if (rex_block_pool_init(&self.blocks, 16384U, 8U, NULL) != REX_OK) {
         NOTE("cannot initialize the peer block pool");
@@ -8310,6 +8311,13 @@ static int program_main(int argc, char **argv)
         close_peer(&self, NULL);
         return 1;
     }
+    snprintf(
+        self.environment.long_command_storage,
+        sizeof(self.environment.long_command_storage),
+        "%s --sleep 30000",
+        self.environment.self_command
+    );
+    self.environment.long_command = self.environment.long_command_storage;
     snprintf(
         daemon_name,
         sizeof(daemon_name),
@@ -8459,6 +8467,19 @@ static int program_main(int argc, char **argv)
     return 0;
 }
 
+static int peer_sleep_ms(int ms)
+{
+#if defined(REX_PLATFORM_OS2)
+    DosSleep((ULONG)ms);
+#else
+    struct timespec delay;
+    delay.tv_sec = ms / 1000;
+    delay.tv_nsec = (long)(ms % 1000) * 1000000L;
+    (void)nanosleep(&delay, NULL);
+#endif
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int result;
@@ -8469,6 +8490,8 @@ int main(int argc, char **argv)
 
     /* Failure diagnostics must survive a blocked child cleanup. */
     setvbuf(stderr, NULL, _IONBF, 0);
+    if (argc == 3 && strcmp(argv[1], "--sleep") == 0)
+        return peer_sleep_ms(atoi(argv[2]));
 #if defined(REX_PLATFORM_OS2)
     rex_crash_install(&record);
 #endif

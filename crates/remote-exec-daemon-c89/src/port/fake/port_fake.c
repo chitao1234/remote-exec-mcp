@@ -196,20 +196,6 @@ rex_result rex_spawn(
     return REX_ERR_UNSUPPORTED;
 }
 
-rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_error *err)
-{
-    REX_UNUSED(proc);
-    REX_UNUSED(data);
-    REX_UNUSED(len);
-    rex_error_set(err, REX_ERR_UNSUPPORTED, "fake runtime cannot write stdin");
-    return REX_ERR_UNSUPPORTED;
-}
-
-void rex_stdin_close(rex_proc *proc)
-{
-    REX_UNUSED(proc);
-}
-
 void rex_proc_interrupt(rex_proc *proc)
 {
     REX_UNUSED(proc);

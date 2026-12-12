@@ -421,7 +421,6 @@ static void run_one(
 
     memset(&request, 0, sizeof(request));
     request.command = test->command;
-    request.stdin_timeout_ms = 1000U;
     request.spawn_timeout_ms = 10000U;
     rex_error_clear(&error);
     start = rex_time_now();
@@ -439,7 +438,6 @@ static void run_one(
             fclose(log);
         return;
     }
-    rex_stdin_close(proc);
 
     deadline = rex_time_add(start, rex_duration_ms(RUNNER_TIMEOUT_MS));
     for (;;) {

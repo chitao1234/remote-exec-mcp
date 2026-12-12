@@ -139,25 +139,18 @@ struct rex_proc {
     rex_block_pool *blocks;
     rex_source *source;
     PID pid;
-    HFILE stdin_write;
     HFILE output_read;
     spawn_start_state start;
     int reader_tid;
-    int writer_tid;
     rex_bool reader_started;
-    rex_bool writer_started;
     rex_bool handles_valid;
     rex_wait *wait;
     HMTX mutex;
-    HEV stdin_event;
     HEV threads_done;
     rex_u32 workers_running;
-    rex_buf stdin_queue;
     rex_encoding *encoding;
     rex_buf output_carry;
     rex_bool fallback_logged;
-    rex_bool stdin_closed;
-    rex_bool stdin_abort;
     rex_bool stopping;
     rex_bool output_finish;
 };
@@ -401,7 +394,6 @@ static rex_result spawn_helper(
     rex_spawner *spawner,
     const rex_spawn_req *req,
     PID *pid_out,
-    HFILE *stdin_write_out,
     HFILE *output_read_out,
     spawn_start_state *start_out,
     rex_error *err
@@ -410,8 +402,8 @@ static rex_result spawn_helper(
     HFILE request_read = REX_OS2_NO_HANDLE;
     HFILE request_write = REX_OS2_NO_HANDLE;
     HFILE stdin_client = REX_OS2_NO_HANDLE;
-    HFILE output_client = REX_OS2_NO_HANDLE;
     HFILE stdin_write = REX_OS2_NO_HANDLE;
+    HFILE output_client = REX_OS2_NO_HANDLE;
     HFILE output_read = REX_OS2_NO_HANDLE;
     HPIPE stdin_server = 0U;
     HPIPE output_server = 0U;
@@ -625,9 +617,8 @@ static rex_result spawn_helper(
 
     if (rex_stop_requested())
         goto stop_requested;
-    *stdin_write_out = stdin_write;
+    rex_os2_close_handle(&stdin_write);
     *output_read_out = output_read;
-    stdin_write = REX_OS2_NO_HANDLE;
     output_read = REX_OS2_NO_HANDLE;
     start_out->status_read = status_read;
     status_read = REX_OS2_NO_HANDLE;
@@ -815,42 +806,6 @@ static void finish_reader_output(rex_proc *proc)
     rex_buf_free(&output);
     if (!proc_stopping(proc))
         rex_source_finish(proc->source, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
-}
-
-static rex_bool proc_stdin_abort(rex_proc *proc)
-{
-    rex_bool abort = REX_FALSE;
-
-    if (rex_os2_lock_mutex(proc->mutex) == NO_ERROR) {
-        abort = proc->stdin_abort;
-        rex_os2_release_mutex(proc->mutex);
-    }
-    return abort;
-}
-
-static rex_bool write_stdin_pipe(rex_proc *proc, const void *data, ULONG len)
-{
-    const char *bytes = (const char *)data;
-    ULONG offset = 0U;
-
-    while (offset < len) {
-        ULONG written = 0U;
-        APIRET rc;
-
-        if (proc_stopping(proc) || proc_stdin_abort(proc))
-            return REX_FALSE;
-        rc = DosWrite(proc->stdin_write, (void *)(bytes + offset), len - offset, &written);
-        if (rc == NO_ERROR && written != 0U) {
-            offset += written;
-            continue;
-        }
-        if (rc == ERROR_NO_DATA || (rc == NO_ERROR && written == 0U)) {
-            DosSleep(1U);
-            continue;
-        }
-        return REX_FALSE;
-    }
-    return REX_TRUE;
 }
 
 static int await_exec(rex_proc *proc)
@@ -1066,62 +1021,6 @@ static void reader_main(void *argument)
     }
 done:
     rex_os2_close_handle(&proc->output_read);
-    worker_done(proc);
-#if defined(REX_PLATFORM_OS2)
-    DosUnsetExceptionHandler(&crash_record);
-#endif
-    _endthread();
-}
-
-static void writer_main(void *argument)
-{
-#if defined(REX_PLATFORM_OS2)
-    EXCEPTIONREGISTRATIONRECORD crash_record;
-#endif
-    rex_proc *proc = (rex_proc *)argument;
-
-#if defined(REX_PLATFORM_OS2)
-    rex_crash_install(&crash_record);
-#endif
-
-    for (;;) {
-        rex_buf batch;
-        rex_size batch_len;
-        rex_bool closed;
-        ULONG posted;
-        APIRET rc;
-
-        rc = DosWaitEventSem(proc->stdin_event, REX_OS2_WAIT_SLICE);
-        if (rc == NO_ERROR)
-            DosResetEventSem(proc->stdin_event, &posted);
-        rex_buf_init(&batch);
-        rc = rex_os2_lock_mutex(proc->mutex);
-        if (rc != NO_ERROR)
-            break;
-        if (proc->stdin_queue.len != 0U) {
-            batch = proc->stdin_queue;
-            rex_buf_init(&proc->stdin_queue);
-        }
-        batch_len = batch.len;
-        closed = proc->stdin_closed;
-        rex_os2_release_mutex(proc->mutex);
-
-        if (batch_len != 0U) {
-            rex_bool ok = write_stdin_pipe(proc, batch.data, (ULONG)batch.len);
-            rex_buf_free(&batch);
-            if (!ok) {
-                if (!proc_stopping(proc) && !proc_stdin_abort(proc))
-                    port_log(REX_LOG_ERROR, "stdin write failed");
-                rex_stdin_close(proc);
-                rex_os2_close_handle(&proc->stdin_write);
-                break;
-            }
-        }
-        if (proc_stopping(proc) || (closed && batch_len == 0U)) {
-            rex_os2_close_handle(&proc->stdin_write);
-            break;
-        }
-    }
     worker_done(proc);
 #if defined(REX_PLATFORM_OS2)
     DosUnsetExceptionHandler(&crash_record);
@@ -1356,7 +1255,6 @@ rex_result rex_spawn(
 {
     rex_proc *proc;
     PID pid = 0U;
-    HFILE stdin_write = REX_OS2_NO_HANDLE;
     HFILE output_read = REX_OS2_NO_HANDLE;
     rex_spawn_req converted;
     char *converted_command = NULL;
@@ -1387,13 +1285,11 @@ rex_result rex_spawn(
     proc->blocks = blocks;
     proc->source = req->source;
     rex_source_retain(proc->source);
-    proc->stdin_write = REX_OS2_NO_HANDLE;
     proc->output_read = REX_OS2_NO_HANDLE;
     proc->start.status_read = REX_OS2_NO_HANDLE;
     proc->start.tid = -1;
     proc->start.started = SPAWN_WATCH_DISABLED;
     proc->reader_tid = -1;
-    proc->writer_tid = -1;
     result = convert_spawn_request(
         req,
         &converted,
@@ -1407,7 +1303,7 @@ rex_result rex_spawn(
         free(proc);
         return result;
     }
-    result = spawn_helper(spawner, &converted, &pid, &stdin_write, &output_read, &proc->start, err);
+    result = spawn_helper(spawner, &converted, &pid, &output_read, &proc->start, err);
     free(converted_command);
     free(converted_workdir);
     free(converted_shell);
@@ -1418,42 +1314,24 @@ rex_result rex_spawn(
     }
     proc->pid = pid;
     port_log_pid(REX_LOG_DEBUG, "proc spawned", (unsigned long)pid);
-    proc->stdin_write = stdin_write;
     proc->output_read = output_read;
-    rex_buf_init(&proc->stdin_queue);
     rc = DosCreateMutexSem(NULL, &proc->mutex, 0UL, FALSE);
     if (rc != NO_ERROR) {
         start_state_cleanup(&proc->start);
         rex_os2_kill_process_tree(pid);
         reap_pid(pid);
-        rex_os2_close_handle(&proc->stdin_write);
         rex_os2_close_handle(&proc->output_read);
         rex_source_release(proc->source);
         free(proc);
         rex_error_set(err, REX_ERR_IO, "cannot create the process mutex");
         return REX_ERR_IO;
     }
-    rc = DosCreateEventSem(NULL, &proc->stdin_event, 0UL, FALSE);
-    if (rc != NO_ERROR) {
-        rex_os2_close_mutex(proc->mutex);
-        start_state_cleanup(&proc->start);
-        rex_os2_kill_process_tree(pid);
-        reap_pid(pid);
-        rex_os2_close_handle(&proc->stdin_write);
-        rex_os2_close_handle(&proc->output_read);
-        rex_source_release(proc->source);
-        free(proc);
-        rex_error_set(err, REX_ERR_IO, "cannot create the stdin event");
-        return REX_ERR_IO;
-    }
     rc = DosCreateEventSem(NULL, &proc->threads_done, 0UL, FALSE);
     if (rc != NO_ERROR) {
-        rex_os2_close_event(proc->stdin_event);
         rex_os2_close_mutex(proc->mutex);
         start_state_cleanup(&proc->start);
         rex_os2_kill_process_tree(pid);
         reap_pid(pid);
-        rex_os2_close_handle(&proc->stdin_write);
         rex_os2_close_handle(&proc->output_read);
         rex_source_release(proc->source);
         free(proc);
@@ -1485,12 +1363,6 @@ rex_result rex_spawn(
         return REX_ERR_IO;
     }
     proc->reader_started = REX_TRUE;
-    if (!start_worker(proc, &proc->writer_tid, writer_main)) {
-        rex_error_set(err, REX_ERR_IO, "cannot start the stdin thread");
-        rex_proc_release(proc);
-        return REX_ERR_IO;
-    }
-    proc->writer_started = REX_TRUE;
     *out = proc;
     return REX_OK;
 
@@ -1499,9 +1371,7 @@ setup_failed:
     start_state_cleanup(&proc->start);
     wait_destroy(proc->wait);
     rex_os2_close_event(proc->threads_done);
-    rex_os2_close_event(proc->stdin_event);
     rex_os2_close_mutex(proc->mutex);
-    rex_os2_close_handle(&proc->stdin_write);
     rex_os2_close_handle(&proc->output_read);
     rex_encoding_destroy(proc->encoding);
     rex_os2_kill_process_tree(pid);
@@ -1509,50 +1379,6 @@ setup_failed:
     rex_source_release(proc->source);
     free(proc);
     return result;
-}
-
-rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_error *err)
-{
-    rex_result result;
-    APIRET rc;
-
-    if (proc == NULL || (data == NULL && len != 0U)) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid stdin submit");
-        return REX_ERR_INVALID;
-    }
-    rc = rex_os2_lock_mutex(proc->mutex);
-    if (rc != NO_ERROR) {
-        rex_error_set(err, REX_ERR_IO, "cannot lock the process mutex");
-        return REX_ERR_IO;
-    }
-    if (proc->stdin_closed) {
-        rex_os2_release_mutex(proc->mutex);
-        rex_error_set(err, REX_ERR_CLOSED, "stdin is closed");
-        return REX_ERR_CLOSED;
-    }
-    /* The writer takes the whole queue as one batch. Refusing a second batch
-       bounds pending stdin to one written and one queued slice. */
-    if (proc->stdin_queue.len != 0U) {
-        rex_os2_release_mutex(proc->mutex);
-        rex_error_set(err, REX_ERR_AGAIN, "stdin queue is full");
-        return REX_ERR_AGAIN;
-    }
-    result = rex_buf_append(&proc->stdin_queue, data, len, err);
-    rex_os2_release_mutex(proc->mutex);
-    if (result == REX_OK)
-        rex_os2_post_event(proc->stdin_event);
-    return result;
-}
-
-void rex_stdin_close(rex_proc *proc)
-{
-    if (proc == NULL)
-        return;
-    if (rex_os2_lock_mutex(proc->mutex) == NO_ERROR) {
-        proc->stdin_closed = REX_TRUE;
-        rex_os2_release_mutex(proc->mutex);
-    }
-    rex_os2_post_event(proc->stdin_event);
 }
 
 static PID proc_terminate(rex_proc *proc)
@@ -1564,14 +1390,11 @@ static PID proc_terminate(rex_proc *proc)
         return 0U;
     rc = rex_os2_lock_mutex(proc->mutex);
     if (rc == NO_ERROR) {
-        proc->stdin_closed = REX_TRUE;
-        proc->stdin_abort = REX_TRUE;
         pid = proc->pid;
         rex_os2_release_mutex(proc->mutex);
     } else {
         pid = proc->pid;
     }
-    rex_os2_post_event(proc->stdin_event);
     if (pid != 0U)
         rex_os2_kill_process_tree(pid);
     return pid;
@@ -1583,11 +1406,8 @@ static void proc_cancel_io(rex_proc *proc)
         return;
     if (rex_os2_lock_mutex(proc->mutex) == NO_ERROR) {
         proc->stopping = REX_TRUE;
-        proc->stdin_closed = REX_TRUE;
-        proc->stdin_abort = REX_TRUE;
         rex_os2_release_mutex(proc->mutex);
     }
-    rex_os2_post_event(proc->stdin_event);
     rex_source_cancel(proc->source);
 }
 
@@ -1662,14 +1482,11 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
         return;
     }
     start_state_cleanup(&proc->start);
-    rex_os2_close_handle(&proc->stdin_write);
     rex_os2_close_handle(&proc->output_read);
-    rex_buf_free(&proc->stdin_queue);
     rex_buf_free(&proc->output_carry);
     rex_encoding_destroy(proc->encoding);
     if (proc->handles_valid) {
         rex_os2_close_event(proc->threads_done);
-        rex_os2_close_event(proc->stdin_event);
         rex_os2_close_mutex(proc->mutex);
     }
     rex_source_release(proc->source);

@@ -16,8 +16,6 @@ struct rex_spawner {
 struct rex_proc {
     struct rex_proc *next;
     rex_source *source;
-    rex_buf input;
-    int stdin_closed;
 };
 
 runtime_test_state runtime_test;
@@ -40,7 +38,6 @@ void runtime_test_end(void)
     while (processes != NULL) {
         rex_proc *next = processes->next;
         assert(processes->source == NULL);
-        rex_buf_free(&processes->input);
         free(processes);
         processes = next;
     }
@@ -180,20 +177,6 @@ rex_result rex_spawn(
     *out = runtime_test_proc(req->source);
     rex_source_started(req->source);
     return REX_OK;
-}
-rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_error *err)
-{
-    assert(proc != NULL && proc->source != NULL);
-    if (proc->stdin_closed) {
-        rex_error_set(err, REX_ERR_CLOSED, "test process stdin is closed");
-        return REX_ERR_CLOSED;
-    }
-    return rex_buf_append(&proc->input, data, len, err);
-}
-void rex_stdin_close(rex_proc *proc)
-{
-    assert(proc != NULL && proc->source != NULL);
-    proc->stdin_closed = 1;
 }
 void rex_proc_interrupt(rex_proc *proc)
 {

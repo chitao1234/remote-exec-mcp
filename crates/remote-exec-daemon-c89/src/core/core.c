@@ -144,7 +144,6 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
     request.command = "echo c89-self-test";
 #endif
     request.shell = shell;
-    request.stdin_timeout_ms = 1000U;
     request.spawn_timeout_ms = 10000U;
     result = rex_source_open(&source, core->loop, 1U, sizeof(scratch), err);
     if (result == REX_OK) {

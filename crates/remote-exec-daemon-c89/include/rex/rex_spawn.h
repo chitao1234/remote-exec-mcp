@@ -15,7 +15,6 @@ typedef struct {
     int login;
     const char *workdir;
     const char *const *env;
-    rex_u32 stdin_timeout_ms;
     rex_u32 spawn_timeout_ms;
     /* Required capture source. The native process retains a reference until
        its workers and waiter have stopped accessing it. */
@@ -28,7 +27,7 @@ void rex_spawner_close(rex_spawner *spawner);
    children remain. */
 int rex_spawner_reap(void *ctx);
 
-/* On success, *out owns the process handle used by the stop/stdin APIs.
+/* On success, *out owns the process handle used by the stop API.
    POSIX and OS/2: spawn must run on the spawner owner thread. A call from
    another thread is logged and returns REX_ERR_INVALID. */
 rex_result rex_spawn(
@@ -39,8 +38,6 @@ rex_result rex_spawn(
     rex_proc **out,
     rex_error *err
 );
-rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_error *err);
-void rex_stdin_close(rex_proc *proc);
 void rex_proc_interrupt(rex_proc *proc);
 void rex_proc_kill(rex_proc *proc);
 void rex_proc_finish_output(rex_proc *proc);
