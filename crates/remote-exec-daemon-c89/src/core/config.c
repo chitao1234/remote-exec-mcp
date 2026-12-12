@@ -298,6 +298,7 @@ void rex_config_defaults(rex_config *config)
     config->transfer_max_entries = REX_U64_C(1000000);
     config->transfer_max_path_bytes = REX_U64_C(32768);
     config->max_envelope_bytes = 1048576U;
+    config->allow_apply_patch = REX_TRUE;
     config->log_level = REX_LOG_INFO;
 }
 
@@ -558,6 +559,12 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
                 break;
             }
             config->max_envelope_bytes = number;
+        } else if (strcmp(key, "allow_apply_patch") == 0) {
+            if (!rex_parse_bool(value, &config->allow_apply_patch)) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid allow_apply_patch");
+                result = REX_ERR_INVALID;
+                break;
+            }
         } else if (strcmp(key, "log_level") == 0) {
             if (!rex_log_level_parse(value, &config->log_level)) {
                 rex_error_set(err, REX_ERR_INVALID, "invalid log_level");

@@ -133,7 +133,7 @@ WIRE_SRCS = \
 
 MUX_SRCS = src/mux/yamux.c
 FILE_OP_SRCS = src/runtime/file_ops.c src/runtime/file_read.c src/runtime/file_edit.c \
-	src/runtime/file_text.c $(TEXT_CODEC_SRCS)
+	src/runtime/file_text.c src/runtime/patch.c $(TEXT_CODEC_SRCS)
 RUNTIME_SRCS = src/runtime/reverse.c src/runtime/reverse_link.c src/runtime/reverse_startup.c \
 	src/runtime/reverse_transport.c src/runtime/reverse_exec.c \
 	src/runtime/reverse_transfer.c src/runtime/transfer.c \

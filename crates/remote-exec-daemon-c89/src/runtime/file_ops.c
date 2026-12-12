@@ -1,4 +1,5 @@
 #include "file_ops_internal.h"
+#include "patch_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -403,7 +404,9 @@ rex_result rex_file_op_step(rex_file_op *op, rex_size budget, rex_bool *made_pro
     before = op->progress;
     while (budget != 0U && !op->terminal) {
         rex_u64 previous = op->progress;
-        if (op->phase == FILE_PREPARE) {
+        if (op->kind == FILE_PATCH) {
+            patch_step(op, &budget);
+        } else if (op->phase == FILE_PREPARE) {
             prepare(op);
             --budget;
         } else if (op->phase == FILE_READ_DATA)
@@ -542,7 +545,9 @@ void rex_file_op_free(rex_file_op *op)
     if (op == NULL)
         return;
     dispose_file(op);
-    if (op->kind == FILE_EDIT) {
+    if (op->kind == FILE_PATCH) {
+        patch_free(op);
+    } else if (op->kind == FILE_EDIT) {
         free(op->work.edit.source);
         free(op->work.edit.old_text);
         free(op->work.edit.new_text);

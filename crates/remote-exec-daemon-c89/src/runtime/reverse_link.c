@@ -553,7 +553,7 @@ build_welcome(daemon_state *daemon, link_state *link, rex_buf *body, rex_error *
     welcome.metadata.identity.platform = str_of(reverse_host_platform());
     welcome.metadata.identity.arch = str_of(reverse_host_arch());
     welcome.metadata.capabilities.supports_exec = REX_TRUE;
-    welcome.metadata.capabilities.supports_apply_patch = REX_FALSE;
+    welcome.metadata.capabilities.supports_apply_patch = REX_TRUE;
     welcome.metadata.capabilities.supports_pty = REX_FALSE;
     welcome.metadata.capabilities.supports_port_forward = REX_FALSE;
     welcome.metadata.capabilities.supports_file_tools = REX_TRUE;
@@ -966,7 +966,8 @@ process_stream_input(daemon_state *daemon, link_state *link, exec_stream *stream
                     if (result != REX_OK)
                         return result;
                 } else if (kind == REX_MSG_FILE_READ_REQUEST || kind == REX_MSG_FILE_WRITE_START
-                           || kind == REX_MSG_FILE_EDIT_REQUEST) {
+                           || kind == REX_MSG_FILE_EDIT_REQUEST
+                           || kind == REX_MSG_PATCH_APPLY_REQUEST) {
                     result = reverse_file_open(daemon, link, stream, kind, body, err);
                     if (result != REX_OK)
                         return result;

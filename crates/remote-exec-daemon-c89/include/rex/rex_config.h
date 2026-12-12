@@ -43,6 +43,7 @@ typedef struct {
     char allowed_brokers[256];
     rex_bool allowed_brokers_set;
     rex_u32 max_envelope_bytes;
+    rex_bool allow_apply_patch;
     rex_log_level log_level;
 } rex_config;
 

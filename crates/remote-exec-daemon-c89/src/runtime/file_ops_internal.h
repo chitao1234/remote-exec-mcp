@@ -8,7 +8,8 @@
 typedef enum {
     FILE_READ,
     FILE_WRITE,
-    FILE_EDIT
+    FILE_EDIT,
+    FILE_PATCH
 } file_kind;
 typedef enum {
     FILE_PREPARE,
@@ -19,6 +20,7 @@ typedef enum {
     FILE_EDIT_MATCH,
     FILE_EDIT_OUTPUT,
     FILE_EDIT_VALIDATE,
+    FILE_PHASE_PATCH,
     FILE_TERMINAL
 } file_phase;
 
@@ -34,6 +36,7 @@ struct rex_file_op {
     file_phase phase;
     char *path;
     rex_fs_file *file;
+    struct rex_patch_op *patch;
     rex_file_failure failure;
     rex_bool failed;
     rex_bool terminal;

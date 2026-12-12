@@ -35,9 +35,21 @@ Configuration: `config/daemon-c89.example.ini`.
 
 ## Scope
 
-Reverse and direct modes, exec with replay/resume, file transfer, and the read,
-write, and edit file tools. Plain TCP.
-No TLS, PTY, forwarding, apply_patch, transcript, or sandbox.
+Reverse and direct modes, exec with replay/resume, file transfer, the read,
+write, and edit file tools, and apply_patch. Plain TCP.
+No TLS, PTY, forwarding, transcript, or sandbox.
+
+`apply_patch` accepts the Codex patch format (add, delete, update, move, hunk
+context, and `*** End of File`). It is enabled by default and can be disabled
+with `allow_apply_patch = false`. Patch input is bounded by
+`max_envelope_bytes` (1 MiB by default) and by a 4 MiB hard limit; each target
+file is bounded to 4 MiB. Line matching supports exact, right-trimmed, and
+trimmed comparisons; Unicode-normalized matching is not implemented. Patch
+actions are applied in order, earlier updates remain after a later failure, and
+the error carries the updated paths. Add and move create missing parent
+directories. An explicit `encoding` applies to every file in the patch; the
+default is strict UTF-8 with no detection. Files without a final newline are
+normalized to end with one when patched, matching the host patch engine.
 
 File tools use UTF-8 for requests and replies. The optional `encoding` field
 selects the file's source encoding for read, output encoding for write, and both

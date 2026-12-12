@@ -4604,6 +4604,587 @@ done:
     return ok;
 }
 
+static int peer_patch_encoded(
+    peer *self,
+    const char *patch_text,
+    const char *encoding,
+    const char *expected_output,
+    const char *expected_error
+)
+{
+    rex_wire_PatchApplyRequest request;
+    rex_wire_PatchApplyResponse response;
+    rex_u32 stream = 0U;
+    rex_buf body;
+    rex_arena arena;
+    int ok = 0;
+
+    memset(&request, 0, sizeof(request));
+    request.patch = str_of(patch_text);
+    if (encoding != NULL) {
+        request.has_encoding = REX_TRUE;
+        request.encoding = str_of(encoding);
+    }
+    rex_buf_init(&body);
+    rex_arena_init(&arena);
+    if (!peer_open_stream(self, &stream))
+        goto done;
+    if (!CHECK_INT(
+            self,
+            "encode patch apply",
+            REX_OK,
+            rex_wire_PatchApplyRequest_write(&body, &request, self->protocol_minor, NULL)
+        )
+        || !peer_send(self, stream, REX_MSG_PATCH_APPLY_REQUEST, &body)
+        || !peer_finish(self, stream))
+        goto done;
+    if (expected_error != NULL) {
+        char code[PEER_MAX_ID];
+
+        ok = read_error_code(self, stream, code, sizeof(code))
+             && CHECK_TEXT(self, "patch rejection", expected_error, code);
+    } else if (peer_file_reply(self, stream, REX_MSG_PATCH_APPLY_RESPONSE, &body)) {
+        rex_buf text;
+
+        memset(&response, 0, sizeof(response));
+        text.base = text.data = (rex_u8 *)response.output.data;
+        text.len = text.cap = response.output.len;
+        ok = CHECK_INT(
+                 self,
+                 "decode patch apply",
+                 REX_OK,
+                 rex_wire_PatchApplyResponse_decode(
+                     view_of(body.data, body.len),
+                     &response,
+                     &arena,
+                     self->protocol_minor,
+                     NULL
+                 )
+             )
+             && CHECK_INT(self, "patch output present", 1, response.output.len != 0U);
+        if (ok) {
+            text.base = text.data = (rex_u8 *)response.output.data;
+            text.len = text.cap = response.output.len;
+            ok = CHECK_CONTAINS(self, "patch output", &text, expected_output);
+        }
+    }
+    if (ok)
+        ok = read_stream_close(self, stream, PEER_EXEC_TIMEOUT_MS);
+
+done:
+    rex_arena_reset(&arena);
+    rex_buf_free(&body);
+    return ok;
+}
+
+static int peer_patch(
+    peer *self,
+    const char *patch_text,
+    const char *expected_output,
+    const char *expected_error
+)
+{
+    return peer_patch_encoded(self, patch_text, NULL, expected_output, expected_error);
+}
+
+static void test_patch(peer *self)
+{
+    char path[PEER_PATH_BYTES];
+    char patch[PEER_PATH_BYTES * 3U];
+    FILE *file;
+
+    if (!case_path(
+            self,
+            self->request_workdir,
+            "PATCH.TXT",
+            self->environment.os2 ? '\\' : '/',
+            path,
+            sizeof(path)
+        ))
+        return;
+    remove(path);
+    snprintf(
+        patch,
+        sizeof(patch),
+        "*** Begin Patch\n*** Add File: %s\n+one\n+two\n*** End Patch\n",
+        path
+    );
+    if (!peer_patch(self, patch, "A ", NULL))
+        goto done;
+    (void)peer_file_read(
+        self,
+        path,
+        0U,
+        10U,
+        "1: one\n2: two\n\n(EOF reached, file has 2 lines)",
+        2U,
+        REX_TRUE,
+        2U
+    );
+    snprintf(
+        patch,
+        sizeof(patch),
+        "*** Begin Patch\n*** Update File: %s\n@@\n-one\n+ONE\n*** End Patch\n",
+        path
+    );
+    if (!peer_patch(self, patch, "M ", NULL))
+        goto done;
+    (void)peer_file_read(
+        self,
+        path,
+        0U,
+        10U,
+        "1: ONE\n2: two\n\n(EOF reached, file has 2 lines)",
+        2U,
+        REX_TRUE,
+        2U
+    );
+    {
+        char moved[PEER_PATH_BYTES];
+
+        if (!case_path(
+                self,
+                self->request_workdir,
+                "PATCH-MOVED.TXT",
+                self->environment.os2 ? '\\' : '/',
+                moved,
+                sizeof(moved)
+            ))
+            goto done;
+        remove(moved);
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Update File: %s\n*** Move to: %s\n@@\n-ONE\n+ONE\n*** End "
+            "Patch\n",
+            path,
+            moved
+        );
+        if (!peer_patch(self, patch, "M ", NULL))
+            goto done;
+        (void)peer_file_read(
+            self,
+            moved,
+            0U,
+            10U,
+            "1: ONE\n2: two\n\n(EOF reached, file has 2 lines)",
+            2U,
+            REX_TRUE,
+            2U
+        );
+        file = fopen(path, "rb");
+        CHECK_INT(self, "patch move removed source", 1, file == NULL);
+        if (file != NULL)
+            fclose(file);
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Delete File: %s\n*** End Patch\n",
+            moved
+        );
+        if (!peer_patch(self, patch, "D ", NULL))
+            goto done;
+        remove(moved);
+    }
+    {
+        char context_path[PEER_PATH_BYTES];
+
+        if (!case_path(
+                self,
+                self->request_workdir,
+                "PATCH-CTX.TXT",
+                self->environment.os2 ? '\\' : '/',
+                context_path,
+                sizeof(context_path)
+            ))
+            goto done;
+        remove(context_path);
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Add File: %s\n+alpha\n+beta\n+gamma\n*** End Patch\n",
+            context_path
+        );
+        if (!peer_patch(self, patch, "A ", NULL))
+            goto done;
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Update File: %s\n@@ beta\n beta\n-gamma\n+delta\n*** End Patch\n",
+            context_path
+        );
+        if (!peer_patch(self, patch, "M ", NULL))
+            goto done;
+        (void)peer_file_read(
+            self,
+            context_path,
+            0U,
+            10U,
+            "1: alpha\n2: beta\n3: delta\n\n(EOF reached, file has 3 lines)",
+            3U,
+            REX_TRUE,
+            3U
+        );
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Delete File: %s\n*** End Patch\n",
+            context_path
+        );
+        if (!peer_patch(self, patch, "D ", NULL))
+            goto done;
+        remove(context_path);
+    }
+    {
+        char crlf_path[PEER_PATH_BYTES];
+        static const char crlf_before[] = "one\r\ntwo\r\n";
+        static const char crlf_after[] = "ONE\r\ntwo\r\n";
+
+        if (!case_path(
+                self,
+                self->request_workdir,
+                "PATCH-CRLF.TXT",
+                self->environment.os2 ? '\\' : '/',
+                crlf_path,
+                sizeof(crlf_path)
+            ))
+            goto done;
+        remove(crlf_path);
+        if (!peer_file_write(
+                self,
+                crlf_path,
+                view_of(crlf_before, sizeof(crlf_before) - 1U),
+                REX_TRUE,
+                2U
+            ))
+            goto done;
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Update File: %s\n@@\n-one\n+ONE\n*** End Patch\n",
+            crlf_path
+        );
+        if (!peer_patch(self, patch, "M ", NULL))
+            goto done;
+        {
+            FILE *raw = fopen(crlf_path, "rb");
+            char bytes[64];
+            size_t got = raw != NULL ? fread(bytes, 1U, sizeof(bytes), raw) : 0U;
+
+            if (raw != NULL)
+                fclose(raw);
+            CHECK_INT(self, "patch crlf length", (long)(sizeof(crlf_after) - 1U), (long)got);
+            CHECK_INT(
+                self,
+                "patch crlf bytes",
+                0,
+                got == sizeof(crlf_after) - 1U ? memcmp(bytes, crlf_after, sizeof(crlf_after) - 1U)
+                                               : -1
+            );
+        }
+        remove(crlf_path);
+    }
+    {
+        char eof_path[PEER_PATH_BYTES];
+        static const char eof_before[] = "alpha\nbeta";
+        static const char eof_after[] = "alpha\nBETA\n";
+
+        if (!case_path(
+                self,
+                self->request_workdir,
+                "PATCH-EOF.TXT",
+                self->environment.os2 ? '\\' : '/',
+                eof_path,
+                sizeof(eof_path)
+            ))
+            goto done;
+        remove(eof_path);
+        if (!peer_file_write(
+                self,
+                eof_path,
+                view_of(eof_before, sizeof(eof_before) - 1U),
+                REX_TRUE,
+                2U
+            ))
+            goto done;
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Update File: %s\n@@\n-beta\n+BETA\n*** End of File\n*** End "
+            "Patch\n",
+            eof_path
+        );
+        if (!peer_patch(self, patch, "M ", NULL))
+            goto done;
+        {
+            FILE *raw = fopen(eof_path, "rb");
+            char bytes[64];
+            size_t got = raw != NULL ? fread(bytes, 1U, sizeof(bytes), raw) : 0U;
+
+            if (raw != NULL)
+                fclose(raw);
+            CHECK_INT(self, "patch eof length", (long)(sizeof(eof_after) - 1U), (long)got);
+            CHECK_INT(
+                self,
+                "patch eof bytes",
+                0,
+                got == sizeof(eof_after) - 1U ? memcmp(bytes, eof_after, sizeof(eof_after) - 1U)
+                                              : -1
+            );
+        }
+        remove(eof_path);
+    }
+    {
+        char encoded_path[PEER_PATH_BYTES];
+        static const char encoded_after[] = "caf\xe9\n";
+
+        if (!case_path(
+                self,
+                self->request_workdir,
+                "PATCH-ENCODED.TXT",
+                self->environment.os2 ? '\\' : '/',
+                encoded_path,
+                sizeof(encoded_path)
+            ))
+            goto done;
+        remove(encoded_path);
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Add File: %s\n+caf\xc3\xa9\n*** End Patch\n",
+            encoded_path
+        );
+        if (!peer_patch_encoded(self, patch, "windows-1252", "A ", NULL))
+            goto done;
+        {
+            FILE *raw = fopen(encoded_path, "rb");
+            char bytes[64];
+            size_t got = raw != NULL ? fread(bytes, 1U, sizeof(bytes), raw) : 0U;
+
+            if (raw != NULL)
+                fclose(raw);
+            CHECK_INT(self, "patch encoded length", (long)(sizeof(encoded_after) - 1U), (long)got);
+            CHECK_INT(
+                self,
+                "patch encoded bytes",
+                0,
+                got == sizeof(encoded_after) - 1U
+                    ? memcmp(bytes, encoded_after, sizeof(encoded_after) - 1U)
+                    : -1
+            );
+        }
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Delete File: %s\n*** End Patch\n",
+            encoded_path
+        );
+        if (!peer_patch(self, patch, "D ", NULL))
+            goto done;
+        remove(encoded_path);
+    }
+    {
+        char insert_path[PEER_PATH_BYTES];
+
+        if (!case_path(
+                self,
+                self->request_workdir,
+                "PATCH-INSERT.TXT",
+                self->environment.os2 ? '\\' : '/',
+                insert_path,
+                sizeof(insert_path)
+            ))
+            goto done;
+        remove(insert_path);
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Add File: %s\n+a\n+b\n*** End Patch\n",
+            insert_path
+        );
+        if (!peer_patch(self, patch, "A ", NULL))
+            goto done;
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Update File: %s\n@@\n+new\n*** End Patch\n",
+            insert_path
+        );
+        if (!peer_patch(self, patch, "M ", NULL))
+            goto done;
+        (void)peer_file_read(
+            self,
+            insert_path,
+            0U,
+            10U,
+            "1: a\n2: b\n3: new\n\n(EOF reached, file has 3 lines)",
+            3U,
+            REX_TRUE,
+            3U
+        );
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Delete File: %s\n*** End Patch\n",
+            insert_path
+        );
+        if (!peer_patch(self, patch, "D ", NULL))
+            goto done;
+        remove(insert_path);
+    }
+    {
+        char multi_path[PEER_PATH_BYTES];
+
+        if (!case_path(
+                self,
+                self->request_workdir,
+                "PATCH-MULTI.TXT",
+                self->environment.os2 ? '\\' : '/',
+                multi_path,
+                sizeof(multi_path)
+            ))
+            goto done;
+        remove(multi_path);
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Add File: %s\n+a\n+b\n+c\n+d\n*** End Patch\n",
+            multi_path
+        );
+        if (!peer_patch(self, patch, "A ", NULL))
+            goto done;
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Update File: %s\n@@\n-a\n+A\n@@\n-c\n+C\n*** End Patch\n",
+            multi_path
+        );
+        if (!peer_patch(self, patch, "M ", NULL))
+            goto done;
+        (void)peer_file_read(
+            self,
+            multi_path,
+            0U,
+            10U,
+            "1: A\n2: b\n3: C\n4: d\n\n(EOF reached, file has 4 lines)",
+            4U,
+            REX_TRUE,
+            4U
+        );
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Delete File: %s\n*** End Patch\n",
+            multi_path
+        );
+        if (!peer_patch(self, patch, "D ", NULL))
+            goto done;
+        remove(multi_path);
+    }
+    {
+        char first[PEER_PATH_BYTES];
+        char missing[PEER_PATH_BYTES];
+
+        if (!case_path(
+                self,
+                self->request_workdir,
+                "PATCH-PARTIAL.TXT",
+                self->environment.os2 ? '\\' : '/',
+                first,
+                sizeof(first)
+            )
+            || !case_path(
+                self,
+                self->request_workdir,
+                "PATCH-MISSING.TXT",
+                self->environment.os2 ? '\\' : '/',
+                missing,
+                sizeof(missing)
+            ))
+            goto done;
+        remove(first);
+        remove(missing);
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Add File: %s\n+kept\n*** Update File: "
+            "%s\n@@\n-missing\n+new\n*** End Patch\n",
+            first,
+            missing
+        );
+        if (!peer_patch(self, patch, "", "file_read_failed"))
+            goto done;
+        (void)peer_file_read(
+            self,
+            first,
+            0U,
+            10U,
+            "1: kept\n\n(EOF reached, file has 1 lines)",
+            1U,
+            REX_TRUE,
+            1U
+        );
+        remove(first);
+        remove(missing);
+    }
+    {
+        char nested[PEER_PATH_BYTES];
+        char parent[PEER_PATH_BYTES];
+        char parent_name[PEER_PATH_BYTES];
+
+        if (!case_path(
+                self,
+                self->request_workdir,
+                "PATCHDIR",
+                self->environment.os2 ? '\\' : '/',
+                parent,
+                sizeof(parent)
+            )
+            || !build_path(
+                parent,
+                "NESTED.TXT",
+                self->environment.os2 ? '\\' : '/',
+                nested,
+                sizeof(nested)
+            ))
+            goto done;
+        snprintf(parent_name, sizeof(parent_name), "%s", parent);
+        remove(nested);
+        rmdir(parent_name);
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Add File: %s\n+nested\n*** End Patch\n",
+            nested
+        );
+        if (!peer_patch(self, patch, "A ", NULL))
+            goto done;
+        (void)peer_file_read(
+            self,
+            nested,
+            0U,
+            10U,
+            "1: nested\n\n(EOF reached, file has 1 lines)",
+            1U,
+            REX_TRUE,
+            1U
+        );
+        snprintf(
+            patch,
+            sizeof(patch),
+            "*** Begin Patch\n*** Delete File: %s\n*** End Patch\n",
+            nested
+        );
+        if (!peer_patch(self, patch, "D ", NULL))
+            goto done;
+        remove(nested);
+        rmdir(parent_name);
+    }
+
+done:
+    remove(path);
+}
+
 static void test_file_tools(peer *self)
 {
     static const char original[] = "alpha\nrepeat repeat\n";
@@ -8082,6 +8663,7 @@ static const peer_case peer_cases[] = {
     {"release running child", test_release_running_child},
     {"fs case equal", test_fs_case_equal},
     {"file tools", test_file_tools},
+    {"patch", test_patch},
     {"file upload credit", test_file_upload_credit},
     {"transfer malformed open", test_transfer_malformed_open},
     {"transfer destination error partial", test_transfer_destination_error_partial},

@@ -650,7 +650,7 @@ async fn c89_resumes_exec_after_transport_reconnect() {
 #[ignore = "requires the built C89 POSIX daemon"]
 async fn c89_exec_rejects_non_pty_data_input() {
     let deployment = Deployment::spawn().await;
-    let started = deployment.exec("read line; printf done", 250).await;
+    let started = deployment.exec("sleep 30", 250).await;
     assert_eq!(started["status"], "running", "{started}");
     let session_id = started["session_id"]
         .as_str()
@@ -672,6 +672,53 @@ async fn c89_exec_rejects_non_pty_data_input() {
         "{}",
         result.text_output()
     );
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_reverse_apply_patch_workflow() {
+    let deployment = Deployment::spawn().await;
+    let path = deployment._tempdir.path().join("c89-patch.txt");
+    let patch = format!(
+        "*** Begin Patch\n*** Add File: {}\n+hello\n*** End Patch\n",
+        path.display()
+    );
+    let added = deployment
+        .broker
+        .call_tool("apply_patch", &json!({"target": TARGET, "input": patch}))
+        .await
+        .expect("apply_patch add");
+    assert!(!added.is_error, "{}", added.text_output());
+    assert!(
+        added.text_output().contains("A "),
+        "{}",
+        added.text_output()
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\n");
+
+    let patch = format!(
+        "*** Begin Patch\n*** Update File: {}\n@@\n-hello\n+world\n*** End Patch\n",
+        path.display()
+    );
+    let updated = deployment
+        .broker
+        .call_tool("apply_patch", &json!({"target": TARGET, "input": patch}))
+        .await
+        .expect("apply_patch update");
+    assert!(!updated.is_error, "{}", updated.text_output());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "world\n");
+
+    let patch = format!(
+        "*** Begin Patch\n*** Delete File: {}\n*** End Patch\n",
+        path.display()
+    );
+    let deleted = deployment
+        .broker
+        .call_tool("apply_patch", &json!({"target": TARGET, "input": patch}))
+        .await
+        .expect("apply_patch delete");
+    assert!(!deleted.is_error, "{}", deleted.text_output());
+    assert!(!path.exists());
 }
 
 #[tokio::test]

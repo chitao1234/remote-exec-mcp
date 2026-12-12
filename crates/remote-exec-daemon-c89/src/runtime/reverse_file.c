@@ -1,5 +1,6 @@
 #include "reverse_file_internal.h"
 #include "reverse_link_internal.h"
+#include "patch_internal.h"
 #include "rex/rex_file_ops.h"
 #include "rex/rex_time_raw.h"
 
@@ -99,6 +100,20 @@ rex_result reverse_file_open(
                 &request->operation,
                 &open,
                 daemon->core->config.workdir,
+                err
+            );
+    } else if (kind == REX_MSG_PATCH_APPLY_REQUEST) {
+        rex_wire_PatchApplyRequest open;
+
+        result =
+            rex_wire_PatchApplyRequest_decode(body, &open, &link->arena, link->protocol_minor, err);
+        if (result == REX_OK)
+            result = rex_file_op_patch_open(
+                &request->operation,
+                &open,
+                daemon->core->config.workdir,
+                daemon->core->config.max_envelope_bytes,
+                daemon->core->config.allow_apply_patch,
                 err
             );
     } else {
@@ -398,7 +413,10 @@ file_terminal(daemon_state *daemon, link_state *link, reverse_file_request *requ
             reply.system.has_os_code = failure->cause.native != 0;
             reply.system.os_code = failure->cause.native;
         }
-        result = build_error_details(failure, &details, err);
+        if (request->kind == REX_MSG_PATCH_APPLY_REQUEST)
+            result = patch_build_error_details(request->operation, &details, err);
+        else
+            result = build_error_details(failure, &details, err);
         if (result != REX_OK)
             return result;
         reply.details.data = details.data;
@@ -426,6 +444,27 @@ file_terminal(daemon_state *daemon, link_state *link, reverse_file_request *requ
             result = rex_wire_FileWriteResponse_write(
                 &request->output,
                 reply,
+                link->protocol_minor,
+                err
+            );
+    } else if (request->kind == REX_MSG_PATCH_APPLY_REQUEST) {
+        const rex_wire_PatchApplyResponse *source = rex_file_op_patch_result(request->operation);
+        rex_wire_PatchApplyResponse reply;
+
+        if (source == NULL) {
+            rex_error_set(err, REX_ERR_INTERNAL, "patch result is missing");
+            return REX_ERR_INTERNAL;
+        }
+        reply = *source;
+        reply.has_daemon_instance_id = REX_TRUE;
+        reply.daemon_instance_id = str_of(daemon->instance_text);
+        request->output_kind = REX_MSG_PATCH_APPLY_RESPONSE;
+        size = rex_wire_PatchApplyResponse_size(&reply, link->protocol_minor);
+        result = reverse_link_begin_message(&request->output, size, err);
+        if (result == REX_OK)
+            result = rex_wire_PatchApplyResponse_write(
+                &request->output,
+                &reply,
                 link->protocol_minor,
                 err
             );
