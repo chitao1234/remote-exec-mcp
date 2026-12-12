@@ -155,23 +155,58 @@ static rex_result drain_transport(daemon_state *daemon, link_state *link, rex_u3
     return REX_OK;
 }
 
-rex_result
-reverse_link_step(daemon_state *daemon, link_state *link, reverse_step *step, rex_error *err)
+static rex_result reverse_link_io(
+    daemon_state *daemon,
+    link_state *link,
+    rex_bool *made_progress,
+    rex_bool *peer_closed,
+    rex_error *err
+)
 {
     rex_bool got_input = REX_FALSE;
-    rex_bool peer_closed = REX_FALSE;
-    rex_bool made_progress = REX_FALSE;
     rex_bool progress;
-    rex_time now;
     unsigned processed = 0U;
     rex_result result;
 
-    step->action = REVERSE_STEP_PROGRESS;
-    step->wait_ms = 0U;
-    if (rex_stop_requested()) {
-        step->action = REVERSE_STEP_CLOSED;
+    *made_progress = REX_FALSE;
+    *peer_closed = REX_FALSE;
+    result = reverse_link_pump(daemon, link, &progress, err);
+    if (result != REX_OK)
+        return result;
+    *made_progress |= progress;
+    result = reverse_link_process_yamux_events(daemon, link, &processed, err);
+    if (result != REX_OK)
+        return result;
+    if (processed != 0U)
+        *made_progress = REX_TRUE;
+    if (processed == REVERSE_EVENT_BUDGET) {
+        *made_progress = REX_TRUE;
         return REX_OK;
     }
+    result = reverse_transport_poll(link, 0U, &got_input, peer_closed, err);
+    if (result != REX_OK)
+        return result;
+    if (*peer_closed)
+        return REX_OK;
+    if (got_input) {
+        *made_progress = REX_TRUE;
+        return REX_OK;
+    }
+    result = reverse_link_pump(daemon, link, &progress, err);
+    if (result != REX_OK)
+        return result;
+    *made_progress |= progress;
+    return REX_OK;
+}
+
+static rex_result
+reverse_daemon_step(daemon_state *daemon, link_state *link, rex_bool *made_progress, rex_error *err)
+{
+    rex_bool progress;
+    rex_time now;
+    rex_result result;
+
+    *made_progress = REX_FALSE;
     result = reverse_exec_process_port_events(daemon, err);
     if (result != REX_OK)
         return result;
@@ -188,38 +223,43 @@ reverse_link_step(daemon_state *daemon, link_state *link, reverse_step *step, re
     result = reverse_exec_flush_sessions(daemon, &progress, err);
     if (result != REX_OK)
         return result;
-    made_progress |= progress;
+    *made_progress |= progress;
     result = reverse_file_flush(daemon, link, &progress, err);
     if (result != REX_OK)
         return result;
-    made_progress |= progress;
+    *made_progress |= progress;
     result = reverse_transfer_flush(daemon, link, &progress, err);
     if (result != REX_OK)
         return result;
-    made_progress |= progress;
-    result = reverse_link_pump(daemon, link, &progress, err);
-    if (result != REX_OK)
-        return result;
-    made_progress |= progress;
-    result = reverse_link_process_yamux_events(daemon, link, &processed, err);
-    if (result != REX_OK)
-        return result;
-    made_progress |= processed != 0U;
-    if (processed == REVERSE_EVENT_BUDGET)
+    *made_progress |= progress;
+    return REX_OK;
+}
+
+rex_result
+reverse_link_step(daemon_state *daemon, link_state *link, reverse_step *step, rex_error *err)
+{
+    rex_bool peer_closed = REX_FALSE;
+    rex_bool made_progress = REX_FALSE;
+    rex_bool io_progress;
+    rex_result result;
+
+    step->action = REVERSE_STEP_PROGRESS;
+    step->wait_ms = 0U;
+    if (rex_stop_requested()) {
+        step->action = REVERSE_STEP_CLOSED;
         return REX_OK;
-    result = reverse_transport_poll(link, 0U, &got_input, &peer_closed, err);
+    }
+    result = reverse_daemon_step(daemon, link, &made_progress, err);
     if (result != REX_OK)
         return result;
+    result = reverse_link_io(daemon, link, &io_progress, &peer_closed, err);
+    if (result != REX_OK)
+        return result;
+    made_progress |= io_progress;
     if (peer_closed) {
         step->action = REVERSE_STEP_CLOSED;
         return REX_OK;
     }
-    if (got_input)
-        return REX_OK;
-    result = reverse_link_pump(daemon, link, &progress, err);
-    if (result != REX_OK)
-        return result;
-    made_progress |= progress;
     if (made_progress)
         return REX_OK;
     step->action = reverse_link_needs_socket_input(daemon, link) ? REVERSE_STEP_WAIT_NETWORK
@@ -423,61 +463,30 @@ rex_result reverse_direct_process_link(
     rex_bool *lost
 )
 {
-    rex_bool got_input = REX_FALSE;
     rex_bool peer_closed = REX_FALSE;
-    rex_bool step_progress;
-    unsigned processed = 0U;
     rex_error link_error;
     rex_result result;
 
     *made_progress = REX_FALSE;
     *lost = REX_FALSE;
     rex_error_clear(&link_error);
-    result = reverse_link_pump(daemon, link, &step_progress, &link_error);
-    if (result != REX_OK)
-        goto failed;
-    *made_progress |= step_progress;
-    result = reverse_link_process_yamux_events(daemon, link, &processed, &link_error);
-    if (result != REX_OK)
-        goto failed;
-    if (processed != 0U)
-        *made_progress = REX_TRUE;
-    if (processed == REVERSE_EVENT_BUDGET) {
-        *made_progress = REX_TRUE;
-        return REX_OK;
-    }
-    result = reverse_transport_poll(link, 0U, &got_input, &peer_closed, &link_error);
-    if (result != REX_OK)
-        goto failed;
-    if (peer_closed) {
+    result = reverse_link_io(daemon, link, made_progress, &peer_closed, &link_error);
+    if (result == REX_ERR_INTERRUPTED)
+        return result;
+    if (result != REX_OK) {
+        rex_log_line line;
+
         *lost = REX_TRUE;
-        return REX_OK;
+        rex_log_begin(&line, REX_LOG_WARN, "direct", "link transport failed");
+        rex_log_str(&line, "connection", reverse_link_connection(link));
+        rex_log_result(&line, result);
+        rex_log_str(&line, "message", link_error.message);
+        rex_log_flush(&line);
+        return result;
     }
-    if (got_input) {
-        *made_progress = REX_TRUE;
-        return REX_OK;
-    }
-    result = reverse_link_pump(daemon, link, &step_progress, &link_error);
-    if (result != REX_OK)
-        goto failed;
-    *made_progress |= step_progress;
+    if (peer_closed)
+        *lost = REX_TRUE;
     return REX_OK;
-
-failed: {
-    rex_log_line line;
-
-    if (result == REX_ERR_INTERRUPTED) {
-        *lost = REX_FALSE;
-        return REX_ERR_INTERRUPTED;
-    }
-    rex_log_begin(&line, REX_LOG_WARN, "direct", "link transport failed");
-    rex_log_str(&line, "connection", reverse_link_connection(link));
-    rex_log_result(&line, result);
-    rex_log_str(&line, "message", link_error.message);
-    rex_log_flush(&line);
-}
-    *lost = REX_TRUE;
-    return result;
 }
 
 rex_result reverse_process_direct_candidate(daemon_state *daemon, rex_bool *made_progress)
@@ -612,28 +621,7 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         if (result != REX_OK)
             break;
 
-        result = reverse_exec_process_port_events(&daemon, err);
-        if (result != REX_OK)
-            break;
-        now = rex_time_now();
-        result = reverse_link_expire_timers(&daemon, daemon.links.active, now, err);
-        if (result != REX_OK)
-            break;
-        result = reverse_exec_expire_sessions(&daemon, now, err);
-        if (result != REX_OK)
-            break;
-        result = reverse_link_flush_replies(daemon.links.active, err);
-        if (result != REX_OK)
-            break;
-        result = reverse_exec_flush_sessions(&daemon, &step_progress, err);
-        if (result != REX_OK)
-            break;
-        made_progress |= step_progress;
-        result = reverse_file_flush(&daemon, daemon.links.active, &step_progress, err);
-        if (result != REX_OK)
-            break;
-        made_progress |= step_progress;
-        result = reverse_transfer_flush(&daemon, daemon.links.active, &step_progress, err);
+        result = reverse_daemon_step(&daemon, daemon.links.active, &step_progress, err);
         if (result != REX_OK)
             break;
         made_progress |= step_progress;
