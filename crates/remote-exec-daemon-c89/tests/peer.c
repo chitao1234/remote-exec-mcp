@@ -111,7 +111,6 @@ typedef struct {
     int os2;
     const char *shell;
     const char *long_command;
-    char long_command_storage[PEER_PATH_BYTES + 32U];
     char self_command[PEER_PATH_BYTES];
     char daemon_command[PEER_PATH_BYTES];
 } peer_environment;
@@ -805,7 +804,8 @@ static int peer_events(peer *self)
 /* 1 = input processed, 0 = timeout, -1 = connection closed or failed. */
 static int peer_pump(peer *self, rex_u32 timeout_ms)
 {
-    rex_u8 buffer[PEER_READ_BYTES];
+    /* Pumps are serialized by the single-threaded test driver. */
+    static rex_u8 buffer[PEER_READ_BYTES];
     rex_size got = 0U;
     rex_result result;
 
@@ -4185,9 +4185,9 @@ static void test_direct_retention(peer *self)
 
 static void test_direct_rotation(peer *self)
 {
-    /* These connections are sequential. Reuse their storage so nested I/O
-       fits the OS/2 main stack, including its receive buffer. */
-    peer connection;
+    /* These connections are sequential. Keep the reused record off the
+       OS/2 main stack; the test driver is single-threaded. */
+    static peer connection;
     char connection_id[PEER_MAX_ID];
     char foreign_connection_id[PEER_MAX_ID];
     char command[PEER_PATH_BYTES * 2U];
@@ -8189,7 +8189,10 @@ static int run_stop_self(void)
 
 static int program_main(int argc, char **argv)
 {
-    peer self;
+    /* The peer records are large; keep them in BSS rather than the small
+       OS/2 main stack. This driver runs one session per process. */
+    static peer self;
+    static char long_command_storage[PEER_PATH_BYTES + 32U];
     char directory[PEER_PATH_BYTES];
     char temp[PEER_PATH_BYTES];
     char daemon_name[64];
@@ -8312,12 +8315,12 @@ static int program_main(int argc, char **argv)
         return 1;
     }
     snprintf(
-        self.environment.long_command_storage,
-        sizeof(self.environment.long_command_storage),
+        long_command_storage,
+        sizeof(long_command_storage),
         "%s --sleep 30000",
         self.environment.self_command
     );
-    self.environment.long_command = self.environment.long_command_storage;
+    self.environment.long_command = long_command_storage;
     snprintf(
         daemon_name,
         sizeof(daemon_name),
