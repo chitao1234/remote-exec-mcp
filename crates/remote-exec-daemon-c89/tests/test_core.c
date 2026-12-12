@@ -146,6 +146,7 @@ static void test_buf_consume(void)
     rex_buf buf;
 
     rex_buf_init(&buf);
+    CHECK(rex_buf_reserve(&buf, 8U, NULL) == REX_OK);
     CHECK(rex_buf_append(&buf, "abcdef", 6U, NULL) == REX_OK);
     rex_buf_consume(&buf, 2U);
     CHECK(buf.len == 4U);

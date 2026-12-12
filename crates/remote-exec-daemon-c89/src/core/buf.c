@@ -79,6 +79,12 @@ rex_result rex_buf_append(rex_buf *buf, const void *data, rex_size len, rex_erro
         rex_error_set(err, REX_ERR_NOMEM, "buffer length overflow");
         return REX_ERR_NOMEM;
     }
+    /* Message writers reserve their encoded size up front. */
+    if (buf->data == buf->base && buf->len <= buf->cap && len <= buf->cap - buf->len) {
+        memcpy(buf->data + buf->len, data, len);
+        buf->len += len;
+        return REX_OK;
+    }
     result = rex_buf_reserve(buf, buf->len + len, err);
     if (result != REX_OK)
         return result;

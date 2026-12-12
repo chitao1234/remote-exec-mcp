@@ -223,6 +223,7 @@ rex_result rex_uvarint_decode(rex_view bytes, rex_u64 *out, rex_error *err)
 rex_size rex_uvarint_size(rex_u64 value)
 {
     rex_size size = 1U;
+
     while (value >= 0x80U) {
         ++size;
         value >>= 7U;
