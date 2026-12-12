@@ -107,8 +107,12 @@ int reverse_exec_state_has_terminal(const reverse_exec_state *state);
 int reverse_exec_state_is_retiring(const reverse_exec_state *state);
 void reverse_exec_state_init(reverse_exec_state *state, rex_u32 stream_id);
 void reverse_exec_state_reset_attachment(reverse_exec_state *state, rex_u32 stream_id);
-void reverse_exec_state_takeover(reverse_exec_state *state, rex_u32 stream_id, rex_u64 from_offset);
-void reverse_exec_state_mark_takeover(reverse_exec_state *state);
+void reverse_exec_state_begin_resume(
+    reverse_exec_state *state,
+    rex_u32 stream_id,
+    rex_u64 from_offset
+);
+void reverse_exec_state_mark_in_place(reverse_exec_state *state);
 void reverse_exec_state_mark_detached(reverse_exec_state *state, rex_time now);
 void reverse_exec_state_mark_reattached(reverse_exec_state *state);
 void reverse_exec_state_mark_stopping(reverse_exec_state *state);

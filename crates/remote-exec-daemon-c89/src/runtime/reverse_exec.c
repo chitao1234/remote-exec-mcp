@@ -362,7 +362,7 @@ rex_result reverse_exec_handle_open(
         if (from_offset > view.next_offset)
             from_offset = view.next_offset;
         rex_arena_reset(&link->arena);
-        reverse_exec_state_takeover(&session->state, stream->id, from_offset);
+        reverse_exec_state_begin_resume(&session->state, stream->id, from_offset);
         {
             rex_result submit = rex_source_submit(session->source, from_offset);
 
@@ -517,7 +517,7 @@ rex_result finish_session_retire(
 void reverse_exec_stream_takeover(exec_stream *stream)
 {
     if (stream != NULL && stream->role == REVERSE_STREAM_EXEC && stream->session != NULL)
-        reverse_exec_state_mark_takeover(&stream->session->state);
+        reverse_exec_state_mark_in_place(&stream->session->state);
 }
 
 void reverse_exec_stream_reset(daemon_state *daemon, exec_stream *stream)
@@ -1647,7 +1647,11 @@ void reverse_exec_state_reset_attachment(reverse_exec_state *state, rex_u32 stre
     /* Keep sent_offset on detach: source backpressure follows the last reader. */
 }
 
-void reverse_exec_state_takeover(reverse_exec_state *state, rex_u32 stream_id, rex_u64 from_offset)
+void reverse_exec_state_begin_resume(
+    reverse_exec_state *state,
+    rex_u32 stream_id,
+    rex_u64 from_offset
+)
 {
     reverse_exec_state_reset_attachment(state, stream_id);
     state->attachment.takeover = 1;
@@ -1655,7 +1659,7 @@ void reverse_exec_state_takeover(reverse_exec_state *state, rex_u32 stream_id, r
     state->attachment.sent_offset = from_offset;
 }
 
-void reverse_exec_state_mark_takeover(reverse_exec_state *state)
+void reverse_exec_state_mark_in_place(reverse_exec_state *state)
 {
     state->attachment.takeover = 1;
     state->detached_since = rex_time_from_ms(0U);
