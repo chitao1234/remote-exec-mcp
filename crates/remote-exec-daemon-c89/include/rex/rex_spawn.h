@@ -14,7 +14,6 @@ typedef struct {
     const char *command;
     int login;
     const char *workdir;
-    const char *const *env;
     rex_u32 spawn_timeout_ms;
     /* Required capture source. The native process retains a reference until
        its workers and waiter have stopped accessing it. */
