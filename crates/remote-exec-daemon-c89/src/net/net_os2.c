@@ -23,6 +23,7 @@
 
 struct rex_net {
     int fd;
+    int connecting;
 };
 
 static int net_initialized;
@@ -294,15 +295,12 @@ static rex_result net_set_nonblocking(int fd, rex_error *err)
     return REX_OK;
 }
 
-rex_result
-rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **out, rex_error *err)
+rex_result rex_net_connect_begin(const char *host, rex_u16 port, rex_net **out, rex_error *err)
 {
     rex_net *net;
     struct sockaddr_in address;
     unsigned long parsed;
     int fd;
-    int error = 0;
-    int length;
 
     if (out == NULL || host == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid net connect");
@@ -338,90 +336,95 @@ rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **ou
         free(net);
         return REX_ERR_IO;
     }
-    {
-        int pending = 0;
-
 #if defined(REX_NET_TEST)
-        if (net_test_force_pending)
-            pending = 1;
-        else
+    if (net_test_force_pending) {
+        net->connecting = 1;
+    } else
 #endif
-            if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
-            int code = sock_errno();
+        if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+        int code = sock_errno();
 
-            if (code == SOCEINPROGRESS || code == SOCEWOULDBLOCK)
-                pending = 1;
-            else {
-                net_fail(err, "socket connect failed", code);
-                net_close_fd(fd);
-                free(net);
-                return REX_ERR_IO;
-            }
-        }
-        if (pending) {
-            int ready;
-            int query_result;
-            int query_error = 0;
-            rex_result waited;
-#if defined(REX_NET_TEST)
-            if (net_test_force_so_error_query_failure || net_test_force_so_error_value != 0) {
-                ready = 1;
-                waited = REX_OK;
-            } else if (net_test_force_timeout) {
-                ready = 0;
-                waited = REX_OK;
-            } else
-#endif
-            {
-                waited = wait_fd(fd, 1, timeout_ms, &ready, err);
-            }
-            if (waited != REX_OK) {
-                net_close_fd(fd);
-                free(net);
-                return waited;
-            }
-            if (ready == 0) {
-                net_close_fd(fd);
-                free(net);
-                rex_error_set(err, REX_ERR_TIMEOUT, "socket connect timed out");
-                return REX_ERR_TIMEOUT;
-            }
-            length = (int)sizeof(error);
-#if defined(REX_NET_TEST)
-            if (net_test_force_so_error_query_failure) {
-                query_result = -1;
-                query_error = EINVAL;
-                net_test_force_so_error_query_failure = 0;
-            } else if (net_test_force_so_error_value != 0) {
-                query_result = 0;
-                error = net_test_force_so_error_value;
-                net_test_force_so_error_value = 0;
-            } else
-#endif
-            {
-                query_result = getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&error, &length);
-                if (query_result != 0)
-                    query_error = sock_errno();
-            }
-            if (query_result != 0 || error != 0) {
-                int saved = (error != 0) ? error : query_error;
-
-                net_close_fd(fd);
-                free(net);
-                {
-                    rex_text text;
-                    rex_text_init(&text, net_error_text, sizeof(net_error_text));
-                    (void)rex_text_append(&text, "socket connect failed (error=");
-                    (void)rex_text_append_long(&text, (long)saved);
-                    (void)rex_text_append(&text, ")");
-                }
-                rex_error_set(err, REX_ERR_IO, net_error_text);
-                return REX_ERR_IO;
-            }
+        if (code == SOCEINPROGRESS || code == SOCEWOULDBLOCK) {
+            net->connecting = 1;
+        } else {
+            net_fail(err, "socket connect failed", code);
+            net_close_fd(fd);
+            free(net);
+            return REX_ERR_IO;
         }
     }
     net->fd = fd;
     *out = net;
+    return REX_OK;
+}
+
+rex_result rex_net_connect_finish(rex_net *net, rex_bool *ready, rex_error *err)
+{
+    int error = 0;
+    int length;
+    int writable = 0;
+    rex_result result;
+
+    if (net == NULL || ready == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid net connect finish");
+        return REX_ERR_INVALID;
+    }
+    *ready = REX_FALSE;
+    if (!net->connecting) {
+        *ready = REX_TRUE;
+        return REX_OK;
+    }
+#if defined(REX_NET_TEST)
+    if (net_test_force_timeout)
+        return REX_ERR_TIMEOUT;
+#endif
+#if defined(REX_NET_TEST)
+    if (net_test_force_so_error_query_failure || net_test_force_so_error_value != 0) {
+        writable = 1;
+    } else
+#endif
+    {
+        result = wait_fd(net->fd, 1, 0, &writable, err);
+        if (result != REX_OK)
+            return result;
+        if (!writable)
+            return REX_OK;
+    }
+    {
+        int query_result;
+        int query_error = 0;
+
+        length = (int)sizeof(error);
+#if defined(REX_NET_TEST)
+        if (net_test_force_so_error_query_failure) {
+            query_result = -1;
+            query_error = EINVAL;
+            net_test_force_so_error_query_failure = 0;
+        } else if (net_test_force_so_error_value != 0) {
+            query_result = 0;
+            error = net_test_force_so_error_value;
+            net_test_force_so_error_value = 0;
+        } else
+#endif
+        {
+            query_result = getsockopt(net->fd, SOL_SOCKET, SO_ERROR, (char *)&error, &length);
+            if (query_result != 0)
+                query_error = sock_errno();
+        }
+        if (query_result != 0 || error != 0) {
+            int saved = (error != 0) ? error : query_error;
+            rex_text text;
+
+            rex_text_init(&text, net_error_text, sizeof(net_error_text));
+            (void)rex_text_append(&text, "socket connect failed (error=");
+            (void)rex_text_append_long(&text, (long)saved);
+            (void)rex_text_append(&text, ")");
+            rex_error_set(err, REX_ERR_IO, net_error_text);
+            return REX_ERR_IO;
+        }
+    }
+    net->connecting = 0;
+    *ready = REX_TRUE;
     return REX_OK;
 }
 
@@ -606,6 +609,25 @@ rex_result rex_net_wait_writable(rex_net *net, rex_u32 timeout_ms, rex_error *er
         return waited;
     if (ready == 0) {
         rex_error_set(err, REX_ERR_TIMEOUT, "socket send timed out");
+        return REX_ERR_TIMEOUT;
+    }
+    return REX_OK;
+}
+
+rex_result rex_net_wait_readable(rex_net *net, rex_u32 timeout_ms, rex_error *err)
+{
+    int ready;
+    rex_result waited;
+
+    if (net == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid net socket");
+        return REX_ERR_INVALID;
+    }
+    waited = wait_fd(net->fd, 0, timeout_ms, &ready, err);
+    if (waited != REX_OK)
+        return waited;
+    if (ready == 0) {
+        rex_error_set(err, REX_ERR_TIMEOUT, "socket receive timed out");
         return REX_ERR_TIMEOUT;
     }
     return REX_OK;

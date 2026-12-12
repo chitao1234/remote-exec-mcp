@@ -25,6 +25,7 @@
 #include "reverse_link_internal.h"
 #include "reverse_transfer_internal.h"
 #include "reverse_file_internal.h"
+#include "reverse_startup_internal.h"
 #include "reverse_transport_internal.h"
 #include "reverse_step_internal.h"
 
@@ -154,46 +155,6 @@ static rex_result drain_transport(daemon_state *daemon, link_state *link, rex_u3
     return REX_OK;
 }
 
-static rex_result wait_backoff(daemon_state *daemon, rex_u32 delay_ms, rex_error *err)
-{
-    rex_core *core = daemon->core;
-    rex_time deadline = rex_time_add(rex_time_now(), rex_duration_ms(delay_ms));
-
-    while (!rex_stop_requested()) {
-        rex_time now = rex_time_now();
-        rex_u32 wait_ms;
-        rex_event event;
-        rex_result result;
-
-        if (rex_time_reached(now, deadline))
-            return REX_OK;
-        result = reverse_exec_process_port_events(daemon, err);
-        if (result != REX_OK)
-            return result;
-        result = reverse_exec_expire_sessions(daemon, now, err);
-        if (result != REX_OK)
-            return result;
-        wait_ms = (rex_u32)REX_MIN(
-            rex_duration_value(rex_time_remaining(now, deadline)),
-            (rex_u64)REVERSE_WAIT_IDLE
-        );
-        memset(&event, 0, sizeof(event));
-        {
-            rex_bool has_event = REX_FALSE;
-            rex_result got = rex_loop_wait_event(core->loop, &event, wait_ms, &has_event);
-
-            if (got != REX_OK)
-                return got;
-            if (has_event) {
-                result = reverse_exec_handle_port_event(daemon, &event, err);
-                if (result != REX_OK)
-                    return result;
-            }
-        }
-    }
-    return REX_OK;
-}
-
 rex_result
 reverse_link_step(daemon_state *daemon, link_state *link, reverse_step *step, rex_error *err)
 {
@@ -294,13 +255,6 @@ static rex_result run_link_loop(daemon_state *daemon, link_state *link, rex_erro
     }
 }
 
-static rex_u32 next_backoff(rex_u32 backoff)
-{
-    if (backoff >= REVERSE_RECONNECT_MAX_MS / 2U)
-        return REVERSE_RECONNECT_MAX_MS;
-    return backoff * 2U;
-}
-
 static rex_bool stop_result(rex_core *core, rex_result result)
 {
     if (result == REX_ERR_INTERRUPTED) {
@@ -313,7 +267,7 @@ static rex_bool stop_result(rex_core *core, rex_result result)
 #if defined(REX_RUNTIME_TEST)
 rex_u32 reverse_test_next_backoff(rex_u32 backoff)
 {
-    return next_backoff(backoff);
+    return reverse_startup_next_backoff(backoff);
 }
 rex_bool reverse_test_stop_result(rex_core *core, rex_result result)
 {
@@ -325,8 +279,8 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
 {
     daemon_state daemon;
     link_state link;
+    reverse_startup startup;
     rex_result result = REX_OK;
-    rex_u32 backoff = REVERSE_RECONNECT_MIN_MS;
 
     if (core->config.reverse_broker_host[0] == '\0' || core->config.reverse_broker_port == 0U) {
         rex_error_set(err, REX_ERR_INVALID, "reverse broker address is required");
@@ -339,71 +293,90 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
     fill_hostname(&daemon);
     make_instance(&daemon);
     reverse_link_init(&link);
+    reverse_startup_init(&startup);
 
     for (;;) {
+        startup_step sstep;
+        rex_result step_result;
+
         if (rex_stop_requested()) {
             core->stop_reason = REX_STOP_SIGNAL;
             break;
         }
-        reverse_link_make_connection(&daemon, &link);
-        result = reverse_link_connect(&daemon, &link, err);
-        if (stop_result(core, result)) {
-            result = REX_OK;
+        result = reverse_exec_process_port_events(&daemon, err);
+        if (result != REX_OK)
             break;
-        }
-        if (result != REX_OK) {
-            rex_log_line line;
-            rex_log_begin(&line, REX_LOG_WARN, "reverse", "link attempt failed");
-            rex_log_result(&line, result);
-            rex_log_str(&line, "message", (err != NULL) ? err->message : "");
-            rex_log_uint(&line, "backoff_ms", backoff);
-            rex_log_flush(&line);
-            reverse_link_disconnect(&daemon, &link);
-            result = wait_backoff(&daemon, backoff, err);
+        result = reverse_exec_expire_sessions(&daemon, rex_time_now(), err);
+        if (result != REX_OK)
+            break;
+        result = reverse_startup_step(&startup, &daemon, &link, &sstep, err);
+        if (result != REX_OK)
+            break;
+        if (sstep.action == STARTUP_STEP_PROGRESS)
+            continue;
+        if (sstep.action == STARTUP_STEP_READY) {
+            reverse_link_set_active(&daemon, &link);
+            result = run_link_loop(&daemon, &link, err);
             if (stop_result(core, result)) {
                 result = REX_OK;
                 break;
             }
-            if (result != REX_OK)
-                break;
             if (rex_stop_requested()) {
                 core->stop_reason = REX_STOP_SIGNAL;
+                result = REX_OK;
                 break;
             }
-            backoff = next_backoff(backoff);
+            {
+                rex_log_line line;
+
+                rex_log_begin(&line, REX_LOG_INFO, "reverse", "link lost");
+                rex_log_str(
+                    &line,
+                    "message",
+                    result == REX_OK ? "peer closed connection"
+                                     : ((err != NULL) ? err->message : "")
+                );
+                rex_log_flush(&line);
+            }
+            reverse_link_disconnect(&daemon, &link);
+            reverse_startup_schedule_retry(&startup);
             continue;
         }
-        reverse_link_set_active(&daemon, &link);
-        result = run_link_loop(&daemon, &link, err);
-        if (stop_result(core, result)) {
-            result = REX_OK;
-            break;
-        }
-        if (reverse_link_is_ready(&link))
-            backoff = REVERSE_RECONNECT_MIN_MS;
-        if (rex_stop_requested()) {
-            core->stop_reason = REX_STOP_SIGNAL;
-            break;
-        }
-        {
+        if (sstep.action == STARTUP_STEP_FAILED) {
             rex_log_line line;
-            rex_log_begin(&line, REX_LOG_INFO, "reverse", "link lost");
-            rex_log_str(
-                &line,
-                "message",
-                result == REX_OK ? "peer closed connection" : ((err != NULL) ? err->message : "")
-            );
+
+            rex_log_begin(&line, REX_LOG_WARN, "reverse", "link attempt failed");
+            rex_log_result(&line, startup.last_result);
+            rex_log_str(&line, "message", startup.last_error.message);
+            rex_log_uint(&line, "backoff_ms", startup.retry_ms);
             rex_log_flush(&line);
+            continue;
         }
-        reverse_link_disconnect(&daemon, &link);
-        result = wait_backoff(&daemon, backoff, err);
-        if (stop_result(core, result)) {
+        if (sstep.action == STARTUP_STEP_WAIT_TIMER) {
+            rex_event event;
+            rex_bool has_event = REX_FALSE;
+
+            memset(&event, 0, sizeof(event));
+            step_result = rex_loop_wait_event(core->loop, &event, sstep.wait_ms, &has_event);
+            if (step_result == REX_OK && has_event)
+                step_result = reverse_exec_handle_port_event(&daemon, &event, err);
+        } else if (sstep.action == STARTUP_STEP_WAIT_WRITABLE) {
+            step_result = rex_net_wait_writable(startup.net, sstep.wait_ms, err);
+            if (step_result == REX_ERR_TIMEOUT)
+                step_result = REX_OK;
+        } else {
+            step_result = rex_net_wait_readable(startup.net, sstep.wait_ms, err);
+            if (step_result == REX_ERR_TIMEOUT)
+                step_result = REX_OK;
+        }
+        if (stop_result(core, step_result)) {
             result = REX_OK;
             break;
         }
-        if (result != REX_OK)
+        if (step_result != REX_OK) {
+            result = step_result;
             break;
-        backoff = next_backoff(backoff);
+        }
     }
 
     if (stop_result(core, result)) {
@@ -411,6 +384,7 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
     }
     if (result != REX_OK && core->stop_reason == REX_STOP_NONE) {
         rex_log_line line;
+
         core->stop_reason = REX_STOP_ERROR;
         rex_log_begin(&line, REX_LOG_ERROR, "reverse", "loop failed");
         rex_log_result(&line, result);
@@ -438,6 +412,7 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
     }
     reverse_exec_runtime_shutdown(&daemon);
     reverse_link_teardown(&link);
+    reverse_startup_free(&startup);
     return result;
 }
 

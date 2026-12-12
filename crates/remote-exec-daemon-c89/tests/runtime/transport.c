@@ -250,31 +250,11 @@ static void test_transport_releases_reply_capacity(void)
     fixture_close(&fixture);
 }
 
-static void test_registration_send_timeout(void)
-{
-    runtime_fixture fixture;
-    rex_error error;
-    rex_result result;
-    rex_time deadline;
-
-    fixture_open(&fixture);
-    fixture.network->send_allowance = 0U;
-    deadline = rex_time_add(rex_time_now(), rex_duration_ms(1000U));
-    rex_error_clear(&error);
-    result = reverse_link_send_registration(&fixture.daemon, &fixture.link, deadline, &error);
-    CHECK(result == REX_ERR_TIMEOUT);
-    CHECK(fixture.network->writable_calls == 1U);
-    CHECK(error.code == REX_ERR_TIMEOUT);
-    CHECK(strstr(error.message, "registration") != NULL);
-    fixture_close(&fixture);
-}
-
 static const test_case cases[] = {
     {"transport.reply_expiry", test_reply_expiry},
     {"transport.credit_waits_for_network", test_credit_waits_for_network},
     {"transport.transport_partial_progress", test_transport_partial_progress},
     {"transport.window_event_requests_next_turn", test_window_event_requests_next_turn},
-    {"transport.transport_releases_reply_capacity", test_transport_releases_reply_capacity},
-    {"transport.registration_send_timeout", test_registration_send_timeout}
+    {"transport.transport_releases_reply_capacity", test_transport_releases_reply_capacity}
 };
 const test_case_group runtime_transport_cases = {cases, sizeof(cases) / sizeof(cases[0])};

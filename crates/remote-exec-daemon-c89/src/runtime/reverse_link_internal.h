@@ -111,19 +111,6 @@ rex_bool reverse_link_setup_candidate(
     rex_time now,
     rex_error *err
 );
-rex_result reverse_link_connect(daemon_state *daemon, link_state *link, rex_error *err);
-rex_result reverse_link_send_registration(
-    daemon_state *daemon,
-    link_state *link,
-    rex_time deadline,
-    rex_error *err
-);
-rex_result reverse_link_recv_registration_ack(
-    daemon_state *daemon,
-    link_state *link,
-    rex_time deadline,
-    rex_error *err
-);
 rex_result reverse_link_flush_replies(link_state *link, rex_error *err);
 rex_result reverse_link_flush_control_reply(daemon_state *daemon, link_state *link, rex_error *err);
 rex_result reverse_link_process_control(daemon_state *daemon, link_state *link, rex_error *err);

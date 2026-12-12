@@ -14,6 +14,7 @@
 #include "rex/rex_net_test.h"
 #include "rex/rex_platform.h"
 #include "rex/rex_stop.h"
+#include "rex/rex_time_raw.h"
 
 #if defined(REX_PLATFORM_POSIX)
 #include <arpa/inet.h>
@@ -53,6 +54,49 @@ static void check(int condition, const char *what)
     }
 }
 
+static rex_result
+connect_client(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **out, rex_error *err)
+{
+    rex_net *net = NULL;
+    rex_result result;
+    rex_time deadline;
+
+    if (out == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid net connect");
+        return REX_ERR_INVALID;
+    }
+    *out = NULL;
+    result = rex_net_connect_begin(host, port, &net, err);
+    if (result != REX_OK)
+        return result;
+    deadline = rex_time_add(rex_time_now(), rex_duration_ms(timeout_ms));
+    for (;;) {
+        rex_bool ready = REX_FALSE;
+        rex_u32 remaining;
+
+        result = rex_net_connect_finish(net, &ready, err);
+        if (result != REX_OK) {
+            rex_net_close(net);
+            return result;
+        }
+        if (ready) {
+            *out = net;
+            return REX_OK;
+        }
+        remaining = rex_duration_timeout_ms(rex_time_remaining(rex_time_now(), deadline));
+        if (remaining == 0U) {
+            rex_net_close(net);
+            rex_error_set(err, REX_ERR_TIMEOUT, "socket connect timed out");
+            return REX_ERR_TIMEOUT;
+        }
+        result = rex_net_wait_writable(net, remaining, err);
+        if (result != REX_OK) {
+            rex_net_close(net);
+            return result;
+        }
+    }
+}
+
 static void test_connect_timeout(void)
 {
     rex_net *net = (rex_net *)1;
@@ -65,7 +109,7 @@ static void test_connect_timeout(void)
     rex_net_test_force_pending(1);
     rex_net_test_force_timeout(1);
     started = time(NULL);
-    result = rex_net_connect("127.0.0.1", 1U, 100U, &net, &err);
+    result = connect_client("127.0.0.1", 1U, 100U, &net, &err);
     finished = time(NULL);
     check(result == REX_ERR_TIMEOUT, "connect timeout result");
     check(net == NULL, "connect timeout output");
@@ -84,13 +128,13 @@ static void test_connect_so_error_failure(void)
     rex_net_test_force_timeout(0);
 
     rex_net_test_force_so_error(0, 111);
-    result = rex_net_connect("127.0.0.1", 1U, 100U, &net, &err);
+    result = connect_client("127.0.0.1", 1U, 100U, &net, &err);
     check(result == REX_ERR_IO, "connect reports SO_ERROR");
     check(net == NULL, "SO_ERROR output is null");
 
     net = (rex_net *)1;
     rex_net_test_force_so_error(1, 0);
-    result = rex_net_connect("127.0.0.1", 1U, 100U, &net, &err);
+    result = connect_client("127.0.0.1", 1U, 100U, &net, &err);
     check(result == REX_ERR_IO, "connect reports getsockopt SO_ERROR failure");
     check(net == NULL, "getsockopt SO_ERROR output is null");
 
@@ -107,7 +151,7 @@ static void test_socket_creation_failure(void)
     rex_error_clear(&err);
     rex_net_test_force_socket_failure(1);
     check(
-        rex_net_connect("127.0.0.1", 1U, 100U, &net, &err) == REX_ERR_IO,
+        connect_client("127.0.0.1", 1U, 100U, &net, &err) == REX_ERR_IO,
         "socket creation failure reports connect I/O error"
     );
     check(net == NULL, "failed connect socket output is null");
@@ -168,7 +212,7 @@ static void test_connect_success(void)
     check(result == REX_OK, "listener create");
     if (result != REX_OK)
         return;
-    result = rex_net_connect("127.0.0.1", port, 1000U, &client, &err);
+    result = connect_client("127.0.0.1", port, 1000U, &client, &err);
     check(result == REX_OK, "connect success");
     if (client != NULL)
         rex_net_close(client);
@@ -186,7 +230,7 @@ static int make_pair(rex_net **client_out, rex_net **server_out)
     rex_error_clear(&err);
     if (rex_net_listen("127.0.0.1", 0U, &listener, &port, &err) != REX_OK)
         return 0;
-    if (rex_net_connect("127.0.0.1", port, 1000U, &client, &err) != REX_OK) {
+    if (connect_client("127.0.0.1", port, 1000U, &client, &err) != REX_OK) {
         rex_net_close(listener);
         return 0;
     }
@@ -439,12 +483,12 @@ static void test_nonblocking_initialization_failures(void)
 
     rex_net_test_force_nonblocking_failure(1);
     check(
-        rex_net_connect("127.0.0.1", port, 1000U, &client, &err) == REX_ERR_IO,
+        connect_client("127.0.0.1", port, 1000U, &client, &err) == REX_ERR_IO,
         "connect rejects nonblocking initialization failure"
     );
     check(client == NULL, "failed nonblocking connect output");
     rex_net_test_force_nonblocking_failure(0);
-    if (rex_net_connect("127.0.0.1", port, 1000U, &client, &err) != REX_OK) {
+    if (connect_client("127.0.0.1", port, 1000U, &client, &err) != REX_OK) {
         check(0, "connect after nonblocking failure");
         rex_net_close(listener);
         return;
@@ -460,7 +504,7 @@ static void test_nonblocking_initialization_failures(void)
     rex_net_close(client);
     client = NULL;
     check(
-        rex_net_connect("127.0.0.1", port, 1000U, &client, &err) == REX_OK,
+        connect_client("127.0.0.1", port, 1000U, &client, &err) == REX_OK,
         "reconnect after failed accept"
     );
     if (client != NULL) {
@@ -565,7 +609,7 @@ static void test_invalid_host(void)
         "invalid listen host"
     );
     check(
-        rex_net_connect("not-an-ip", 1U, 10U, &net, &err) == REX_ERR_INVALID,
+        connect_client("not-an-ip", 1U, 10U, &net, &err) == REX_ERR_INVALID,
         "invalid connect host"
     );
 }
@@ -585,9 +629,9 @@ static void test_invalid_arguments(void)
     rex_u16 port = 0U;
 
     rex_error_clear(&err);
-    check(rex_net_connect(NULL, 1U, 10U, &net, &err) == REX_ERR_INVALID, "null connect host");
+    check(connect_client(NULL, 1U, 10U, &net, &err) == REX_ERR_INVALID, "null connect host");
     check(
-        rex_net_connect("127.0.0.1", 1U, 10U, NULL, &err) == REX_ERR_INVALID,
+        connect_client("127.0.0.1", 1U, 10U, NULL, &err) == REX_ERR_INVALID,
         "null connect output"
     );
     check(rex_net_accept(NULL, 10U, &net, &err) == REX_ERR_INVALID, "null accept listener");
@@ -635,7 +679,7 @@ static void test_stop_before_calls(void)
     reset_stop();
     rex_net_test_force_pending(1);
     request_stop();
-    result = rex_net_connect("127.0.0.1", 1U, 100U, &client, &err);
+    result = connect_client("127.0.0.1", 1U, 100U, &client, &err);
     check(result == REX_ERR_INTERRUPTED, "stop before connect");
     check(client == NULL, "stop before connect output");
     rex_net_test_force_pending(0);
@@ -765,7 +809,7 @@ static void test_connect_eintr_stop(void)
         goto cleanup;
     }
 
-    /* Leave the accept queue full so rex_net_connect must wait for a
+    /* Leave the accept queue full so the client connect must wait for a
        non-blocking connection that cannot complete until the listener drains. */
     for (index = 0U; index < sizeof(pending_clients) / sizeof(pending_clients[0]); ++index) {
         struct timeval poll_timeout;
@@ -804,7 +848,7 @@ static void test_connect_eintr_stop(void)
     rex_error_clear(&err);
     gettimeofday(&start, NULL);
     start_alarm(100U);
-    result = rex_net_connect("127.0.0.1", ntohs(address.sin_port), 5000U, &net, &err);
+    result = connect_client("127.0.0.1", ntohs(address.sin_port), 5000U, &net, &err);
     stop_alarm();
     gettimeofday(&end, NULL);
     check(result == REX_ERR_INTERRUPTED, "connect select EINTR observes stop");

@@ -98,52 +98,6 @@ rex_result reverse_transport_poll(
     return REX_OK;
 }
 
-rex_u32 reverse_transport_remaining_timeout_ms(rex_time deadline)
-{
-    rex_u64 remaining = rex_duration_value(rex_time_remaining(rex_time_now(), deadline));
-
-    if (remaining > REX_U64_C(0xFFFFFFFF))
-        remaining = REX_U64_C(0xFFFFFFFF);
-    return (rex_u32)remaining;
-}
-
-rex_result reverse_transport_recv_exact(
-    link_state *link,
-    void *data,
-    rex_size len,
-    rex_time deadline,
-    rex_error *err
-)
-{
-    rex_u8 *bytes = (rex_u8 *)data;
-    rex_size offset = 0U;
-
-    while (offset < len) {
-        rex_size got = 0U;
-        rex_u32 remaining = reverse_transport_remaining_timeout_ms(deadline);
-        rex_result result;
-
-        if (remaining == 0U) {
-            rex_error_set(err, REX_ERR_TIMEOUT, "reverse registration timed out");
-            return REX_ERR_TIMEOUT;
-        }
-        result =
-            rex_net_recv(link->transport.net, bytes + offset, len - offset, &got, remaining, err);
-        if (result == REX_ERR_TIMEOUT) {
-            rex_error_set(err, REX_ERR_TIMEOUT, "reverse registration timed out");
-            return REX_ERR_TIMEOUT;
-        }
-        if (result != REX_OK)
-            return result;
-        if (got == 0U) {
-            rex_error_set(err, REX_ERR_CLOSED, "reverse connection closed during registration");
-            return REX_ERR_CLOSED;
-        }
-        offset += got;
-    }
-    return REX_OK;
-}
-
 void reverse_transport_init(link_state *link)
 {
     memset(&link->transport, 0, sizeof(link->transport));
@@ -162,67 +116,7 @@ void reverse_transport_set_net(link_state *link, rex_net *net)
     link->transport.net = net;
 }
 
-rex_result reverse_transport_connect(
-    link_state *link,
-    const char *host,
-    rex_u16 port,
-    rex_u32 timeout_ms,
-    rex_error *err
-)
-{
-    rex_net *net = NULL;
-    rex_result result = rex_net_connect(host, port, timeout_ms, &net, err);
-
-    if (result == REX_OK)
-        reverse_transport_set_net(link, net);
-    return result;
-}
-
 rex_size reverse_transport_pending(const link_state *link)
 {
     return link != NULL ? rex_yamux_output_bytes(link->mux) : 0U;
-}
-
-rex_result reverse_transport_send_all(
-    link_state *link,
-    const void *data,
-    rex_size len,
-    rex_time deadline,
-    const char *timeout_message,
-    rex_error *err
-)
-{
-    const rex_u8 *bytes = (const rex_u8 *)data;
-    rex_size offset = 0U;
-
-    while (offset < len) {
-        rex_size sent = 0U;
-        rex_u32 remaining = reverse_transport_remaining_timeout_ms(deadline);
-        rex_result result;
-
-        if (remaining == 0U) {
-            rex_error_set(err, REX_ERR_TIMEOUT, timeout_message);
-            return REX_ERR_TIMEOUT;
-        }
-        result =
-            rex_net_send_partial(link->transport.net, bytes + offset, len - offset, &sent, err);
-        if (result == REX_ERR_AGAIN) {
-            result = rex_net_wait_writable(link->transport.net, remaining, err);
-            if (result == REX_ERR_TIMEOUT) {
-                rex_error_set(err, REX_ERR_TIMEOUT, timeout_message);
-                return REX_ERR_TIMEOUT;
-            }
-            if (result == REX_OK)
-                continue;
-            return result;
-        }
-        if (result != REX_OK)
-            return result;
-        if (sent == 0U) {
-            rex_error_set(err, REX_ERR_CLOSED, "reverse registration send closed");
-            return REX_ERR_CLOSED;
-        }
-        offset += sent;
-    }
-    return REX_OK;
 }

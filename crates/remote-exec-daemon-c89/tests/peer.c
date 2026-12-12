@@ -3395,6 +3395,38 @@ static int start_daemon(peer *self, const char *workdir, const char *config)
     return 1;
 }
 
+static rex_result peer_connect(peer *self, rex_u32 timeout_ms, rex_error *err)
+{
+    rex_time deadline = after_ms(now_time(self), timeout_ms);
+    rex_result result;
+
+    self->net = NULL;
+    result = rex_net_connect_begin(self->listen_host, self->listen_port, &self->net, err);
+    if (result != REX_OK)
+        return result;
+    for (;;) {
+        rex_bool ready = REX_FALSE;
+        rex_u32 remaining;
+
+        result = rex_net_connect_finish(self->net, &ready, err);
+        if (result != REX_OK)
+            break;
+        if (ready)
+            return REX_OK;
+        remaining = wait_ms(now_time(self), deadline);
+        if (remaining == 0U) {
+            result = REX_ERR_TIMEOUT;
+            break;
+        }
+        result = rex_net_wait_writable(self->net, remaining, err);
+        if (result != REX_OK)
+            break;
+    }
+    rex_net_close(self->net);
+    self->net = NULL;
+    return result;
+}
+
 static int connect_daemon(peer *self)
 {
     rex_time deadline = after_ms(now_time(self), PEER_HANDSHAKE_TIMEOUT_MS);
@@ -3404,7 +3436,7 @@ static int connect_daemon(peer *self)
         rex_result result;
 
         rex_error_clear(&error);
-        result = rex_net_connect(self->listen_host, self->listen_port, 250U, &self->net, &error);
+        result = peer_connect(self, 250U, &error);
         if (result == REX_OK)
             return 1;
         if (rex_time_reached(now_time(self), deadline)) {

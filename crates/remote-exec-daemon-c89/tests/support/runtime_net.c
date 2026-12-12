@@ -45,15 +45,27 @@ void runtime_test_net_cleanup(void)
         nets = next;
     }
 }
-rex_result
-rex_net_connect(const char *host, rex_u16 port, rex_u32 ms, rex_net **out, rex_error *err)
+rex_result rex_net_connect_begin(const char *host, rex_u16 port, rex_net **out, rex_error *err)
 {
     REX_UNUSED(host);
     REX_UNUSED(port);
-    REX_UNUSED(ms);
     REX_UNUSED(err);
     *out = runtime_test_net_open();
     return REX_OK;
+}
+rex_result rex_net_connect_finish(rex_net *net, rex_bool *ready, rex_error *err)
+{
+    assert(net != NULL && ready != NULL);
+    REX_UNUSED(err);
+    *ready = REX_TRUE;
+    return REX_OK;
+}
+rex_result rex_net_wait_readable(rex_net *net, rex_u32 ms, rex_error *err)
+{
+    assert(net != NULL && !net->state.closed);
+    REX_UNUSED(err);
+    runtime_test_advance(rex_duration_ms(ms));
+    return REX_ERR_TIMEOUT;
 }
 rex_result
 rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *bound, rex_error *err)
