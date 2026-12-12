@@ -37,8 +37,14 @@ DEP_FLAGS = -Wp,-MMD,$(@:.o=.d) $(CC_MP)
 OS2TK_INCLUDE := $(SYS_DIR)/os2tk-h
 
 ifneq ($(filter posix fake,$(TARGET)),)
+ICONV_CPPFLAGS ?=
 PLATFORM_CFLAGS = -std=gnu89 $(WARN_FLAGS) -O2 -g -I$(GEN_DIR) -Iinclude \
-	-D_GNU_SOURCE -D_POSIX_C_SOURCE=200112L -pthread
+	-D_GNU_SOURCE -D_POSIX_C_SOURCE=200112L -pthread $(ICONV_CPPFLAGS)
+# Some systems provide iconv in libc; others need a separate library. Resolve
+# this once per invocation, while preserving an explicitly empty override.
+ifeq ($(origin ICONV_LDLIBS),undefined)
+ICONV_LDLIBS := $(shell CC="$(CC)" PROBE_CFLAGS="$(PLATFORM_CFLAGS)" sh scripts/print_iconv_ldlibs.sh)
+endif
 COMPILE_DEPS = $(DEP_SCRIPT)
 FIX_DEPFILE = @sh $(DEP_SCRIPT) "$(@:.o=.d)" "$@"
 BUILD_CC = $(CC)
@@ -46,7 +52,7 @@ BUILD_LD = $(CC)
 COMPILE_LINE = $(CC) $(PLATFORM_CFLAGS) $(DEP_FLAGS) -c -o $@
 define LINK
 	@mkdir -p $(dir $@)
-	$(CC) $(PLATFORM_CFLAGS) -o $@ $^
+	$(CC) $(PLATFORM_CFLAGS) -o $@ $^ $(ICONV_LDLIBS)
 endef
 EXE =
 SYS_STAMP =
@@ -376,7 +382,7 @@ endif
 # stamp timestamp. A compiler/flags change therefore invalidates its profile.
 define WRITE_FLAGS
 	@sh $(FLAGS_SCRIPT) "$@" compiler $(BUILD_CC) flags $(PLATFORM_CFLAGS) \
-		linker $(BUILD_LD) libraries $(SYS_LIBS) hooks
+		linker $(BUILD_LD) libraries $(SYS_LIBS) $(ICONV_LDLIBS) hooks
 endef
 
 $(OBJ_DIR)/plain/.flags: $(FLAGS_SCRIPT) force-build-flags

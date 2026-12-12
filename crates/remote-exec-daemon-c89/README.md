@@ -13,7 +13,17 @@ make TARGET=os2        # OS/2 cross-build
 make dist-os2-tests    # OS/2 test bundle
 ```
 
-Linux test requirements: a C compiler, make, and POSIX threads.
+POSIX build requirements: a C compiler, make, POSIX threads, and iconv headers
+and functions. The build uses libc's iconv when available, otherwise links
+`-liconv`. For an installation outside the compiler's default search paths:
+
+```sh
+make ICONV_CPPFLAGS=-I/opt/libiconv/include \
+     ICONV_LDLIBS='-L/opt/libiconv/lib -liconv'
+```
+
+An explicit `ICONV_LDLIBS` value overrides library detection, including an empty
+value when iconv is supplied by the compiler's default libraries.
 
 ## Run
 
