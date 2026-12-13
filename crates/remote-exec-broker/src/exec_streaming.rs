@@ -1,10 +1,11 @@
 //! CLI attachment over an existing MCP peer. The exec observer still owns capture.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Context;
 use remote_exec_proto::error::Error;
-use remote_exec_proto::rpc::{ExecStartRequest, ExecWarning, RpcErrorCode};
+use remote_exec_proto::rpc::{ExecPtySize, ExecStartRequest, ExecWarning, RpcErrorCode};
 use rmcp::model::{CustomRequest, CustomResult, ErrorCode, ErrorData, ServerRequest};
 use rmcp::service::{Peer, PeerRequestOptions, RequestContext, ServiceError};
 use rmcp::{RoleClient, RoleServer};
@@ -13,6 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) const STREAM_METHOD: &str = "remote-exec/exec/stream";
 pub(crate) const EVENT_METHOD: &str = "remote-exec/exec/event";
+pub(crate) const INPUT_METHOD: &str = "remote-exec/exec/input";
+pub(crate) const INPUT_BYTES: usize = 8 * 1024;
 const CHUNK_BYTES: usize = 64 * 1024;
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_PROBE: Duration = Duration::from_secs(30);
@@ -48,6 +51,34 @@ pub(crate) enum Event {
     },
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Input {
+    pub(crate) session_id: String,
+    pub(crate) chars: String,
+    pub(crate) size: Option<ExecPtySize>,
+}
+
+#[derive(Default)]
+pub(crate) struct Attachment {
+    active_session: Mutex<Option<String>>,
+    stream: tokio::sync::Mutex<()>,
+}
+
+impl Attachment {
+    fn attach(&self, session_id: &str) -> Attached<'_> {
+        *self.active_session.lock().unwrap() = Some(session_id.to_owned());
+        Attached(self)
+    }
+}
+
+struct Attached<'a>(&'a Attachment);
+
+impl Drop for Attached<'_> {
+    fn drop(&mut self) {
+        *self.0.active_session.lock().unwrap() = None;
+    }
+}
+
 pub(crate) fn params<T: serde::de::DeserializeOwned>(
     request: CustomRequest,
 ) -> Result<T, ErrorData> {
@@ -68,6 +99,7 @@ fn mcp_error(error: anyhow::Error) -> ErrorData {
 
 pub(crate) async fn serve(
     state: &crate::BrokerState,
+    attachment: &Attachment,
     request: CustomRequest,
     context: RequestContext<RoleServer>,
 ) -> Result<CustomResult, ErrorData> {
@@ -86,7 +118,7 @@ pub(crate) async fn serve(
     tokio::select! {
         biased;
         _ = context.ct.cancelled() => Err(ErrorData::new(ErrorCode(-32800), "exec streaming detached", None)),
-        result = stream(state, &context.peer, request) => {
+        result = stream(state, attachment, &context.peer, request) => {
             result.map(|()| CustomResult(serde_json::json!({"stream_finished": true}))).map_err(mcp_error)
         }
     }
@@ -94,9 +126,14 @@ pub(crate) async fn serve(
 
 async fn stream(
     state: &crate::BrokerState,
+    attachment: &Attachment,
     peer: &Peer<RoleServer>,
     request: StreamExec,
 ) -> anyhow::Result<()> {
+    let _stream = attachment
+        .stream
+        .try_lock()
+        .context("MCP connection already has an exec stream")?;
     // The HTTP GET starts in parallel with the first POST. A probe sent too
     // early can miss that GET. Retry only this side-effect-free event.
     let mut attempts = 0;
@@ -138,6 +175,7 @@ async fn stream(
         }
     };
     let _delivery = view.stream_access()?;
+    let _attached = attachment.attach(&view.public_session_id);
     send(
         peer,
         Event::Ready {
@@ -152,6 +190,7 @@ async fn stream(
 
     let mut changes = state.sessions.subscribe();
     let mut cursor = view.delivered();
+    let mut next_probe = tokio::time::Instant::now() + IDLE_PROBE;
     loop {
         let record = state
             .sessions
@@ -166,6 +205,7 @@ async fn stream(
             send(peer, Event::Output { text }, DELIVERY_TIMEOUT).await?;
             view.publish_delivery(next, false);
             cursor = next;
+            next_probe = tokio::time::Instant::now() + IDLE_PROBE;
         } else if let Some(completion) = record.completion {
             let (_, exit_code, error, _) = crate::exec_transcripts::projection(Some(&completion));
             send(
@@ -179,13 +219,74 @@ async fn stream(
             .await?;
             view.publish_delivery(cursor, true);
             return Ok(());
-        } else if tokio::time::timeout(IDLE_PROBE, changes.changed())
+        } else if tokio::time::timeout_at(next_probe, changes.changed())
             .await
             .is_err()
         {
             send(peer, Event::Probe, DELIVERY_TIMEOUT).await?;
+            next_probe = tokio::time::Instant::now() + IDLE_PROBE;
         }
     }
+}
+
+pub(crate) async fn input(
+    state: &crate::BrokerState,
+    attachment: &Attachment,
+    request: CustomRequest,
+) -> Result<CustomResult, ErrorData> {
+    let input: Input = params(request)?;
+    if attachment.active_session.lock().unwrap().as_deref() != Some(input.session_id.as_str()) {
+        return Err(ErrorData::new(
+            ErrorCode::INVALID_PARAMS,
+            "exec stream is not attached to this session",
+            None,
+        ));
+    }
+    if input.chars.len() > INPUT_BYTES || (input.chars.is_empty() && input.size.is_none()) {
+        return Err(ErrorData::new(
+            ErrorCode::INVALID_PARAMS,
+            "invalid exec stream input batch",
+            None,
+        ));
+    }
+    let owner = state.owned_worker_state();
+    let result = state
+        .run_owned_work(async move {
+            let record = owner.record_exec_use(&input.session_id, None, true).await?;
+            if !record.is_pty
+                && (input.size.is_some()
+                    || !crate::state::is_non_pty_interrupt_command(&input.chars))
+            {
+                return Err(Error::new(RpcErrorCode::InvalidNonPtyInput, "").into());
+            }
+            owner
+                .write_exec_session(&record, input.chars, input.size)
+                .await
+        })
+        .await
+        .map_err(mcp_error)?;
+    Ok(CustomResult(
+        serde_json::json!({"warnings": result.warnings}),
+    ))
+}
+
+pub(crate) async fn send_input(
+    peer: &Peer<RoleClient>,
+    input: Input,
+) -> anyhow::Result<Vec<ExecWarning>> {
+    let response = peer
+        .send_request(rmcp::model::ClientRequest::CustomRequest(
+            CustomRequest::new(INPUT_METHOD, Some(serde_json::to_value(input)?)),
+        ))
+        .await?;
+    let rmcp::model::ServerResult::CustomResult(CustomResult(value)) = response else {
+        anyhow::bail!("unexpected response to exec input");
+    };
+    #[derive(Deserialize)]
+    struct InputResult {
+        warnings: Vec<ExecWarning>,
+    }
+    Ok(serde_json::from_value::<InputResult>(value)?.warnings)
 }
 
 async fn send(peer: &Peer<RoleServer>, event: Event, timeout: Duration) -> anyhow::Result<()> {

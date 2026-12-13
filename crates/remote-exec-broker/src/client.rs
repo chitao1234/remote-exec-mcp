@@ -343,8 +343,6 @@ async fn connect_http(
 }
 
 pub async fn stream_exec(connection: Connection, request: StreamExec) -> anyhow::Result<i32> {
-    use tokio::io::AsyncWriteExt;
-
     let (sender, mut events) = tokio::sync::mpsc::channel(1);
     let handler = RemoteExecClientHandler {
         streaming: Some(sender),
@@ -370,59 +368,97 @@ pub async fn stream_exec(connection: Connection, request: StreamExec) -> anyhow:
             handler.serve(client_io).await?
         }
     };
-    let result = async {
-        let request = exec_streaming::request(request)?;
-        let peer = service.peer().clone();
-        let response = peer.send_request(request);
-        tokio::pin!(response);
-        let mut stdout = tokio::io::stdout();
-        let mut terminal = None;
-        loop {
-            tokio::select! {
-                response = &mut response => {
-                    match response {
-                        Ok(ServerResult::CustomResult(CustomResult(value))) if value["stream_finished"] == true => {
-                            return terminal.context("broker ended the stream without a completion")?;
-                        }
-                        Err(ServiceError::McpError(error)) if error.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND => {
-                            anyhow::bail!("broker does not support exec streaming");
-                        }
-                        Ok(_) => anyhow::bail!("broker returned an unexpected response to exec streaming"),
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                Some(Delivery { event, reply }) = events.recv() => {
-                    match event {
-                        Event::Probe => unreachable!("probe is handled by the MCP client"),
-                        Event::Ready { session_id, warnings, .. } => {
-                            eprintln!("Session {session_id}");
-                            for warning in warnings {
-                                eprintln!("{}", warning.message);
-                            }
-                        }
-                        Event::Output { text } => {
-                            stdout.write_all(text.as_bytes()).await?;
-                            stdout.flush().await?;
-                        }
-                        Event::Finished { exit_code, error } => {
-                            terminal = Some(match (exit_code, error) {
-                                (_, Some(error)) => Err(anyhow::anyhow!("{}", error.render_text())),
-                                (Some(code), None) => Ok(code),
-                                (None, None) => Err(anyhow::anyhow!("exec output ended without a remote exit status")),
-                            });
-                        }
-                    }
-                    let _ = reply.send(());
-                }
-            }
-        }
-    }.await;
-    let _ = service.close().await;
+    let result = run_exec_stream(service.peer(), request, &mut events).await;
+    let _ = service
+        .close_with_timeout(std::time::Duration::from_secs(6))
+        .await;
     if let Some((state, task)) = broker {
         let _ = task.await;
         state.shutdown_connections().await;
     }
     result
+}
+
+async fn run_exec_stream(
+    peer: &rmcp::service::Peer<RoleClient>,
+    request: StreamExec,
+    events: &mut tokio::sync::mpsc::Receiver<Delivery>,
+) -> anyhow::Result<i32> {
+    use crate::cli::terminal::Terminal;
+
+    let request = exec_streaming::request(request)?;
+    let mut handle = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        peer.send_cancellable_request(request, rmcp::service::PeerRequestOptions::no_options()),
+    )
+    .await??;
+    let (start, started) = tokio::sync::oneshot::channel::<(Terminal, String)>();
+    let input = async {
+        let (terminal, session_id) = started.await?;
+        terminal.input(peer, &session_id).await
+    };
+    let mut terminal = None;
+    let result = tokio::select! {
+        response = &mut handle.rx => return match response? {
+            Ok(ServerResult::CustomResult(CustomResult(value))) if value["stream_finished"] == true =>
+                terminal.context("broker ended the stream without a completion")?,
+            Err(ServiceError::McpError(error)) if error.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND =>
+                Err(anyhow::anyhow!("broker does not support exec streaming")),
+            Ok(_) => Err(anyhow::anyhow!("broker returned an unexpected exec streaming response")),
+            Err(error) => Err(error.into()),
+        },
+        result = output_events(events, start, &mut terminal) => result,
+        result = input => result.and_then(|()| anyhow::bail!("terminal input ended unexpectedly")),
+        result = crate::cli::terminal::detach() => result.map(|()| 130).map_err(anyhow::Error::from),
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), handle.cancel(None)).await;
+    result
+}
+
+async fn output_events(
+    events: &mut tokio::sync::mpsc::Receiver<Delivery>,
+    start: tokio::sync::oneshot::Sender<(crate::cli::terminal::Terminal, String)>,
+    terminal: &mut Option<anyhow::Result<i32>>,
+) -> anyhow::Result<i32> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut stdout = crate::stdio::Stdout::new(std::io::stdout())?;
+    let mut start = Some(start);
+    while let Some(Delivery { event, reply }) = events.recv().await {
+        match event {
+            Event::Probe => unreachable!("probe is handled by the MCP client"),
+            Event::Ready {
+                session_id,
+                is_pty,
+                warnings,
+            } => {
+                let start = start.take().context("broker sent duplicate exec ready")?;
+                let terminal = crate::cli::terminal::Terminal::new(is_pty)?;
+                eprintln!("Session {session_id}");
+                for warning in warnings {
+                    eprintln!("{}", warning.message);
+                }
+                let _ = reply.send(());
+                let _ = start.send((terminal, session_id));
+                continue;
+            }
+            Event::Output { text } => {
+                stdout.write_all(text.as_bytes()).await?;
+                stdout.flush().await?;
+            }
+            Event::Finished { exit_code, error } => {
+                *terminal = Some(match (exit_code, error) {
+                    (_, Some(error)) => Err(error.into()),
+                    (Some(code), None) => Ok(code),
+                    (None, None) => Err(anyhow::anyhow!(
+                        "exec output ended without a remote exit status"
+                    )),
+                });
+            }
+        }
+        let _ = reply.send(());
+    }
+    anyhow::bail!("broker closed the stream")
 }
 
 impl DirectBrokerClient {

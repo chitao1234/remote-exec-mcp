@@ -44,7 +44,7 @@ pub(crate) struct Stdout {
 }
 
 impl Stdout {
-    fn new(mut writer: impl Write + Send + 'static) -> io::Result<Self> {
+    pub(crate) fn new(mut writer: impl Write + Send + 'static) -> io::Result<Self> {
         let (sender, requests) = mpsc::channel::<WriteRequest>();
         std::thread::Builder::new()
             .name("broker-stdout".into())

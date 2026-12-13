@@ -237,11 +237,16 @@ fn format_correlated_error(
 pub struct BrokerServer {
     state: crate::BrokerState,
     tool_router: Arc<ToolRouter<Self>>,
+    exec_attachment: Arc<crate::exec_streaming::Attachment>,
 }
 
 impl BrokerServer {
     pub(crate) fn new(state: crate::BrokerState, tool_router: Arc<ToolRouter<Self>>) -> Self {
-        Self { state, tool_router }
+        Self {
+            state,
+            tool_router,
+            exec_attachment: Arc::default(),
+        }
     }
 
     fn tool_router(
@@ -356,7 +361,16 @@ impl ServerHandler for BrokerServer {
         context: McpRequestContext<rmcp::RoleServer>,
     ) -> Result<CustomResult, rmcp::model::ErrorData> {
         if request.method == crate::exec_streaming::STREAM_METHOD {
-            return crate::exec_streaming::serve(&self.state, request, context).await;
+            return crate::exec_streaming::serve(
+                &self.state,
+                &self.exec_attachment,
+                request,
+                context,
+            )
+            .await;
+        }
+        if request.method == crate::exec_streaming::INPUT_METHOD {
+            return crate::exec_streaming::input(&self.state, &self.exec_attachment, request).await;
         }
         if request.method != crate::admin::CUSTOM_METHOD {
             return Err(rmcp::model::ErrorData::new(

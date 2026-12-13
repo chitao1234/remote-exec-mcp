@@ -50,6 +50,12 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 yamux = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
+
 [dev-dependencies]
 gethostname = { workspace = true }
 image = { workspace = true }

@@ -1014,7 +1014,7 @@ impl BrokerState {
     }
 }
 
-fn is_non_pty_interrupt_command(chars: &str) -> bool {
+pub(crate) fn is_non_pty_interrupt_command(chars: &str) -> bool {
     chars == "\x03"
         || chars.eq_ignore_ascii_case("^C")
         || chars.eq_ignore_ascii_case("Ctrl+C")

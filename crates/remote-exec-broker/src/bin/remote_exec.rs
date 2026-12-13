@@ -31,6 +31,7 @@ Admin authentication:
 
 Exit codes:
   0 success, 2 usage/input, 3 config, 4 connection/transport, 5 tool error.
+  Streaming exec and write-stdin return the remote process exit status.
 
 Examples:
   remote-exec --broker-config configs/broker.example.toml list-targets

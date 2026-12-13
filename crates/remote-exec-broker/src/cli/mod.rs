@@ -1,5 +1,6 @@
 mod input;
 mod output;
+pub(crate) mod terminal;
 
 pub use input::{
     WriteStdinCliInput, build_apply_patch_input, build_edit_input, build_forward_ports_close_input,
