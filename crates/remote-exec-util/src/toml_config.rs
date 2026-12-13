@@ -3,7 +3,7 @@ use anyhow::{Context, anyhow};
 /// Edit one root string without serializing the surrounding configuration.
 /// Parsed spans keep comments, mixed line endings, and string contents intact.
 pub fn set_top_level_string(text: &str, key: &str, value: &str) -> anyhow::Result<String> {
-    let document = toml_edit::ImDocument::parse(text).context("parsing config")?;
+    let document = toml_edit::Document::parse(text).context("parsing config")?;
     let encoded = toml_edit::Value::from(value).to_string();
     if let Some(item) = document.get(key) {
         let value = item
@@ -69,7 +69,7 @@ mod tests {
                     let original = format!("{prefix}{empty}{suffix}");
                     let updated = set_top_level_string(&original, "broker_id", "new-id").unwrap();
                     assert_eq!(updated, format!("{prefix}\"new-id\"{suffix}"));
-                    let parsed = toml_edit::ImDocument::parse(updated.as_str()).unwrap();
+                    let parsed = toml_edit::Document::parse(updated.as_str()).unwrap();
                     assert_eq!(parsed["broker_id"].as_str(), Some("new-id"));
                     assert_eq!(parsed["extra"]["broker_id"].as_str(), Some("nested"));
                 }
@@ -92,7 +92,7 @@ mod tests {
                     updated,
                     format!("{prefix}broker_id = \"new-id\"{newline}{suffix}")
                 );
-                let parsed = toml_edit::ImDocument::parse(updated.as_str()).unwrap();
+                let parsed = toml_edit::Document::parse(updated.as_str()).unwrap();
                 assert_eq!(parsed["broker_id"].as_str(), Some("new-id"));
                 assert_eq!(parsed["extra"]["broker_id"].as_str(), Some("nested"));
             }
