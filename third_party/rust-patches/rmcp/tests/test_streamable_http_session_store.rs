@@ -10,6 +10,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use rmcp::{
     ServiceExt,
+    model::{ClientConfig, ProtocolVersion},
     transport::{
         StreamableHttpClientTransport,
         streamable_http_client::StreamableHttpClientTransportConfig,
@@ -73,7 +74,7 @@ fn make_service(
 ) -> StreamableHttpService<Calculator, LocalSessionManager> {
     StreamableHttpService::new(|| Ok(Calculator::new()), Default::default(), {
         let mut cfg = StreamableHttpServerConfig::default();
-        cfg.stateful_mode = true;
+        cfg.legacy_session_mode = true;
         cfg.sse_keep_alive = None;
         cfg.cancellation_token = ct.child_token();
         cfg.session_store = Some(session_store);
@@ -91,7 +92,7 @@ async fn test_session_state_persisted_to_store() -> anyhow::Result<()> {
     let ct = CancellationToken::new();
     let service = make_service(store.clone(), &ct);
 
-    let router = axum::Router::new().nest_service("/mcp", service);
+    let router = axum::Router::new().route_service("/mcp", service);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
 
@@ -108,10 +109,13 @@ async fn test_session_state_persisted_to_store() -> anyhow::Result<()> {
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp")),
     );
-    let client = ().serve(transport).await?;
+    let client = ClientConfig::default()
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+        .serve(transport)
+        .await?;
 
     // Make a real request so the session is fully active.
-    let _resources = client.list_all_resources().await?;
+    let _tools = client.list_all_tools().await?;
 
     // The store should now contain exactly one session entry.
     assert_eq!(
@@ -147,14 +151,14 @@ async fn test_session_state_deleted_from_store_on_delete() -> anyhow::Result<()>
 
     let service = StreamableHttpService::new(|| Ok(Calculator::new()), session_manager.clone(), {
         let mut cfg = StreamableHttpServerConfig::default();
-        cfg.stateful_mode = true;
+        cfg.legacy_session_mode = true;
         cfg.sse_keep_alive = None;
         cfg.cancellation_token = ct.child_token();
         cfg.session_store = Some(store.clone());
         cfg
     });
 
-    let router = axum::Router::new().nest_service("/mcp", service);
+    let router = axum::Router::new().route_service("/mcp", service);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
 
@@ -170,8 +174,11 @@ async fn test_session_state_deleted_from_store_on_delete() -> anyhow::Result<()>
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp")),
     );
-    let client = ().serve(transport).await?;
-    let _resources = client.list_all_resources().await?;
+    let client = ClientConfig::default()
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+        .serve(transport)
+        .await?;
+    let _tools = client.list_all_tools().await?;
 
     assert_eq!(store.len().await, 1, "store should have one entry");
 
@@ -219,7 +226,7 @@ fn spawn_server(
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let svc = StreamableHttpService::new(|| Ok(Calculator::new()), session_manager, {
         let mut cfg = StreamableHttpServerConfig::default();
-        cfg.stateful_mode = true;
+        cfg.legacy_session_mode = true;
         cfg.sse_keep_alive = None;
         cfg.cancellation_token = ct.child_token();
         cfg.session_store = session_store;
@@ -232,7 +239,7 @@ fn spawn_server(
     std_listener.set_nonblocking(true).unwrap();
     let addr = std_listener.local_addr().unwrap();
     let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
-    let router = axum::Router::new().nest_service("/mcp", svc);
+    let router = axum::Router::new().route_service("/mcp", svc);
     let handle = tokio::spawn({
         let ct = ct.clone();
         async move {
@@ -393,6 +400,60 @@ async fn test_cross_instance_session_restore() -> anyhow::Result<()> {
         ct_b.cancel();
         srv_b.await?;
     }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Test 4 — companion to Test 1: at LATEST the lifecycle lives in `_meta`, so
+// the server answers statelessly and creates no session.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_no_session_created_at_latest_protocol_version() -> anyhow::Result<()> {
+    let store = Arc::new(InMemorySessionStore::new());
+    let session_manager = Arc::new(LocalSessionManager::default());
+    let ct = CancellationToken::new();
+    let (addr, handle) = spawn_server(Some(store.clone()), session_manager.clone(), &ct);
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/mcp"))
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .header("mcp-protocol-version", ProtocolVersion::LATEST.as_str())
+        // Required by SEP-2243 from 2026-07-28 onward.
+        .header("mcp-method", "tools/list")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": ProtocolVersion::LATEST.as_str(),
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        }))
+        .send()
+        .await?;
+
+    assert!(response.status().is_success(), "got {}", response.status());
+    assert!(
+        response.headers().get("mcp-session-id").is_none(),
+        "no session id should be assigned"
+    );
+    // Drain the body so the request is fully handled before asserting on state.
+    let _ = response.bytes().await?;
+
+    assert_eq!(store.len().await, 0, "no session should be persisted");
+    assert_eq!(
+        session_manager.sessions.read().await.len(),
+        0,
+        "no in-memory session should be created"
+    );
+
+    ct.cancel();
+    handle.await?;
 
     Ok(())
 }

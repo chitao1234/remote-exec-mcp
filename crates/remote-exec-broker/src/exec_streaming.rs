@@ -1,13 +1,16 @@
 //! CLI attachment over an existing MCP peer. The exec observer still owns capture.
 
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
 use remote_exec_proto::error::Error;
 use remote_exec_proto::rpc::{ExecPtySize, ExecStartRequest, ExecWarning, RpcErrorCode};
-use rmcp::model::{CustomRequest, CustomResult, ErrorCode, ErrorData, ServerRequest};
-use rmcp::service::{Peer, PeerRequestOptions, RequestContext, ServiceError};
+use rmcp::model::{
+    CustomNotification, CustomRequest, CustomResult, ErrorCode, ErrorData, ServerNotification,
+};
+use rmcp::service::{Peer, RequestContext};
 use rmcp::{RoleClient, RoleServer};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -15,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) const STREAM_METHOD: &str = "remote-exec/exec/stream";
 pub(crate) const EVENT_METHOD: &str = "remote-exec/exec/event";
 pub(crate) const INPUT_METHOD: &str = "remote-exec/exec/input";
+pub(crate) const ACK_METHOD: &str = "remote-exec/exec/ack";
 pub(crate) const INPUT_BYTES: usize = 8 * 1024;
 const CHUNK_BYTES: usize = 64 * 1024;
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -39,6 +43,7 @@ pub(crate) enum Event {
     Probe,
     Ready {
         session_id: String,
+        attachment_token: String,
         is_pty: bool,
         warnings: Vec<ExecWarning>,
     },
@@ -52,30 +57,148 @@ pub(crate) enum Event {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct StreamNotification {
+    pub(crate) delivery_id: u64,
+    pub(crate) event: Event,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Ack {
+    pub(crate) session_id: String,
+    pub(crate) attachment_token: String,
+    pub(crate) delivery_id: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Input {
     pub(crate) session_id: String,
+    pub(crate) attachment_token: String,
     pub(crate) chars: String,
     pub(crate) size: Option<ExecPtySize>,
 }
 
 #[derive(Default)]
 pub(crate) struct Attachment {
-    active_session: Mutex<Option<String>>,
-    stream: tokio::sync::Mutex<()>,
+    sessions: Mutex<HashMap<String, Arc<SessionAttachment>>>,
+}
+
+struct SessionAttachment {
+    token: String,
+    pending_ack: Mutex<Option<PendingAck>>,
+}
+
+struct PendingAck {
+    delivery_id: u64,
+    sender: tokio::sync::oneshot::Sender<()>,
 }
 
 impl Attachment {
-    fn attach(&self, session_id: &str) -> Attached<'_> {
-        *self.active_session.lock().unwrap() = Some(session_id.to_owned());
-        Attached(self)
+    fn attach(&self, session_id: &str, token: &str) -> anyhow::Result<Attached<'_>> {
+        let session = Arc::new(SessionAttachment {
+            token: token.to_owned(),
+            pending_ack: Mutex::new(None),
+        });
+        let mut sessions = self.sessions.lock().unwrap();
+        anyhow::ensure!(
+            !sessions.contains_key(session_id),
+            "exec session already has a streaming consumer"
+        );
+        sessions.insert(session_id.to_owned(), session.clone());
+        Ok(Attached {
+            attachment: self,
+            session_id: session_id.to_owned(),
+            session,
+        })
+    }
+
+    fn acknowledge(&self, ack: Ack) -> Result<(), ErrorData> {
+        self.find_session(&ack.session_id, &ack.attachment_token)?
+            .acknowledge(ack.delivery_id)
+    }
+
+    fn find_session(
+        &self,
+        session_id: &str,
+        token: &str,
+    ) -> Result<Arc<SessionAttachment>, ErrorData> {
+        match self.sessions.lock().unwrap().get(session_id).cloned() {
+            Some(session) if session.token == token => Ok(session),
+            _ => Err(ErrorData::new(
+                ErrorCode::INVALID_PARAMS,
+                "exec stream is not attached to this session",
+                None,
+            )),
+        }
+    }
+
+    fn is_attached(&self, session_id: &str, token: &str) -> bool {
+        self.find_session(session_id, token).is_ok()
     }
 }
 
-struct Attached<'a>(&'a Attachment);
+impl SessionAttachment {
+    fn begin_delivery(
+        &self,
+        delivery_id: u64,
+        sender: tokio::sync::oneshot::Sender<()>,
+    ) -> anyhow::Result<()> {
+        let mut pending_ack = self.pending_ack.lock().unwrap();
+        anyhow::ensure!(
+            pending_ack.is_none(),
+            "exec session already has an unacknowledged event"
+        );
+        *pending_ack = Some(PendingAck {
+            delivery_id,
+            sender,
+        });
+        Ok(())
+    }
+
+    fn acknowledge(&self, delivery_id: u64) -> Result<(), ErrorData> {
+        let mut pending_ack = self.pending_ack.lock().unwrap();
+        if pending_ack
+            .as_ref()
+            .is_none_or(|pending| pending.delivery_id != delivery_id)
+        {
+            return Err(ErrorData::new(
+                ErrorCode::INVALID_PARAMS,
+                "exec stream acknowledgement does not match the pending event",
+                None,
+            ));
+        }
+        if let Some(pending) = pending_ack.take() {
+            let _ = pending.sender.send(());
+        }
+        Ok(())
+    }
+
+    fn clear_delivery(&self, delivery_id: u64) {
+        let mut pending_ack = self.pending_ack.lock().unwrap();
+        if pending_ack
+            .as_ref()
+            .is_some_and(|pending| pending.delivery_id == delivery_id)
+        {
+            pending_ack.take();
+        }
+    }
+}
+
+struct Attached<'a> {
+    attachment: &'a Attachment,
+    session_id: String,
+    session: Arc<SessionAttachment>,
+}
 
 impl Drop for Attached<'_> {
     fn drop(&mut self) {
-        *self.0.active_session.lock().unwrap() = None;
+        self.session.pending_ack.lock().unwrap().take();
+        let mut sessions = self.attachment.sessions.lock().unwrap();
+        if sessions
+            .get(&self.session_id)
+            .is_some_and(|session| Arc::ptr_eq(session, &self.session))
+        {
+            sessions.remove(&self.session_id);
+        }
     }
 }
 
@@ -103,18 +226,17 @@ pub(crate) async fn serve(
     request: CustomRequest,
     context: RequestContext<RoleServer>,
 ) -> Result<CustomResult, ErrorData> {
-    if context
-        .extensions
-        .get::<axum::http::request::Parts>()
-        .is_some_and(|parts| !parts.headers.contains_key("mcp-session-id"))
+    let request = params(request)?;
+    if !context
+        .protocol_version()
+        .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28)
     {
         return Err(ErrorData::new(
             ErrorCode::INVALID_REQUEST,
-            "exec streaming requires stateful MCP HTTP",
+            "CLI exec streaming requires MCP protocol 2026-07-28 or newer",
             None,
         ));
     }
-    let request = params(request)?;
     tokio::select! {
         biased;
         _ = context.ct.cancelled() => Err(ErrorData::new(ErrorCode(-32800), "exec streaming detached", None)),
@@ -130,28 +252,7 @@ async fn stream(
     peer: &Peer<RoleServer>,
     request: StreamExec,
 ) -> anyhow::Result<()> {
-    let _stream = attachment
-        .stream
-        .try_lock()
-        .context("MCP connection already has an exec stream")?;
-    // The HTTP GET starts in parallel with the first POST. A probe sent too
-    // early can miss that GET. Retry only this side-effect-free event.
-    let mut attempts = 0;
-    loop {
-        match send(peer, Event::Probe, Duration::from_secs(1)).await {
-            Ok(()) => break,
-            Err(error)
-                if attempts < 2
-                    && matches!(
-                        error.downcast_ref::<ServiceError>(),
-                        Some(ServiceError::Timeout { .. })
-                    ) =>
-            {
-                attempts += 1;
-            }
-            Err(error) => return Err(error.context("opening MCP output stream")),
-        }
-    }
+    let mut delivery_id = 0;
     let creation = CancellationToken::new();
     let pending_creation = creation.clone().drop_guard();
     let (view, is_pty, warnings) = match request {
@@ -175,17 +276,24 @@ async fn stream(
         }
     };
     let _delivery = view.stream_access()?;
-    let _attached = attachment.attach(&view.public_session_id);
-    send(
+    let attachment_token = uuid::Uuid::new_v4().to_string();
+    let _attached = attachment.attach(&view.public_session_id, &attachment_token)?;
+    deliver(
+        attachment,
         peer,
+        &view.public_session_id,
+        &attachment_token,
+        delivery_id,
         Event::Ready {
             session_id: view.public_session_id.clone(),
+            attachment_token: attachment_token.clone(),
             is_pty,
             warnings,
         },
         DELIVERY_TIMEOUT,
     )
     .await?;
+    delivery_id += 1;
     pending_creation.disarm();
 
     let mut changes = state.sessions.subscribe();
@@ -202,14 +310,28 @@ async fn stream(
             let (next, text) = view
                 .stream_chunk(cursor, record.captured_through, CHUNK_BYTES)
                 .await?;
-            send(peer, Event::Output { text }, DELIVERY_TIMEOUT).await?;
+            deliver(
+                attachment,
+                peer,
+                &view.public_session_id,
+                &attachment_token,
+                delivery_id,
+                Event::Output { text },
+                DELIVERY_TIMEOUT,
+            )
+            .await?;
+            delivery_id += 1;
             view.publish_delivery(next, false);
             cursor = next;
             next_probe = tokio::time::Instant::now() + IDLE_PROBE;
         } else if let Some(completion) = record.completion {
             let (_, exit_code, error, _) = crate::exec_transcripts::projection(Some(&completion));
-            send(
+            deliver(
+                attachment,
                 peer,
+                &view.public_session_id,
+                &attachment_token,
+                delivery_id,
                 Event::Finished {
                     exit_code,
                     error: error.map(crate::error_context::render),
@@ -223,7 +345,17 @@ async fn stream(
             .await
             .is_err()
         {
-            send(peer, Event::Probe, DELIVERY_TIMEOUT).await?;
+            deliver(
+                attachment,
+                peer,
+                &view.public_session_id,
+                &attachment_token,
+                delivery_id,
+                Event::Probe,
+                DELIVERY_TIMEOUT,
+            )
+            .await?;
+            delivery_id += 1;
             next_probe = tokio::time::Instant::now() + IDLE_PROBE;
         }
     }
@@ -235,7 +367,7 @@ pub(crate) async fn input(
     request: CustomRequest,
 ) -> Result<CustomResult, ErrorData> {
     let input: Input = params(request)?;
-    if attachment.active_session.lock().unwrap().as_deref() != Some(input.session_id.as_str()) {
+    if !attachment.is_attached(&input.session_id, &input.attachment_token) {
         return Err(ErrorData::new(
             ErrorCode::INVALID_PARAMS,
             "exec stream is not attached to this session",
@@ -270,6 +402,15 @@ pub(crate) async fn input(
     ))
 }
 
+pub(crate) fn acknowledge(
+    attachment: &Attachment,
+    request: CustomRequest,
+) -> Result<CustomResult, ErrorData> {
+    let ack: Ack = params(request)?;
+    attachment.acknowledge(ack)?;
+    Ok(CustomResult(serde_json::json!({"acknowledged": true})))
+}
+
 pub(crate) async fn send_input(
     peer: &Peer<RoleClient>,
     input: Input,
@@ -289,22 +430,62 @@ pub(crate) async fn send_input(
     Ok(serde_json::from_value::<InputResult>(value)?.warnings)
 }
 
-async fn send(peer: &Peer<RoleServer>, event: Event, timeout: Duration) -> anyhow::Result<()> {
-    let request = ServerRequest::CustomRequest(CustomRequest::new(
-        EVENT_METHOD,
-        Some(serde_json::to_value(event)?),
-    ));
-    let result = tokio::time::timeout(
-        timeout,
-        peer.send_request_with_option(request, PeerRequestOptions::with_timeout(timeout)),
-    )
-    .await??;
-    let response = result.await_response().await?;
+pub(crate) async fn send_ack(
+    peer: &Peer<RoleClient>,
+    session_id: String,
+    attachment_token: String,
+    delivery_id: u64,
+) -> anyhow::Result<()> {
+    let request = CustomRequest::new(
+        ACK_METHOD,
+        Some(serde_json::to_value(Ack {
+            session_id,
+            attachment_token,
+            delivery_id,
+        })?),
+    );
+    let response = peer
+        .send_request(rmcp::model::ClientRequest::CustomRequest(request))
+        .await?;
     anyhow::ensure!(
-        matches!(response, rmcp::model::ClientResult::CustomResult(CustomResult(value)) if value["received"] == true),
-        "CLI did not acknowledge the stream event"
+        matches!(response, rmcp::model::ServerResult::CustomResult(CustomResult(value)) if value["acknowledged"] == true),
+        "broker did not acknowledge exec output"
     );
     Ok(())
+}
+
+async fn deliver(
+    attachment: &Attachment,
+    peer: &Peer<RoleServer>,
+    session_id: &str,
+    attachment_token: &str,
+    delivery_id: u64,
+    event: Event,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let session = attachment.find_session(session_id, attachment_token)?;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    session.begin_delivery(delivery_id, sender)?;
+    let notification = ServerNotification::CustomNotification(CustomNotification::new(
+        EVENT_METHOD,
+        Some(serde_json::to_value(StreamNotification {
+            delivery_id,
+            event,
+        })?),
+    ));
+    let result = tokio::time::timeout(timeout, async {
+        peer.send_notification(notification).await?;
+        receiver
+            .await
+            .map_err(|_| anyhow::anyhow!("CLI detached before acknowledging exec output"))
+    })
+    .await;
+    session.clear_delivery(delivery_id);
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error),
+        Err(_) => anyhow::bail!("timed out waiting for CLI to acknowledge exec output"),
+    }
 }
 
 pub(crate) fn request(request: StreamExec) -> anyhow::Result<rmcp::model::ClientRequest> {
@@ -315,25 +496,28 @@ pub(crate) fn request(request: StreamExec) -> anyhow::Result<rmcp::model::Client
 
 pub(crate) struct Delivery {
     pub(crate) event: Event,
+    pub(crate) delivery_id: u64,
     pub(crate) reply: tokio::sync::oneshot::Sender<()>,
 }
 
-pub(crate) async fn receive(
+pub(crate) async fn receive_notification(
     sender: &tokio::sync::mpsc::Sender<Delivery>,
-    request: CustomRequest,
-    context: RequestContext<RoleClient>,
-) -> Result<CustomResult, ErrorData> {
-    let event = params(request)?;
-    if matches!(event, Event::Probe) {
-        return Ok(CustomResult(serde_json::json!({"received": true})));
-    }
+    notification: CustomNotification,
+) -> anyhow::Result<()> {
+    let stream: StreamNotification = serde_json::from_value(
+        notification
+            .params
+            .context("exec stream notification omitted its parameters")?,
+    )?;
     let (reply, ack) = tokio::sync::oneshot::channel();
-    let detached = || ErrorData::new(ErrorCode(-32800), "CLI detached", None);
-    tokio::select! {
-        _ = context.ct.cancelled() => Err(detached()),
-        result = async {
-            sender.send(Delivery { event, reply }).await.map_err(|_| detached())?;
-            ack.await.map_err(|_| detached())
-        } => result.map(|()| CustomResult(serde_json::json!({"received": true}))),
-    }
+    sender
+        .send(Delivery {
+            event: stream.event,
+            delivery_id: stream.delivery_id,
+            reply,
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("CLI exec stream has closed"))?;
+    ack.await
+        .map_err(|_| anyhow::anyhow!("CLI stopped consuming exec output"))
 }

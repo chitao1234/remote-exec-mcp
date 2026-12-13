@@ -18,17 +18,22 @@ const READ_BYTES: usize = 2048;
 pub(crate) struct Terminal {
     raw: Option<platform::RawTerminal>,
     interactive: bool,
+    attachment_token: String,
 }
 
 impl Terminal {
-    pub(crate) fn new(pty: bool) -> io::Result<Self> {
+    pub(crate) fn new(pty: bool, attachment_token: String) -> io::Result<Self> {
         let interactive = io::stdin().is_terminal();
         let raw = if pty {
             Some(platform::RawTerminal::new(interactive)?)
         } else {
             None
         };
-        Ok(Self { raw, interactive })
+        Ok(Self {
+            raw,
+            interactive,
+            attachment_token,
+        })
     }
 
     pub(crate) async fn input(
@@ -38,9 +43,16 @@ impl Terminal {
     ) -> anyhow::Result<()> {
         let mut input = stdin_chunks()?;
         if self.raw.is_some() {
-            pty_input(peer, session_id, self.interactive, &mut input).await
+            pty_input(
+                peer,
+                session_id,
+                &self.attachment_token,
+                self.interactive,
+                &mut input,
+            )
+            .await
         } else {
-            line_input(peer, session_id, &mut input).await
+            line_input(peer, session_id, &self.attachment_token, &mut input).await
         }
     }
 }
@@ -75,13 +87,21 @@ fn stdin_chunks() -> io::Result<mpsc::Receiver<io::Result<Vec<u8>>>> {
 async fn pty_input(
     peer: &Peer<RoleClient>,
     session_id: &str,
+    attachment_token: &str,
     interactive: bool,
     input: &mut mpsc::Receiver<io::Result<Vec<u8>>>,
 ) -> anyhow::Result<()> {
     let mut resize = platform::Resize::new(interactive)?;
     let mut size = interactive.then(platform::size).flatten();
     if let Some(size) = size {
-        write(peer, session_id, String::new(), Some(size)).await;
+        write(
+            peer,
+            session_id,
+            attachment_token,
+            String::new(),
+            Some(size),
+        )
+        .await;
     }
     let mut bytes = Vec::with_capacity(READ_BYTES);
     let mut deadline = None;
@@ -90,7 +110,7 @@ async fn pty_input(
         tokio::select! {
             biased;
             _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
-                flush_pty(peer, session_id, &mut bytes, false).await;
+                flush_pty(peer, session_id, attachment_token, &mut bytes, false).await;
                 deadline = None;
             }
             chunk = input.recv(), if !eof => match chunk {
@@ -98,7 +118,7 @@ async fn pty_input(
                     let chunk = chunk?;
                     let immediate = chunk.len() == READ_BYTES || chunk.contains(&3);
                     if bytes.len() + chunk.len() > READ_BYTES {
-                        flush_pty(peer, session_id, &mut bytes, false).await;
+                        flush_pty(peer, session_id, attachment_token, &mut bytes, false).await;
                         deadline = None;
                     }
                     if !chunk.is_empty() {
@@ -106,12 +126,12 @@ async fn pty_input(
                         deadline.get_or_insert(tokio::time::Instant::now() + INPUT_DELAY);
                     }
                     if immediate || bytes.len() >= READ_BYTES {
-                        flush_pty(peer, session_id, &mut bytes, false).await;
+                        flush_pty(peer, session_id, attachment_token, &mut bytes, false).await;
                         deadline = None;
                     }
                 }
                 None => {
-                    flush_pty(peer, session_id, &mut bytes, true).await;
+                    flush_pty(peer, session_id, attachment_token, &mut bytes, true).await;
                     deadline = None;
                     eof = true;
                 }
@@ -119,7 +139,7 @@ async fn pty_input(
             _ = resize.changed() => {
                 let next = platform::size();
                 if let Some(next) = next.filter(|next| Some(*next) != size) {
-                    write(peer, session_id, String::new(), Some(next)).await;
+                    write(peer, session_id, attachment_token, String::new(), Some(next)).await;
                     size = Some(next);
                 }
             }
@@ -127,7 +147,13 @@ async fn pty_input(
     }
 }
 
-async fn flush_pty(peer: &Peer<RoleClient>, session_id: &str, bytes: &mut Vec<u8>, eof: bool) {
+async fn flush_pty(
+    peer: &Peer<RoleClient>,
+    session_id: &str,
+    attachment_token: &str,
+    bytes: &mut Vec<u8>,
+    eof: bool,
+) {
     let end = if eof {
         bytes.len()
     } else {
@@ -136,7 +162,7 @@ async fn flush_pty(peer: &Peer<RoleClient>, session_id: &str, bytes: &mut Vec<u8
     if end > 0 {
         let chars = String::from_utf8_lossy(&bytes[..end]).into_owned();
         bytes.drain(..end);
-        write(peer, session_id, chars, None).await;
+        write(peer, session_id, attachment_token, chars, None).await;
     }
 }
 
@@ -154,6 +180,7 @@ fn complete_utf8_prefix(mut bytes: &[u8]) -> usize {
 async fn line_input(
     peer: &Peer<RoleClient>,
     session_id: &str,
+    attachment_token: &str,
     input: &mut mpsc::Receiver<io::Result<Vec<u8>>>,
 ) -> anyhow::Result<()> {
     let mut interrupt = platform::Interrupt::new()?;
@@ -165,17 +192,17 @@ async fn line_input(
             _ = interrupt.recv() => {
                 line.clear();
                 overlong = false;
-                write(peer, session_id, "\x03".into(), None).await;
+                write(peer, session_id, attachment_token, "\x03".into(), None).await;
             }
             chunk = input.recv(), if !eof => {
                 let Some(chunk) = chunk else {
-                    write_line(peer, session_id, &line, overlong).await;
+                    write_line(peer, session_id, attachment_token, &line, overlong).await;
                     eof = true;
                     continue;
                 };
                 for byte in chunk? {
                     if byte == b'\n' {
-                        write_line(peer, session_id, &line, overlong).await;
+                        write_line(peer, session_id, attachment_token, &line, overlong).await;
                         line.clear();
                         overlong = false;
                     } else if line.len() < INPUT_BYTES {
@@ -189,14 +216,20 @@ async fn line_input(
     }
 }
 
-async fn write_line(peer: &Peer<RoleClient>, session_id: &str, line: &[u8], overlong: bool) {
+async fn write_line(
+    peer: &Peer<RoleClient>,
+    session_id: &str,
+    attachment_token: &str,
+    line: &[u8],
+    overlong: bool,
+) {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     if line.is_empty() && !overlong {
         return;
     }
     if let Ok(chars) = std::str::from_utf8(line) {
         if !overlong && crate::state::is_non_pty_interrupt_command(chars) {
-            write(peer, session_id, chars.to_owned(), None).await;
+            write(peer, session_id, attachment_token, chars.to_owned(), None).await;
             return;
         }
     }
@@ -206,6 +239,7 @@ async fn write_line(peer: &Peer<RoleClient>, session_id: &str, line: &[u8], over
 async fn write(
     peer: &Peer<RoleClient>,
     session_id: &str,
+    attachment_token: &str,
     chars: String,
     size: Option<ExecPtySize>,
 ) {
@@ -213,6 +247,7 @@ async fn write(
         peer,
         Input {
             session_id: session_id.to_owned(),
+            attachment_token: attachment_token.to_owned(),
             chars,
             size,
         },

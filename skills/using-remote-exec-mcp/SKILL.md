@@ -343,8 +343,9 @@ Run `remote-exec --help` for the rest.
 For live terminal output, run `exec -S` or attach with `write-stdin -S SESSION_ID`.
 Use `exec -S -t` for interactive PTY input. Without a PTY, press Ctrl+C or enter
 `^C` to interrupt the command. The CLI prints the session ID to stderr, so you
-can attach again after losing the connection to a running broker. HTTP streaming
-requires a stateful MCP listener.
+can attach again after losing the connection to a running broker. CLI
+streaming requires MCP `2026-07-28` support from the broker. Older MCP clients
+can still use the broker's regular tools, but cannot use CLI streaming.
 
 ## Follow Common Workflows
 

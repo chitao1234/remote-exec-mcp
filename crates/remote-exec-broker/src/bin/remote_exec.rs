@@ -242,7 +242,7 @@ struct ExecCommandArgs {
     #[arg(help = "Shell command text to execute.")]
     cmd: String,
 
-    #[arg(short = 'S', long, conflicts_with_all = ["yield_time_ms", "max_output_tokens"], help = "Stream output until the command exits.")]
+    #[arg(short = 'S', long, conflicts_with_all = ["yield_time_ms", "max_output_tokens"], help = "Stream output until exit (requires MCP 2026-07-28 support from the broker).")]
     stream: bool,
 
     #[arg(short = 'w', long, help = "Working directory to start the command in.")]
@@ -297,7 +297,7 @@ struct WriteStdinArgs {
     #[arg(help = "Public session id, or the target when followed by a session id.")]
     first: String,
 
-    #[arg(short = 'S', long, conflicts_with_all = ["chars_file", "yield_time_ms", "max_output_tokens", "pty_rows", "pty_cols"], help = "Stream output from the existing session.")]
+    #[arg(short = 'S', long, conflicts_with_all = ["chars_file", "yield_time_ms", "max_output_tokens", "pty_rows", "pty_cols"], help = "Stream output from the session (requires MCP 2026-07-28 support from the broker).")]
     stream: bool,
 
     #[arg(help = "Public session id or inline chars, after the first positional argument.")]

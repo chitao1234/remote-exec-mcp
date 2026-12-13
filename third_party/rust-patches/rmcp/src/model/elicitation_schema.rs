@@ -18,7 +18,8 @@
 
 use std::{borrow::Cow, collections::BTreeMap, marker::PhantomData};
 
-use serde::{Deserialize, Serialize};
+use indexmap::IndexMap;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{const_string, model::ConstString};
 
@@ -62,9 +63,6 @@ pub enum PrimitiveSchemaDefinition {
     /// Boolean property
     Boolean(BooleanSchema),
 }
-
-#[deprecated(since = "2.0.0", note = "Renamed to PrimitiveSchemaDefinition")]
-pub type PrimitiveSchema = PrimitiveSchemaDefinition;
 
 // =============================================================================
 // STRING SCHEMA
@@ -258,15 +256,27 @@ pub struct NumberSchema {
     pub description: Option<Cow<'static, str>>,
 
     /// Minimum value (inclusive)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_float::option_f64",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub minimum: Option<f64>,
 
     /// Maximum value (inclusive)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_float::option_f64",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub maximum: Option<f64>,
 
     /// Default value
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_impl::json_float::option_f64",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default: Option<f64>,
 }
 
@@ -973,7 +983,16 @@ impl EnumSchemaBuilder<MultiSelect> {
         }
     }
 
-    /// Set default values
+    /// Set default values.
+    ///
+    /// An empty `default_values` means "no default": it is stored the same way
+    /// as a default that was never set, and [`Self::build`] omits it. It is
+    /// therefore accepted even when `min_items` is set, in either setter order.
+    /// A non-empty default must already satisfy any bounds set so far.
+    ///
+    /// These setters consume the builder, so an `Err` ends the chain. Configure
+    /// bounds before a default that violates them; a later setter cannot recover
+    /// a value that an intermediate call rejected.
     pub fn with_default(
         mut self,
         default_values: Vec<String>,
@@ -983,39 +1002,68 @@ impl EnumSchemaBuilder<MultiSelect> {
                 return Err("One of the provided default values is not in enum values".to_string());
             }
         }
-        if let Some(min) = self.min_items {
-            if (default_values.len() as u64) < min {
-                return Err("Number of provided default values is less than min_items".to_string());
+        // An empty default is "no default": `build()` does not emit it, so it
+        // cannot contradict `min_items` and is not checked against the bounds.
+        if !default_values.is_empty() {
+            if let Some(min) = self.min_items {
+                if (default_values.len() as u64) < min {
+                    return Err(
+                        "Number of provided default values is less than min_items".to_string()
+                    );
+                }
             }
-        }
-        if let Some(max) = self.max_items {
-            if (default_values.len() as u64) > max {
-                return Err(
-                    "Number of provided default values is greater than max_items".to_string(),
-                );
+            if let Some(max) = self.max_items {
+                if (default_values.len() as u64) > max {
+                    return Err(
+                        "Number of provided default values is greater than max_items".to_string(),
+                    );
+                }
             }
         }
         self.default = default_values;
         Ok(self)
     }
 
-    /// Set minimal number of items for multi-select enum options
+    /// Set the minimum number of items for multi-select enum options.
+    ///
+    /// Returns an error if a previously set default has fewer values than
+    /// `value`. An empty default means "no default" and is not checked; see
+    /// [`Self::with_default`].
+    ///
+    /// These setters consume the builder, so an `Err` ends the chain. Configure
+    /// bounds before a default that violates them; a later setter cannot recover
+    /// a value that an intermediate call rejected.
     pub fn min_items(mut self, value: u64) -> Result<EnumSchemaBuilder<MultiSelect>, String> {
         if let Some(max) = self.max_items {
             if value > max {
                 return Err("Provided value is greater than max_items".to_string());
             }
         }
+        // An empty default is not emitted by `build()`, so there is nothing to validate.
+        if !self.default.is_empty() && (self.default.len() as u64) < value {
+            return Err("Number of provided default values is less than min_items".to_string());
+        }
         self.min_items = Some(value);
         Ok(self)
     }
 
-    /// Set maximal number of items for multi-select enum options
+    /// Set the maximum number of items for multi-select enum options.
+    ///
+    /// Returns an error if a previously set default has more values than
+    /// `value`. An empty default means "no default" and is not checked; see
+    /// [`Self::with_default`].
+    ///
+    /// These setters consume the builder, so an `Err` ends the chain. Configure
+    /// bounds before a default that violates them; a later setter cannot recover
+    /// a value that an intermediate call rejected.
     pub fn max_items(mut self, value: u64) -> Result<EnumSchemaBuilder<MultiSelect>, String> {
         if let Some(min) = self.min_items {
             if value < min {
                 return Err("Provided value is less than min_items".to_string());
             }
+        }
+        if !self.default.is_empty() && (self.default.len() as u64) > value {
+            return Err("Number of provided default values is greater than max_items".to_string());
         }
         self.max_items = Some(value);
         Ok(self)
@@ -1114,11 +1162,21 @@ impl EnumSchema {
 ///     .optional_bool("newsletter", false)
 ///     .build();
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schemars", schemars(!into))]
+#[serde(rename_all = "camelCase", into = "ElicitationSchemaWire")]
 #[non_exhaustive]
 pub struct ElicitationSchema {
+    /// Optional JSON Schema dialect identifier (the `$schema` keyword).
+    ///
+    /// The 2025-11-25 protocol revision allows a `requestedSchema` to declare its
+    /// dialect. It is preserved verbatim so a declared dialect survives a
+    /// decode/re-encode round-trip instead of being silently dropped.
+    #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
+    pub schema: Option<Cow<'static, str>>,
+
     /// Always "object" for elicitation schemas
     #[serde(rename = "type")]
     pub type_: ObjectTypeConst,
@@ -1130,6 +1188,11 @@ pub struct ElicitationSchema {
     /// Property definitions (must be primitive types)
     pub properties: BTreeMap<String, PrimitiveSchemaDefinition>,
 
+    /// Property names in wire order. Schemas constructed from a `BTreeMap`
+    /// use the map's sorted key order.
+    #[serde(skip)]
+    pub property_order: Option<Vec<String>>,
+
     /// List of required property names
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required: Option<Vec<String>>,
@@ -1139,13 +1202,115 @@ pub struct ElicitationSchema {
     pub description: Option<Cow<'static, str>>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ElicitationSchemaWire {
+    #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
+    schema: Option<Cow<'static, str>>,
+    #[serde(rename = "type")]
+    type_: ObjectTypeConst,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<Cow<'static, str>>,
+    properties: IndexMap<String, PrimitiveSchemaDefinition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<Cow<'static, str>>,
+}
+
+impl From<ElicitationSchemaWire> for ElicitationSchema {
+    fn from(schema: ElicitationSchemaWire) -> Self {
+        Self {
+            schema: schema.schema,
+            type_: schema.type_,
+            title: schema.title,
+            property_order: Some(schema.properties.keys().cloned().collect()),
+            properties: schema.properties.into_iter().collect(),
+            required: schema.required,
+            description: schema.description,
+        }
+    }
+}
+
+impl From<ElicitationSchema> for ElicitationSchemaWire {
+    fn from(schema: ElicitationSchema) -> Self {
+        let mut remaining = schema.properties;
+        let mut properties = IndexMap::with_capacity(remaining.len());
+
+        if let Some(property_order) = schema.property_order {
+            for name in property_order {
+                if let Some(definition) = remaining.remove(&name) {
+                    properties.insert(name, definition);
+                }
+            }
+        }
+        properties.extend(remaining);
+
+        Self {
+            schema: schema.schema,
+            type_: schema.type_,
+            title: schema.title,
+            properties,
+            required: schema.required,
+            description: schema.description,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ElicitationSchema {
+    fn deserialize<__D>(__deserializer: __D) -> Result<Self, __D::Error>
+    where
+        __D: Deserializer<'de>,
+    {
+        ElicitationSchemaWire::deserialize(__deserializer).map(Into::into)
+    }
+}
+
+#[cfg(feature = "schemars")]
+fn strip_nullable_properties(schema: &mut crate::model::JsonObject) {
+    use serde_json::Value;
+
+    let Some(Value::Object(properties)) = schema.get_mut("properties") else {
+        return;
+    };
+
+    for property in properties.values_mut().filter_map(Value::as_object_mut) {
+        // Schemars can include JSON null as a choice for Option<Enum>.
+        // MCP form enums have string choices and use required to express optionality.
+        if let Some(Value::Array(choices)) = property.get_mut("enum") {
+            if !choices.is_empty() {
+                choices.retain(|choice| !choice.is_null());
+                if choices.is_empty() {
+                    property.remove("enum");
+                }
+            }
+        }
+
+        if let Some(kind) = property.get_mut("type") {
+            if let Value::Array(types) = kind {
+                let mut non_null = types.iter().filter(|value| value.as_str() != Some("null"));
+                if let (Some(single), None) = (non_null.next(), non_null.next()) {
+                    if single.is_string() {
+                        *kind = single.clone();
+                    }
+                }
+            }
+        }
+
+        property.remove("nullable");
+    }
+}
+
 impl ElicitationSchema {
     /// Create a new elicitation schema with the given properties
     pub fn new(properties: BTreeMap<String, PrimitiveSchemaDefinition>) -> Self {
+        let property_order = Some(properties.keys().cloned().collect());
         Self {
+            schema: None,
             type_: ObjectTypeConst,
             title: None,
             properties,
+            property_order,
             required: None,
             description: None,
         }
@@ -1176,7 +1341,7 @@ impl ElicitationSchema {
     /// Generate an ElicitationSchema from a Rust type that implements JsonSchema
     ///
     /// This is a convenience method that combines schema generation and conversion.
-    /// It uses the same schema generation settings as the rest of the MCP SDK.
+    /// Generated nullable properties are adapted to the MCP form schema.
     ///
     /// # Example
     ///
@@ -1211,7 +1376,10 @@ impl ElicitationSchema {
         let schema = generator.into_root_schema_for::<T>();
         let object = serde_json::to_value(schema).expect("failed to serialize schema");
         match object {
-            serde_json::Value::Object(object) => Self::from_json_schema(object),
+            serde_json::Value::Object(mut object) => {
+                strip_nullable_properties(&mut object);
+                Self::from_json_schema(object)
+            }
             _ => panic!(
                 "Schema serialization produced non-object value: expected JSON object but got {:?}",
                 object
@@ -1234,6 +1402,12 @@ impl ElicitationSchema {
     /// Set the description
     pub fn with_description(mut self, description: impl Into<Cow<'static, str>>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+
+    /// Set the JSON Schema dialect identifier (the `$schema` keyword).
+    pub fn with_schema(mut self, schema: impl Into<Cow<'static, str>>) -> Self {
+        self.schema = Some(schema.into());
         self
     }
 
@@ -1602,44 +1776,6 @@ impl ElicitationSchemaBuilder {
         self.property(name, PrimitiveSchemaDefinition::Enum(enum_schema))
     }
 
-    /// Add a required enum property using values. Creates an untitled single-select enum.
-    #[deprecated(
-        since = "0.13.0",
-        note = "Use ElicitationSchemaBuilder::required_enum_schema with EnumSchema::builder instead"
-    )]
-    pub fn required_enum(self, name: impl Into<String>, values: Vec<String>) -> Self {
-        self.required_property(
-            name,
-            PrimitiveSchemaDefinition::Enum(EnumSchema::Legacy(LegacyEnumSchema {
-                type_: StringTypeConst,
-                title: None,
-                description: None,
-                enum_: values,
-                enum_names: None,
-                default: None,
-            })),
-        )
-    }
-
-    /// Add an optional enum property using values. Creates an untitled single-select enum.
-    #[deprecated(
-        since = "0.13.0",
-        note = "Use ElicitationSchemaBuilder::optional_enum_schema with EnumSchema::builder instead"
-    )]
-    pub fn optional_enum(self, name: impl Into<String>, values: Vec<String>) -> Self {
-        self.property(
-            name,
-            PrimitiveSchemaDefinition::Enum(EnumSchema::Legacy(LegacyEnumSchema {
-                type_: StringTypeConst,
-                title: None,
-                description: None,
-                enum_: values,
-                enum_names: None,
-                default: None,
-            })),
-        )
-    }
-
     /// Mark an existing property as required
     pub fn mark_required(mut self, name: impl Into<String>) -> Self {
         self.required.push(name.into());
@@ -1675,10 +1811,13 @@ impl ElicitationSchemaBuilder {
             }
         }
 
+        let property_order = Some(self.properties.keys().cloned().collect());
         Ok(ElicitationSchema {
+            schema: None,
             type_: ObjectTypeConst,
             title: self.title,
             properties: self.properties,
+            property_order,
             required: if self.required.is_empty() {
                 None
             } else {
@@ -1864,6 +2003,61 @@ mod tests {
             output["properties"]["choice"]["enumNames"],
             serde_json::json!(["Option One", "Option Two", "Option Three"]),
         );
+        let input = r#"{"type":"object","properties":{"firstName":{"type":"string"},"lastName":{"type":"string"},"email":{"type":"string"}}}"#;
+        let ordered: ElicitationSchema = serde_json::from_str(input)?;
+        assert_eq!(
+            ordered.property_order.as_ref().unwrap().join(","),
+            "firstName,lastName,email",
+        );
+        assert_eq!(serde_json::to_string(&ordered)?, input);
+        Ok(())
+    }
+
+    #[test]
+    fn test_elicitation_schema_preserves_schema_dialect_roundtrip() -> anyhow::Result<()> {
+        // Regression test for #1168: a top-level `$schema` dialect declaration on a
+        // `requestedSchema` was silently dropped, because the wire bridge struct had
+        // no field to hold it. It must survive a decode/re-encode round-trip.
+        let input = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" }
+            }
+        });
+        let schema: ElicitationSchema = serde_json::from_value(input.clone())?;
+        assert_eq!(
+            schema.schema.as_deref(),
+            Some("https://json-schema.org/draft/2020-12/schema"),
+        );
+        let output = serde_json::to_value(&schema)?;
+        assert_eq!(output, input);
+        Ok(())
+    }
+
+    #[test]
+    fn test_elicitation_schema_omits_schema_dialect_when_absent() -> anyhow::Result<()> {
+        // A schema with no dialect must not emit a `$schema` key (no `"$schema": null`).
+        let input = serde_json::json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" } }
+        });
+        let schema: ElicitationSchema = serde_json::from_value(input)?;
+        assert!(schema.schema.is_none());
+        let json = serde_json::to_value(&schema)?;
+        assert!(json.get("$schema").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_elicitation_schema_with_schema_setter_serializes_dialect() -> anyhow::Result<()> {
+        let schema = ElicitationSchema::new(BTreeMap::new())
+            .with_schema("https://json-schema.org/draft/2020-12/schema");
+        let json = serde_json::to_value(&schema)?;
+        assert_eq!(
+            json["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
         Ok(())
     }
 
@@ -1959,6 +2153,110 @@ mod tests {
         assert_eq!(json["minItems"], 1);
         assert_eq!(json["maxItems"], 3);
         Ok(())
+    }
+
+    #[test]
+    fn test_enum_schema_multi_select_default_bounds_are_order_independent() {
+        // The number of default values has to be validated against min/max items
+        // no matter in which order the builder setters are called: the very same
+        // schema must not be rejected in one order and accepted in the other.
+        let above_max_bounds_first = EnumSchema::builder(vec!["a".to_string(), "b".to_string()])
+            .multiselect()
+            .max_items(1)
+            .and_then(|builder| builder.with_default(vec!["a".to_string(), "b".to_string()]));
+        let above_max_default_first = EnumSchema::builder(vec!["a".to_string(), "b".to_string()])
+            .multiselect()
+            .with_default(vec!["a".to_string(), "b".to_string()])
+            .and_then(|builder| builder.max_items(1));
+
+        assert_eq!(
+            above_max_bounds_first.err().as_deref(),
+            Some("Number of provided default values is greater than max_items"),
+            "a default with more entries than max_items must be rejected"
+        );
+        assert_eq!(
+            above_max_default_first.err().as_deref(),
+            Some("Number of provided default values is greater than max_items"),
+            "a default with more entries than max_items must be rejected regardless of the \
+             order the builder setters are called in"
+        );
+
+        let below_min_bounds_first = EnumSchema::builder(vec!["a".to_string(), "b".to_string()])
+            .multiselect()
+            .min_items(2)
+            .and_then(|builder| builder.with_default(vec!["a".to_string()]));
+        let below_min_default_first = EnumSchema::builder(vec!["a".to_string(), "b".to_string()])
+            .multiselect()
+            .with_default(vec!["a".to_string()])
+            .and_then(|builder| builder.min_items(2));
+
+        assert_eq!(
+            below_min_bounds_first.err().as_deref(),
+            Some("Number of provided default values is less than min_items"),
+            "a default with fewer entries than min_items must be rejected"
+        );
+        assert_eq!(
+            below_min_default_first.err().as_deref(),
+            Some("Number of provided default values is less than min_items"),
+            "a default with fewer entries than min_items must be rejected regardless of the \
+             order the builder setters are called in"
+        );
+    }
+
+    #[test]
+    fn test_enum_schema_multi_select_empty_default_means_no_default() -> anyhow::Result<()> {
+        // An empty default is "no default": `build()` omits it, so both setter
+        // orders must accept it and emit the same schema, even below min_items.
+        let values = vec!["a".to_string(), "b".to_string()];
+
+        let bounds_first = EnumSchema::builder(values.clone())
+            .multiselect()
+            .min_items(1)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_default(vec![])
+            .map_err(|e| anyhow!("{e}"))?
+            .build();
+        let default_first = EnumSchema::builder(values)
+            .multiselect()
+            .with_default(vec![])
+            .map_err(|e| anyhow!("{e}"))?
+            .min_items(1)
+            .map_err(|e| anyhow!("{e}"))?
+            .build();
+
+        let bounds_first_json = serde_json::to_value(&bounds_first)?;
+        let default_first_json = serde_json::to_value(&default_first)?;
+        assert_eq!(bounds_first_json, default_first_json);
+        assert_eq!(bounds_first_json["minItems"], 1);
+        assert!(bounds_first_json["default"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn test_enum_schema_multi_select_default_within_bounds_is_accepted_in_any_order() {
+        let values = vec!["red".to_string(), "green".to_string(), "blue".to_string()];
+        let defaults = vec!["red".to_string(), "blue".to_string()];
+
+        let bounds_first = EnumSchema::builder(values.clone())
+            .multiselect()
+            .min_items(1)
+            .and_then(|builder| builder.max_items(3))
+            .and_then(|builder| builder.with_default(defaults.clone()));
+        let default_first = EnumSchema::builder(values.clone())
+            .multiselect()
+            .with_default(defaults.clone())
+            .and_then(|builder| builder.min_items(1))
+            .and_then(|builder| builder.max_items(3));
+
+        assert!(
+            bounds_first.is_ok(),
+            "a default within min/max items must be accepted: {bounds_first:?}"
+        );
+        assert!(
+            default_first.is_ok(),
+            "a default within min/max items must be accepted regardless of setter order: \
+             {default_first:?}"
+        );
     }
 
     #[test]
@@ -2160,6 +2458,7 @@ mod tests {
         use serde::{Deserialize, Serialize};
         use serde_json::json;
 
+        use super::super::strip_nullable_properties;
         use crate::model::ElicitationSchema;
 
         #[derive(Debug, Serialize, Deserialize, JsonSchema, Default)]
@@ -2179,6 +2478,54 @@ mod tests {
             First,
             Second,
             Third,
+        }
+
+        #[test]
+        fn optional_enum_inference_preserves_choices() -> Result<()> {
+            #[derive(JsonSchema)]
+            #[allow(dead_code)]
+            struct Form {
+                optional_choice: Option<UntitledEnum>,
+                required_choice: UntitledEnum,
+                note: Option<String>,
+                score: Option<f64>,
+            }
+
+            let schema = serde_json::to_value(ElicitationSchema::from_type::<Form>()?)?;
+            let choice = json!({"type": "string", "enum": ["First", "Second", "Third"]});
+
+            assert_eq!(schema["properties"]["optional_choice"], choice);
+            assert_eq!(schema["properties"]["required_choice"], choice);
+            assert_eq!(schema["properties"]["note"], json!({"type": "string"}));
+            assert_eq!(schema["properties"]["score"], json!({"type": "number"}));
+            assert_eq!(schema["required"], json!(["required_choice"]));
+            Ok(())
+        }
+
+        #[test]
+        fn generated_property_normalization_handles_nullable_types() {
+            let mut schema = json!({
+                "properties": {
+                    "choice": {"type": ["null", "string"], "enum": [null, "null", "First"]},
+                    "note": {"type": ["string", "null"], "enum": [null], "nullable": true},
+                    "union": {"type": ["string", "number", "null"]},
+                }
+            });
+            strip_nullable_properties(schema.as_object_mut().unwrap());
+
+            assert_eq!(
+                schema["properties"]["choice"],
+                json!({
+                    "type": "string", "enum": ["null", "First"]
+                })
+            );
+            assert_eq!(schema["properties"]["note"], json!({"type": "string"}));
+            assert_eq!(
+                schema["properties"]["union"],
+                json!({
+                    "type": ["string", "number", "null"]
+                })
+            );
         }
 
         fn default_untitled_multi_select() -> Vec<UntitledEnum> {

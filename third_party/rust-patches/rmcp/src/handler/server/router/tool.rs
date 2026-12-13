@@ -137,21 +137,19 @@ use crate::{
         tool::{CallToolHandler, DynCallToolHandler, ToolCallContext},
         tool_name_validation::validate_and_warn_tool_name,
     },
-    model::{CallToolResult, ContentBlock, ErrorCode, Tool, ToolAnnotations},
+    model::{CallToolResponse, CallToolResult, ContentBlock, ErrorCode, Tool, ToolAnnotations},
     service::{MaybeBoxFuture, MaybeSend},
 };
 
 const TOOL_ARGUMENT_DESERIALIZATION_ERROR_PREFIX: &str = "failed to deserialize parameters:";
 
-fn into_tool_argument_error(error: crate::ErrorData) -> Result<CallToolResult, crate::ErrorData> {
+fn into_tool_argument_error(error: crate::ErrorData) -> Result<CallToolResponse, crate::ErrorData> {
     if error.code == ErrorCode::INVALID_PARAMS
         && error
             .message
             .starts_with(TOOL_ARGUMENT_DESERIALIZATION_ERROR_PREFIX)
     {
-        return Ok(CallToolResult::error(vec![ContentBlock::text(
-            error.message,
-        )]));
+        return Ok(CallToolResult::error(vec![ContentBlock::text(error.message)]).into());
     }
 
     Err(error)
@@ -200,7 +198,8 @@ impl<S: MaybeSend + 'static> ToolRoute<S> {
     where
         C: for<'a> Fn(
                 ToolCallContext<'a, S>,
-            ) -> MaybeBoxFuture<'a, Result<CallToolResult, crate::ErrorData>>
+            )
+                -> MaybeBoxFuture<'a, Result<CallToolResponse, crate::ErrorData>>
             + MaybeSend
             + 'static,
     {
@@ -561,7 +560,7 @@ where
     pub async fn call(
         &self,
         context: ToolCallContext<'_, S>,
-    ) -> Result<CallToolResult, crate::ErrorData> {
+    ) -> Result<crate::model::CallToolResponse, crate::ErrorData> {
         let name = context.name();
         if self.disabled.contains(name) {
             return Err(crate::ErrorData::invalid_params("tool not found", None));
@@ -631,7 +630,9 @@ mod tests {
     use crate::{
         RoleServer,
         handler::server::wrapper::Parameters,
-        model::{CallToolRequestParams, ErrorCode, NumberOrString},
+        model::{
+            CallToolRequestParams, ErrorCode, NumberOrString, ProgressToken, RequestMetaObject,
+        },
         service::{AtomicU32RequestIdProvider, Peer, RequestContext},
     };
 
@@ -668,7 +669,8 @@ mod tests {
                 meta: None,
                 name: Cow::Borrowed("requires_params"),
                 arguments: Some(Default::default()),
-                task: None,
+                input_responses: None,
+                request_state: None,
             },
             RequestContext::new(NumberOrString::Number(1), peer),
         );
@@ -677,6 +679,9 @@ mod tests {
             .call(ctx)
             .await
             .expect("argument validation should be a tool result");
+        let CallToolResponse::Complete(result) = result else {
+            panic!("expected complete CallToolResult");
+        };
         assert_eq!(result.is_error, Some(true));
 
         let text = result
@@ -694,7 +699,7 @@ mod tests {
         let service = DummyService;
         let mut router = ToolRouter::new().with_route(ToolRoute::new_dyn(
             crate::model::Tool::new("test_tool", "a test tool", Arc::new(Default::default())),
-            |_ctx| Box::pin(async { Ok(CallToolResult::default()) }),
+            |_ctx| Box::pin(async { Ok(CallToolResult::default().into()) }),
         ));
         router.disable_route("test_tool");
 
@@ -707,7 +712,8 @@ mod tests {
                 meta: None,
                 name: Cow::Borrowed("test_tool"),
                 arguments: None,
-                task: None,
+                input_responses: None,
+                request_state: None,
             },
             RequestContext::new(NumberOrString::Number(1), peer),
         );
@@ -718,5 +724,61 @@ mod tests {
             .expect_err("disabled tool should reject");
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
         assert_eq!(err.message, "tool not found");
+    }
+
+    fn metas_seen_by_meta_then_context(
+        meta: RequestMetaObject,
+        context: RequestContext<RoleServer>,
+    ) -> String {
+        serde_json::json!([meta, context.meta]).to_string()
+    }
+
+    #[tokio::test]
+    async fn test_meta_extractor_leaves_request_context_meta_intact() {
+        let service = DummyService;
+        let router = ToolRouter::new().with_route(ToolRoute::new(
+            crate::model::Tool::new("probe", "probe", Arc::new(Default::default())),
+            metas_seen_by_meta_then_context,
+        ));
+
+        let id_provider: Arc<dyn crate::service::RequestIdProvider> =
+            Arc::new(AtomicU32RequestIdProvider::default());
+        let (peer, _rx) = Peer::<RoleServer>::new(id_provider, None);
+        let mut request_context = RequestContext::new(NumberOrString::Number(1), peer);
+        let mut meta = RequestMetaObject::with_client_context(
+            crate::model::ProtocolVersion::V_2026_07_28,
+            crate::model::Implementation::new("probe-client", "1.0"),
+            crate::model::ClientCapabilities::default(),
+        );
+        meta.set_progress_token(ProgressToken(NumberOrString::Number(7)));
+        request_context.meta = meta.clone();
+        let ctx = crate::handler::server::tool::ToolCallContext::new(
+            &service,
+            CallToolRequestParams {
+                meta: None,
+                name: Cow::Borrowed("probe"),
+                arguments: None,
+                input_responses: None,
+                request_state: None,
+            },
+            request_context,
+        );
+
+        let result = router.call(ctx).await.expect("probe tool should succeed");
+        let CallToolResponse::Complete(result) = result else {
+            panic!("expected complete CallToolResult");
+        };
+        let text = result
+            .content
+            .first()
+            .and_then(|content| content.as_text())
+            .map(|text| text.text.clone())
+            .expect("probe result should include text");
+        assert_eq!(
+            text,
+            serde_json::json!([meta, meta]).to_string(),
+            "a RequestContext extracted after RequestMetaObject must still carry the meta"
+        );
+        assert!(meta.client_info().is_some() && meta.client_capabilities().is_some());
     }
 }

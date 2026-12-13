@@ -1,3 +1,5 @@
+use std::{borrow::Cow, sync::OnceLock};
+
 use futures::FutureExt;
 #[cfg(not(feature = "local"))]
 use futures::future::BoxFuture;
@@ -51,9 +53,10 @@ use crate::model::ServerNotification;
 use crate::{
     error::ErrorData as McpError,
     model::{
-        CancelledNotification, CancelledNotificationParam, Extensions, GetExtensions, GetMeta,
-        JsonRpcError, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, Meta,
-        NumberOrString, ProgressToken, RequestId,
+        CancelledNotification, CancelledNotificationParam, ClientCapabilities, Extensions,
+        GetExtensions, GetMeta, Implementation, JsonRpcError, JsonRpcMessage, JsonRpcNotification,
+        JsonRpcRequest, JsonRpcResponse, NotificationMetaObject, NumberOrString, ProgressToken,
+        ProtocolVersion, RequestId, RequestMetaObject,
     },
     transport::{DynamicTransportError, IntoTransport, Transport},
 };
@@ -77,15 +80,69 @@ pub enum ServiceError {
     #[error("Mcp error: {0}")]
     McpError(McpError),
     #[error("Transport send error: {0}")]
-    TransportSend(DynamicTransportError),
+    TransportSend(#[source] DynamicTransportError),
     #[error("Transport closed")]
     TransportClosed,
     #[error("Unexpected response type")]
     UnexpectedResponse,
+    #[error("subscription consumer lagged behind its {capacity}-message buffer")]
+    SubscriptionLagged { capacity: usize },
     #[error("task cancelled for reason {}", reason.as_deref().unwrap_or("<unknown>"))]
     Cancelled { reason: Option<String> },
-    #[error("request timeout after {}", chrono::Duration::from_std(*timeout).unwrap_or_default())]
+    #[error("request timeout after {}", crate::time::Iso8601Duration(*timeout))]
     Timeout { timeout: Duration },
+    /// The peer kept returning `input_required` beyond the configured round cap.
+    #[error("input_required did not complete within {max_rounds} MRTR rounds")]
+    InputRequiredRoundsExceeded { max_rounds: usize },
+    /// A `list_all_*` walk kept returning a cursor beyond the configured page cap.
+    #[error("listing did not finish within {max_pages} pages")]
+    ListPaginationExceeded { max_pages: usize },
+    /// An incoming response exceeded the transport's configured line length limit.
+    #[error(
+        "Incoming response exceeded the maximum line length ({max_line_length} bytes); \
+         raise it with AsyncRwTransport::with_max_line_length"
+    )]
+    ResponseTooLarge { max_line_length: usize },
+}
+
+impl ServiceError {
+    /// The `WWW-Authenticate` challenge from the 401/403 the transport hit
+    /// while sending a request, if that is why the request failed.
+    ///
+    /// This is the counterpart of `ClientInitializeError::auth_challenge` for
+    /// requests made after initialization, for example when a token is revoked
+    /// or expires during a session.
+    #[cfg(feature = "transport-streamable-http-client")]
+    pub fn auth_challenge(&self) -> Option<&str> {
+        use crate::transport::streamable_http_client::{AuthRequiredError, InsufficientScopeError};
+
+        let Self::TransportSend(error) = self else {
+            return None;
+        };
+        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error.error.as_ref());
+        while let Some(current) = source {
+            if let Some(auth_required) = current.downcast_ref::<AuthRequiredError>() {
+                return Some(&auth_required.www_authenticate_header);
+            }
+            if let Some(insufficient_scope) = current.downcast_ref::<InsufficientScopeError>() {
+                return Some(&insufficient_scope.www_authenticate_header);
+            }
+            source = current.source();
+        }
+        None
+    }
+
+    /// Returns whether the request failed because authorization is required.
+    ///
+    /// This covers both missing or expired local OAuth authorization and an HTTP
+    /// authorization challenge from the MCP server.
+    #[cfg(feature = "client")]
+    pub fn is_authorization_required(&self) -> bool {
+        match self {
+            Self::TransportSend(error) => error.is_authorization_required(),
+            _ => false,
+        }
+    }
 }
 
 trait TransferObject:
@@ -106,22 +163,181 @@ impl<T> TransferObject for T where
 
 #[allow(private_bounds, reason = "there's no the third implementation")]
 pub trait ServiceRole: std::fmt::Debug + Send + Sync + 'static + Copy + Clone {
-    type Req: TransferObject + GetMeta + GetExtensions;
+    type Req: TransferObject + GetMeta<Metadata = RequestMetaObject> + GetExtensions;
     type Resp: TransferObject;
     type Not: TryInto<CancelledNotification, Error = Self::Not>
         + From<CancelledNotification>
         + TransferObject;
-    type PeerReq: TransferObject + GetMeta + GetExtensions;
+    type PeerReq: TransferObject + GetMeta<Metadata = RequestMetaObject> + GetExtensions;
     type PeerResp: TransferObject;
     type PeerNot: TryInto<CancelledNotification, Error = Self::PeerNot>
         + From<CancelledNotification>
         + TransferObject
-        + GetMeta
+        + GetMeta<Metadata = NotificationMetaObject>
         + GetExtensions;
     type InitializeError;
     const IS_CLIENT: bool;
     type Info: TransferObject;
     type PeerInfo: TransferObject;
+    #[doc(hidden)]
+    fn peer_request_method(_peer_request: &Self::PeerReq) -> Option<&str> {
+        None
+    }
+    #[doc(hidden)]
+    fn peer_notification_method(_peer_notification: &Self::PeerNot) -> Option<&str> {
+        None
+    }
+    #[doc(hidden)]
+    fn configure_direct_peer(_peer: &Peer<Self>, _info: &Self::Info) {}
+    #[doc(hidden)]
+    fn peer_cancelled_params(_notification: &Self::PeerNot) -> Option<&CancelledNotificationParam> {
+        None
+    }
+    #[doc(hidden)]
+    fn peer_cancels_subscriptions(_peer: &Peer<Self>) -> bool {
+        false
+    }
+    #[doc(hidden)]
+    fn is_subscription_request(_request: &Self::Req) -> bool {
+        false
+    }
+    /// The progress token of an outbound progress notification, including one
+    /// built as a [`CustomNotification`](crate::model::CustomNotification). The
+    /// serve loop uses it to find the peer request the notification reports on.
+    #[doc(hidden)]
+    fn outbound_progress_token(_notification: &Self::Not) -> Option<ProgressToken> {
+        None
+    }
+    /// Invalidate any response cache affected by an inbound peer notification.
+    ///
+    /// The serve loop calls this for every notification *before* subscription
+    /// routing, so cache invalidation still runs when a notification is
+    /// delivered through a `listen` subscription channel rather than the
+    /// [`Service::handle_notification`] callbacks.
+    #[doc(hidden)]
+    fn invalidate_response_cache(
+        _peer: &Peer<Self>,
+        _notification: &Self::PeerNot,
+    ) -> impl Future<Output = ()> + MaybeSendFuture {
+        async {}
+    }
+
+    /// Rejects outbound requests when the negotiated protocol forbids this role
+    /// from sending any.
+    #[doc(hidden)]
+    fn enforce_outbound_request(_peer: &Peer<Self>) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    /// SEP-2260 says clients receiving a server-to-client request with no
+    /// associated outbound request should reject it with invalid params. An
+    /// error return is sent back to the peer instead of dispatching to the
+    /// handler.
+    #[doc(hidden)]
+    fn enforce_peer_request_association(
+        _peer_request: &Self::PeerReq,
+        _peer_info: Option<&Self::PeerInfo>,
+        _association: PeerRequestAssociation,
+    ) -> Result<(), McpError> {
+        Ok(())
+    }
+
+    /// Rejects malformed inbound peer requests (for example, `tools/call` with
+    /// explicit `null` arguments) before dispatching to [`Service::handle_request`].
+    #[doc(hidden)]
+    fn validate_peer_request(_peer_request: &Self::PeerReq) -> Result<(), McpError> {
+        Ok(())
+    }
+}
+
+/// How an inbound peer request relates to this side's in-flight outbound
+/// requests (SEP-2260).
+///
+/// SEP-2260 defines no wire field for association, so only stream-separating
+/// transports (streamable HTTP) can observe it; other transports yield
+/// [`Self::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::exhaustive_enums, reason = "intentionally exhaustive")]
+pub enum PeerRequestAssociation {
+    /// Arrived on the response stream of an in-flight outbound request.
+    Associated,
+    /// Arrived on a stream tied to no in-flight outbound request (e.g. the
+    /// streamable HTTP standalone GET stream).
+    Unassociated,
+    /// The transport cannot distinguish streams; only the coarse in-flight
+    /// signal is available.
+    Unknown { has_pending_outbound_request: bool },
+}
+
+pub(crate) fn uses_legacy_lifecycle(
+    protocol_version: Option<&ProtocolVersion>,
+    uses_discover_lifecycle: bool,
+) -> bool {
+    !uses_discover_lifecycle && protocol_version.is_none_or(ProtocolVersion::has_initialize)
+}
+
+pub(crate) fn peer_request_association<Req: crate::model::GetExtensions, V>(
+    request: &Req,
+    local_responder_pool: &std::collections::HashMap<RequestId, V>,
+) -> PeerRequestAssociation {
+    match request.extensions().get::<InboundStreamOrigin>() {
+        None => PeerRequestAssociation::Unknown {
+            has_pending_outbound_request: !local_responder_pool.is_empty(),
+        },
+        Some(InboundStreamOrigin::Unassociated) => PeerRequestAssociation::Unassociated,
+        Some(InboundStreamOrigin::OutboundRequest(id)) => {
+            if local_responder_pool.contains_key(id) {
+                PeerRequestAssociation::Associated
+            } else {
+                PeerRequestAssociation::Unassociated
+            }
+        }
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static ORIGINATING_REQUEST: RequestId;
+    /// The protocol version the originating request names in its `_meta`.
+    pub(crate) static ORIGINATING_PROTOCOL_VERSION: Option<ProtocolVersion>;
+}
+
+/// The protocol version named by the request the current handler is serving,
+/// if any. Like [`ORIGINATING_REQUEST`], it does not cross `tokio::spawn`.
+#[cfg(feature = "server")]
+pub(crate) fn originating_protocol_version() -> Option<ProtocolVersion> {
+    ORIGINATING_PROTOCOL_VERSION
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+}
+
+/// Marker in an outbound request's non-serialized [`Extensions`] identifying
+/// the in-flight peer request it was issued from (SEP-2260). Attached for both
+/// roles whenever a request is sent from within a request handler; the
+/// streamable HTTP server reads it to deliver server-initiated requests on the
+/// originating request's SSE stream. Never on the wire (SEP-2260 defines no
+/// wire field), so session managers that serialize messages between processes
+/// lose it and such requests fall back to the standalone stream with a warning.
+/// The association is task-local and does not cross `tokio::spawn`, so use the
+/// task manager for long-running work.
+///
+/// The client receive-side mirror is [`InboundStreamOrigin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::exhaustive_structs, reason = "intentionally exhaustive")]
+pub struct OriginatingRequestId(pub RequestId);
+
+/// Marker in an inbound request's non-serialized [`Extensions`] recording
+/// which HTTP response stream it arrived on: the receive-side mirror of
+/// [`OriginatingRequestId`]. Never on the wire (SEP-2260 defines no wire
+/// field); when absent, the coarse in-flight check applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::exhaustive_enums, reason = "intentionally exhaustive")]
+pub enum InboundStreamOrigin {
+    /// The standalone GET stream, or a POST response stream not tied to an
+    /// outbound request.
+    Unassociated,
+    /// The SSE response stream of the POST that carried this outbound request.
+    OutboundRequest(RequestId),
 }
 
 pub type TxJsonRpcMessage<R> =
@@ -145,6 +361,19 @@ pub trait Service<R: ServiceRole>: Send + Sync + 'static {
         context: NotificationContext<R>,
     ) -> impl Future<Output = Result<(), McpError>> + MaybeSendFuture + '_;
     fn get_info(&self) -> R::Info;
+    /// The protocol versions this service can speak, bounding what `initialize`
+    /// negotiation may agree to.
+    ///
+    /// Servers normally override
+    /// [`ServerHandler::supported_protocol_versions`] instead of this method;
+    /// the blanket `Service` impl forwards to it. This method exists so the
+    /// transport and handshake layers, which see only a `Service`, can read the
+    /// list and avoid agreeing to a version the server cannot serve.
+    ///
+    /// [`ServerHandler::supported_protocol_versions`]: crate::handler::server::ServerHandler::supported_protocol_versions
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
+    }
 }
 
 #[cfg(feature = "local")]
@@ -160,6 +389,12 @@ pub trait Service<R: ServiceRole>: 'static {
         context: NotificationContext<R>,
     ) -> impl Future<Output = Result<(), McpError>> + MaybeSendFuture + '_;
     fn get_info(&self) -> R::Info;
+    /// The protocol versions this service can speak.
+    ///
+    /// See the non-`local` variant of this trait for details.
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
+    }
 }
 
 pub trait ServiceExt<R: ServiceRole>: Service<R> + Sized {
@@ -169,6 +404,17 @@ pub trait ServiceExt<R: ServiceRole>: Service<R> + Sized {
     fn into_dyn(self) -> Box<dyn DynService<R>> {
         Box::new(self)
     }
+    /// Initialize the protocol over `transport` and return a running service.
+    ///
+    /// On a server, this waits for peer input that establishes a protocol
+    /// lifecycle, such as a legacy `initialize` request. A stdio server normally
+    /// runs as a child process of an MCP client; starting it in a terminal with
+    /// no protocol input leaves this future pending.
+    ///
+    /// Once this returns, the service handles messages in the background and
+    /// other asynchronous work can run. Use [`RunningService::waiting`] to wait
+    /// for shutdown or [`RunningService::cancel`] to stop the running service.
+    /// Use [`Self::serve_with_ct`] to supply a cancellation token during startup.
     fn serve<T, E, A>(
         self,
         transport: T,
@@ -180,6 +426,15 @@ pub trait ServiceExt<R: ServiceRole>: Service<R> + Sized {
     {
         Self::serve_with_ct(self, transport, Default::default())
     }
+    /// Initialize and run the service with the supplied cancellation token.
+    ///
+    /// Like [`Self::serve`], this waits for protocol initialization before
+    /// returning a [`RunningService`]. Cancelling `ct` interrupts initialization
+    /// or signals shutdown of the running service.
+    ///
+    /// Transport shutdown can have additional constraints: Tokio's standard
+    /// input uses a blocking read that cancellation cannot interrupt. See
+    /// <https://docs.rs/tokio/latest/tokio/io/fn.stdin.html>.
     fn serve_with_ct<T, E, A>(
         self,
         transport: T,
@@ -211,6 +466,10 @@ impl<R: ServiceRole> Service<R> for Box<dyn DynService<R>> {
     fn get_info(&self) -> R::Info {
         DynService::get_info(self.as_ref())
     }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        DynService::supported_protocol_versions(self.as_ref())
+    }
 }
 
 #[cfg(not(feature = "local"))]
@@ -226,6 +485,10 @@ pub trait DynService<R: ServiceRole>: Send + Sync {
         context: NotificationContext<R>,
     ) -> MaybeBoxFuture<'_, Result<(), McpError>>;
     fn get_info(&self) -> R::Info;
+    /// See [`Service::supported_protocol_versions`].
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
+    }
 }
 
 #[cfg(feature = "local")]
@@ -241,6 +504,10 @@ pub trait DynService<R: ServiceRole> {
         context: NotificationContext<R>,
     ) -> MaybeBoxFuture<'_, Result<(), McpError>>;
     fn get_info(&self) -> R::Info;
+    /// See [`Service::supported_protocol_versions`].
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
+    }
 }
 
 impl<R: ServiceRole, S: Service<R>> DynService<R> for S {
@@ -261,12 +528,19 @@ impl<R: ServiceRole, S: Service<R>> DynService<R> for S {
     fn get_info(&self) -> R::Info {
         self.get_info()
     }
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Service::supported_protocol_versions(self)
+    }
 }
 
+#[cfg(not(target_has_atomic = "64"))]
+pub(crate) use std::sync::atomic::AtomicU32 as AtomicCounter;
+#[cfg(target_has_atomic = "64")]
+pub(crate) use std::sync::atomic::AtomicU64 as AtomicCounter;
 use std::{
     collections::{HashMap, VecDeque},
     ops::Deref,
-    sync::{Arc, atomic::AtomicU64},
+    sync::Arc,
     time::Duration,
 };
 
@@ -283,23 +557,33 @@ pub trait ProgressTokenProvider: Send + Sync + 'static {
 pub type AtomicU32RequestIdProvider = AtomicU32Provider;
 pub type AtomicU32ProgressTokenProvider = AtomicU32Provider;
 
+pub(crate) fn remove_pending_request<T>(
+    pending_requests: &mut HashMap<RequestId, T>,
+    response_id: &RequestId,
+) -> Option<T> {
+    pending_requests.remove(response_id).or_else(|| {
+        response_id
+            .numeric_string_value()
+            .and_then(|id| pending_requests.remove(&RequestId::Number(id)))
+    })
+}
+
 #[derive(Debug, Default)]
 pub struct AtomicU32Provider {
-    id: AtomicU64,
+    id: AtomicCounter,
 }
 
 impl RequestIdProvider for AtomicU32Provider {
     fn next_request_id(&self) -> RequestId {
         let id = self.id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // Safe conversion: we start at 0 and increment by 1, so we won't overflow i64::MAX in practice
-        RequestId::Number(id as i64)
+        RequestId::Number(id as _)
     }
 }
 
 impl ProgressTokenProvider for AtomicU32Provider {
     fn next_progress_token(&self) -> ProgressToken {
         let id = self.id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        ProgressToken(NumberOrString::Number(id as i64))
+        ProgressToken(NumberOrString::Number(id as _))
     }
 }
 
@@ -333,7 +617,187 @@ impl ProgressNotificationToken for ServerNotification {
 }
 
 type Responder<T> = tokio::sync::oneshot::Sender<T>;
+struct PendingResponse<T> {
+    responder: Responder<T>,
+    is_subscription: bool,
+}
 type ProgressTimeoutWatchers = Arc<tokio::sync::RwLock<HashMap<ProgressToken, mpsc::Sender<()>>>>;
+type SubscriptionChannel<N> = (mpsc::Sender<N>, usize);
+type SubscriptionChannelMap<N> = HashMap<RequestId, SubscriptionChannel<N>>;
+
+/// How many cancelled requests the serve loop remembers the progress gates of
+/// after their handlers finished. Older ones are forgotten first.
+const CANCELLED_PROGRESS_TOKENS: usize = 1024;
+
+/// Whether progress for a peer request may still be written.
+#[derive(Clone, Default)]
+struct ProgressGate {
+    closed: CancellationToken,
+    /// The reason the peer gave when it cancelled the request.
+    reason: Arc<OnceLock<Option<String>>>,
+}
+
+impl ProgressGate {
+    fn close(&self, reason: Option<String>) {
+        let _ = self.reason.set(reason);
+        self.closed.cancel();
+    }
+
+    fn dropped(&self) -> ServiceError {
+        ServiceError::Cancelled {
+            reason: self.reason.get().cloned().flatten(),
+        }
+    }
+}
+
+/// A peer request that named a progress token.
+struct RequestGate {
+    token: ProgressToken,
+    gate: ProgressGate,
+    /// Whether its handler is still running.
+    live: bool,
+}
+
+/// The progress tokens named by the peer's requests, so that the serve loop can
+/// tell which request an outbound progress notification reports on.
+///
+/// Each request has its own gate, closed when the peer cancels that request. A
+/// progress notification sent from a request's handler carries that request's
+/// id (the handler runs inside [`ORIGINATING_REQUEST`]) and is held by its gate.
+/// One sent from elsewhere (a spawned task, or a retained [`Peer`]) is held by
+/// the gate of the newest request still remembered that named its token. Such
+/// progress cannot be traced to its request: while a cancelled request whose
+/// handler keeps running shares its token with a newer request, progress it
+/// sends from a spawned task passes the newer request's open gate. Progress writes are
+/// polled by the serve loop itself under the gate, so none that has not reached
+/// the transport is written once the loop has read the cancellation. The gate
+/// of a cancelled request is kept after its handler finished (up to
+/// [`CANCELLED_PROGRESS_TOKENS`] of them), because a progress notification for
+/// it can still be queued or be sent through a retained [`Peer`]; it is
+/// forgotten when a new request names the token.
+struct InboundProgress {
+    by_request: HashMap<RequestId, RequestGate>,
+    /// For each token, the requests in `by_request` that named it, oldest first.
+    by_token: HashMap<ProgressToken, Vec<RequestId>>,
+    /// The cancelled requests kept after their handlers finished, oldest first.
+    cancelled: VecDeque<RequestId>,
+    /// How many requests `cancelled` keeps.
+    capacity: usize,
+}
+
+impl Default for InboundProgress {
+    fn default() -> Self {
+        Self::with_capacity(CANCELLED_PROGRESS_TOKENS)
+    }
+}
+
+impl InboundProgress {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            by_request: HashMap::new(),
+            by_token: HashMap::new(),
+            cancelled: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn insert(&mut self, id: RequestId, token: ProgressToken) {
+        self.remove(&id);
+        // Requests that named this token and have finished (cancelled ones are
+        // kept) are no longer the newest one for it: forget them.
+        let finished: Vec<RequestId> = self
+            .by_token
+            .get(&token)
+            .into_iter()
+            .flatten()
+            .filter(|earlier| self.by_request.get(*earlier).is_some_and(|e| !e.live))
+            .cloned()
+            .collect();
+        for earlier in &finished {
+            self.remove(earlier);
+        }
+        self.by_token
+            .entry(token.clone())
+            .or_default()
+            .push(id.clone());
+        self.by_request.insert(
+            id,
+            RequestGate {
+                token,
+                gate: ProgressGate::default(),
+                live: true,
+            },
+        );
+    }
+
+    /// The gate of a progress notification naming `token`, sent from the
+    /// handler of `origin` if any: that request's gate if it named the token,
+    /// otherwise the gate of the newest request that named it.
+    fn gate(&self, origin: Option<&RequestId>, token: &ProgressToken) -> Option<&ProgressGate> {
+        if let Some(entry) = origin.and_then(|id| self.by_request.get(id)) {
+            if entry.token == *token {
+                return Some(&entry.gate);
+            }
+        }
+        let newest = self.by_token.get(token)?.last()?;
+        self.by_request.get(newest).map(|entry| &entry.gate)
+    }
+
+    /// The peer cancelled the request: no more of its progress is written.
+    fn cancel(&mut self, id: &RequestId, reason: Option<String>) {
+        if let Some(entry) = self.by_request.get(id) {
+            entry.gate.close(reason);
+        }
+    }
+
+    /// The handler of the request finished.
+    fn finish(&mut self, id: &RequestId) {
+        let Some(entry) = self.by_request.get_mut(id) else {
+            return;
+        };
+        if !entry.live {
+            return;
+        }
+        if !entry.gate.closed.is_cancelled() {
+            self.remove(id);
+            return;
+        }
+        entry.live = false;
+        self.cancelled.push_back(id.clone());
+        while self.cancelled.len() > self.capacity {
+            if let Some(oldest) = self.cancelled.pop_front() {
+                self.remove(&oldest);
+            }
+        }
+    }
+
+    /// Forgets the request.
+    fn remove(&mut self, id: &RequestId) {
+        let Some(entry) = self.by_request.remove(id) else {
+            return;
+        };
+        if !entry.live {
+            self.cancelled.retain(|kept| kept != id);
+        }
+        if let Some(ids) = self.by_token.get_mut(&entry.token) {
+            ids.retain(|earlier| earlier != id);
+            if ids.is_empty() {
+                self.by_token.remove(&entry.token);
+            }
+        }
+    }
+}
+
+/// The progress token of a custom notification that is, on the wire, a
+/// `notifications/progress`.
+#[cfg(any(feature = "client", feature = "server"))]
+fn custom_progress_token(notification: &crate::model::CustomNotification) -> Option<ProgressToken> {
+    if notification.method != "notifications/progress" {
+        return None;
+    }
+    let token = notification.params.as_ref()?.get("progressToken")?;
+    serde_json::from_value(token.clone()).ok()
+}
 
 /// A handle to a remote request
 ///
@@ -394,10 +858,12 @@ impl<R: ServiceRole> RequestHandle<R> {
             has_progress_reset_rx,
         )
         .await;
+        self.peer.unregister_subscription(&self.id);
         result
     }
 
     async fn send_timeout_cancel_notification(&self, reason: &str) {
+        self.peer.unregister_subscription(&self.id);
         let notification = CancelledNotification {
             params: CancelledNotificationParam {
                 request_id: Some(self.id.clone()),
@@ -472,6 +938,7 @@ impl<R: ServiceRole> RequestHandle<R> {
             self.progress_reset_rx.is_some(),
         )
         .await;
+        self.peer.unregister_subscription(&self.id);
         let notification = CancelledNotification {
             params: CancelledNotificationParam {
                 request_id: Some(self.id),
@@ -508,8 +975,17 @@ pub(crate) enum PeerSinkMessage<R: ServiceRole> {
     },
     Notification {
         notification: R::Not,
+        /// The peer request whose handler sent it, if any.
+        origin: Option<RequestId>,
         responder: Responder<Result<(), ServiceError>>,
     },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ClientRequestMetadata {
+    pub protocol_version: ProtocolVersion,
+    pub client_info: Implementation,
+    pub client_capabilities: ClientCapabilities,
 }
 
 /// An interface to fetch the remote client or server
@@ -517,13 +993,37 @@ pub(crate) enum PeerSinkMessage<R: ServiceRole> {
 /// For general purpose, call [`Peer::send_request`] or [`Peer::send_notification`] to send message to remote peer.
 ///
 /// To create a cancellable request, call [`Peer::send_request_with_option`].
-#[derive(Clone)]
 pub struct Peer<R: ServiceRole> {
     tx: mpsc::Sender<PeerSinkMessage<R>>,
     request_id_provider: Arc<dyn RequestIdProvider>,
     progress_token_provider: Arc<dyn ProgressTokenProvider>,
     progress_timeout_watchers: ProgressTimeoutWatchers,
     info: Arc<std::sync::RwLock<Option<Arc<R::PeerInfo>>>>,
+    client_request_metadata: Arc<OnceLock<ClientRequestMetadata>>,
+    inline_protocol_version: Arc<OnceLock<ProtocolVersion>>,
+    subscription_channels: Arc<std::sync::RwLock<SubscriptionChannelMap<R::PeerNot>>>,
+    #[cfg(feature = "client")]
+    response_cache: client::cache::PeerResponseCache<R>,
+}
+
+impl<R: Clone + ServiceRole> Clone for Peer<R>
+where
+    R::PeerInfo: Clone,
+{
+    fn clone(&self) -> Peer<R> {
+        Self {
+            tx: self.tx.clone(),
+            request_id_provider: self.request_id_provider.clone(),
+            progress_token_provider: self.progress_token_provider.clone(),
+            progress_timeout_watchers: self.progress_timeout_watchers.clone(),
+            info: self.info.clone(),
+            client_request_metadata: self.client_request_metadata.clone(),
+            inline_protocol_version: self.inline_protocol_version.clone(),
+            subscription_channels: self.subscription_channels.clone(),
+            #[cfg(feature = "client")]
+            response_cache: self.response_cache.clone(),
+        }
+    }
 }
 
 impl<R: ServiceRole> std::fmt::Debug for Peer<R> {
@@ -541,7 +1041,7 @@ type ProxyOutbound<R> = mpsc::Receiver<PeerSinkMessage<R>>;
 #[non_exhaustive]
 pub struct PeerRequestOptions {
     pub timeout: Option<Duration>,
-    pub meta: Option<Meta>,
+    pub meta: Option<RequestMetaObject>,
     /// Reset the request timeout when a matching progress notification is received.
     pub reset_timeout_on_progress: bool,
     /// Maximum total time to wait for the request, regardless of progress notifications.
@@ -558,6 +1058,14 @@ impl PeerRequestOptions {
             timeout: Some(timeout),
             ..Self::default()
         }
+    }
+
+    /// Adds request metadata while preserving any other configured options.
+    ///
+    /// Explicit values take precedence over discover-lifecycle metadata defaults.
+    pub fn with_meta(mut self, meta: RequestMetaObject) -> Self {
+        self.meta = Some(meta);
+        self
     }
 
     pub fn reset_timeout_on_progress(mut self) -> Self {
@@ -585,15 +1093,35 @@ impl<R: ServiceRole> Peer<R> {
                 progress_token_provider: Arc::new(AtomicU32ProgressTokenProvider::default()),
                 progress_timeout_watchers: Default::default(),
                 info: Arc::new(std::sync::RwLock::new(peer_info.map(Arc::new))),
+                client_request_metadata: Default::default(),
+                inline_protocol_version: Default::default(),
+                subscription_channels: Default::default(),
+                #[cfg(feature = "client")]
+                response_cache: Default::default(),
             },
             rx,
         )
     }
+    /// Send a notification to the peer and wait until the transport has sent it.
+    ///
+    /// For a progress notification of a peer request that the peer has
+    /// cancelled, nothing the transport has not yet accepted is written: if the
+    /// cancellation is read before the send completes, the send is abandoned and
+    /// this returns [`ServiceError::Cancelled`] with the peer's reason. Bytes the
+    /// transport had already accepted (for stdio, the frame encoded into its
+    /// write buffer) count as sent and may still reach the peer.
+    ///
+    /// Sent from a request handler, the notification is held to that request's
+    /// cancellation. Sent from elsewhere (a spawned task, or a `Peer` kept after
+    /// the handler returned), it is held to the newest peer request still
+    /// remembered that named its progress token.
     pub async fn send_notification(&self, notification: R::Not) -> Result<(), ServiceError> {
         let (responder, receiver) = tokio::sync::oneshot::channel();
+        let origin = ORIGINATING_REQUEST.try_with(|id| id.clone()).ok();
         self.tx
             .send(PeerSinkMessage::Notification {
                 notification,
+                origin,
                 responder,
             })
             .await
@@ -617,11 +1145,33 @@ impl<R: ServiceRole> Peer<R> {
 
     pub async fn send_request_with_option(
         &self,
-        mut request: R::Req,
+        request: R::Req,
         options: PeerRequestOptions,
     ) -> Result<RequestHandle<R>, ServiceError> {
+        self.send_request_with_option_and_subscription(request, options, None)
+            .await
+    }
+
+    async fn send_request_with_option_and_subscription(
+        &self,
+        mut request: R::Req,
+        options: PeerRequestOptions,
+        subscription_sender: Option<SubscriptionChannel<R::PeerNot>>,
+    ) -> Result<RequestHandle<R>, ServiceError> {
+        R::enforce_outbound_request(self)?;
+        if let Ok(originating) = ORIGINATING_REQUEST.try_with(|id| id.clone()) {
+            request
+                .extensions_mut()
+                .insert(OriginatingRequestId(originating));
+        }
         let id = self.request_id_provider.next_request_id();
         let progress_token = self.progress_token_provider.next_progress_token();
+        if let Some(metadata) = self.client_request_metadata.get() {
+            let meta = request.get_meta_mut();
+            meta.set_protocol_version(metadata.protocol_version.clone());
+            meta.set_client_info(metadata.client_info.clone());
+            meta.set_client_capabilities(metadata.client_capabilities.clone());
+        }
         if let Some(meta) = options.meta.clone() {
             request.get_meta_mut().extend(meta);
         }
@@ -639,6 +1189,10 @@ impl<R: ServiceRole> Peer<R> {
         } else {
             None
         };
+        if let Some(channel) = subscription_sender {
+            self.subscription_channels_write()
+                .insert(id.clone(), channel);
+        }
         if self
             .tx
             .send(PeerSinkMessage::Request {
@@ -655,6 +1209,7 @@ impl<R: ServiceRole> Peer<R> {
                     .await
                     .remove(&progress_token);
             }
+            self.unregister_subscription(&id);
             return Err(ServiceError::TransportClosed);
         }
         Ok(RequestHandle {
@@ -665,6 +1220,68 @@ impl<R: ServiceRole> Peer<R> {
             peer: self.clone(),
             progress_reset_rx,
         })
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) async fn send_subscription_request(
+        &self,
+        request: R::Req,
+        options: PeerRequestOptions,
+        channel_capacity: usize,
+    ) -> Result<(RequestHandle<R>, mpsc::Receiver<R::PeerNot>), ServiceError> {
+        let (sender, receiver) = mpsc::channel(channel_capacity);
+        let handle = self
+            .send_request_with_option_and_subscription(
+                request,
+                options,
+                Some((sender, channel_capacity)),
+            )
+            .await?;
+        Ok((handle, receiver))
+    }
+
+    fn subscription_sender(&self, id: &RequestId) -> Option<SubscriptionChannel<R::PeerNot>> {
+        self.subscription_channels_read().get(id).cloned()
+    }
+
+    pub(crate) fn unregister_subscription(&self, id: &RequestId) {
+        self.subscription_channels_write().remove(id);
+    }
+
+    fn subscription_channels_read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, SubscriptionChannelMap<R::PeerNot>> {
+        match self.subscription_channels.read() {
+            Ok(channels) => channels,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn subscription_channels_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, SubscriptionChannelMap<R::PeerNot>> {
+        match self.subscription_channels.write() {
+            Ok(channels) => channels,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    pub(crate) fn try_cancel_request(&self, id: RequestId, reason: Option<String>) {
+        let notification = CancelledNotification {
+            params: CancelledNotificationParam {
+                request_id: Some(id),
+                reason,
+                meta: None,
+            },
+            method: crate::model::CancelledNotificationMethod,
+            extensions: Default::default(),
+        };
+        let (responder, _receiver) = tokio::sync::oneshot::channel();
+        let _ = self.tx.try_send(PeerSinkMessage::Notification {
+            notification: notification.into(),
+            origin: None,
+            responder,
+        });
     }
 
     async fn notify_progress_timeout_watcher(&self, progress_token: &ProgressToken) {
@@ -698,6 +1315,31 @@ impl<R: ServiceRole> Peer<R> {
     /// Stores the peer's handshake info, overwriting any previous value.
     pub fn set_peer_info(&self, info: R::PeerInfo) {
         *self.info.write().expect("peer info lock poisoned") = Some(Arc::new(info));
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn set_client_request_metadata(&self, metadata: ClientRequestMetadata) {
+        let result = self.client_request_metadata.set(metadata);
+        debug_assert!(result.is_ok(), "client request metadata set more than once");
+    }
+
+    /// Marks an inline lifecycle session that opened on `protocol_version`.
+    #[cfg(feature = "server")]
+    pub(crate) fn set_inline_protocol_version(&self, protocol_version: ProtocolVersion) {
+        let result = self.inline_protocol_version.set(protocol_version);
+        debug_assert!(result.is_ok(), "inline protocol version set more than once");
+    }
+
+    /// The version an inline lifecycle session opened on. Such a session never
+    /// stores peer info.
+    #[cfg(feature = "server")]
+    pub(crate) fn inline_protocol_version(&self) -> Option<&ProtocolVersion> {
+        self.inline_protocol_version.get()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn request_metadata_required(&self) -> bool {
+        self.inline_protocol_version.get().is_some()
     }
 
     pub fn is_transport_closed(&self) -> bool {
@@ -859,7 +1501,7 @@ pub struct RequestContext<R: ServiceRole> {
     /// this token will be cancelled when the [`CancelledNotification`] is received.
     pub ct: CancellationToken,
     pub id: RequestId,
-    pub meta: Meta,
+    pub meta: RequestMetaObject,
     pub extensions: Extensions,
     /// An interface to fetch the remote client or server
     pub peer: Peer<R>,
@@ -871,7 +1513,7 @@ impl<R: ServiceRole> RequestContext<R> {
         Self {
             ct: CancellationToken::new(),
             id,
-            meta: Meta::default(),
+            meta: RequestMetaObject::default(),
             extensions: Extensions::default(),
             peer,
         }
@@ -880,11 +1522,35 @@ impl<R: ServiceRole> RequestContext<R> {
 
 #[cfg(feature = "server")]
 impl RequestContext<RoleServer> {
-    /// The protocol version the client negotiated, or `None` before peer info is recorded.
+    /// The current request's protocol version, falling back to legacy handshake state.
     pub fn protocol_version(&self) -> Option<crate::model::ProtocolVersion> {
-        self.peer
-            .peer_info()
-            .map(|info| info.protocol_version.clone())
+        self.meta.protocol_version().or_else(|| {
+            self.peer
+                .peer_info()
+                .map(|info| info.protocol_version.clone())
+        })
+    }
+
+    /// The current request's client implementation, falling back only for legacy sessions.
+    pub fn client_info(&self) -> Option<Implementation> {
+        if self.peer.request_metadata_required() {
+            self.meta.client_info()
+        } else {
+            self.meta
+                .client_info()
+                .or_else(|| self.peer.peer_info().map(|info| info.client_info.clone()))
+        }
+    }
+
+    /// The current request's client capabilities, falling back only for legacy sessions.
+    pub fn client_capabilities(&self) -> Option<ClientCapabilities> {
+        if self.peer.request_metadata_required() {
+            self.meta.client_capabilities()
+        } else {
+            self.meta
+                .client_capabilities()
+                .or_else(|| self.peer.peer_info().map(|info| info.capabilities.clone()))
+        }
     }
 }
 
@@ -892,7 +1558,7 @@ impl RequestContext<RoleServer> {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NotificationContext<R: ServiceRole> {
-    pub meta: Meta,
+    pub meta: NotificationMetaObject,
     pub extensions: Extensions,
     /// An interface to fetch the remote client or server
     pub peer: Peer<R>,
@@ -929,7 +1595,15 @@ where
     E: std::error::Error + Send + Sync + 'static,
 {
     let (peer, peer_rx) = Peer::new(Arc::new(AtomicU32RequestIdProvider::default()), peer_info);
-    serve_inner(service, transport.into_transport(), peer, peer_rx, ct)
+    R::configure_direct_peer(&peer, &service.get_info());
+    serve_inner(
+        service,
+        transport.into_transport(),
+        peer,
+        peer_rx,
+        VecDeque::new(),
+        ct,
+    )
 }
 
 /// Spawn a task that may hold `!Send` state when the `local` feature is active.
@@ -954,12 +1628,19 @@ where
     tokio::task::spawn_local(future)
 }
 
+/// Run the service loop over `transport`.
+///
+/// `initial_messages` are messages the caller already read from `transport`
+/// (e.g. the first request of an `initialize`-less session). They are
+/// dispatched by the loop, in order, before anything else is read from the
+/// transport, so that their handlers run with the loop draining `peer_rx`.
 #[instrument(skip_all)]
 fn serve_inner<R, S, T>(
     service: S,
     transport: T,
     peer: Peer<R>,
     mut peer_rx: tokio::sync::mpsc::Receiver<PeerSinkMessage<R>>,
+    initial_messages: VecDeque<RxJsonRpcMessage<R>>,
     ct: CancellationToken,
 ) -> RunningService<R, S>
 where
@@ -979,7 +1660,7 @@ where
     }
 
     let mut local_responder_pool =
-        HashMap::<RequestId, Responder<Result<R::PeerResp, ServiceError>>>::new();
+        HashMap::<RequestId, PendingResponse<Result<R::PeerResp, ServiceError>>>::new();
     let mut local_ct_pool = HashMap::<RequestId, CancellationToken>::new();
     let shared_service = Arc::new(service);
     // for return
@@ -992,9 +1673,17 @@ where
     let current_span = tracing::Span::current();
     let handle = spawn_service_task(async move {
         let mut transport = transport.into_transport();
-        let mut batch_messages = VecDeque::<RxJsonRpcMessage<R>>::new();
+        let mut batch_messages = initial_messages;
         let mut send_task_set = tokio::task::JoinSet::<SendTaskResult>::new();
         let mut response_send_tasks = tokio::task::JoinSet::<()>::new();
+        // Progress writes for the peer's requests. They are polled by this loop,
+        // not spawned, so that none of them can reach the transport between the
+        // read of a `notifications/cancelled` and its handling below.
+        let mut inbound_progress = InboundProgress::default();
+        let mut progress_send_tasks =
+            futures::stream::FuturesUnordered::<
+                std::pin::Pin<Box<dyn Future<Output = SendTaskResult> + Send>>,
+            >::new();
         #[derive(Debug)]
         enum SendTaskResult {
             Request {
@@ -1006,6 +1695,12 @@ where
                 cancellation_param: Option<CancelledNotificationParam>,
                 result: Result<(), DynamicTransportError>,
             },
+            /// A progress notification for a request the peer cancelled; it
+            /// was not written.
+            ProgressDropped {
+                responder: Responder<Result<(), ServiceError>>,
+                error: ServiceError,
+            },
         }
         #[derive(Debug)]
         enum Event<R: ServiceRole> {
@@ -1013,27 +1708,42 @@ where
             PeerMessage(RxJsonRpcMessage<R>),
             ToSink(TxJsonRpcMessage<R>),
             SendTaskResult(SendTaskResult),
+            ResponseSendTaskResult(Result<(), tokio::task::JoinError>),
+            Quit(QuitReason, Duration),
         }
 
+        let mut sink_proxy_tx = Some(sink_proxy_tx);
+        let mut draining: Option<(QuitReason, tokio::time::Instant)> = None;
         let quit_reason = loop {
+            if draining.is_some()
+                && sink_proxy_rx.is_closed()
+                && sink_proxy_rx.is_empty()
+                && send_task_set.is_empty()
+                && response_send_tasks.is_empty()
+                // Progress writes are polled only by this loop; those of a cancelled
+                // request end at once, unwritten.
+                && progress_send_tasks.is_empty()
+            {
+                break draining.take().expect("draining").0;
+            }
             let evt = if let Some(m) = batch_messages.pop_front() {
                 Event::PeerMessage(m)
             } else {
                 tokio::select! {
-                    m = sink_proxy_rx.recv(), if !sink_proxy_rx.is_closed() => {
+                    m = sink_proxy_rx.recv(), if !sink_proxy_rx.is_closed() || !sink_proxy_rx.is_empty() => {
                         if let Some(m) = m {
                             Event::ToSink(m)
                         } else {
                             continue
                         }
                     }
-                    m = transport.receive() => {
+                    m = transport.receive(), if draining.is_none() => {
                         if let Some(m) = m {
                             Event::PeerMessage(m)
                         } else {
                             // input stream closed
                             tracing::info!("input stream terminated");
-                            break QuitReason::Closed
+                            Event::Quit(QuitReason::Closed, Duration::from_secs(5))
                         }
                     }
                     m = peer_rx.recv(), if !peer_rx.is_closed() => {
@@ -1051,6 +1761,9 @@ where
                             Err(e) => {
                                 // join error, which is serious, we should quit.
                                 tracing::error!(%e, "send request task encounter a tokio join error");
+                                if draining.is_some() {
+                                    continue;
+                                }
                                 break QuitReason::JoinError(e)
                             }
                             Ok(result) => {
@@ -1058,19 +1771,45 @@ where
                             }
                         }
                     }
-                    _ = serve_loop_ct.cancelled() => {
+                    m = futures::StreamExt::next(&mut progress_send_tasks), if !progress_send_tasks.is_empty() => {
+                        let Some(result) = m else {
+                            continue
+                        };
+                        Event::SendTaskResult(result)
+                    }
+                    result = response_send_tasks.join_next(), if !response_send_tasks.is_empty() => {
+                        Event::ResponseSendTaskResult(
+                            result.expect("non-empty response send task set")
+                        )
+                    }
+                    _ = serve_loop_ct.cancelled(), if draining.is_none() => {
                         tracing::info!("task cancelled");
-                        break QuitReason::Cancelled
+                        Event::Quit(QuitReason::Cancelled, Duration::from_secs(2))
+                    }
+                    _ = async {
+                        let (_, deadline) = draining.as_ref().expect("draining");
+                        tokio::time::sleep_until(*deadline).await;
+                    }, if draining.is_some() => {
+                        tracing::warn!("timed out draining in-flight responses");
+                        break draining.take().expect("draining").0;
                     }
                 }
             };
 
             tracing::trace!(?evt, "new event");
             match evt {
+                Event::Quit(reason, timeout) => {
+                    draining = Some((reason, tokio::time::Instant::now() + timeout));
+                    // Only handler clones keep the response channel open now.
+                    sink_proxy_tx.take();
+                    // No further input will be read, so peer requests cannot finish.
+                    // Notifications and response sends still run through this loop.
+                    local_responder_pool.clear();
+                }
                 Event::SendTaskResult(SendTaskResult::Request { id, result }) => {
                     if let Err(e) = result {
                         if let Some(responder) = local_responder_pool.remove(&id) {
-                            let _ = responder.send(Err(ServiceError::TransportSend(e)));
+                            let _ = responder.responder.send(Err(ServiceError::TransportSend(e)));
                         }
                     }
                 }
@@ -1089,11 +1828,19 @@ where
                         if let Some(request_id) = &param.request_id {
                             if let Some(responder) = local_responder_pool.remove(request_id) {
                                 tracing::info!(id = %request_id, reason = param.reason, "cancelled");
-                                let _response_result = responder.send(Err(ServiceError::Cancelled {
+                                let _response_result = responder.responder.send(Err(ServiceError::Cancelled {
                                     reason: param.reason.clone(),
                                 }));
                             }
                         }
+                    }
+                }
+                Event::SendTaskResult(SendTaskResult::ProgressDropped { responder, error }) => {
+                    let _ = responder.send(Err(error));
+                }
+                Event::ResponseSendTaskResult(result) => {
+                    if let Err(error) = result {
+                        tracing::error!(%error, "response send task failed");
                     }
                 }
                 // response and error
@@ -1103,9 +1850,12 @@ where
                         JsonRpcMessage::Error(error) => error.id.as_ref(),
                         _ => None,
                     } {
-                        if let Some(ct) = local_ct_pool.remove(id) {
-                            ct.cancel();
-                        }
+                        inbound_progress.finish(id);
+                        let Some(ct) = local_ct_pool.remove(id) else {
+                            tracing::debug!(%id, "dropping response for cancelled request");
+                            continue;
+                        };
+                        ct.cancel();
                         let send = transport.send(m);
                         let current_span = tracing::Span::current();
                         response_send_tasks.spawn(async move {
@@ -1121,7 +1871,14 @@ where
                     id,
                     responder,
                 }) => {
-                    local_responder_pool.insert(id.clone(), responder);
+                    if draining.is_some() {
+                        let _ = responder.send(Err(ServiceError::TransportClosed));
+                        continue;
+                    }
+                    local_responder_pool.insert(id.clone(), PendingResponse {
+                        responder,
+                        is_subscription: R::is_subscription_request(&request),
+                    });
                     let send = transport.send(JsonRpcMessage::request(request, id.clone()));
                     {
                         let id = id.clone();
@@ -1134,8 +1891,54 @@ where
                 }
                 Event::ProxyMessage(PeerSinkMessage::Notification {
                     notification,
+                    origin,
                     responder,
                 }) => {
+                    // Progress for a request of the peer: nothing not yet handed to
+                    // the transport is written once the peer has cancelled it.
+                    if let Some(gate) = R::outbound_progress_token(&notification)
+                        .and_then(|token| inbound_progress.gate(origin.as_ref(), &token).cloned())
+                    {
+                        if gate.closed.is_cancelled() {
+                            tracing::debug!("dropping progress for cancelled request");
+                            let _ = responder.send(Err(gate.dropped()));
+                            continue;
+                        }
+                        let send = std::panic::AssertUnwindSafe(
+                            transport.send(JsonRpcMessage::notification(notification)),
+                        )
+                        .catch_unwind();
+                        let current_span = tracing::Span::current();
+                        progress_send_tasks.push(Box::pin(async move {
+                            let result = tokio::select! {
+                                biased;
+                                _ = gate.closed.cancelled() => None,
+                                result = send => Some(result),
+                            };
+                            match result {
+                                Some(Ok(result)) => SendTaskResult::Notification {
+                                    responder,
+                                    cancellation_param: None,
+                                    result: result.map_err(DynamicTransportError::new::<T, R>),
+                                },
+                                Some(Err(_panic)) => {
+                                    tracing::error!("progress send task panicked");
+                                    SendTaskResult::ProgressDropped {
+                                        responder,
+                                        error: ServiceError::TransportClosed,
+                                    }
+                                }
+                                None => {
+                                    tracing::debug!("dropping progress for cancelled request");
+                                    SendTaskResult::ProgressDropped {
+                                        responder,
+                                        error: gate.dropped(),
+                                    }
+                                }
+                            }
+                        }.instrument(current_span)));
+                        continue;
+                    }
                     // catch cancellation notification
                     let mut cancellation_param = None;
                     let notification = match notification.try_into() {
@@ -1158,15 +1961,39 @@ where
                     mut request,
                     ..
                 })) => {
-                    tracing::debug!(%id, ?request, "received request");
+                    tracing::debug!(%id, method = R::peer_request_method(&request), "received request");
+                    tracing::trace!(%id, ?request, "received request payload");
+                    if let Err(error) = R::enforce_peer_request_association(
+                        &request,
+                        peer.peer_info().as_deref(),
+                        peer_request_association(&request, &local_responder_pool),
+                    )
+                    .and_then(|()| R::validate_peer_request(&request))
+                    {
+                        tracing::warn!(%id, message = %error.message, "rejected peer request");
+                        // send directly: the sink proxy path would drop the
+                        // error since the request was never registered in
+                        // local_ct_pool
+                        let send = transport.send(JsonRpcMessage::error(error, Some(id)));
+                        let current_span = tracing::Span::current();
+                        response_send_tasks.spawn(async move {
+                            if let Err(error) = send.await {
+                                tracing::error!(%error, "fail to send rejection error");
+                            }
+                        }.instrument(current_span));
+                        continue;
+                    }
                     {
                         let service = shared_service.clone();
-                        let sink = sink_proxy_tx.clone();
+                        let sink = sink_proxy_tx.as_ref().expect("not draining").clone();
                         let request_ct = serve_loop_ct.child_token();
                         let context_ct = request_ct.child_token();
                         local_ct_pool.insert(id.clone(), request_ct);
+                        if let Some(token) = request.get_meta().get_progress_token() {
+                            inbound_progress.insert(id.clone(), token);
+                        }
                         let mut extensions = Extensions::new();
-                        let mut meta = Meta::new();
+                        let mut meta = RequestMetaObject::new();
                         // avoid clone
                         // swap meta firstly, otherwise progress token will be lost
                         std::mem::swap(&mut meta, request.get_meta_mut());
@@ -1179,13 +2006,22 @@ where
                             extensions,
                         };
                         let current_span = tracing::Span::current();
+                        let handler_id = id.clone();
+                        let handler_version = context.meta.protocol_version();
                         spawn_service_task(async move {
-                            let result = service
-                                .handle_request(request, context)
+                            let result = ORIGINATING_REQUEST
+                                .scope(
+                                    handler_id,
+                                    ORIGINATING_PROTOCOL_VERSION.scope(
+                                        handler_version,
+                                        service.handle_request(request, context),
+                                    ),
+                                )
                                 .await;
                             let response = match result {
                                 Ok(result) => {
-                                    tracing::debug!(%id, ?result, "response message");
+                                    tracing::debug!(%id, "response message");
+                                    tracing::trace!(%id, ?result, "response message payload");
                                     JsonRpcMessage::response(result, id)
                                 }
                                 Err(error) => {
@@ -1201,27 +2037,85 @@ where
                     notification,
                     ..
                 })) => {
-                    tracing::info!(?notification, "received notification");
-                    // catch cancelled notification
-                    let mut notification = match notification.try_into() {
-                        Ok::<CancelledNotification, _>(cancelled) => {
-                            if let Some(request_id) = &cancelled.params.request_id {
-                                if let Some(ct) = local_ct_pool.remove(request_id) {
-                                    tracing::info!(id = %request_id, reason = cancelled.params.reason, "cancelled");
-                                    ct.cancel();
+                    tracing::debug!(method = R::peer_notification_method(&notification), "received notification");
+                    tracing::trace!(?notification, "received notification payload");
+                    R::invalidate_response_cache(&peer, &notification).await;
+                    let subscription_id =
+                        if let Some(cancelled) = R::peer_cancelled_params(&notification) {
+                            let request_id = cancelled.request_id.clone();
+                            // Modern servers cancel listen requests; legacy peers cancel
+                            // requests they originated, even when both directions share an ID.
+                            if R::peer_cancels_subscriptions(&peer) {
+                                if let Some(request_id) = request_id.as_ref() {
+                                    let pending = local_responder_pool
+                                        .get(request_id)
+                                        .is_some_and(|pending| pending.is_subscription)
+                                        .then(|| local_responder_pool.remove(request_id))
+                                        .flatten();
+                                    if let Some(pending) = pending {
+                                        let _ = pending.responder.send(Err(ServiceError::Cancelled {
+                                            reason: cancelled.reason.clone(),
+                                        }));
+                                    } else {
+                                        tracing::debug!(%request_id, "ignoring cancellation of unknown subscription");
+                                        continue;
+                                    }
                                 }
+                                request_id
+                            } else {
+                                if let Some(request_id) = request_id.as_ref() {
+                                    if let Some(ct) = local_ct_pool.remove(request_id) {
+                                        tracing::info!(id = %request_id, reason = cancelled.reason, "cancelled");
+                                        inbound_progress.cancel(request_id, cancelled.reason.clone());
+                                        ct.cancel();
+                                    }
+                                }
+                                None
                             }
-                            cancelled.into()
+                        } else {
+                            notification.get_meta().subscription_id()
+                        };
+                    if let Some(subscription_id) = subscription_id {
+                        if let Some((sender, capacity)) = peer.subscription_sender(&subscription_id) {
+                        match sender.try_send(notification) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                tracing::warn!(
+                                    id = %subscription_id,
+                                    capacity,
+                                    "subscription notification buffer full"
+                                );
+                                if R::IS_CLIENT {
+                                    if let Some(responder) = local_responder_pool.remove(&subscription_id) {
+                                        let _ = responder.responder
+                                            .send(Err(ServiceError::SubscriptionLagged { capacity }));
+                                    }
+                                }
+                                peer.unregister_subscription(&subscription_id);
+                                peer.try_cancel_request(
+                                    subscription_id,
+                                    Some("subscription notification buffer full".to_owned()),
+                                );
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                peer.unregister_subscription(&subscription_id);
+                                peer.try_cancel_request(
+                                    subscription_id,
+                                    Some("subscription notification receiver closed".to_owned()),
+                                );
+                            }
                         }
-                        Err(notification) => notification,
-                    };
+                        continue;
+                        }
+                    }
+                    let mut notification = notification;
                     if let Some(progress_token) = notification.progress_token() {
                         peer.notify_progress_timeout_watcher(progress_token).await;
                     }
                     {
                         let service = shared_service.clone();
                         let mut extensions = Extensions::new();
-                        let mut meta = Meta::new();
+                        let mut meta = NotificationMetaObject::new();
                         // avoid clone
                         std::mem::swap(&mut extensions, notification.extensions_mut());
                         std::mem::swap(&mut meta, notification.get_meta_mut());
@@ -1244,8 +2138,10 @@ where
                     id,
                     ..
                 })) => {
-                    if let Some(responder) = local_responder_pool.remove(&id) {
-                        let response_result = responder.send(Ok(result));
+                    if let Some(responder) =
+                        remove_pending_request(&mut local_responder_pool, &id)
+                    {
+                        let response_result = responder.responder.send(Ok(result));
                         if let Err(_error) = response_result {
                             tracing::warn!(%id, "Error sending response");
                         }
@@ -1258,8 +2154,17 @@ where
                         tracing::debug!(?error, "received id-less peer error");
                         continue;
                     };
-                    if let Some(responder) = local_responder_pool.remove(&id) {
-                        let _response_result = responder.send(Err(ServiceError::McpError(error)));
+                    if let Some(responder) =
+                        remove_pending_request(&mut local_responder_pool, &id)
+                    {
+                        let service_error = if error.is_transport_closed() {
+                            ServiceError::TransportClosed
+                        } else if let Some(max_line_length) = error.oversized_message_limit() {
+                            ServiceError::ResponseTooLarge { max_line_length }
+                        } else {
+                            ServiceError::McpError(error)
+                        };
+                        let _response_result = responder.responder.send(Err(service_error));
                         if let Err(_error) = _response_result {
                             tracing::warn!(%id, "Error sending response");
                         }
@@ -1268,52 +2173,19 @@ where
             }
         };
 
-        // Outgoing requests/notifications have no peer response to preserve once
-        // the service ends. Join their aborted sends before draining responses:
-        // a backpressured send may otherwise keep the transport writer locked.
+        // A progress write left unfinished (the drain timed out) must not hold the
+        // transport's writer while it closes.
+        drop(progress_send_tasks);
+
+        // After the bounded response drain, cancel any handlers still running.
+        // EOF does not cancel the externally supplied service token.
+        serve_loop_ct.cancel();
+        drop(peer_rx);
+        // A pending send may hold the transport's writer lock. Abort and join
+        // those tasks before closing, especially when the drain timed out.
         send_task_set.shutdown().await;
-
-        // Drain in-flight handler responses before closing the transport.
-        // When stdin EOF or cancellation arrives, spawned handler tasks may still
-        // be finishing. We need to:
-        // 1. Wait for response sends that were already spawned in the main loop
-        // 2. Drain any remaining handler responses from the channel
-        let drain_timeout = match &quit_reason {
-            QuitReason::Closed => Some(Duration::from_secs(5)),
-            QuitReason::Cancelled => Some(Duration::from_secs(2)),
-            _ => None,
-        };
-        if let Some(timeout_duration) = drain_timeout {
-            // Drop our sender so the channel closes once all handler task
-            // clones finish sending their responses (or are dropped).
-            drop(sink_proxy_tx);
-            let drain_result = tokio::time::timeout(timeout_duration, async {
-                // First, wait for any response sends already dispatched by the
-                // main loop (these hold transport write futures).
-                while let Some(result) = response_send_tasks.join_next().await {
-                    if let Err(error) = result {
-                        tracing::error!(%error, "response send task failed during drain");
-                    }
-                }
-                // Then drain any handler responses still in the channel
-                // (handlers that finished after the loop broke).
-                while let Some(m) = sink_proxy_rx.recv().await {
-                    if let Err(error) = transport.send(m).await {
-                        tracing::error!(%error, "failed to send pending response during drain");
-                        break;
-                    }
-                }
-            })
-            .await;
-            if drain_result.is_err() {
-                tracing::warn!("timed out draining in-flight responses");
-            }
-        }
-
-        // The drain deadline can expire with a send still holding the writer.
-        // Abort AND join it before close() tries to acquire the same lock; merely
-        // dropping the JoinSet after close would deadlock on a blocked peer.
         response_send_tasks.shutdown().await;
+
         let sink_close_result = transport.close().await;
         if let Err(e) = sink_close_result {
             tracing::error!(%e, "fail to close sink");
@@ -1327,5 +2199,227 @@ where
         handle: Some(handle),
         cancellation_token: ct.clone(),
         dg: ct.drop_guard(),
+    }
+}
+
+#[cfg(test)]
+mod inbound_progress_tests {
+    use super::*;
+
+    fn token(name: &str) -> ProgressToken {
+        ProgressToken(NumberOrString::String(name.into()))
+    }
+
+    fn id(n: i64) -> RequestId {
+        RequestId::Number(n)
+    }
+
+    /// Cancels and finishes request `n`, which names `name`.
+    fn cancelled_request(progress: &mut InboundProgress, n: i64, name: &str) {
+        progress.insert(id(n), token(name));
+        progress.cancel(&id(n), None);
+        progress.finish(&id(n));
+    }
+
+    /// Whether progress for `name`, sent from the handler of `origin` (or from
+    /// outside any handler), is held back.
+    fn closed_for(progress: &InboundProgress, origin: Option<i64>, name: &str) -> bool {
+        progress
+            .gate(origin.map(id).as_ref(), &token(name))
+            .is_some_and(|gate| gate.closed.is_cancelled())
+    }
+
+    fn closed(progress: &InboundProgress, name: &str) -> bool {
+        closed_for(progress, None, name)
+    }
+
+    #[test]
+    fn cancelled_requests_are_kept_up_to_the_capacity() {
+        let mut progress = InboundProgress::with_capacity(2);
+        cancelled_request(&mut progress, 1, "a");
+        cancelled_request(&mut progress, 2, "b");
+        assert!(closed(&progress, "a") && closed(&progress, "b"));
+        cancelled_request(&mut progress, 3, "c");
+        assert!(
+            progress.gate(None, &token("a")).is_none(),
+            "oldest is forgotten"
+        );
+        assert!(closed(&progress, "b") && closed(&progress, "c"));
+    }
+
+    /// A token cancelled, reused and cancelled again is the newest kept one:
+    /// its earlier entry must not evict it.
+    #[test]
+    fn reused_cancelled_token_is_not_evicted_by_its_earlier_entry() {
+        let mut progress = InboundProgress::with_capacity(2);
+        cancelled_request(&mut progress, 1, "a");
+        cancelled_request(&mut progress, 2, "b");
+        cancelled_request(&mut progress, 3, "a");
+        assert!(closed(&progress, "a"), "the newest cancellation is kept");
+        assert!(closed(&progress, "b"));
+        cancelled_request(&mut progress, 4, "c");
+        assert!(closed(&progress, "a"), "the newest cancellation is kept");
+        assert!(
+            progress.gate(None, &token("b")).is_none(),
+            "oldest is forgotten"
+        );
+        assert!(closed(&progress, "c"));
+    }
+
+    #[test]
+    fn reused_token_gets_an_open_gate() {
+        let mut progress = InboundProgress::with_capacity(2);
+        cancelled_request(&mut progress, 1, "a");
+        progress.insert(id(2), token("a"));
+        assert!(!closed(&progress, "a"));
+        progress.finish(&id(2));
+        assert!(progress.gate(None, &token("a")).is_none());
+        assert!(progress.cancelled.is_empty());
+    }
+
+    /// Request 1 is cancelled but its handler keeps running; request 2 names
+    /// the same token. Each request's own progress has its own gate; progress
+    /// sent outside a handler goes with the newest request.
+    #[test]
+    fn token_reused_while_a_cancelled_request_runs() {
+        let mut progress = InboundProgress::with_capacity(2);
+        progress.insert(id(1), token("a"));
+        progress.cancel(&id(1), None);
+        progress.insert(id(2), token("a"));
+        assert!(closed_for(&progress, Some(1), "a"));
+        assert!(!closed_for(&progress, Some(2), "a"));
+        assert!(!closed(&progress, "a"), "the newest request is open");
+        progress.finish(&id(2));
+        assert!(closed(&progress, "a"), "only the cancelled one is left");
+        progress.finish(&id(1));
+        assert!(closed(&progress, "a"), "kept after its handler finished");
+    }
+
+    /// Progress for another request's token, sent from a handler, goes with
+    /// the request that named the token.
+    #[test]
+    fn progress_for_another_token_follows_that_token() {
+        let mut progress = InboundProgress::with_capacity(2);
+        progress.insert(id(1), token("a"));
+        progress.insert(id(2), token("b"));
+        progress.cancel(&id(2), None);
+        assert!(closed_for(&progress, Some(1), "b"));
+        assert!(!closed_for(&progress, Some(2), "a"));
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod sep2260_marker_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::model::{PingRequest, RequestId, ServerRequest};
+
+    fn ping() -> ServerRequest {
+        ServerRequest::PingRequest(PingRequest {
+            method: Default::default(),
+            extensions: Default::default(),
+        })
+    }
+
+    async fn send_and_capture(scope: Option<RequestId>) -> <RoleServer as ServiceRole>::Req {
+        // peer_info None keeps enforcement non-strict; only the sink message matters.
+        let (peer, mut rx) =
+            Peer::<RoleServer>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let send = peer.send_request_with_option(ping(), PeerRequestOptions::no_options());
+        let _handle = match scope {
+            Some(id) => ORIGINATING_REQUEST.scope(id, send).await.unwrap(),
+            None => send.await.unwrap(),
+        };
+        let PeerSinkMessage::Request { request, .. } = rx.recv().await.expect("sink message")
+        else {
+            panic!("expected a request sink message");
+        };
+        request
+    }
+
+    #[tokio::test]
+    async fn outbound_request_carries_originating_id_when_in_scope() {
+        let request = send_and_capture(Some(RequestId::Number(7))).await;
+        let marker = request
+            .extensions()
+            .get::<OriginatingRequestId>()
+            .expect("marker attached");
+        assert_eq!(marker.0, RequestId::Number(7));
+    }
+
+    #[tokio::test]
+    async fn outbound_request_has_no_marker_outside_scope() {
+        let request = send_and_capture(None).await;
+        assert!(request.extensions().get::<OriginatingRequestId>().is_none());
+    }
+
+    #[test]
+    #[expect(
+        deprecated,
+        reason = "Sampling is deprecated by SEP-2577 but remains the canonical restricted request"
+    )]
+    fn peer_request_association_maps_stream_origin() {
+        use std::collections::HashMap;
+
+        use crate::model::{
+            CreateMessageRequest, CreateMessageRequestParams, SamplingMessage, ServerRequest,
+        };
+
+        fn sampling(origin: Option<InboundStreamOrigin>) -> ServerRequest {
+            let mut request = CreateMessageRequest::new(CreateMessageRequestParams::new(
+                vec![SamplingMessage::user_text("hi")],
+                16,
+            ));
+            if let Some(origin) = origin {
+                request.extensions.insert(origin);
+            }
+            ServerRequest::CreateMessageRequest(request)
+        }
+
+        let empty: HashMap<RequestId, ()> = HashMap::new();
+        let in_flight: HashMap<RequestId, ()> = HashMap::from([(RequestId::Number(7), ())]);
+
+        // No marker (stdio): coarse signal.
+        assert_eq!(
+            peer_request_association(&sampling(None), &in_flight),
+            PeerRequestAssociation::Unknown {
+                has_pending_outbound_request: true
+            }
+        );
+        assert_eq!(
+            peer_request_association(&sampling(None), &empty),
+            PeerRequestAssociation::Unknown {
+                has_pending_outbound_request: false
+            }
+        );
+        // Standalone GET stream: unassociated even with requests in flight.
+        assert_eq!(
+            peer_request_association(
+                &sampling(Some(InboundStreamOrigin::Unassociated)),
+                &in_flight
+            ),
+            PeerRequestAssociation::Unassociated
+        );
+        // Originating POST stream of an in-flight request: associated.
+        assert_eq!(
+            peer_request_association(
+                &sampling(Some(InboundStreamOrigin::OutboundRequest(
+                    RequestId::Number(7)
+                ))),
+                &in_flight
+            ),
+            PeerRequestAssociation::Associated
+        );
+        // Stream of a request that is no longer in flight: unassociated.
+        assert_eq!(
+            peer_request_association(
+                &sampling(Some(InboundStreamOrigin::OutboundRequest(
+                    RequestId::Number(8)
+                ))),
+                &in_flight
+            ),
+            PeerRequestAssociation::Unassociated
+        );
     }
 }

@@ -7,15 +7,27 @@
 use std::{collections::HashMap, sync::Arc};
 
 use axum::{
-    Router, body::Bytes, extract::State, http::StatusCode, response::IntoResponse, routing::post,
+    Router,
+    body::Bytes,
+    extract::State,
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
 };
 use http::{HeaderName, HeaderValue};
 use hyper_util::rt::TokioIo;
 use rmcp::{
     ServiceExt,
+    model::{
+        ClientJsonRpcMessage, ClientNotification, ClientRequest, InitializedNotification,
+        PingRequest, RequestId,
+    },
     transport::{
         StreamableHttpClientTransport, UnixSocketHttpClient,
-        streamable_http_client::StreamableHttpClientTransportConfig,
+        streamable_http_client::{
+            StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
+            StreamableHttpPostResponse,
+        },
     },
 };
 use serde_json::json;
@@ -35,10 +47,10 @@ async fn mcp_handler(
     let mut headers_map = HashMap::new();
     for (name, value) in headers.iter() {
         let name_str = name.as_str();
-        if name_str.starts_with("x-") || name_str == "host" {
-            if let Ok(v) = value.to_str() {
-                headers_map.insert(name_str.to_string(), v.to_string());
-            }
+        if (name_str.starts_with("x-") || name_str == "host")
+            && let Ok(v) = value.to_str()
+        {
+            headers_map.insert(name_str.to_string(), v.to_string());
         }
     }
 
@@ -46,46 +58,46 @@ async fn mcp_handler(
     stored.extend(headers_map);
     drop(stored);
 
-    if let Ok(json_body) = serde_json::from_slice::<serde_json::Value>(&body) {
-        if let Some(method) = json_body.get("method").and_then(|m| m.as_str()) {
-            if method == "initialize" {
-                state.initialize_called.notify_one();
-                let response = json!({
-                    "jsonrpc": "2.0",
-                    "id": json_body.get("id"),
-                    "result": {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": {},
-                        "serverInfo": {
-                            "name": "test-unix-server",
-                            "version": "1.0.0"
-                        }
+    if let Ok(json_body) = serde_json::from_slice::<serde_json::Value>(&body)
+        && let Some(method) = json_body.get("method").and_then(|m| m.as_str())
+    {
+        if method == "initialize" {
+            state.initialize_called.notify_one();
+            let response = json!({
+                "jsonrpc": "2.0",
+                "id": json_body.get("id"),
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "serverInfo": {
+                        "name": "test-unix-server",
+                        "version": "1.0.0"
                     }
-                });
-                return (
-                    StatusCode::OK,
-                    [
-                        (http::header::CONTENT_TYPE, "application/json"),
-                        (
-                            http::HeaderName::from_static("mcp-session-id"),
-                            "unix-test-session",
-                        ),
-                    ],
-                    response.to_string(),
-                );
-            } else if method == "notifications/initialized" {
-                return (
-                    StatusCode::ACCEPTED,
-                    [
-                        (http::header::CONTENT_TYPE, "application/json"),
-                        (
-                            http::HeaderName::from_static("mcp-session-id"),
-                            "unix-test-session",
-                        ),
-                    ],
-                    String::new(),
-                );
-            }
+                }
+            });
+            return (
+                StatusCode::OK,
+                [
+                    (http::header::CONTENT_TYPE, "application/json"),
+                    (
+                        http::HeaderName::from_static("mcp-session-id"),
+                        "unix-test-session",
+                    ),
+                ],
+                response.to_string(),
+            );
+        } else if method == "notifications/initialized" {
+            return (
+                StatusCode::ACCEPTED,
+                [
+                    (http::header::CONTENT_TYPE, "application/json"),
+                    (
+                        http::HeaderName::from_static("mcp-session-id"),
+                        "unix-test-session",
+                    ),
+                ],
+                String::new(),
+            );
         }
     }
 
@@ -294,5 +306,300 @@ async fn test_unix_socket_convenience_constructor() -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&socket_path);
     let _ = std::fs::remove_dir(&dir);
 
+    Ok(())
+}
+
+/// A request POST that gets 200 + `application/json` + `{}` must error.
+/// Mapping that body to Accepted would hang the caller waiting on SSE.
+#[tokio::test]
+async fn test_unix_socket_request_malformed_json_is_unexpected() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("rmcp-test-bad-json-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let socket_path = dir.join("mcp.sock");
+    let _ = std::fs::remove_file(&socket_path);
+
+    async fn bad_json_handler() -> impl IntoResponse {
+        (
+            StatusCode::OK,
+            [(http::header::CONTENT_TYPE, "application/json")],
+            "{}",
+        )
+    }
+
+    let app = Router::new().route("/mcp", post(bad_json_handler));
+    let listener = tokio::net::UnixListener::bind(&socket_path)?;
+    let server_handle = spawn_unix_server(listener, app);
+
+    let socket_str = socket_path.to_str().unwrap();
+    let uri = "http://localhost/mcp";
+    let client = UnixSocketHttpClient::new(socket_str, uri);
+    let result = client
+        .post_message(
+            Arc::from(uri),
+            ClientJsonRpcMessage::request(
+                ClientRequest::PingRequest(PingRequest::default()),
+                RequestId::Number(1),
+            ),
+            None,
+            None,
+            HashMap::new(),
+        )
+        .await;
+
+    server_handle.abort();
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_dir(&dir);
+
+    match result {
+        Err(StreamableHttpError::UnexpectedServerResponse(ref msg)) => {
+            assert!(
+                msg.contains("{}"),
+                "expected body preview in error, got: {msg}"
+            );
+        }
+        other => panic!("expected UnexpectedServerResponse, got: {other:?}"),
+    }
+    Ok(())
+}
+
+/// `Content-Type` media types are case-insensitive (RFC 9110) and may carry
+/// parameters. A response labelled `Application/JSON; charset=utf-8` is still
+/// JSON and must be parsed, not rejected as an unexpected content type.
+#[tokio::test]
+async fn test_unix_socket_mixed_case_json_content_type_is_parsed() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("rmcp-test-unix-case-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let socket_path = dir.join("mcp.sock");
+    let _ = std::fs::remove_file(&socket_path);
+
+    async fn mixed_case_handler() -> impl IntoResponse {
+        (
+            StatusCode::OK,
+            [(
+                http::header::CONTENT_TYPE,
+                "Application/JSON; charset=utf-8",
+            )],
+            r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+        )
+    }
+
+    let app = Router::new().route("/mcp", post(mixed_case_handler));
+    let listener = tokio::net::UnixListener::bind(&socket_path)?;
+    let server_handle = spawn_unix_server(listener, app);
+
+    let socket_str = socket_path.to_str().unwrap();
+    let uri = "http://localhost/mcp";
+    let client = UnixSocketHttpClient::new(socket_str, uri);
+    let result = client
+        .post_message(
+            Arc::from(uri),
+            ClientJsonRpcMessage::request(
+                ClientRequest::PingRequest(PingRequest::default()),
+                RequestId::Number(1),
+            ),
+            None,
+            None,
+            HashMap::new(),
+        )
+        .await;
+
+    server_handle.abort();
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_dir(&dir);
+
+    match result {
+        Ok(StreamableHttpPostResponse::Json(message, _)) => {
+            assert!(matches!(message, rmcp::model::JsonRpcMessage::Response(_)));
+        }
+        other => panic!("expected parsed JSON response, got: {other:?}"),
+    }
+    Ok(())
+}
+
+/// A notification POST answered 200 + `text/plain` must be `Accepted`: a
+/// notification awaits no reply, so the response body is not load-bearing.
+/// This exercises the unix-socket transport's copy of the fallback, which the
+/// 202-answering handler in `mcp_handler` never reaches. The whole file is
+/// `cfg(unix)`, so this case runs on Linux CI and is compiled out on Windows.
+#[tokio::test]
+async fn test_unix_socket_notification_text_plain_success_is_accepted() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("rmcp-test-unix-text-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let socket_path = dir.join("mcp.sock");
+    let _ = std::fs::remove_file(&socket_path);
+
+    async fn text_plain_handler() -> impl IntoResponse {
+        (StatusCode::OK, "this is not a JSON-RPC message")
+    }
+
+    let app = Router::new().route("/mcp", post(text_plain_handler));
+    let listener = tokio::net::UnixListener::bind(&socket_path)?;
+    let server_handle = spawn_unix_server(listener, app);
+
+    let socket_str = socket_path.to_str().unwrap();
+    let uri = "http://localhost/mcp";
+    let client = UnixSocketHttpClient::new(socket_str, uri);
+    let result = client
+        .post_message(
+            Arc::from(uri),
+            ClientJsonRpcMessage::notification(ClientNotification::InitializedNotification(
+                InitializedNotification::default(),
+            )),
+            None,
+            None,
+            HashMap::new(),
+        )
+        .await;
+
+    server_handle.abort();
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_dir(&dir);
+
+    match result {
+        Ok(StreamableHttpPostResponse::Accepted) => {}
+        other => panic!("expected Accepted, got: {other:?}"),
+    }
+    Ok(())
+}
+
+/// A notification POST answered 200 with neither `Content-Type` nor
+/// `Content-Length` (chunked empty body) must also be `Accepted`; this is the
+/// shape the `Content-Length == 0` shortcut cannot detect. Runs on Linux CI.
+#[tokio::test]
+async fn test_unix_socket_notification_without_content_type_is_accepted() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("rmcp-test-unix-chunked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let socket_path = dir.join("mcp.sock");
+    let _ = std::fs::remove_file(&socket_path);
+
+    async fn chunked_empty_handler() -> impl IntoResponse {
+        axum::body::Body::from_stream(futures::stream::empty::<Result<Bytes, std::io::Error>>())
+    }
+
+    let app = Router::new().route("/mcp", post(chunked_empty_handler));
+    let listener = tokio::net::UnixListener::bind(&socket_path)?;
+    let server_handle = spawn_unix_server(listener, app);
+
+    let socket_str = socket_path.to_str().unwrap();
+    let uri = "http://localhost/mcp";
+    let client = UnixSocketHttpClient::new(socket_str, uri);
+    let result = client
+        .post_message(
+            Arc::from(uri),
+            ClientJsonRpcMessage::notification(ClientNotification::InitializedNotification(
+                InitializedNotification::default(),
+            )),
+            None,
+            None,
+            HashMap::new(),
+        )
+        .await;
+
+    server_handle.abort();
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_dir(&dir);
+
+    match result {
+        Ok(StreamableHttpPostResponse::Accepted) => {}
+        other => panic!("expected Accepted, got: {other:?}"),
+    }
+    Ok(())
+}
+
+/// A non-2xx reply to a notification must stay an error: the 2xx fallback is
+/// safe only while it sits below the transport's status check. Runs on Linux
+/// CI; the whole file is `cfg(unix)`.
+#[tokio::test]
+async fn test_unix_socket_notification_server_error_is_rejected() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("rmcp-test-unix-error-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let socket_path = dir.join("mcp.sock");
+    let _ = std::fs::remove_file(&socket_path);
+
+    async fn error_handler() -> impl IntoResponse {
+        (StatusCode::INTERNAL_SERVER_ERROR, "server error")
+    }
+
+    let app = Router::new().route("/mcp", post(error_handler));
+    let listener = tokio::net::UnixListener::bind(&socket_path)?;
+    let server_handle = spawn_unix_server(listener, app);
+
+    let socket_str = socket_path.to_str().unwrap();
+    let uri = "http://localhost/mcp";
+    let client = UnixSocketHttpClient::new(socket_str, uri);
+    let result = client
+        .post_message(
+            Arc::from(uri),
+            ClientJsonRpcMessage::notification(ClientNotification::InitializedNotification(
+                InitializedNotification::default(),
+            )),
+            None,
+            None,
+            HashMap::new(),
+        )
+        .await;
+
+    server_handle.abort();
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_dir(&dir);
+
+    match result {
+        Err(StreamableHttpError::UnexpectedServerResponse(msg)) => {
+            assert!(msg.contains("500"), "expected 500 in error, got: {msg}");
+        }
+        other => panic!("expected UnexpectedServerResponse(500), got: {other:?}"),
+    }
+    Ok(())
+}
+
+/// A 404 GET carrying a session ID means the server terminated the session
+/// (transports spec, Session Management); without a session it stays generic.
+#[tokio::test]
+async fn test_unix_socket_get_404_maps_to_session_expired_only_with_session() -> anyhow::Result<()>
+{
+    let dir = std::env::temp_dir().join(format!("rmcp-test-get-404-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let socket_path = dir.join("mcp.sock");
+    let _ = std::fs::remove_file(&socket_path);
+
+    async fn not_found_handler() -> impl IntoResponse {
+        (StatusCode::NOT_FOUND, "")
+    }
+
+    let app = Router::new().route("/mcp", get(not_found_handler));
+    let listener = tokio::net::UnixListener::bind(&socket_path)?;
+    let server_handle = spawn_unix_server(listener, app);
+
+    let socket_str = socket_path.to_str().unwrap();
+    let uri = "http://localhost/mcp";
+    let client = UnixSocketHttpClient::new(socket_str, uri);
+    let get = |session: Option<&'static str>| {
+        client.get_stream(
+            Arc::from(uri),
+            session.map(Arc::from),
+            None,
+            None,
+            HashMap::new(),
+        )
+    };
+    let with_session = get(Some("unix-test-session")).await;
+    let without_session = get(None).await;
+
+    server_handle.abort();
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_dir(&dir);
+
+    assert!(
+        matches!(&with_session, Err(StreamableHttpError::SessionExpired)),
+        "expected SessionExpired, got: {:?}",
+        with_session.as_ref().err().map(ToString::to_string)
+    );
+    match without_session {
+        Err(StreamableHttpError::UnexpectedServerResponse(msg)) => {
+            assert!(msg.contains("404"), "expected 404 in error, got: {msg}");
+        }
+        Err(other) => panic!("expected UnexpectedServerResponse(404), got: {other:?}"),
+        Ok(_) => panic!("expected UnexpectedServerResponse(404), got an SSE stream"),
+    }
     Ok(())
 }

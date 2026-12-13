@@ -6,10 +6,10 @@ use anyhow::Context;
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResult, ClientInfo, ClientRequest, ContentBlock,
-        CustomRequest, CustomResult, PaginatedRequestParams, ServerResult,
+        CallToolRequestParams, CallToolResult, ClientConfig, ClientRequest, ContentBlock,
+        CustomNotification, CustomRequest, CustomResult, PaginatedRequestParams, ServerResult,
     },
-    service::{RequestContext, RunningService, ServiceError},
+    service::{ClientLifecycleMode, ClientServiceExt, RunningService, ServiceError},
     transport::StreamableHttpClientTransport,
     transport::streamable_http_client::StreamableHttpClientTransportConfig,
 };
@@ -260,25 +260,23 @@ struct RemoteExecClientHandler {
 const CLIENT_NAME: &str = "remote-exec";
 
 impl ClientHandler for RemoteExecClientHandler {
-    async fn on_custom_request(
+    async fn on_custom_notification(
         &self,
-        request: CustomRequest,
-        context: RequestContext<RoleClient>,
-    ) -> Result<CustomResult, rmcp::ErrorData> {
+        notification: CustomNotification,
+        _context: rmcp::service::NotificationContext<RoleClient>,
+    ) {
+        if notification.method != exec_streaming::EVENT_METHOD {
+            return;
+        }
         if let Some(sender) = &self.streaming {
-            if request.method == exec_streaming::EVENT_METHOD {
-                return exec_streaming::receive(sender, request, context).await;
+            if let Err(error) = exec_streaming::receive_notification(sender, notification).await {
+                tracing::warn!(%error, "failed to deliver exec stream notification to the CLI");
             }
         }
-        Err(rmcp::ErrorData::new(
-            rmcp::model::ErrorCode::METHOD_NOT_FOUND,
-            request.method,
-            None,
-        ))
     }
 
-    fn get_info(&self) -> ClientInfo {
-        let mut info = ClientInfo::default();
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::default();
         info.client_info.name = CLIENT_NAME.to_string();
         info.client_info.version = env!("REMOTE_EXEC_BUILD_VERSION").to_string();
         info
@@ -336,10 +334,17 @@ async fn connect_http(
     }
     let transport = StreamableHttpClientTransport::with_client(client, transport_config);
     let service = handler
-        .serve(transport)
+        .serve_with_lifecycle(transport, cli_lifecycle())
         .await
         .context("connecting to broker over streamable HTTP")?;
     Ok(service)
+}
+
+fn cli_lifecycle() -> ClientLifecycleMode {
+    ClientLifecycleMode::Auto {
+        preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+        legacy_version: Some(rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE),
+    }
 }
 
 pub async fn stream_exec(connection: Connection, request: StreamExec) -> anyhow::Result<i32> {
@@ -365,7 +370,9 @@ pub async fn stream_exec(connection: Connection, request: StreamExec) -> anyhow:
                     anyhow::Ok(())
                 }),
             ));
-            handler.serve(client_io).await?
+            handler
+                .serve_with_lifecycle(client_io, cli_lifecycle())
+                .await?
         }
     };
     let result = run_exec_stream(service.peer(), request, &mut events).await;
@@ -407,7 +414,7 @@ async fn run_exec_stream(
             Ok(_) => Err(anyhow::anyhow!("broker returned an unexpected exec streaming response")),
             Err(error) => Err(error.into()),
         },
-        result = output_events(events, start, &mut terminal) => result,
+        result = output_events(peer, events, start, &mut terminal) => result,
         result = input => result.and_then(|()| anyhow::bail!("terminal input ended unexpectedly")),
         result = crate::cli::terminal::detach() => result.map(|()| 130).map_err(anyhow::Error::from),
     };
@@ -416,6 +423,7 @@ async fn run_exec_stream(
 }
 
 async fn output_events(
+    peer: &rmcp::service::Peer<RoleClient>,
     events: &mut tokio::sync::mpsc::Receiver<Delivery>,
     start: tokio::sync::oneshot::Sender<(crate::cli::terminal::Terminal, String)>,
     terminal: &mut Option<anyhow::Result<i32>>,
@@ -424,27 +432,72 @@ async fn output_events(
 
     let mut stdout = crate::stdio::Stdout::new(std::io::stdout())?;
     let mut start = Some(start);
-    while let Some(Delivery { event, reply }) = events.recv().await {
+    let mut session_id: Option<String> = None;
+    let mut attachment_token: Option<String> = None;
+    while let Some(Delivery {
+        event,
+        delivery_id,
+        reply,
+    }) = events.recv().await
+    {
         match event {
-            Event::Probe => unreachable!("probe is handled by the MCP client"),
+            Event::Probe => {
+                let session_id = session_id
+                    .as_deref()
+                    .context("broker probed before the exec stream was ready")?;
+                let attachment_token = attachment_token
+                    .as_deref()
+                    .context("broker probed without an exec attachment token")?;
+                exec_streaming::send_ack(
+                    peer,
+                    session_id.to_owned(),
+                    attachment_token.to_owned(),
+                    delivery_id,
+                )
+                .await?;
+            }
             Event::Ready {
-                session_id,
+                session_id: ready_session_id,
+                attachment_token: ready_attachment_token,
                 is_pty,
                 warnings,
             } => {
                 let start = start.take().context("broker sent duplicate exec ready")?;
-                let terminal = crate::cli::terminal::Terminal::new(is_pty)?;
-                eprintln!("Session {session_id}");
+                let terminal =
+                    crate::cli::terminal::Terminal::new(is_pty, ready_attachment_token.clone())?;
+                eprintln!("Session {ready_session_id}");
                 for warning in warnings {
                     eprintln!("{}", warning.message);
                 }
+                session_id = Some(ready_session_id.clone());
+                attachment_token = Some(ready_attachment_token.clone());
+                exec_streaming::send_ack(
+                    peer,
+                    ready_session_id.clone(),
+                    ready_attachment_token,
+                    delivery_id,
+                )
+                .await?;
                 let _ = reply.send(());
-                let _ = start.send((terminal, session_id));
+                let _ = start.send((terminal, ready_session_id));
                 continue;
             }
             Event::Output { text } => {
                 stdout.write_all(text.as_bytes()).await?;
                 stdout.flush().await?;
+                let session_id = session_id
+                    .as_deref()
+                    .context("broker sent output before the exec stream was ready")?;
+                let attachment_token = attachment_token
+                    .as_deref()
+                    .context("broker sent output without an exec attachment token")?;
+                exec_streaming::send_ack(
+                    peer,
+                    session_id.to_owned(),
+                    attachment_token.to_owned(),
+                    delivery_id,
+                )
+                .await?;
             }
             Event::Finished { exit_code, error } => {
                 *terminal = Some(match (exit_code, error) {
@@ -454,6 +507,19 @@ async fn output_events(
                         "exec output ended without a remote exit status"
                     )),
                 });
+                let session_id = session_id
+                    .as_deref()
+                    .context("broker finished before the exec stream was ready")?;
+                let attachment_token = attachment_token
+                    .as_deref()
+                    .context("broker finished without an exec attachment token")?;
+                exec_streaming::send_ack(
+                    peer,
+                    session_id.to_owned(),
+                    attachment_token.to_owned(),
+                    delivery_id,
+                )
+                .await?;
             }
         }
         let _ = reply.send(());

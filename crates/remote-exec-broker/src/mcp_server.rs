@@ -5,7 +5,7 @@ use rmcp::{
     handler::server::{router::tool::ToolRoute, router::tool::ToolRouter, tool::ToolCallContext},
     model::{
         CallToolResult, ContentBlock, CustomRequest, CustomResult, ErrorCode, ServerCapabilities,
-        ServerInfo,
+        ServerConfig,
     },
     service::RequestContext as McpRequestContext,
     tool_handler,
@@ -242,10 +242,18 @@ pub struct BrokerServer {
 
 impl BrokerServer {
     pub(crate) fn new(state: crate::BrokerState, tool_router: Arc<ToolRouter<Self>>) -> Self {
+        Self::with_exec_attachment(state, tool_router, Arc::default())
+    }
+
+    fn with_exec_attachment(
+        state: crate::BrokerState,
+        tool_router: Arc<ToolRouter<Self>>,
+        exec_attachment: Arc<crate::exec_streaming::Attachment>,
+    ) -> Self {
         Self {
             state,
             tool_router,
-            exec_attachment: Arc::default(),
+            exec_attachment,
         }
     }
 
@@ -291,7 +299,7 @@ fn tool_route(tool: BrokerTool, prepend_tool_names: bool) -> ToolRoute<BrokerSer
                     _ = cancel.cancelled() => Err(rmcp::ErrorData::new(
                         rmcp::model::ErrorCode(-32800), "request cancelled", None,
                     )),
-                    result = call => result,
+                    result = call => result.map(rmcp::model::CallToolResponse::from),
                 }
             })
         },
@@ -350,8 +358,8 @@ pub(crate) async fn finish_scoped_tool_call_named(
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for BrokerServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions("Remote exec MCP broker")
     }
 
@@ -371,6 +379,9 @@ impl ServerHandler for BrokerServer {
         }
         if request.method == crate::exec_streaming::INPUT_METHOD {
             return crate::exec_streaming::input(&self.state, &self.exec_attachment, request).await;
+        }
+        if request.method == crate::exec_streaming::ACK_METHOD {
+            return crate::exec_streaming::acknowledge(&self.exec_attachment, request);
         }
         if request.method != crate::admin::CUSTOM_METHOD {
             return Err(rmcp::model::ErrorData::new(
@@ -650,16 +661,24 @@ pub async fn serve(
             let cancellation_token = CancellationToken::new();
             let server_state = state.clone();
             let tool_router = BrokerServer::shared_tool_router(&state);
+            let exec_attachment = Arc::new(crate::exec_streaming::Attachment::default());
+            let service_attachment = exec_attachment.clone();
             let service: StreamableHttpService<
                 _,
                 rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
             > = StreamableHttpService::new(
-                move || Ok(BrokerServer::new(server_state.clone(), tool_router.clone())),
+                move || {
+                    Ok(BrokerServer::with_exec_attachment(
+                        server_state.clone(),
+                        tool_router.clone(),
+                        service_attachment.clone(),
+                    ))
+                },
                 Default::default(),
                 StreamableHttpServerConfig::default()
                     .with_sse_keep_alive(sse_keep_alive)
                     .with_sse_retry(sse_retry)
-                    .with_stateful_mode(stateful)
+                    .with_legacy_session_mode(stateful)
                     .with_cancellation_token(cancellation_token.child_token()),
             );
             let router = Router::new().nest_service(path.as_str(), service);
