@@ -241,6 +241,9 @@ struct ExecCommandArgs {
     #[arg(help = "Shell command text to execute.")]
     cmd: String,
 
+    #[arg(short = 'S', long, conflicts_with_all = ["yield_time_ms", "max_output_tokens"], help = "Stream output until the command exits.")]
+    stream: bool,
+
     #[arg(short = 'w', long, help = "Working directory to start the command in.")]
     workdir: Option<String>,
 
@@ -292,6 +295,9 @@ struct ExecCommandArgs {
 struct WriteStdinArgs {
     #[arg(help = "Public session id, or the target when followed by a session id.")]
     first: String,
+
+    #[arg(short = 'S', long, conflicts_with_all = ["chars_file", "yield_time_ms", "max_output_tokens", "pty_rows", "pty_cols"], help = "Stream output from the existing session.")]
+    stream: bool,
 
     #[arg(help = "Public session id or inline chars, after the first positional argument.")]
     second: Option<String>,
@@ -706,6 +712,41 @@ async fn try_main() -> CliResult<u8> {
     let connection = cli.connection.resolve().map_err(CliError::usage)?;
     match cli.command {
         Command::Admin { command } => run_admin(connection, command, cli.json).await,
+        Command::Exec(args) if args.stream => {
+            check_stream_format(cli.json)?;
+            let input = exec_command_input(args);
+            run_stream(
+                connection,
+                remote_exec_broker::StreamExec::Start {
+                    target: input.target,
+                    request: remote_exec_proto::rpc::ExecStartRequest {
+                        cmd: input.cmd,
+                        workdir: input.workdir,
+                        shell: input.shell,
+                        tty: input.tty,
+                        login: input.login,
+                    },
+                },
+            )
+            .await
+        }
+        Command::WriteStdin(args) if args.stream => {
+            check_stream_format(cli.json)?;
+            let input = write_stdin_input(args).await.map_err(CliError::usage)?;
+            if input.chars.is_some() {
+                return Err(CliError::usage(anyhow::anyhow!(
+                    "--stream does not accept inline input"
+                )));
+            }
+            run_stream(
+                connection,
+                remote_exec_broker::StreamExec::Attach {
+                    target: input.target,
+                    session_id: input.session_id,
+                },
+            )
+            .await
+        }
         command => {
             let client = RemoteExecClient::connect(connection.clone())
                 .await
@@ -716,6 +757,25 @@ async fn try_main() -> CliResult<u8> {
             run_command(&client, command, cli.json).await
         }
     }
+}
+
+fn check_stream_format(json: bool) -> CliResult<()> {
+    if json {
+        return Err(CliError::usage(anyhow::anyhow!(
+            "--stream cannot be combined with --json"
+        )));
+    }
+    Ok(())
+}
+
+async fn run_stream(
+    connection: Connection,
+    request: remote_exec_broker::StreamExec,
+) -> CliResult<u8> {
+    let code = remote_exec_broker::stream_exec(connection, request)
+        .await
+        .map_err(CliError::tool)?;
+    Ok(code as u8)
 }
 
 async fn run_command(client: &RemoteExecClient, command: Command, json: bool) -> CliResult<u8> {

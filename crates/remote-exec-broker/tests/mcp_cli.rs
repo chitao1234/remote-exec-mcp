@@ -59,6 +59,65 @@ fn assert_exit_code(output: &std::process::Output, expected: i32) {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_streams_output_and_returns_the_remote_exit_code() {
+    let local = support::spawners::spawn_broker_config_local_only().await;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        run_cli(&[
+            "--broker-config",
+            local.config_path.to_str().unwrap(),
+            "exec",
+            "-S",
+            "local",
+            "-L",
+            "printf 'first'; printf ' last'; exit 7",
+        ]),
+    )
+    .await
+    .expect("stream did not finish");
+    assert_exit_code(&output, 7);
+    assert_eq!(output.stdout, b"first last");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Session sess_"));
+
+    let http = support::spawners::spawn_streamable_http_broker_with_stub_daemon().await;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_remote-exec"))
+        .args([
+            "--broker-url",
+            &http.url,
+            "exec",
+            "-S",
+            DEFAULT_TEST_TARGET,
+            "stub",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut first = [0; 5];
+    let timeout = std::time::Duration::from_secs(15);
+    tokio::time::timeout(timeout, stdout.read_exact(&mut first))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&first, b"ready");
+    assert!(child.try_wait().unwrap().is_none());
+    http.finish_stub_exec();
+    let mut tail = Vec::new();
+    let output = tokio::time::timeout(timeout, async {
+        stdout.read_to_end(&mut tail).await.unwrap();
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .expect("HTTP stream did not finish");
+    assert_exit_code(&output, 0);
+    assert_eq!(tail, b"poll output");
+    http.shutdown().await;
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn remote_exec_cli_local_macos_shells_load_login_profiles() {

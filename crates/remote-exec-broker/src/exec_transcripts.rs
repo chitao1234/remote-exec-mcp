@@ -15,6 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard, watch};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 const BYTES_PER_TOKEN: u64 = 4;
 const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 10_000;
@@ -214,7 +215,7 @@ impl ExecViewStatus {
         }
     }
 }
-fn projection(
+pub(crate) fn projection(
     completion: Option<&BrokerCompletion>,
 ) -> (ExecViewStatus, Option<i32>, Option<DomainError>, u64) {
     match completion {
@@ -268,6 +269,7 @@ pub(crate) struct ExecView {
     cache: StdMutex<PreviewCache>,
     capture_lock: Mutex<()>,
     fetch_gate: Arc<Mutex<()>>,
+    streaming: Arc<RwLock<()>>,
     cancel: CancellationToken,
 }
 impl ExecView {
@@ -515,7 +517,17 @@ impl ExecView {
     pub(crate) async fn prepare_fetch(
         self: &Arc<Self>,
         max: Option<u32>,
+        handoff: ExecFetchHandoff,
+    ) -> anyhow::Result<ExecFetchHandoff> {
+        let poll = self.poll_access()?;
+        self.prepare_poll_fetch(max, handoff, poll).await
+    }
+
+    pub(crate) async fn prepare_poll_fetch(
+        self: &Arc<Self>,
+        max: Option<u32>,
         mut handoff: ExecFetchHandoff,
+        poll: OwnedRwLockReadGuard<()>,
     ) -> anyhow::Result<ExecFetchHandoff> {
         let gate = self.fetch_gate.clone().lock_owned().await;
         let _capture = self.capture_lock.lock().await;
@@ -552,9 +564,118 @@ impl ExecView {
             running: record.completion.is_none(),
             error,
         };
-        handoff.prepare(fetch, self.clone(), gate);
+        handoff.prepare(fetch, self.clone(), gate, poll);
         Ok(handoff)
     }
+
+    pub(crate) fn poll_access(&self) -> anyhow::Result<OwnedRwLockReadGuard<()>> {
+        self.streaming.clone().try_read_owned().map_err(|_| {
+            DomainError::new(
+                RpcErrorCode::BadRequest,
+                "exec output already has a streaming consumer",
+            )
+            .into()
+        })
+    }
+
+    pub(crate) fn stream_access(&self) -> anyhow::Result<OwnedRwLockWriteGuard<()>> {
+        self.streaming.clone().try_write_owned().map_err(|_| {
+            DomainError::new(
+                RpcErrorCode::BadRequest,
+                "exec output already has a consumer",
+            )
+            .into()
+        })
+    }
+
+    pub(crate) fn publish_delivery(&self, through: u64, terminal: bool) {
+        self.sessions
+            .publish_delivered(&self.public_session_id, through, terminal);
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.delta.discard_through(through);
+        cache.delta.discard_gaps_through(through);
+    }
+
+    /// Read committed output at one logical cursor. A rendered gap advances the
+    /// same cursor as the missing output it represents.
+    pub(crate) async fn stream_chunk(
+        &self,
+        from: u64,
+        end: u64,
+        max_bytes: usize,
+    ) -> anyhow::Result<(u64, String)> {
+        let (next_cached, gap, bytes) = {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            let delta = &cache.delta;
+            let marker = delta
+                .markers
+                .iter()
+                .find(|marker| marker.to > from && marker.from < end);
+            let gap = marker
+                .filter(|marker| marker.from <= from)
+                .map(|marker| (marker.to.min(end), marker.text.clone()));
+            let limit = marker.map_or(end, |marker| marker.from.min(end));
+            let max = (max_bytes as u64).min(limit.saturating_sub(from)) as usize;
+            let bytes = delta.contiguous(from, max);
+            let next_cached = [delta.start_offset, delta.tail_start_offset, limit]
+                .into_iter()
+                .filter(|&offset| offset > from)
+                .min()
+                .unwrap_or(end)
+                .min(end);
+            (next_cached, gap, bytes)
+        };
+        if let Some(gap) = gap {
+            return Ok(gap);
+        }
+        if !bytes.is_empty() {
+            return Ok(stream_text(from, bytes));
+        }
+        let max = (max_bytes as u64).min(next_cached - from) as usize;
+        let read = match &self.transcript {
+            ViewTranscript::Memory => Ok(None),
+            ViewTranscript::Local(store) => store
+                .read_chunk(&self.public_session_id, from, max)
+                .await
+                .map(|chunk| Some((chunk.from_offset, chunk.bytes)))
+                .map_err(anyhow::Error::from),
+            ViewTranscript::Remote(sink) => sink
+                .read(from, max as u64)
+                .await
+                .map(|(chunk, bytes)| Some((chunk.from_offset, bytes))),
+        };
+        let (actual, mut bytes) = match read {
+            Ok(Some((actual, bytes))) if actual != from || !bytes.is_empty() => (actual, bytes),
+            Ok(Some(_)) => (next_cached, Vec::new()),
+            Ok(None) => (next_cached, Vec::new()),
+            Err(error) if archive_missing(&error) => (next_cached, Vec::new()),
+            Err(error) => return Err(error),
+        };
+        if actual > from {
+            let to = actual.min(next_cached);
+            return Ok((to, gap_marker(from, to, GapReason::TranscriptTrim)));
+        }
+        bytes.truncate(max);
+        anyhow::ensure!(
+            actual == from && !bytes.is_empty(),
+            "exec archive made no progress"
+        );
+        Ok(stream_text(from, bytes))
+    }
+}
+
+fn stream_text(from: u64, mut bytes: Vec<u8>) -> (u64, String) {
+    // A range read can end in the middle of a character. Leave the partial
+    // suffix for the next chunk. Memory retention can leave a partial prefix.
+    if let Err(error) = std::str::from_utf8(&bytes) {
+        if error.error_len().is_none() && error.valid_up_to() != 0 {
+            bytes.truncate(error.valid_up_to());
+        }
+    }
+    (
+        from + bytes.len() as u64,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 enum ExecFetchHandoffState {
@@ -567,6 +688,7 @@ enum ExecFetchHandoffState {
         terminal: bool,
         view: Arc<ExecView>,
         gate: OwnedMutexGuard<()>,
+        poll: OwnedRwLockReadGuard<()>,
         creation: Option<CancellationToken>,
     },
     Published,
@@ -618,7 +740,13 @@ impl ExecFetchHandoff {
         }
     }
 
-    fn prepare(&mut self, fetch: ExecFetch, view: Arc<ExecView>, gate: OwnedMutexGuard<()>) {
+    fn prepare(
+        &mut self,
+        fetch: ExecFetch,
+        view: Arc<ExecView>,
+        gate: OwnedMutexGuard<()>,
+        poll: OwnedRwLockReadGuard<()>,
+    ) {
         let creation = match &mut self.state {
             ExecFetchHandoffState::AwaitingFetch { creation } => creation.take(),
             _ => panic!("exec fetch handoff can only be prepared once"),
@@ -629,6 +757,7 @@ impl ExecFetchHandoff {
             fetch: Some(fetch),
             view,
             gate,
+            poll,
             creation,
         };
     }
@@ -649,17 +778,14 @@ impl ExecFetchHandoff {
             terminal,
             view,
             gate: _gate,
+            poll: _poll,
             creation: _,
             fetch: _,
         } = state
         else {
             unreachable!("prepared exec fetch state was checked above")
         };
-        view.sessions
-            .publish_delivered(&view.public_session_id, through, terminal);
-        let mut cache = view.cache.lock().unwrap_or_else(|p| p.into_inner());
-        cache.delta.discard_through(through);
-        cache.delta.discard_gaps_through(through);
+        view.publish_delivery(through, terminal);
     }
 }
 
@@ -699,6 +825,33 @@ struct PreviewMarker {
 }
 
 impl DeltaBuffer {
+    fn contiguous(&self, from: u64, max: usize) -> Vec<u8> {
+        if let Some(index) = from
+            .checked_sub(self.start_offset)
+            .filter(|&index| index < self.head.len() as u64)
+        {
+            let index = index as usize;
+            let head = &self.head[index..];
+            let mut bytes = head[..head.len().min(max)].to_vec();
+            if self.start_offset + self.head.len() as u64 == self.tail_start_offset {
+                bytes.extend(self.tail.iter().take(max - bytes.len()).copied());
+            }
+            return bytes;
+        }
+        if let Some(index) = from
+            .checked_sub(self.tail_start_offset)
+            .filter(|&index| index < self.tail.len() as u64)
+        {
+            let start = index as usize;
+            return self
+                .tail
+                .range(start..start + max.min(self.tail.len() - start))
+                .copied()
+                .collect();
+        }
+        Vec::new()
+    }
+
     #[cfg(test)]
     fn new(offset: u64) -> Self {
         Self {
@@ -1515,6 +1668,7 @@ impl ExecTranscripts {
             }),
             capture_lock: Mutex::new(()),
             fetch_gate: Arc::new(Mutex::new(())),
+            streaming: Arc::new(RwLock::new(())),
             cancel: self.inner.shutdown.child_token(),
         });
         Ok(view)

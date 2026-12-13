@@ -137,6 +137,7 @@ async fn write_stdin_inner(
                 ),
             )
         })?;
+    let poll = view.poll_access()?;
     let mut warnings = Vec::new();
     if wants_control {
         let rejection = match view.status() {
@@ -169,7 +170,7 @@ async fn write_stdin_inner(
             .await;
     }
     let mut handoff = view
-        .prepare_fetch(input.max_output_tokens, ExecFetchHandoff::for_poll())
+        .prepare_poll_fetch(input.max_output_tokens, ExecFetchHandoff::for_poll(), poll)
         .await?;
     let fetch = handoff.take_fetch();
     let running = fetch.running;

@@ -9,12 +9,13 @@ use rmcp::{
         CallToolRequestParams, CallToolResult, ClientInfo, ClientRequest, ContentBlock,
         CustomRequest, CustomResult, PaginatedRequestParams, ServerResult,
     },
-    service::RunningService,
+    service::{RequestContext, RunningService, ServiceError},
     transport::StreamableHttpClientTransport,
     transport::streamable_http_client::StreamableHttpClientTransportConfig,
 };
 use serde_json::{Map, Value};
 
+use crate::exec_streaming::{self, Delivery, Event, StreamExec};
 use crate::tools::registry::BrokerTool;
 
 #[derive(Debug, Clone)]
@@ -252,11 +253,30 @@ impl ToolResponse {
 }
 
 #[derive(Debug, Clone, Default)]
-struct RemoteExecClientHandler;
+struct RemoteExecClientHandler {
+    streaming: Option<tokio::sync::mpsc::Sender<Delivery>>,
+}
 
 const CLIENT_NAME: &str = "remote-exec";
 
 impl ClientHandler for RemoteExecClientHandler {
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        context: RequestContext<RoleClient>,
+    ) -> Result<CustomResult, rmcp::ErrorData> {
+        if let Some(sender) = &self.streaming {
+            if request.method == exec_streaming::EVENT_METHOD {
+                return exec_streaming::receive(sender, request, context).await;
+            }
+        }
+        Err(rmcp::ErrorData::new(
+            rmcp::model::ErrorCode::METHOD_NOT_FOUND,
+            request.method,
+            None,
+        ))
+    }
+
     fn get_info(&self) -> ClientInfo {
         let mut info = ClientInfo::default();
         info.client_info.name = CLIENT_NAME.to_string();
@@ -296,21 +316,113 @@ async fn connect_streamable_http_service(
     url: &str,
     admin_password: Option<&str>,
 ) -> anyhow::Result<RunningService<RoleClient, RemoteExecClientHandler>> {
+    connect_http(url, admin_password, RemoteExecClientHandler::default()).await
+}
+
+async fn connect_http(
+    url: &str,
+    admin_password: Option<&str>,
+    handler: RemoteExecClientHandler,
+) -> anyhow::Result<RunningService<RoleClient, RemoteExecClientHandler>> {
     crate::broker_tls::ensure_broker_url_supported(url)?;
     crate::install_crypto_provider()?;
     let client = reqwest::Client::builder()
         .build()
         .context("building streamable HTTP reqwest client")?;
-    let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.to_string());
+    let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.to_string())
+        .reinit_on_expired_session(handler.streaming.is_none());
     if let Some(password) = admin_password {
         transport_config = transport_config.auth_header(password.to_string());
     }
     let transport = StreamableHttpClientTransport::with_client(client, transport_config);
-    let service = RemoteExecClientHandler
+    let service = handler
         .serve(transport)
         .await
         .context("connecting to broker over streamable HTTP")?;
     Ok(service)
+}
+
+pub async fn stream_exec(connection: Connection, request: StreamExec) -> anyhow::Result<i32> {
+    use tokio::io::AsyncWriteExt;
+
+    let (sender, mut events) = tokio::sync::mpsc::channel(1);
+    let handler = RemoteExecClientHandler {
+        streaming: Some(sender),
+    };
+    let broker;
+    let mut service = match connection {
+        Connection::StreamableHttp { url } => {
+            broker = None;
+            connect_http(&url, None, handler).await?
+        }
+        Connection::Config { config_path } => {
+            let state = connect_direct(&config_path).await?.state;
+            let router = crate::mcp_server::BrokerServer::shared_tool_router(&state);
+            let server = crate::mcp_server::BrokerServer::new(state.clone(), router);
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            broker = Some((
+                state,
+                tokio::spawn(async move {
+                    server.serve(server_io).await?.waiting().await?;
+                    anyhow::Ok(())
+                }),
+            ));
+            handler.serve(client_io).await?
+        }
+    };
+    let result = async {
+        let request = exec_streaming::request(request)?;
+        let peer = service.peer().clone();
+        let response = peer.send_request(request);
+        tokio::pin!(response);
+        let mut stdout = tokio::io::stdout();
+        let mut terminal = None;
+        loop {
+            tokio::select! {
+                response = &mut response => {
+                    match response {
+                        Ok(ServerResult::CustomResult(CustomResult(value))) if value["stream_finished"] == true => {
+                            return terminal.context("broker ended the stream without a completion")?;
+                        }
+                        Err(ServiceError::McpError(error)) if error.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND => {
+                            anyhow::bail!("broker does not support exec streaming");
+                        }
+                        Ok(_) => anyhow::bail!("broker returned an unexpected response to exec streaming"),
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Some(Delivery { event, reply }) = events.recv() => {
+                    match event {
+                        Event::Probe => unreachable!("probe is handled by the MCP client"),
+                        Event::Ready { session_id, warnings, .. } => {
+                            eprintln!("Session {session_id}");
+                            for warning in warnings {
+                                eprintln!("{}", warning.message);
+                            }
+                        }
+                        Event::Output { text } => {
+                            stdout.write_all(text.as_bytes()).await?;
+                            stdout.flush().await?;
+                        }
+                        Event::Finished { exit_code, error } => {
+                            terminal = Some(match (exit_code, error) {
+                                (_, Some(error)) => Err(anyhow::anyhow!("{}", error.render_text())),
+                                (Some(code), None) => Ok(code),
+                                (None, None) => Err(anyhow::anyhow!("exec output ended without a remote exit status")),
+                            });
+                        }
+                    }
+                    let _ = reply.send(());
+                }
+            }
+        }
+    }.await;
+    let _ = service.close().await;
+    if let Some((state, task)) = broker {
+        let _ = task.await;
+        state.shutdown_connections().await;
+    }
+    result
 }
 
 impl DirectBrokerClient {

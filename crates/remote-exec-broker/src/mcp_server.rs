@@ -257,7 +257,7 @@ impl BrokerServer {
         tool_router
     }
 
-    fn shared_tool_router(state: &crate::BrokerState) -> Arc<ToolRouter<Self>> {
+    pub(crate) fn shared_tool_router(state: &crate::BrokerState) -> Arc<ToolRouter<Self>> {
         Arc::new(Self::tool_router(state.prepend_tool_names, &state.tools))
     }
 
@@ -355,6 +355,9 @@ impl ServerHandler for BrokerServer {
         request: CustomRequest,
         context: McpRequestContext<rmcp::RoleServer>,
     ) -> Result<CustomResult, rmcp::model::ErrorData> {
+        if request.method == crate::exec_streaming::STREAM_METHOD {
+            return crate::exec_streaming::serve(&self.state, request, context).await;
+        }
         if request.method != crate::admin::CUSTOM_METHOD {
             return Err(rmcp::model::ErrorData::new(
                 ErrorCode::METHOD_NOT_FOUND,
