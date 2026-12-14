@@ -454,6 +454,15 @@ async fn load_accepts_disabling_structured_content() {
 }
 
 #[tokio::test]
+async fn direct_tls_server_name_verification_defaults_to_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = load_config(&dir, valid_target_config(DEFAULT_TEST_TARGET))
+        .await
+        .unwrap();
+    assert!(!config.targets[DEFAULT_TEST_TARGET].verify_server_name);
+}
+
+#[tokio::test]
 async fn load_prepends_mcp_tool_names_by_default_and_allows_legacy_names() {
     let dir = tempfile::tempdir().unwrap();
     let default_config = load_config(&dir, valid_target_config(DEFAULT_TEST_TARGET))
@@ -737,7 +746,7 @@ expected_daemon_name = "builder-xp"
 }
 
 #[tokio::test]
-async fn load_rejects_disabled_server_name_verification_for_http_target() {
+async fn load_accepts_server_name_setting_for_http_target() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("broker.toml");
     tokio::fs::write(
@@ -752,12 +761,7 @@ expected_daemon_name = "builder-xp"
     .await
     .unwrap();
 
-    let err = BrokerConfig::load(&config_path).await.unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("cannot disable verify_server_name"),
-        "unexpected error: {err}"
-    );
+    BrokerConfig::load(&config_path).await.unwrap();
 }
 
 #[tokio::test]

@@ -48,9 +48,10 @@
 # expected_daemon_name checks only the daemon's advertised display name.
 # alternative_addresses are tried in order with the same transport/TLS settings.
 # pinned_server_cert_pem adds exact leaf pins (one or more PEM certificates).
-# verify_server_name controls URL-host matching. CA/expiry and the certificate
-# UUID remain checked when it is false. With no ID or pin it accepts any daemon
-# identity issued by the trusted CA. Plain TCP UUID checks only check claims.
+# verify_server_name controls URL-host matching and defaults to false. CA/expiry
+# and the certificate UUID remain checked when it is false. With no ID or pin it
+# accepts any daemon identity issued by the trusted CA. Plain TCP UUID checks
+# only check claims.
 [targets.builder-a]
 base_url = "https://builder-a.example.com:9443"
 ca_pem = "/etc/remote-exec/ca.pem"

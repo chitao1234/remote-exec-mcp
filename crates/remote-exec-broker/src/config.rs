@@ -526,10 +526,6 @@ impl TargetConfig {
             "target `{name}` uses http://; http:// targets require allow_insecure_http = true"
         );
         anyhow::ensure!(
-            self.verify_server_name,
-            "target `{name}` cannot disable verify_server_name for http:// targets"
-        );
-        anyhow::ensure!(
             self.pinned_server_cert_pem.is_none(),
             "target `{name}` cannot set pinned_server_cert_pem for http:// targets"
         );
@@ -955,7 +951,7 @@ fn default_enable_transfer_compression() -> bool {
 }
 
 fn default_verify_server_name() -> bool {
-    true
+    false
 }
 
 fn default_reverse_registration_timeout_ms() -> u64 {
