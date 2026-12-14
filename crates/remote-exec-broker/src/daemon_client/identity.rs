@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use super::{DaemonClientError, DaemonLinkSlot};
+use crate::config::ReverseTransport;
 use crate::daemon_link::DaemonLink;
 use remote_exec_proto::rpc::TargetInfoResponse;
 use tokio::sync::watch;
@@ -12,6 +13,7 @@ use tokio::sync::watch;
 pub(crate) struct DaemonInstance {
     pub(crate) daemon_id: String,
     pub(crate) instance_id: String,
+    pub(crate) dynamic_reverse: Option<ReverseTransport>,
 }
 
 impl DaemonInstance {
@@ -19,15 +21,12 @@ impl DaemonInstance {
         Self {
             daemon_id,
             instance_id,
+            dynamic_reverse: None,
         }
     }
 
     pub(crate) fn matches(&self, info: &TargetInfoResponse) -> bool {
         self.daemon_id == info.daemon_id && self.instance_id == info.daemon_instance_id
-    }
-
-    pub(crate) fn superseded_by(&self, current: &Self) -> bool {
-        self.daemon_id == current.daemon_id && self.instance_id != current.instance_id
     }
 }
 
@@ -60,6 +59,7 @@ struct TargetIdentity {
     target: Arc<str>,
     directory: DaemonIdentityDirectory,
     slot: DaemonLinkSlot,
+    dynamic_reverse: Option<ReverseTransport>,
     activation: tokio::sync::Mutex<()>,
 }
 
@@ -148,10 +148,19 @@ impl Drop for CandidateIdentityClaim {
 
 impl DaemonIdentityDirectory {
     pub(crate) fn target(&self, target: &str) -> TargetIdentityBinding {
+        self.target_with_transport(target, None)
+    }
+
+    pub(crate) fn target_with_transport(
+        &self,
+        target: &str,
+        dynamic_reverse: Option<ReverseTransport>,
+    ) -> TargetIdentityBinding {
         TargetIdentityBinding(Arc::new(TargetIdentity {
             target: Arc::from(target),
             directory: self.clone(),
             slot: DaemonLinkSlot::default(),
+            dynamic_reverse,
             activation: tokio::sync::Mutex::new(()),
         }))
     }
@@ -162,13 +171,23 @@ impl DaemonIdentityDirectory {
         owner.committed.then(|| owner.target.upgrade()).flatten()
     }
 
-    pub(crate) fn target_for(&self, daemon_id: &str) -> Option<Arc<str>> {
+    pub(crate) fn target_for(
+        &self,
+        daemon_id: &str,
+        dynamic_reverse: Option<ReverseTransport>,
+    ) -> Option<Arc<str>> {
         self.binding_for(daemon_id)
+            .filter(|owner| owner.dynamic_reverse == dynamic_reverse)
             .map(|owner| owner.target.clone())
     }
 
-    pub(crate) fn connection(&self, daemon_id: &str) -> super::ConnectionSnapshot {
+    pub(crate) fn connection(
+        &self,
+        daemon_id: &str,
+        dynamic_reverse: Option<ReverseTransport>,
+    ) -> super::ConnectionSnapshot {
         self.binding_for(daemon_id)
+            .filter(|owner| owner.dynamic_reverse == dynamic_reverse)
             .map(|owner| owner.slot.snapshot())
             .filter(|snapshot| {
                 snapshot
@@ -185,6 +204,10 @@ impl DaemonIdentityDirectory {
 }
 
 impl TargetIdentityBinding {
+    pub(crate) fn dynamic_reverse(&self) -> Option<ReverseTransport> {
+        self.0.dynamic_reverse
+    }
+
     pub(crate) fn directory(&self) -> DaemonIdentityDirectory {
         self.0.directory.clone()
     }
@@ -195,7 +218,15 @@ impl TargetIdentityBinding {
 
     pub(crate) async fn activate(
         &self,
+        link: DaemonLink,
+    ) -> Result<Arc<DaemonLink>, DaemonClientError> {
+        self.activate_and_publish(link, || {}).await
+    }
+
+    pub(crate) async fn activate_and_publish(
+        &self,
         mut link: DaemonLink,
+        publish: impl FnOnce(),
     ) -> Result<Arc<DaemonLink>, DaemonClientError> {
         // Serialize remote lease activation and local publication for this target.
         let _activation = self.0.activation.lock().await;
@@ -212,7 +243,11 @@ impl TargetIdentityBinding {
         let claim = self.claim(link.daemon_id())?;
         link.activate().await?;
         let link = Arc::new(link);
-        claim.install(link.clone());
+        claim.commit(|| {
+            self.0.slot.install(link.clone());
+            // Recovery waiters must see the route when the directory wakes them.
+            publish();
+        });
         Ok(link)
     }
 
@@ -291,8 +326,8 @@ mod tests {
         first.claim("old").unwrap().commit(|| {});
         let changes = directory.subscribe();
         let pending = first.claim("new").unwrap();
-        assert_eq!(directory.target_for("old").as_deref(), Some("first"));
-        assert!(directory.target_for("new").is_none());
+        assert_eq!(directory.target_for("old", None).as_deref(), Some("first"));
+        assert!(directory.target_for("new", None).is_none());
         assert!(!changes.has_changed().unwrap());
         assert!(second.claim("old").is_err());
         assert!(second.claim("new").is_err());
@@ -302,11 +337,11 @@ mod tests {
         let pending = first.claim("new").unwrap();
         pending.commit(|| {});
         assert!(changes.has_changed().unwrap());
-        assert!(directory.target_for("old").is_none());
-        assert_eq!(directory.target_for("new").as_deref(), Some("first"));
+        assert!(directory.target_for("old", None).is_none());
+        assert_eq!(directory.target_for("new", None).as_deref(), Some("first"));
         assert!(second.claim("new").is_err());
         second.claim("old").unwrap().commit(|| {});
-        assert_eq!(directory.target_for("old").as_deref(), Some("second"));
+        assert_eq!(directory.target_for("old", None).as_deref(), Some("second"));
     }
 
     #[test]
@@ -317,7 +352,10 @@ mod tests {
         drop(first);
         let second = directory.target("second");
         second.claim("daemon-a").unwrap().commit(|| {});
-        assert_eq!(directory.target_for("daemon-a").as_deref(), Some("second"));
+        assert_eq!(
+            directory.target_for("daemon-a", None).as_deref(),
+            Some("second")
+        );
     }
 
     #[test]

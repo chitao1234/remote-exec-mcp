@@ -27,6 +27,122 @@ fn certificates(root: &std::path::Path, broker_id: Option<&str>) -> TestCerts {
     )
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn saved_dynamic_tls_session_waits_for_its_authenticated_daemon_after_broker_restart() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let broker_root = root.path().join("broker");
+    let certs = certificates(root.path(), Some(BROKER_ID));
+    let plain_listener = r#"
+[reverse_listeners.plain]
+listen = "127.0.0.1:0"
+transport = "http"
+allow_insecure_http = true
+dynamic_registration = true
+"#;
+    let mut broker =
+        RustReverseBroker::spawn_dynamic(&broker_root, Some(&certs), plain_listener).await;
+    let mut proxy = TunnelDropProxy::spawn(
+        broker.addr,
+        TunnelDropProxyOptions {
+            panic_context: "dynamic reverse reconnect",
+        },
+    )
+    .await;
+    let route = "tls-route";
+    let mut tls_daemon = RustReverseDaemon::spawn_for_route(
+        &root.path().join("tls-daemon"),
+        ("daemon-label", DAEMON_ID, route),
+        proxy.listen_addr,
+        &[],
+        None,
+        Some(&certs),
+        5000,
+    );
+    broker.assert_exec_on(route, "dynamic-tls-ok").await;
+    let started = broker
+        .call_tool(
+            "exec_command",
+            json!({
+                "target": route,
+                "cmd": "while [ ! -f resume ]; do sleep 0.05; done; echo resumed-after-restart",
+                "shell": "/bin/sh",
+                "login": false,
+                "tty": false,
+                "yield_time_ms": 250,
+            }),
+        )
+        .await;
+    let id = started.structured_content["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{}", started.text_output()));
+    broker.shutdown().await;
+    proxy.drop_connections().await;
+    let mut broker =
+        RustReverseBroker::spawn_dynamic(&broker_root, Some(&certs), plain_listener).await;
+    let mut plain_daemon = RustReverseDaemon::spawn_for_route(
+        &root.path().join("plain-daemon"),
+        ("plain-daemon", DAEMON_ID, "plain-route"),
+        broker.listener_addr("plain"),
+        &[],
+        None,
+        None,
+        5000,
+    );
+    broker
+        .assert_exec_on("plain-route", "dynamic-plain-ok")
+        .await;
+    let pending = broker
+        .call_tool(
+            "write_stdin",
+            json!({
+                "target": route, "session_id": id, "yield_time_ms": 250,
+            }),
+        )
+        .await;
+    assert_eq!(
+        pending.structured_content["error"]["code"],
+        "unavailable",
+        "{}",
+        pending.text_output()
+    );
+
+    plain_daemon.shutdown().await;
+    broker.shutdown().await;
+    let mut broker =
+        RustReverseBroker::spawn_dynamic(&broker_root, Some(&certs), plain_listener).await;
+    proxy.set_daemon_addr(broker.addr).await;
+    broker
+        .assert_exec_on(route, "dynamic-tls-reconnected")
+        .await;
+    std::fs::write(root.path().join("tls-daemon/resume"), b"").unwrap();
+    let resumed = broker
+        .call_tool(
+            "write_stdin",
+            json!({
+                "target": route, "session_id": id, "yield_time_ms": 5000,
+            }),
+        )
+        .await;
+    assert_eq!(
+        resumed.structured_content["exit_code"],
+        0,
+        "{}",
+        resumed.text_output()
+    );
+    assert!(
+        resumed.text_output().contains("resumed-after-restart"),
+        "{}",
+        resumed.text_output()
+    );
+    tls_daemon.shutdown().await;
+    broker.shutdown().await;
+    proxy.assert_no_task_panics().await;
+    proxy.stop();
+}
+
 #[tokio::test]
 async fn broker_routes_tls_and_plain_reverse_targets_and_rejects_wrong_listener_before_ack() {
     use remote_exec_proto::handshake::protocol_preface;

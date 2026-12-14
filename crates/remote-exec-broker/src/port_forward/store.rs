@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::{BrokerPortForwardLimits, FORWARD_CLOSE_TIMEOUT, SideHandle};
+use crate::config::ReverseTransport;
 use crate::daemon_client::DaemonInstance;
 
 const FINISHED_RETENTION: Duration = Duration::from_secs(60);
@@ -255,6 +256,25 @@ impl PortForwardStore {
                     && (&runtime.listen_instance == instance
                         || &runtime.connect_instance == instance)
             })
+    }
+
+    pub(crate) fn live_dynamic_daemons(&self) -> HashSet<(ReverseTransport, String)> {
+        let records = self
+            .state
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut daemons = HashSet::new();
+        for runtime in records.values() {
+            let runtime = runtime_lock(runtime);
+            if runtime.is_live() {
+                for instance in [&runtime.listen_instance, &runtime.connect_instance] {
+                    if let Some(transport) = instance.dynamic_reverse {
+                        daemons.insert((transport, instance.daemon_id.clone()));
+                    }
+                }
+            }
+        }
+        daemons
     }
 
     pub async fn reserve_open_batch(

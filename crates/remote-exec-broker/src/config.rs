@@ -115,7 +115,9 @@ impl From<remote_exec_host::exec::transcript_store::TranscriptConfig> for Broker
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, Default, Deserialize, serde::Serialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum ReverseTransport {
     #[default]
@@ -135,6 +137,8 @@ impl ReverseTransport {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReverseListenerConfig {
     pub listen: SocketAddr,
+    #[serde(default)]
+    pub dynamic_registration: bool,
     #[serde(default)]
     pub transport: ReverseTransport,
     #[serde(default)]

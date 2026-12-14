@@ -883,7 +883,11 @@ impl CppReverseBrokerFixture {
     }
 
     pub async fn spawn_with_target(target: &str) -> Self {
-        Self::spawn_with_transport(target, target, None).await
+        Self::spawn_with_transport(target, target, false, None).await
+    }
+
+    pub async fn spawn_dynamic() -> Self {
+        Self::spawn_with_transport(CPP_TARGET, "cpp-daemon-label", true, None).await
     }
 
     #[cfg(feature = "broker-tls")]
@@ -891,6 +895,7 @@ impl CppReverseBrokerFixture {
         Self::spawn_with_transport(
             CPP_TARGET,
             CPP_TARGET,
+            false,
             Some((
                 server_name,
                 require_broker_id,
@@ -905,16 +910,18 @@ impl CppReverseBrokerFixture {
         Self::spawn_with_transport(
             CPP_TARGET,
             CPP_TARGET,
+            false,
             Some((server_name, require_broker_id, write_rsa_test_certs)),
         )
         .await
     }
 
     #[cfg(feature = "broker-tls")]
-    pub async fn spawn_tls_with_separate_route(advertised_name: &str) -> Self {
+    pub async fn spawn_dynamic_tls(advertised_name: &str) -> Self {
         Self::spawn_with_transport(
             CPP_TARGET,
             advertised_name,
+            true,
             Some((
                 "",
                 false,
@@ -927,6 +934,7 @@ impl CppReverseBrokerFixture {
     async fn spawn_with_transport(
         target: &str,
         advertised_name: &str,
+        dynamic: bool,
         #[cfg(feature = "broker-tls")] tls: Option<(&str, bool, TestCertWriter)>,
         #[cfg(not(feature = "broker-tls"))] _tls: Option<()>,
     ) -> Self {
@@ -968,10 +976,11 @@ impl CppReverseBrokerFixture {
                 super::test_helpers::toml_string(&certs.ca_cert.display().to_string()),
             );
             let daemon_transport = format!(
-                "daemon_id = {daemon_id}\nreverse_transport = tls\nreverse_tls_cert_pem = {}\nreverse_tls_key_pem = {}\nreverse_tls_ca_pem = {}\nreverse_tls_server_name = {server_name}\nreverse_tls_verify_server_name = true\n{}",
+                "daemon_id = {daemon_id}\nreverse_transport = tls\nreverse_tls_cert_pem = {}\nreverse_tls_key_pem = {}\nreverse_tls_ca_pem = {}\nreverse_tls_server_name = {server_name}\nreverse_tls_verify_server_name = {}\n{}",
                 cpp_config_path(&certs.daemon_cert),
                 cpp_config_path(&certs.daemon_key),
                 cpp_config_path(&certs.ca_cert),
+                !server_name.is_empty(),
                 if require_broker_id {
                     format!("expected_broker_id = {broker_id}\n")
                 } else {
@@ -996,18 +1005,25 @@ impl CppReverseBrokerFixture {
         );
         let quoted_target = super::test_helpers::toml_string(target);
         let quoted_advertised_name = super::test_helpers::toml_string(advertised_name);
+        let (target_config, listener_options) = if dynamic {
+            (String::new(), "dynamic_registration = true\n")
+        } else {
+            (
+                format!(
+                    "[targets.{quoted_target}]\nbase_url = \"reverse://\"\nexpected_daemon_name = {quoted_advertised_name}\n{target_identity}"
+                ),
+                "",
+            )
+        };
         write_broker_config(
             &broker_config,
             format!(
                 r#"{broker_identity}state_dir = {broker_state_dir}
 
-[targets.{quoted_target}]
-base_url = "reverse://"
-expected_daemon_name = {quoted_advertised_name}
-{target_identity}
+{target_config}
 [reverse]
 listen = "127.0.0.1:0"
-{broker_transport}
+{listener_options}{broker_transport}
 "#
             ),
         )

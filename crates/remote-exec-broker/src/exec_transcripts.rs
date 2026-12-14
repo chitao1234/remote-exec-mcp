@@ -2995,14 +2995,15 @@ mod tests {
         let binding = identities.target("test");
         binding.bind_local(link.clone()).unwrap();
         let backend = crate::transcript_sink::tests::test_backend(binding.clone(), request_ms);
-        TargetRoutes {
-            identities,
-            targets: std::collections::BTreeMap::from([(
+        TargetRoutes::new(
+            std::collections::BTreeMap::from([(
                 "test".into(),
                 crate::TargetHandle::unavailable(backend, None),
             )]),
-            _local_binding: Some(binding),
-        }
+            identities,
+            Some(binding),
+            Default::default(),
+        )
     }
 
     #[tokio::test]
@@ -3025,9 +3026,8 @@ mod tests {
         let new_target = identities.target("new");
         let old_backend = test_backend(old_target, 2000);
         let new_backend = test_backend(new_target.clone(), 2000);
-        let routes = TargetRoutes {
-            identities,
-            targets: std::collections::BTreeMap::from([
+        let routes = TargetRoutes::new(
+            std::collections::BTreeMap::from([
                 (
                     "old".into(),
                     crate::TargetHandle::unavailable(old_backend.clone(), None),
@@ -3037,8 +3037,10 @@ mod tests {
                     crate::TargetHandle::unavailable(new_backend.clone(), None),
                 ),
             ]),
-            _local_binding: None,
-        };
+            identities,
+            None,
+            Default::default(),
+        );
         let relay = tokio::spawn(async move {
             relay_loop(
                 &routes,
@@ -3116,7 +3118,7 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(result, Err(DaemonClientError::RequestTimeout(_))));
-        routes.targets["test"].backend().shutdown().await;
+        routes.get("test").unwrap().backend().shutdown().await;
     }
 
     #[tokio::test]
@@ -3175,7 +3177,7 @@ mod tests {
         })
         .await
         .unwrap();
-        routes.targets["test"].backend().shutdown().await;
+        routes.get("test").unwrap().backend().shutdown().await;
     }
 
     #[tokio::test]

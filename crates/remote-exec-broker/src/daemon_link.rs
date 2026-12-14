@@ -2095,7 +2095,10 @@ mod tests {
         .await
         .unwrap();
         let daemon_id = first.daemon_id().to_owned();
-        assert_eq!(directory.target_for(&daemon_id).as_deref(), Some("first"));
+        assert_eq!(
+            directory.target_for(&daemon_id, None).as_deref(),
+            Some("first")
+        );
         let rejected = DaemonLink::connect_bound(
             "second",
             &config,
@@ -2117,8 +2120,11 @@ mod tests {
         }
         first.ping().await.unwrap();
         first_binding.slot().close_current();
-        assert_eq!(directory.target_for(&daemon_id).as_deref(), Some("first"));
-        assert!(directory.connection(&daemon_id).link.is_none());
+        assert_eq!(
+            directory.target_for(&daemon_id, None).as_deref(),
+            Some("first")
+        );
+        assert!(directory.connection(&daemon_id, None).link.is_none());
         drop(first);
         assert!(
             DaemonLink::connect_bound(

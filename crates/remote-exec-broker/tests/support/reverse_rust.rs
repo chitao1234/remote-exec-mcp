@@ -37,11 +37,36 @@ impl RustReverseBroker {
         tls: Option<&TestCerts>,
         extra_config: &str,
     ) -> Self {
-        std::fs::create_dir_all(root).unwrap();
-        let config_path = root.join("broker.toml");
         let identity = expected_daemon_id
             .map(|id| format!("expected_daemon_id = {}\n", toml_string(id)))
             .unwrap_or_default();
+        let targets =
+            format!("[targets.{DEFAULT_TEST_TARGET}]\nbase_url = \"reverse://\"\n{identity}");
+        Self::spawn_broker(root, broker_id, &targets, "", tls, extra_config).await
+    }
+
+    pub async fn spawn_dynamic(root: &Path, tls: Option<&TestCerts>, extra_config: &str) -> Self {
+        Self::spawn_broker(
+            root,
+            BROKER_ID,
+            "",
+            "dynamic_registration = true\n",
+            tls,
+            extra_config,
+        )
+        .await
+    }
+
+    async fn spawn_broker(
+        root: &Path,
+        broker_id: &str,
+        targets: &str,
+        listener_options: &str,
+        tls: Option<&TestCerts>,
+        extra_config: &str,
+    ) -> Self {
+        std::fs::create_dir_all(root).unwrap();
+        let config_path = root.join("broker.toml");
         let transport = match tls {
             Some(certs) => format!(
                 "transport = \"tls\"\n[reverse.tls]\ncert_pem = {}\nkey_pem = {}\nca_pem = {}\n",
@@ -54,7 +79,7 @@ impl RustReverseBroker {
         std::fs::write(
             &config_path,
             format!(
-                "broker_id = {}\nstate_dir = {}\n[exec_output]\ndir = {}\n[targets.{DEFAULT_TEST_TARGET}]\nbase_url = \"reverse://\"\n{identity}[reverse]\nlisten = \"127.0.0.1:0\"\n{transport}\n{extra_config}",
+                "broker_id = {}\nstate_dir = {}\n[exec_output]\ndir = {}\n{targets}[reverse]\nlisten = \"127.0.0.1:0\"\n{listener_options}{transport}\n{extra_config}",
                 toml_string(broker_id),
                 toml_string(&root.join("state").display().to_string()),
                 toml_string(&root.join("transcripts").display().to_string()),

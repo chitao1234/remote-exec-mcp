@@ -37,11 +37,10 @@ async fn cpp_reverse_rsa_mtls_verifies_names_and_optional_broker_identity() {
 #[cfg(not(windows))]
 #[tokio::test]
 #[ignore = "requires a built C++ daemon; run this target with --ignored"]
-async fn cpp_reverse_ca_identity_routes_independently_of_metadata_cn_and_endpoint_names() {
-    let fixture = support::cpp_daemon::CppReverseBrokerFixture::spawn_tls_with_separate_route(
-        "reported-cpp-daemon",
-    )
-    .await;
+async fn cpp_dynamic_reverse_tls_routes_independently_of_metadata_cn_and_endpoint_names() {
+    let fixture =
+        support::cpp_daemon::CppReverseBrokerFixture::spawn_dynamic_tls("reported-cpp-daemon")
+            .await;
     assert_reverse_mtls_command(&fixture).await;
     fixture.shutdown().await;
 }

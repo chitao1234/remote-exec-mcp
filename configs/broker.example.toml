@@ -94,6 +94,9 @@ allow_insecure_http = true
 #[reverse]
 #listen = "0.0.0.0:9555"
 #transport = "tls"
+# Allow daemons to register new targets using their reverse.route. On TLS,
+# any daemon principal issued by this listener's CA can register.
+#dynamic_registration = true
 #registration_timeout_ms = 5000
 #max_connections = 1024
 
@@ -117,7 +120,8 @@ allow_insecure_http = true
 # With named listeners configured, a reverse target defaults to TLS. Set
 # allow_insecure_http = true on the target to select plain TCP automatically.
 # Plain TCP also requires allow_insecure_http on its listener and does not
-# authenticate peers.
+# authenticate peers. Enable dynamic_registration on a plain listener only
+# when peers that can reach it are trusted to choose their routes and UUIDs.
 #[reverse_listeners.legacy]
 #listen = "192.0.2.10:9556"
 #transport = "http"

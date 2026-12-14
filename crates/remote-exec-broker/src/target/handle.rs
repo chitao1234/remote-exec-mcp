@@ -32,6 +32,14 @@ pub struct TargetHandle {
     expected_daemon_id: Option<String>,
 }
 impl TargetHandle {
+    pub(crate) fn dynamic_reverse(&self) -> Option<crate::config::ReverseTransport> {
+        self.backend.remote_client()?.identity().dynamic_reverse()
+    }
+
+    pub(crate) fn expected_daemon_id(&self) -> Option<&str> {
+        self.expected_daemon_id.as_deref()
+    }
+
     pub(crate) fn backend(&self) -> TargetBackend {
         self.backend.clone()
     }
@@ -121,7 +129,7 @@ impl TargetHandle {
         }
     }
 
-    pub(crate) async fn resolve_ready(&self) -> anyhow::Result<VerifiedTarget<'_>> {
+    pub(crate) async fn resolve_ready(&self) -> anyhow::Result<VerifiedTarget> {
         self.resolve_until(self.request_deadline()).await
     }
 
@@ -132,7 +140,7 @@ impl TargetHandle {
     pub(crate) async fn resolve_until(
         &self,
         deadline: tokio::time::Instant,
-    ) -> anyhow::Result<VerifiedTarget<'_>> {
+    ) -> anyhow::Result<VerifiedTarget> {
         let link = if let Some(client) = self.backend.remote_client() {
             let admission =
                 (tokio::time::Instant::now() + client.admission_timeout()).min(deadline);
@@ -146,7 +154,7 @@ impl TargetHandle {
                 .ok_or_else(|| anyhow::anyhow!("embedded daemon mux connection is unavailable"))?
         };
         Ok(VerifiedTarget {
-            handle: self,
+            handle: self.clone(),
             link,
             deadline,
         })
@@ -159,13 +167,13 @@ impl TargetHandle {
 
 /// A request-local view, never retained in the target registry. It ties all
 /// capability checks to the actual remote connection used by that request.
-pub(crate) struct VerifiedTarget<'a> {
-    handle: &'a TargetHandle,
+pub(crate) struct VerifiedTarget {
+    handle: TargetHandle,
     link: Arc<crate::daemon_link::DaemonLink>,
     deadline: tokio::time::Instant,
 }
 
-impl<'a> VerifiedTarget<'a> {
+impl VerifiedTarget {
     pub(crate) fn info(&self) -> &TargetInfoResponse {
         // Embedded metadata includes the broker's effective local limits.
         self.handle
@@ -173,8 +181,8 @@ impl<'a> VerifiedTarget<'a> {
             .as_deref()
             .unwrap_or_else(|| self.link.info())
     }
-    pub(crate) fn handle(&self) -> &'a TargetHandle {
-        self.handle
+    pub(crate) fn handle(&self) -> &TargetHandle {
+        &self.handle
     }
     pub(crate) fn backend(&self) -> TargetBackend {
         self.handle.backend()

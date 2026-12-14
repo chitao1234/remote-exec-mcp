@@ -10,6 +10,7 @@ pub(crate) struct ConnectionSnapshot {
     pub(crate) link: Option<Arc<DaemonLink>>,
     pub(crate) last_info: Option<Arc<remote_exec_proto::rpc::TargetInfoResponse>>,
     pub(crate) health: Option<CachedTargetHealthStatus>,
+    pub(crate) disconnected_at: Option<tokio::time::Instant>,
 }
 
 /// The installed, verified connection and its liveness result. Updates from an
@@ -56,6 +57,7 @@ impl DaemonLinkSlot {
             last_info: Some(link.cached_info()),
             link: Some(link.clone()),
             health: Some(CachedTargetHealthStatus::Healthy),
+            disconnected_at: None,
         });
         if let Some(previous) = previous.link {
             if !Arc::ptr_eq(&previous, &link) {
@@ -72,6 +74,9 @@ impl DaemonLinkSlot {
         let mut previous = None;
         self.state.send_modify(|snapshot| {
             previous = snapshot.link.take();
+            if previous.is_some() {
+                snapshot.disconnected_at = Some(tokio::time::Instant::now());
+            }
             snapshot.health = Some(CachedTargetHealthStatus::Unhealthy);
         });
         if let Some(previous) = &previous {
@@ -110,6 +115,7 @@ impl DaemonLinkSlot {
                 return false;
             }
             snapshot.link = None;
+            snapshot.disconnected_at = Some(tokio::time::Instant::now());
             snapshot.health = Some(CachedTargetHealthStatus::Unhealthy);
             true
         });

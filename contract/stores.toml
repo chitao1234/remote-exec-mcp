@@ -19,7 +19,7 @@ fields = [
 module = "broker_sessions"
 magic = "REXSESS\u0000"
 major = 2
-minor = 0
+minor = 1
 root = "Root"
 
 [[store.BrokerSessions.enum]]
@@ -29,6 +29,10 @@ variants = { Pending = 1, TerminalDelivered = 2 }
 [[store.BrokerSessions.enum]]
 name = "EndpointKind"
 variants = { EmbeddedLocal = 1, Daemon = 2 }
+
+[[store.BrokerSessions.enum]]
+name = "DynamicReverseTransport"
+variants = { Plaintext = 1, Tls = 2 }
 
 [[store.BrokerSessions.record]]
 name = "Session"
@@ -48,6 +52,7 @@ fields = [
   { name = "endpoint_kind", id = 13, type = "EndpointKind", presence = "required" },
   { name = "endpoint_daemon_id", id = 14, type = "string", presence = "optional" },
   { name = "is_pty", id = 15, type = "u8", presence = "required" },
+  { name = "dynamic_reverse", id = 16, type = "DynamicReverseTransport", presence = "optional" },
 ]
 
 [[store.BrokerSessions.record]]

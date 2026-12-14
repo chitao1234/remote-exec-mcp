@@ -7,7 +7,7 @@ pub mod broker_sessions {
     use std::io;
     pub const MAGIC: &[u8; 8] = b"REXSESS\0";
     pub const MAJOR: u16 = 2;
-    pub const CURRENT_MINOR: u16 = 0;
+    pub const CURRENT_MINOR: u16 = 1;
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[repr(u8)]
     pub enum DeliveryKind {
@@ -50,6 +50,27 @@ pub mod broker_sessions {
             }
         }
     }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum DynamicReverseTransport {
+        Plaintext = 1,
+        Tls = 2,
+    }
+    impl Value for DynamicReverseTransport {
+        fn value_len(&self, minor: u16) -> usize {
+            (*self as u8).value_len(minor)
+        }
+        fn write_value(&self, out: &mut Vec<u8>, minor: u16) {
+            (*self as u8).write_value(out, minor);
+        }
+        fn read_value(bytes: &[u8], minor: u16) -> Result<Self, CodecError> {
+            match u8::read_value(bytes, minor)? {
+                1 => Ok(Self::Plaintext),
+                2 => Ok(Self::Tls),
+                other => Err(CodecError::UnknownVariant(u64::from(other))),
+            }
+        }
+    }
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Session {
         pub session_id: String,
@@ -66,6 +87,7 @@ pub mod broker_sessions {
         pub endpoint_kind: EndpointKind,
         pub endpoint_daemon_id: Option<String>,
         pub is_pty: u8,
+        pub dynamic_reverse: Option<DynamicReverseTransport>,
     }
     #[derive(Clone, Copy)]
     pub struct SessionRef<'a> {
@@ -83,6 +105,7 @@ pub mod broker_sessions {
         pub endpoint_kind: EndpointKind,
         pub endpoint_daemon_id: Option<&'a String>,
         pub is_pty: u8,
+        pub dynamic_reverse: Option<DynamicReverseTransport>,
     }
     impl Session {
         pub const SESSION_ID: u32 = 1;
@@ -99,6 +122,7 @@ pub mod broker_sessions {
         pub const ENDPOINT_KIND: u32 = 13;
         pub const ENDPOINT_DAEMON_ID: u32 = 14;
         pub const IS_PTY: u32 = 15;
+        pub const DYNAMIC_REVERSE: u32 = 16;
         pub fn decode(bytes: &[u8]) -> io::Result<Self> {
             let mut session_id = None;
             let mut target = None;
@@ -114,6 +138,7 @@ pub mod broker_sessions {
             let mut endpoint_kind = None;
             let mut endpoint_daemon_id = None;
             let mut is_pty = None;
+            let mut dynamic_reverse = None;
             let mut reader = crate::id_tlv::Reader::new(bytes);
             while let Some(field) = reader
                 .next_field()
@@ -204,6 +229,12 @@ pub mod broker_sessions {
                         }
                         is_pty = Some(store::decode_value(field.payload)?);
                     }
+                    16 => {
+                        if dynamic_reverse.is_some() {
+                            return Err(store::invalid("duplicate metadata field 16"));
+                        }
+                        dynamic_reverse = Some(store::decode_value(field.payload)?);
+                    }
                     _ => {}
                 }
             }
@@ -229,6 +260,7 @@ pub mod broker_sessions {
                     .ok_or_else(|| store::invalid("missing metadata field 13"))?,
                 endpoint_daemon_id,
                 is_pty: is_pty.ok_or_else(|| store::invalid("missing metadata field 15"))?,
+                dynamic_reverse,
             })
         }
         pub fn as_ref(&self) -> SessionRef<'_> {
@@ -247,6 +279,7 @@ pub mod broker_sessions {
                 endpoint_kind: self.endpoint_kind,
                 endpoint_daemon_id: self.endpoint_daemon_id.as_ref(),
                 is_pty: self.is_pty,
+                dynamic_reverse: self.dynamic_reverse,
             }
         }
         pub fn encode(&self) -> io::Result<Vec<u8>> {
@@ -276,6 +309,9 @@ pub mod broker_sessions {
                 value::field(&mut body, 14, value, u16::MAX);
             }
             value::field(&mut body, 15, &self.is_pty, u16::MAX);
+            if let Some(value) = self.dynamic_reverse.as_ref() {
+                value::field(&mut body, 16, value, u16::MAX);
+            }
             Ok(body)
         }
     }
@@ -929,13 +965,16 @@ mod baseline_tests {
             endpoint_kind: EndpointKind::EmbeddedLocal,
             endpoint_daemon_id: None,
             is_pty: 0,
+            dynamic_reverse: None,
         };
         let root = Root {
             broker_id: "b".into(),
             sessions: vec![session],
         };
         let expected = b"REXSESS\0\x02\0\0\0\x01\x01b\x02\x23\x01\x21\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x0f\x01\0";
-        assert_eq!(root.encode_file().unwrap(), expected);
+        let mut current = expected.to_vec();
+        current[10] = 1;
+        assert_eq!(root.encode_file().unwrap(), current);
         let (minor, decoded) = Root::decode_file(expected).unwrap();
         assert_eq!(minor, 0);
         assert_eq!(decoded, root);

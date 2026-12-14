@@ -51,11 +51,13 @@ mod baseline_tests {
             captured_through: 0, completion: None, delivery_kind: DeliveryKind::Pending,
             delivered_through: 0, intent: None, last_used_order: 1,
             endpoint_kind: EndpointKind::EmbeddedLocal, endpoint_daemon_id: None,
-            is_pty: 0,
+            is_pty: 0, dynamic_reverse: None,
         };
         let root = Root {broker_id: "b".into(), sessions: vec![session]};
         let expected = b"REXSESS\0\x02\0\0\0\x01\x01b\x02\x23\x01\x21\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x0f\x01\0";
-        assert_eq!(root.encode_file().unwrap(), expected);
+        let mut current = expected.to_vec();
+        current[10] = 1;
+        assert_eq!(root.encode_file().unwrap(), current);
         let (minor, decoded) = Root::decode_file(expected).unwrap();
         assert_eq!(minor, 0);
         assert_eq!(decoded, root);
