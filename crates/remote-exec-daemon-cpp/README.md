@@ -242,8 +242,16 @@ separate build directories for custom libraries. A library built with
 on the include path. Windows builds need a dependency targeting the same
 architecture and OS as the daemon.
 
-In reverse mode, the broker certificate needs a DNS or IP SAN matching
-`reverse_tls_server_name`. For wolfSSL builds with a fixed-size TLS 1.3
+TLS certificates must carry exactly one remote-exec role/UUID URI SAN. Reissue
+older certificates without it, keeping the existing daemon or broker UUID. The
+daemon certificate UUID must match `daemon_id`; broker certificates are bound to
+the protocol Hello even when `allowed_brokers` is omitted. CN is descriptive.
+
+In reverse mode, `reverse_route` selects the broker static target and defaults to
+`target`; it can differ from the advertised daemon name and certificate CN.
+Omit `reverse_tls_server_name` for CA and UUID validation alone, or set it to
+add DNS/IP SAN matching. `reverse_tls_pinned_server_cert_pem` adds an exact leaf
+pin while retaining CA and UUID checks. For wolfSSL builds with a fixed-size TLS 1.3
 ticket nonce, the reverse connection uses TLS 1.2 for interoperability
 with rustls. Check the wolfSSL license for your distribution of the linked
 daemon. The 3.3.3 sources are GPL-2.0-or-later and wolfSSL also offers a

@@ -199,6 +199,16 @@ impl TargetIdentityBinding {
     ) -> Result<Arc<DaemonLink>, DaemonClientError> {
         // Serialize remote lease activation and local publication for this target.
         let _activation = self.0.activation.lock().await;
+        if let Some(current) = self.0.slot.current_link() {
+            if current.daemon_id() != link.daemon_id() {
+                return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
+                    "target `{}` already has a live daemon `{}`; candidate `{}` cannot replace it",
+                    self.0.target,
+                    current.daemon_id(),
+                    link.daemon_id(),
+                )));
+            }
+        }
         let claim = self.claim(link.daemon_id())?;
         link.activate().await?;
         let link = Arc::new(link);

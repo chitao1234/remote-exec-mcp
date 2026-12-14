@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::Context;
 use remote_exec_proto::handshake::{PREFACE_LEN, prefaced_body, protocol_preface};
 use remote_exec_proto::id_tlv::value;
+use remote_exec_proto::identity::PeerAuthentication;
 use remote_exec_proto::reverse::{
     MAX_REVERSE_REGISTRATION_BYTES, ReverseRegistration, ReverseRegistrationAck,
 };
@@ -31,6 +32,18 @@ where
         .as_ref()
         .context("reverse configuration is missing")?
         .clone();
+    #[cfg(feature = "tls")]
+    if reverse.transport == DaemonTransport::Tls {
+        let tls = reverse
+            .tls
+            .as_ref()
+            .context("reverse TLS config is missing")?;
+        let certificates = crate::tls::load_certs(&tokio::fs::read(&tls.cert_pem).await?)?;
+        crate::tls::verify_local_daemon_identity(
+            &certificates,
+            daemon_config.daemon_id.as_deref(),
+        )?;
+    }
     let state = Arc::new(state);
     let cancel = CancellationToken::new();
     let mux_registry = Arc::new(crate::mux::MuxRegistry::new(
@@ -109,6 +122,7 @@ async fn run_mux_lane(
         _ = cancel.cancelled() => return Ok(()),
         result = prepare_reverse_transport(
             reverse,
+            daemon_config.daemon_id.as_deref(),
             daemon_config.expected_broker_id.as_deref(),
             daemon_config.allowed_brokers.as_deref(),
         ) => match result {
@@ -132,17 +146,17 @@ async fn run_mux_lane(
         .enumerate()
     {
         let candidate = async {
-            let (mut io, authenticated_broker_id) =
+            let (mut io, authentication) =
                 connect_reverse_candidate(address, reverse, &prepared_transport).await?;
             register_lane(&mut io, &daemon_config, state.daemon_instance_id(), reverse).await?;
-            Ok::<_, anyhow::Error>((io, authenticated_broker_id))
+            Ok::<_, anyhow::Error>((io, authentication))
         };
         let result = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
             result = candidate => result,
         };
         match result {
-            Ok((io, authenticated_broker_id)) => {
+            Ok((io, authentication)) => {
                 tracing::debug!(target = %daemon_config.target, "reverse mux lane registered");
                 let result = crate::mux::serve_stream(
                     io,
@@ -151,7 +165,7 @@ async fn run_mux_lane(
                     cancel.clone(),
                     daemon_config.daemon_id.clone(),
                     daemon_config.request_timeout(),
-                    authenticated_broker_id,
+                    authentication,
                     None,
                     || {
                         let report = diagnostics.connected(index);
@@ -229,13 +243,13 @@ async fn connect_reverse_candidate(
     address: &str,
     reverse: &ReverseConnectionConfig,
     prepared_transport: &PreparedReverseTransport,
-) -> anyhow::Result<(BoxIo, Option<String>)> {
+) -> anyhow::Result<(BoxIo, PeerAuthentication)> {
     let connect = async {
         let stream = TcpStream::connect(address)
             .await
             .with_context(|| format!("connecting to reverse broker `{address}`"))?;
         stream.set_nodelay(true)?;
-        connect_transport(stream, prepared_transport).await
+        connect_transport(stream, prepared_transport, address).await
     };
     tokio::time::timeout(Duration::from_millis(reverse.connect_timeout_ms), connect)
         .await
@@ -263,8 +277,14 @@ async fn register_lane(
     daemon_instance_id: &str,
     reverse: &ReverseConnectionConfig,
 ) -> anyhow::Result<()> {
-    let registration =
-        ReverseRegistration::new(daemon_config.target.clone(), daemon_instance_id.to_string());
+    let registration = ReverseRegistration::new(
+        reverse
+            .route
+            .as_deref()
+            .unwrap_or(&daemon_config.target)
+            .to_owned(),
+        daemon_instance_id.to_string(),
+    );
     let payload = value::encode(&registration, 0)?;
     anyhow::ensure!(
         payload.len() <= MAX_REVERSE_REGISTRATION_BYTES,
@@ -330,19 +350,19 @@ enum PreparedReverseTransport {
 #[cfg(feature = "tls")]
 struct PreparedReverseTls {
     connector: tokio_rustls::TlsConnector,
-    server_name: rustls::pki_types::ServerName<'static>,
-    require_principal: bool,
+    server_name: Option<rustls::pki_types::ServerName<'static>>,
 }
 
 async fn prepare_reverse_transport(
     reverse: &ReverseConnectionConfig,
+    daemon_id: Option<&str>,
     expected_broker_id: Option<&str>,
     allowed_brokers: Option<&[String]>,
 ) -> anyhow::Result<PreparedReverseTransport> {
     match reverse.transport {
         DaemonTransport::Http => Ok(PreparedReverseTransport::Http),
         DaemonTransport::Tls => {
-            prepare_reverse_tls(reverse, expected_broker_id, allowed_brokers).await
+            prepare_reverse_tls(reverse, daemon_id, expected_broker_id, allowed_brokers).await
         }
     }
 }
@@ -350,6 +370,7 @@ async fn prepare_reverse_transport(
 #[cfg(feature = "tls")]
 async fn prepare_reverse_tls(
     reverse: &ReverseConnectionConfig,
+    daemon_id: Option<&str>,
     expected_broker_id: Option<&str>,
     allowed_brokers: Option<&[String]>,
 ) -> anyhow::Result<PreparedReverseTransport> {
@@ -366,36 +387,47 @@ async fn prepare_reverse_tls(
     )?;
     let certs = crate::tls::load_certs(&cert_pem)?;
     let key = crate::tls::load_key(&key_pem)?;
+    crate::tls::verify_local_daemon_identity(&certs, daemon_id)?;
     let roots = crate::tls::load_roots(&ca_pem)?;
-    let require_principal =
-        expected_broker_id.is_some() || allowed_brokers.is_some_and(|allowed| !allowed.is_empty());
-    let builder = if require_principal {
-        let verifier = ExpectedBrokerPrincipalVerifier::new(
-            roots,
-            expected_broker_id.map(str::to_string),
-            allowed_brokers.unwrap_or(&[]).to_vec(),
-        )?;
-        rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_client_auth_cert(certs, key)?
+    let pinned_leaf_certs = if let Some(path) = &tls.pinned_server_cert_pem {
+        let certificates = crate::tls::load_certs(&tokio::fs::read(path).await?)?;
+        anyhow::ensure!(
+            !certificates.is_empty(),
+            "reverse.tls.pinned_server_cert_pem must contain at least one certificate"
+        );
+        certificates
+            .into_iter()
+            .map(|certificate| certificate.as_ref().to_vec())
+            .collect()
     } else {
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_client_auth_cert(certs, key)?
+        Vec::new()
     };
-    let server_name = ServerName::try_from(tls.server_name.clone())?;
+    let verify_name = !tls.server_name.is_empty();
+    let verifier = ExpectedBrokerPrincipalVerifier::new(
+        roots,
+        verify_name,
+        expected_broker_id.map(str::to_string),
+        allowed_brokers.unwrap_or(&[]).to_vec(),
+        pinned_leaf_certs,
+    )?;
+    let builder = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_client_auth_cert(certs, key)?;
+    let server_name = verify_name
+        .then(|| ServerName::try_from(tls.server_name.clone()))
+        .transpose()?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(builder));
     Ok(PreparedReverseTransport::Tls(PreparedReverseTls {
         connector,
         server_name,
-        require_principal,
     }))
 }
 
 #[cfg(not(feature = "tls"))]
 async fn prepare_reverse_tls(
     _: &ReverseConnectionConfig,
+    _: Option<&str>,
     _: Option<&str>,
     _: Option<&[String]>,
 ) -> anyhow::Result<PreparedReverseTransport> {
@@ -405,11 +437,12 @@ async fn prepare_reverse_tls(
 async fn connect_transport(
     stream: TcpStream,
     prepared: &PreparedReverseTransport,
-) -> anyhow::Result<(BoxIo, Option<String>)> {
+    _address: &str,
+) -> anyhow::Result<(BoxIo, PeerAuthentication)> {
     match prepared {
-        PreparedReverseTransport::Http => Ok((Box::new(stream), None)),
+        PreparedReverseTransport::Http => Ok((Box::new(stream), PeerAuthentication::Plaintext)),
         #[cfg(feature = "tls")]
-        PreparedReverseTransport::Tls(tls) => connect_tls(stream, tls).await,
+        PreparedReverseTransport::Tls(tls) => connect_tls(stream, tls, _address).await,
     }
 }
 
@@ -417,33 +450,42 @@ async fn connect_transport(
 async fn connect_tls(
     stream: TcpStream,
     tls: &PreparedReverseTls,
-) -> anyhow::Result<(BoxIo, Option<String>)> {
-    let stream = tls
-        .connector
-        .connect(tls.server_name.clone(), stream)
-        .await?;
-    let authenticated_broker_id = if tls.require_principal {
-        let certificate = stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certificates| certificates.first())
-            .ok_or_else(|| anyhow::anyhow!("reverse TLS server did not present a certificate"))?;
-        Some(remote_exec_pki::required_principal_id(
-            certificate.as_ref(),
-            remote_exec_pki::Principal::Broker(String::new()),
-            "reverse server",
-        )?)
-    } else {
-        None
+    address: &str,
+) -> anyhow::Result<(BoxIo, PeerAuthentication)> {
+    let server_name = match &tls.server_name {
+        Some(server_name) => server_name.clone(),
+        None => {
+            let (host, _) = address
+                .rsplit_once(':')
+                .context("reverse broker address must have a port")?;
+            rustls::pki_types::ServerName::try_from(
+                host.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_owned(),
+            )?
+        }
     };
-    Ok((Box::new(stream), authenticated_broker_id))
+    let stream = tls.connector.connect(server_name, stream).await?;
+    let certificate = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certificates| certificates.first())
+        .context("reverse TLS server did not present a certificate")?;
+    let peer_id = remote_exec_pki::required_principal_id(
+        certificate.as_ref(),
+        remote_exec_pki::Principal::Broker(String::new()),
+        "reverse server",
+    )?;
+    Ok((Box::new(stream), PeerAuthentication::MutualTls { peer_id }))
 }
 
 #[cfg(feature = "tls")]
 #[derive(Debug)]
 struct ExpectedBrokerPrincipalVerifier {
-    inner: std::sync::Arc<rustls::client::WebPkiServerVerifier>,
+    roots: std::sync::Arc<rustls::RootCertStore>,
+    inner: Option<std::sync::Arc<rustls::client::WebPkiServerVerifier>>,
+    pinned_leaf_certs: Vec<Vec<u8>>,
     expected_broker_id: Option<String>,
     allowed_broker_ids: Vec<String>,
     algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
@@ -453,16 +495,22 @@ struct ExpectedBrokerPrincipalVerifier {
 impl ExpectedBrokerPrincipalVerifier {
     fn new(
         roots: rustls::RootCertStore,
+        verify_name: bool,
         expected_broker_id: Option<String>,
         allowed_broker_ids: Vec<String>,
+        pinned_leaf_certs: Vec<Vec<u8>>,
     ) -> anyhow::Result<Self> {
-        let inner =
-            rustls::client::WebPkiServerVerifier::builder(std::sync::Arc::new(roots)).build()?;
+        let roots = std::sync::Arc::new(roots);
+        let inner = verify_name
+            .then(|| rustls::client::WebPkiServerVerifier::builder(roots.clone()).build())
+            .transpose()?;
         let algorithms = rustls::crypto::CryptoProvider::get_default()
             .context("failed to load rustls crypto provider")?
             .signature_verification_algorithms;
         Ok(Self {
+            roots,
             inner,
+            pinned_leaf_certs,
             expected_broker_id,
             allowed_broker_ids,
             algorithms,
@@ -480,13 +528,28 @@ impl rustls::client::danger::ServerCertVerifier for ExpectedBrokerPrincipalVerif
         ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        self.inner.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        )?;
+        if let Some(inner) = &self.inner {
+            inner.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)?;
+        } else {
+            let certificate = rustls::server::ParsedCertificate::try_from(end_entity)?;
+            rustls::client::verify_server_cert_signed_by_trust_anchor(
+                &certificate,
+                &self.roots,
+                intermediates,
+                now,
+                self.algorithms.all,
+            )?;
+        }
+        if !self.pinned_leaf_certs.is_empty()
+            && !self
+                .pinned_leaf_certs
+                .iter()
+                .any(|pinned| pinned.as_slice() == end_entity.as_ref())
+        {
+            return Err(rustls::Error::General(
+                "pinned server certificate mismatch".into(),
+            ));
+        }
         let actual = remote_exec_pki::required_principal_id(
             end_entity.as_ref(),
             remote_exec_pki::Principal::Broker(String::new()),
@@ -595,6 +658,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reverse_route_is_independent_of_the_advertised_daemon_name() {
+        let (daemon, mut reverse) = configuration();
+        reverse.route = Some("build-linux".into());
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let mut io: BoxIo = Box::new(stream);
+        let registering = register_lane(&mut io, &daemon, "daemon-instance", &reverse);
+        let broker = async {
+            let mut preface = [0; PREFACE_LEN];
+            peer.read_exact(&mut preface).await.unwrap();
+            assert_eq!(preface, protocol_preface());
+            let length = peer.read_u32().await.unwrap();
+            let mut body = vec![0; length as usize];
+            peer.read_exact(&mut body).await.unwrap();
+            let registration: ReverseRegistration = value::decode(&body, 0).unwrap();
+            assert_eq!(registration.target, "build-linux");
+            assert_eq!(daemon.target, "reverse-target");
+            peer.write_all(&ack_wire()).await.unwrap();
+        };
+        let (registered, ()) = tokio::join!(registering, broker);
+        registered.unwrap();
+    }
+
+    #[tokio::test]
     async fn reverse_registration_short_writes_and_fragmented_ack_preserve_wire_boundaries() {
         let (daemon, reverse) = configuration();
         let expected = registration_wire();
@@ -693,6 +779,43 @@ mod tests {
         register_lane(&mut io, &daemon, "daemon-instance", &reverse)
             .await
             .unwrap();
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn reverse_tls_always_authenticates_identity_with_optional_name_and_leaf_constraints() {
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::{ServerName, UnixTime};
+        crate::tls::install_crypto_provider().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let certs = remote_exec_test_support::certs::write_test_certs(dir.path());
+        let roots = crate::tls::load_roots(&std::fs::read(&certs.ca_cert).unwrap()).unwrap();
+        let broker_leaf = crate::tls::load_certs(&std::fs::read(&certs.client_cert).unwrap())
+            .unwrap()
+            .remove(0);
+        let daemon_leaf = crate::tls::load_certs(&std::fs::read(&certs.daemon_cert).unwrap())
+            .unwrap()
+            .remove(0);
+        let name = ServerName::try_from("unrelated.example").unwrap();
+        let verify = |verify_name, pin: Vec<Vec<u8>>, expected| {
+            let verifier =
+                ExpectedBrokerPrincipalVerifier::new(roots.clone(), verify_name, None, vec![], pin)
+                    .unwrap();
+            let result =
+                verifier.verify_server_cert(&broker_leaf, &[], &name, &[], UnixTime::now());
+            assert_eq!(result.is_ok(), expected, "{result:?}");
+        };
+        verify(false, vec![], true);
+        verify(true, vec![], false);
+        verify(false, vec![broker_leaf.as_ref().to_vec()], true);
+        verify(false, vec![daemon_leaf.as_ref().to_vec()], false);
+        let verifier =
+            ExpectedBrokerPrincipalVerifier::new(roots, false, None, vec![], vec![]).unwrap();
+        assert!(
+            verifier
+                .verify_server_cert(&daemon_leaf, &[], &name, &[], UnixTime::now())
+                .is_err()
+        );
     }
 
     #[test]

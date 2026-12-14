@@ -148,7 +148,18 @@ pub(super) async fn wait_until_ready(
     tls: Option<&super::fixture::TlsClientConfig>,
     server_thread: &JoinHandle<anyhow::Result<()>>,
 ) -> StartupWaitOutcome {
-    wait_until_ready_as(addr, tls, server_thread, "daemon-test").await
+    let broker_id = {
+        #[cfg(feature = "tls")]
+        {
+            tls.map(|tls| tls.broker_id().unwrap())
+                .unwrap_or_else(|| "daemon-test".into())
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            "daemon-test".to_string()
+        }
+    };
+    wait_until_ready_as(addr, tls, server_thread, &broker_id).await
 }
 
 pub(super) async fn wait_until_ready_as(

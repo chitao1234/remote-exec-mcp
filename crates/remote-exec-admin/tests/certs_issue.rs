@@ -132,3 +132,35 @@ fn issue_daemon_writes_target_named_leaf_files() {
         [remote_exec_pki::Principal::daemon(canonical_id)]
     );
 }
+
+#[test]
+fn identity_only_issuance_omits_endpoint_sans_and_preserves_each_role() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let ca_dir = tempdir.path().join("ca");
+    init_ca(&ca_dir);
+    for (command, role, id) in [
+        ("issue-broker", "broker", BROKER_ID),
+        ("issue-daemon", "daemon", DAEMON_ID),
+    ] {
+        let out_dir = tempdir.path().join(role);
+        let mut cli = issue_command(command, &ca_dir, &out_dir);
+        cli.arg("--identity-only");
+        let (certificate_name, expected_principal) = if role == "broker" {
+            cli.args(["--broker-id", id]);
+            ("broker.pem", remote_exec_pki::Principal::broker(id))
+        } else {
+            cli.args(["--daemon-id", id, "--target", "worker"]);
+            ("worker.pem", remote_exec_pki::Principal::daemon(id))
+        };
+        assert_success(&cli.output().unwrap());
+        let facts = certificate(&out_dir.join(certificate_name));
+        assert!(facts.sans.is_empty());
+        assert_eq!(facts.principals, [expected_principal]);
+
+        let output = cli
+            .args(["--san", "dns:worker.example.com"])
+            .output()
+            .unwrap();
+        assert_failure_contains(&output, "cannot be used with");
+    }
+}

@@ -6,7 +6,9 @@ mod support;
 use std::time::Duration;
 
 use remote_exec_test_support::certs::{TestCerts, write_test_certs_for_spec};
-use support::reverse_rust::{BROKER_ID, DAEMON_ID, RustReverseBroker, RustReverseDaemon};
+use support::reverse_rust::{
+    BROKER_ID, DAEMON_ID, InvalidTlsBroker, RustReverseBroker, RustReverseDaemon,
+};
 use support::test_helpers::DEFAULT_TEST_TARGET;
 use support::tunnel_drop_proxy::{TunnelDropProxy, TunnelDropProxyOptions};
 
@@ -103,9 +105,9 @@ allow_insecure_http = true
 async fn rust_reverse_mtls_executes_and_reconnects_with_optional_identity_pins() {
     for pin_identity in [false, true] {
         let root = tempfile::tempdir().unwrap();
-        // Without the optional pin, the broker certificate has no principal:
-        // ordinary CA/name verification must still permit the reverse lane.
-        let certs = certificates(root.path(), pin_identity.then_some(BROKER_ID));
+        // The optional UUID restriction is independent of mandatory certificate
+        // identity binding, and endpoint names need not be configured.
+        let certs = certificates(root.path(), Some(BROKER_ID));
         let mut broker = RustReverseBroker::spawn(
             &root.path().join("broker"),
             BROKER_ID,
@@ -150,9 +152,9 @@ async fn rust_reverse_mtls_executes_and_reconnects_with_optional_identity_pins()
 
 #[tokio::test]
 async fn rust_reverse_mtls_rejects_wrong_broker_principal_and_tries_the_next_address() {
-    assert_rejected_broker_principal_falls_back(
-        "00000000-0000-4000-8000-0000000000c3",
-        "remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-0000000000c3",
+    assert_rejected_broker_principals_fall_back(
+        &["remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-0000000000c3"],
+        Some(BROKER_ID),
     )
     .await;
 }
@@ -205,11 +207,142 @@ async fn rust_reverse_mtls_rejects_invalid_broker_uris_and_tries_the_next_addres
         "remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-0000000000A1",
         "remote-exec://remote-exec.invalid/broker/urn:uuid:00000000-0000-4000-8000-0000000000a1",
     ] {
-        assert_rejected_broker_principal_falls_back(BROKER_ID, uri).await;
+        assert_rejected_broker_principals_fall_back(&[uri], None).await;
     }
 }
 
-async fn assert_rejected_broker_principal_falls_back(wrong_broker_id: &str, uri: &str) {
+#[tokio::test]
+async fn rust_reverse_mtls_rejects_missing_duplicate_and_mixed_role_principals_without_a_pin() {
+    let broker_uri =
+        "remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-0000000000a1";
+    let daemon_uri =
+        "remote-exec://remote-exec.invalid/daemon/00000000-0000-4000-8000-0000000000b2";
+    for uris in [
+        vec![],
+        vec![broker_uri, broker_uri],
+        vec![broker_uri, daemon_uri],
+        vec![daemon_uri],
+    ] {
+        assert_rejected_broker_principals_fall_back(&uris, None).await;
+    }
+}
+
+#[tokio::test]
+async fn reverse_route_is_independent_of_metadata_cn_and_endpoint_names() {
+    for tls in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let certs = write_test_certs_for_spec(
+            root.path(),
+            &remote_exec_pki::DevInitSpec {
+                broker_id: Some(BROKER_ID.into()),
+                ca_common_name: "identity-ca".into(),
+                broker_common_name: "broker-certificate-label".into(),
+                daemon_specs: vec![remote_exec_pki::DaemonCertSpec {
+                    target: "daemon-certificate-label".into(),
+                    daemon_id: DAEMON_ID.into(),
+                    sans: Vec::new(),
+                }],
+            },
+        );
+        let credentials = tls.then_some(&certs);
+        let mut broker =
+            RustReverseBroker::spawn(&root.path().join("broker"), BROKER_ID, None, credentials)
+                .await;
+        let mut daemon = RustReverseDaemon::spawn_for_route(
+            &root.path().join("daemon"),
+            ("daemon-metadata-name", DAEMON_ID, DEFAULT_TEST_TARGET),
+            broker.addr,
+            &[],
+            None,
+            credentials,
+            5000,
+        );
+        broker.assert_exec("separate-route-and-identity").await;
+        daemon.shutdown().await;
+        broker.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn reverse_without_uuid_pin_rejects_welcome_that_differs_from_certificate() {
+    use remote_exec_proto::handshake::{PREFACE_LEN, prefaced_body, protocol_preface};
+    use remote_exec_proto::id_tlv::value;
+    use remote_exec_proto::reverse::{ReverseRegistration, ReverseRegistrationAck};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let certs = certificates(root.path(), Some(BROKER_ID));
+    let mut broker =
+        RustReverseBroker::spawn(&root.path().join("broker"), BROKER_ID, None, Some(&certs)).await;
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in rustls_pemfile::certs(&mut std::fs::read(&certs.ca_cert).unwrap().as_slice())
+    {
+        roots.add(certificate.unwrap()).unwrap();
+    }
+    let chain = rustls_pemfile::certs(&mut std::fs::read(&certs.daemon_cert).unwrap().as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key =
+        rustls_pemfile::private_key(&mut std::fs::read(&certs.daemon_key).unwrap().as_slice())
+            .unwrap()
+            .unwrap();
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key)
+        .unwrap();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let stream = tokio::net::TcpStream::connect(broker.addr).await.unwrap();
+    let mut tls = connector
+        .connect(
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+            stream,
+        )
+        .await
+        .unwrap();
+    let payload = value::encode(
+        &ReverseRegistration::new(DEFAULT_TEST_TARGET.into(), "test-registration".into()),
+        0,
+    )
+    .unwrap();
+    tls.write_all(&protocol_preface()).await.unwrap();
+    tls.write_u32(payload.len() as u32).await.unwrap();
+    tls.write_all(&payload).await.unwrap();
+    tls.flush().await.unwrap();
+    let mut preface = [0; PREFACE_LEN];
+    tls.read_exact(&mut preface).await.unwrap();
+    prefaced_body(&preface).unwrap();
+    let length = tls.read_u32().await.unwrap() as usize;
+    let mut ack = vec![0; length];
+    tls.read_exact(&mut ack).await.unwrap();
+    assert!(
+        value::decode::<ReverseRegistrationAck>(&ack, 0)
+            .unwrap()
+            .accepted
+    );
+
+    // Reuse the normal mux stub behind this authenticated transport. Its valid,
+    // internally consistent UUID is different from the certificate's UUID.
+    let (address, stub) = support::stub_daemon::spawn_plain_mux_stub_daemon().await;
+    assert_ne!(
+        support::stub_daemon::stub_daemon_id(DEFAULT_TEST_TARGET),
+        DAEMON_ID
+    );
+    let mut backend = tokio::net::TcpStream::connect(address).await.unwrap();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::io::copy_bidirectional(&mut tls, &mut backend),
+    )
+    .await
+    .expect("broker accepted a Welcome UUID different from the certificate");
+    assert_eq!(stub.metadata_calls().await, 1);
+    assert!(!broker.target_healthy().await);
+    broker.shutdown().await;
+}
+
+async fn assert_rejected_broker_principals_fall_back(
+    uris: &[&str],
+    expected_broker_id: Option<&str>,
+) {
     let root = tempfile::tempdir().unwrap();
     let certs = certificates(root.path(), Some(BROKER_ID));
     let ca = remote_exec_pki::load_ca_from_pem(
@@ -224,7 +357,7 @@ async fn assert_rejected_broker_principal_falls_back(wrong_broker_id: &str, uri:
     .unwrap();
     // Same trusted CA and correct DNS name: only the broker principal is invalid.
     let pair = ca
-        .issue_broker_cert_with_principal("localhost", Some(wrong_broker_id))
+        .issue_broker_cert_with_principal("localhost", Some(BROKER_ID))
         .unwrap();
     let paths =
         remote_exec_pki::write_broker_pair(&pair, &root.path().join("wrong-cert"), false).unwrap();
@@ -233,14 +366,8 @@ async fn assert_rejected_broker_principal_falls_back(wrong_broker_id: &str, uri:
         client_key: paths.key_pem,
         ..certs.clone()
     };
-    remote_exec_test_support::certs::replace_broker_uri_sans(&wrong_certs, &[uri]);
-    let mut wrong = RustReverseBroker::spawn(
-        &root.path().join("wrong-broker"),
-        wrong_broker_id,
-        Some(DAEMON_ID),
-        Some(&wrong_certs),
-    )
-    .await;
+    remote_exec_test_support::certs::replace_broker_uri_sans(&wrong_certs, uris);
+    let wrong = InvalidTlsBroker::spawn(&wrong_certs).await;
     let mut wrong_proxy = TunnelDropProxy::spawn(
         wrong.addr,
         TunnelDropProxyOptions {
@@ -259,7 +386,7 @@ async fn assert_rejected_broker_principal_falls_back(wrong_broker_id: &str, uri:
         &root.path().join("daemon"),
         wrong_proxy.listen_addr,
         &[correct.addr],
-        Some(BROKER_ID),
+        expected_broker_id,
         Some(&certs),
         5000,
     );
@@ -269,13 +396,15 @@ async fn assert_rejected_broker_principal_falls_back(wrong_broker_id: &str, uri:
         "first candidate must be attempted"
     );
     assert!(
-        !wrong.target_healthy().await,
-        "wrong TLS principal must not register the daemon"
+        wrong
+            .registrations
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0,
+        "invalid TLS principal must be rejected before reverse registration"
     );
     assert!(correct.target_healthy().await);
     daemon.shutdown().await;
     correct.shutdown().await;
-    wrong.shutdown().await;
     wrong_proxy.assert_no_task_panics().await;
     wrong_proxy.stop();
 }

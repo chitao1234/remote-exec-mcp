@@ -63,7 +63,7 @@ where
         Box::pin(async move {
             Ok(Some(AcceptedConnection {
                 stream: Box::new(stream) as AcceptedStream,
-                authenticated_broker_id: None,
+                authentication: remote_exec_proto::identity::PeerAuthentication::Plaintext,
                 shutdown: tokio_util::sync::CancellationToken::new(),
                 handshake_deadline: tokio::time::Instant::now(),
             }))

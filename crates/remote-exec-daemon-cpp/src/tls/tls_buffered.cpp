@@ -59,12 +59,29 @@ private:
 // native session, and the peer policy is read-only after construction.
 class TlsContext {
 public:
-    TlsContext(const DaemonConfig& config, bool server) : material_(config, server), policy_() {
-        policy_.allowed_broker_ids = config.allowed_brokers;
-        policy_.expected_broker_id = server ? std::string() : config.expected_broker_id;
-        if (server && !config.tls_pinned_client_cert_pem.empty())
-            policy_.pinned_leaf_der =
-                tls_native::load_certificate_der(config.tls_pinned_client_cert_pem);
+    TlsContext(const DaemonConfig& config, bool server, bool broker = false)
+        : material_(config, server), policy_() {
+        const auto identity = require_tls_principal(
+            tls_native::load_certificate_der(
+                server ? config.tls_cert_pem : config.reverse_tls_cert_pem
+            ),
+            broker ? TlsPrincipalRole::Broker : TlsPrincipalRole::Daemon
+        );
+        const std::string own_id =
+            broker ? "00000000-0000-4000-8000-0000000000a1" : config.daemon_id;
+        if (identity != own_id)
+            throw std::runtime_error(
+                "TLS certificate principal does not match the configured node ID"
+            );
+        policy_.expected_role = broker ? TlsPrincipalRole::Daemon : TlsPrincipalRole::Broker;
+        if (!broker) {
+            policy_.allowed_broker_ids = config.allowed_brokers;
+            policy_.expected_broker_id = config.expected_broker_id;
+        }
+        const auto& pin =
+            server ? config.tls_pinned_client_cert_pem : config.reverse_tls_pinned_server_cert_pem;
+        if (!pin.empty())
+            policy_.pinned_leaf_der = tls_native::load_certificate_der(pin);
     }
     tls_native::Material material_;
     TlsPeerPolicy policy_;
@@ -338,6 +355,18 @@ std::shared_ptr<TlsContext> make_tls_server_context(const DaemonConfig& config) 
 std::shared_ptr<TlsContext> make_tls_client_context(const DaemonConfig& config) {
     return std::make_shared<TlsContext>(config, false);
 }
+#ifdef REMOTE_EXEC_CPP_TESTING
+std::shared_ptr<TlsContext> make_tls_test_broker_client_context(const DaemonConfig& config) {
+    return std::make_shared<TlsContext>(config, false, true);
+}
+std::shared_ptr<TlsContext> make_tls_test_broker_server_context(const DaemonConfig& config) {
+    auto broker = config;
+    broker.tls_cert_pem = config.reverse_tls_cert_pem;
+    broker.tls_key_pem = config.reverse_tls_key_pem;
+    broker.tls_ca_pem = config.reverse_tls_ca_pem;
+    return std::make_shared<TlsContext>(broker, true, true);
+}
+#endif
 std::shared_ptr<Stream> make_tls_server_stream(
     UniqueSocket socket,
     const std::shared_ptr<TlsContext>& context

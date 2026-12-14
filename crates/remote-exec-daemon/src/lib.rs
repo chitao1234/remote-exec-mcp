@@ -46,7 +46,7 @@ pub async fn serve_mux_connection(
         cancel,
         daemon_id,
         request_timeout,
-        None,
+        remote_exec_proto::identity::PeerAuthentication::Plaintext,
         None,
         || {},
     )

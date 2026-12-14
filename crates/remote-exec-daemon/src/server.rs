@@ -19,7 +19,7 @@ where
     let mux_registry = Arc::new(crate::mux::MuxRegistry::new(
         daemon_config.ownership_limits(),
         daemon_config.allowed_brokers.clone(),
-        None,
+        daemon_config.expected_broker_id.clone(),
         daemon_config.liveness,
         std::time::Duration::from_secs(daemon_config.broker_disconnect_ttl_seconds),
     ));

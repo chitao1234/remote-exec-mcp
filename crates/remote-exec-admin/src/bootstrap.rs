@@ -21,8 +21,12 @@ pub(crate) fn render_dev_init_output(manifest: &DevInitManifest) -> String {
                 SubjectAltName::Dns(_) => None,
             })
         });
-    let broker_server_name_comment = if broker_server_name.is_none() {
+    let broker_server_name_comment = if broker_server_name.is_none()
+        && !manifest.broker_sans.is_empty()
+    {
         "# Replace this placeholder with a concrete broker hostname matching its wildcard SAN.\n"
+    } else if manifest.broker_sans.is_empty() {
+        "# Add a broker DNS/IP SAN before enabling endpoint-name verification.\n"
     } else {
         ""
     };
@@ -147,6 +151,7 @@ ca_pem = {ca_pem}
 # connection_mode = "reverse"
 # expected_broker_id = {broker_id}
 # [reverse]
+# route = {target}
 # broker_addr = "broker.example.com:9555"
 # transport = "tls"
 # reconnect_min_ms = 250
@@ -157,7 +162,8 @@ ca_pem = {ca_pem}
 # cert_pem = {daemon_cert}
 # key_pem = {daemon_key}
 # ca_pem = {ca_pem}
-{broker_server_name_comment}# server_name = {broker_server_name}
+# # Optional endpoint-name constraint, in addition to CA and UUID verification:
+{broker_server_name_comment}# # server_name = {broker_server_name}
 
 "#,
             target = toml_string(target),
@@ -303,6 +309,7 @@ mod tests {
             .unwrap();
         let (root_options, _) = reverse.split_once("# [reverse]").unwrap();
         assert!(root_options.contains("# expected_broker_id = \"broker-a\""));
+        assert!(reverse.contains("# route = \"builder-a\""));
     }
 
     #[test]

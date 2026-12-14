@@ -113,6 +113,8 @@ std::string verify_peer(
         throw std::runtime_error("TLS peer certificate does not match the expected DNS name");
     }
     const auto der = certificate_der(certificate.get());
+    if (!deferred_host.empty())
+        verify_tls_peer_dns_name(der, deferred_host);
     if (!expected_ip.empty())
         verify_tls_peer_ip_address(der, expected_ip);
     return authorize_tls_peer(policy, der);
@@ -144,6 +146,8 @@ std::shared_ptr<TlsContext> make_tls_context(
     const std::string& pinned_cert_pem,
     const std::vector<std::string>& allowed_broker_ids,
     const std::string& expected_broker_id,
+    const std::string& own_id,
+    bool broker,
     const char* context_label
 ) {
     openssl_compat::initialize();
@@ -157,12 +161,19 @@ std::shared_ptr<TlsContext> make_tls_context(
         );
     }
     configure_context_identity(context.get(), cert_pem, key_pem, ca_pem);
+    const auto identity = require_tls_principal(
+        load_certificate_der(cert_pem),
+        broker ? TlsPrincipalRole::Broker : TlsPrincipalRole::Daemon
+    );
+    if (identity != own_id)
+        throw std::runtime_error("TLS certificate principal does not match the configured node ID");
     SSL_CTX_set_verify(context.get(), verify_mode, nullptr);
     TlsPeerPolicy policy;
     if (!pinned_cert_pem.empty())
         policy.pinned_leaf_der = load_certificate_der(pinned_cert_pem);
     policy.allowed_broker_ids = allowed_broker_ids;
     policy.expected_broker_id = expected_broker_id;
+    policy.expected_role = broker ? TlsPrincipalRole::Daemon : TlsPrincipalRole::Broker;
     const auto result = std::make_shared<TlsContext>(context.get(), policy);
     // TlsContext owns the pointer; release only relinquishes this temporary owner.
     (void)context.release(); // NOLINT(bugprone-unused-return-value)
@@ -178,7 +189,9 @@ std::shared_ptr<TlsContext> make_tls_server_context(const DaemonConfig& config) 
         SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
         config.tls_pinned_client_cert_pem,
         config.allowed_brokers,
-        "",
+        config.expected_broker_id,
+        config.daemon_id,
+        false,
         "server"
     );
 }
@@ -190,12 +203,47 @@ std::shared_ptr<TlsContext> make_tls_client_context(const DaemonConfig& config) 
         config.reverse_tls_key_pem,
         config.reverse_tls_ca_pem,
         SSL_VERIFY_PEER,
-        "",
+        config.reverse_tls_pinned_server_cert_pem,
         config.allowed_brokers,
         config.expected_broker_id,
+        config.daemon_id,
+        false,
         "client"
     );
 }
+
+#ifdef REMOTE_EXEC_CPP_TESTING
+std::shared_ptr<TlsContext> make_tls_test_broker_client_context(const DaemonConfig& config) {
+    return make_tls_context(
+        openssl_compat::client_method,
+        config.reverse_tls_cert_pem,
+        config.reverse_tls_key_pem,
+        config.reverse_tls_ca_pem,
+        SSL_VERIFY_PEER,
+        config.reverse_tls_pinned_server_cert_pem,
+        {},
+        "",
+        "00000000-0000-4000-8000-0000000000a1",
+        true,
+        "test broker"
+    );
+}
+std::shared_ptr<TlsContext> make_tls_test_broker_server_context(const DaemonConfig& config) {
+    return make_tls_context(
+        openssl_compat::server_method,
+        config.reverse_tls_cert_pem,
+        config.reverse_tls_key_pem,
+        config.reverse_tls_ca_pem,
+        SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+        "",
+        {},
+        "",
+        "00000000-0000-4000-8000-0000000000a1",
+        true,
+        "test broker"
+    );
+}
+#endif
 
 class OpenSslStream : public Stream {
 public:
@@ -499,11 +547,11 @@ std::shared_ptr<Stream> make_tls_client_stream(
     const std::string& server_name
 ) {
     auto expected_ip = tls_server_name_ip_address(server_name);
-    std::string deferred_host;
+    std::string deferred_host = expected_ip.empty() ? server_name : std::string();
     SSL* ssl = SSL_new(context->context());
     if (ssl == nullptr
-        || (expected_ip.empty()
-            && (server_name.empty() || server_name.find('\0') != std::string::npos
+        || (!server_name.empty() && expected_ip.empty()
+            && (server_name.find('\0') != std::string::npos
                 || SSL_set_tlsext_host_name(ssl, server_name.c_str()) != 1
                 || !openssl_compat::set_expected_host(ssl, server_name, deferred_host)))) {
         if (ssl != nullptr) {

@@ -144,7 +144,7 @@ public:
         // The 3.3.3 API configures the downgrade floor on the session.
         check(wolfSSL_SetMinVersion(ssl_.get(), WOLFSSL_TLSV1_2), "setting minimum TLS version");
         if (!server_) {
-            if (name.empty() || name.size() > 253U || name.find('\0') != std::string::npos)
+            if (name.size() > 253U || name.find('\0') != std::string::npos)
                 throw std::runtime_error("invalid TLS server name");
 #if LIBWOLFSSL_VERSION_HEX < 0x04000000
             // Older clients need an explicit supported_groups extension for
@@ -155,7 +155,7 @@ public:
             );
 #endif
             expected_ip_ = tls_server_name_ip_address(name);
-            if (expected_ip_.empty())
+            if (!name.empty() && expected_ip_.empty())
                 check(
                     wolfSSL_UseSNI(
                         ssl_.get(),
@@ -208,7 +208,7 @@ public:
         if (!data || length <= 0)
             throw std::runtime_error("TLS peer did not present a certificate");
         std::vector<unsigned char> der(data, data + length);
-        if (!server_) {
+        if (!server_ && !expected_name_.empty()) {
             if (expected_ip_.empty())
                 verify_tls_peer_dns_name(der, expected_name_);
             else

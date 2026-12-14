@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use remote_exec_proto::handshake::{PREFACE_LEN, prefaced_body, protocol_preface};
 use remote_exec_proto::id_tlv::value;
+use remote_exec_proto::identity::PeerAuthentication;
 use remote_exec_proto::reverse::{
     MAX_REVERSE_REGISTRATION_BYTES, ReverseRegistration, ReverseRegistrationAck,
 };
@@ -70,8 +71,9 @@ impl BoundReverseListener {
         name: &str,
         config: &ReverseListenerConfig,
         socket: TcpListener,
+        broker_id: &str,
     ) -> anyhow::Result<Self> {
-        let acceptor = build_acceptor(config)
+        let acceptor = build_acceptor(config, broker_id)
             .await
             .with_context(|| format!("setting up reverse listener `{name}`"))?;
         Ok(Self {
@@ -131,7 +133,7 @@ impl ReverseTransportManager {
             let socket = TcpListener::bind(listener.listen).await.with_context(|| {
                 format!("binding reverse listener `{name}` at {}", listener.listen)
             })?;
-            listeners.push(BoundReverseListener::prepare(name, listener, socket).await?);
+            listeners.push(BoundReverseListener::prepare(name, listener, socket, broker_id).await?);
         }
         Ok(Some(Self::start_on_listeners(
             config, broker_id, bindings, routes, listeners,
@@ -283,16 +285,20 @@ impl BoundReverseListener {
                             inner: stream,
                             _permit: permit,
                         };
-                        let (io, principal) = match acceptor {
-                            ReverseAcceptor::Plain => (Box::new(stream) as BoxIo, None),
+                        let (io, authentication, leaf_der) = match acceptor {
+                            ReverseAcceptor::Plain => (
+                                Box::new(stream) as BoxIo,
+                                PeerAuthentication::Plaintext,
+                                Vec::new(),
+                            ),
                             #[cfg(feature = "broker-tls")]
                             ReverseAcceptor::Tls(acceptor) => {
                                 let stream = acceptor.accept(stream).await?;
-                                let principal = reverse_tls_client_identity(&stream)?;
-                                (Box::new(stream) as BoxIo, Some(principal))
+                                let (authentication, leaf_der) = reverse_tls_client_identity(&stream)?;
+                                (Box::new(stream) as BoxIo, authentication, leaf_der)
                             }
                         };
-                        accept_reverse_io(inner, &name, io, principal, deadline).await
+                        accept_reverse_io(inner, &name, io, authentication, &leaf_der, deadline).await
                     };
                     let result = tokio::select! {
                         biased;
@@ -340,15 +346,21 @@ impl ReverseAcceptor {
     }
 }
 
-async fn build_acceptor(config: &ReverseListenerConfig) -> anyhow::Result<ReverseAcceptor> {
+async fn build_acceptor(
+    config: &ReverseListenerConfig,
+    broker_id: &str,
+) -> anyhow::Result<ReverseAcceptor> {
     match config.transport {
         ReverseTransport::Http => Ok(ReverseAcceptor::Plain),
-        ReverseTransport::Tls => build_tls_acceptor(config).await,
+        ReverseTransport::Tls => build_tls_acceptor(config, broker_id).await,
     }
 }
 
 #[cfg(feature = "broker-tls")]
-async fn build_tls_acceptor(config: &ReverseListenerConfig) -> anyhow::Result<ReverseAcceptor> {
+async fn build_tls_acceptor(
+    config: &ReverseListenerConfig,
+    broker_id: &str,
+) -> anyhow::Result<ReverseAcceptor> {
     use rustls::server::WebPkiClientVerifier;
 
     let tls = config
@@ -361,6 +373,18 @@ async fn build_tls_acceptor(config: &ReverseListenerConfig) -> anyhow::Result<Re
         tokio::fs::read(&tls.ca_pem),
     )?;
     let certs = crate::broker_tls::load_certs(&cert_pem)?;
+    let certificate_id = remote_exec_pki::required_principal_id(
+        certs
+            .first()
+            .context("broker certificate chain is empty")?
+            .as_ref(),
+        remote_exec_pki::Principal::Broker(String::new()),
+        "local broker",
+    )?;
+    anyhow::ensure!(
+        certificate_id == broker_id,
+        "local broker certificate principal `{certificate_id}` does not match broker_id `{broker_id}`"
+    );
     let key = crate::broker_tls::load_key(&key_pem)?;
     let roots = crate::broker_tls::load_roots(&ca_pem)?;
     let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
@@ -373,7 +397,7 @@ async fn build_tls_acceptor(config: &ReverseListenerConfig) -> anyhow::Result<Re
 }
 
 #[cfg(not(feature = "broker-tls"))]
-async fn build_tls_acceptor(_: &ReverseListenerConfig) -> anyhow::Result<ReverseAcceptor> {
+async fn build_tls_acceptor(_: &ReverseListenerConfig, _: &str) -> anyhow::Result<ReverseAcceptor> {
     anyhow::bail!("TLS reverse listener requires the remote-exec-broker `broker-tls` feature")
 }
 
@@ -381,7 +405,8 @@ async fn accept_reverse_io(
     inner: Arc<ReverseTransportInner>,
     listener: &str,
     mut io: BoxIo,
-    _authenticated_principal: Option<(String, String)>,
+    authentication: PeerAuthentication,
+    leaf_der: &[u8],
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<()> {
     let registration = read_registration(&mut io).await?;
@@ -395,19 +420,33 @@ async fn accept_reverse_io(
         registration.target,
         target.listener
     );
-    #[cfg(feature = "broker-tls")]
-    if let Some((authenticated_target, daemon_principal)) = &_authenticated_principal {
-        anyhow::ensure!(
-            authenticated_target == &registration.target,
-            "reverse TLS client certificate identity does not match registered target"
-        );
+    if let PeerAuthentication::MutualTls { peer_id } = &authentication {
         if let Some(expected) = &target.config.expected_daemon_id {
             anyhow::ensure!(
-                daemon_principal == expected,
-                "reverse TLS daemon principal `{daemon_principal}` does not match expected `{expected}`"
+                peer_id == expected,
+                "reverse TLS daemon principal `{peer_id}` does not match expected `{expected}`"
             );
         }
+        #[cfg(feature = "broker-tls")]
+        if let Some(path) = &target.config.pinned_server_cert_pem {
+            let pins = crate::broker_tls::load_certs(&tokio::fs::read(path).await?)?;
+            anyhow::ensure!(
+                !pins.is_empty(),
+                "pinned_server_cert_pem must contain at least one certificate"
+            );
+            anyhow::ensure!(
+                pins.iter().any(|pin| pin.as_ref() == leaf_der),
+                "pinned reverse daemon certificate mismatch"
+            );
+        }
+    } else {
+        anyhow::ensure!(
+            target.config.pinned_server_cert_pem.is_none(),
+            "certificate pins require a TLS reverse listener"
+        );
     }
+    #[cfg(not(feature = "broker-tls"))]
+    let _ = leaf_der;
     write_ack(
         &mut io,
         &ReverseRegistrationAck {
@@ -416,11 +455,12 @@ async fn accept_reverse_io(
         },
     )
     .await?;
-    let link = crate::daemon_link::DaemonLink::connect_io_until(
+    let link = crate::daemon_link::DaemonLink::connect_authenticated_io_until(
         &registration.target,
         io,
         &inner.broker_id,
         deadline,
+        authentication,
     )
     .await?;
     if let Some(expected) = &target.config.expected_daemon_id {
@@ -441,31 +481,22 @@ async fn accept_reverse_io(
 #[cfg(feature = "broker-tls")]
 fn reverse_tls_client_identity<S>(
     stream: &tokio_rustls::server::TlsStream<S>,
-) -> anyhow::Result<(String, String)> {
-    use x509_parser::prelude::FromDer;
-
+) -> anyhow::Result<(PeerAuthentication, Vec<u8>)> {
     let cert = stream
         .get_ref()
         .1
         .peer_certificates()
         .and_then(|certs| certs.first())
         .context("reverse TLS client did not present a certificate")?;
-    let (_, parsed) = x509_parser::certificate::X509Certificate::from_der(cert.as_ref())
-        .map_err(|err| anyhow::anyhow!("parsing reverse TLS client certificate: {err}"))?;
-    let common_name = parsed
-        .subject()
-        .iter_common_name()
-        .next()
-        .context("reverse TLS client certificate is missing a common name")?
-        .as_str()
-        .map(str::to_string)
-        .map_err(anyhow::Error::from)?;
     let daemon_id = remote_exec_pki::required_principal_id(
         cert.as_ref(),
         remote_exec_pki::Principal::Daemon(String::new()),
         "reverse client",
     )?;
-    Ok((common_name, daemon_id))
+    Ok((
+        PeerAuthentication::MutualTls { peer_id: daemon_id },
+        cert.as_ref().to_vec(),
+    ))
 }
 
 async fn read_registration(io: &mut BoxIo) -> anyhow::Result<ReverseRegistration> {
@@ -539,9 +570,10 @@ mod tests {
         )]);
         let configs = config.reverse_listener_configs().unwrap();
         let routes = config.reverse_routes(&configs).unwrap();
-        let listener = BoundReverseListener::prepare("default", configs["default"], listener)
-            .await
-            .unwrap();
+        let listener =
+            BoundReverseListener::prepare("default", configs["default"], listener, "broker")
+                .await
+                .unwrap();
         let manager = ReverseTransportManager::start_on_listeners(
             &config,
             "broker",
@@ -732,7 +764,14 @@ mod tests {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             let result = tokio::time::timeout_at(
                 deadline,
-                accept_reverse_io(inner.clone(), "default", Box::new(stream), None, deadline),
+                accept_reverse_io(
+                    inner.clone(),
+                    "default",
+                    Box::new(stream),
+                    PeerAuthentication::Plaintext,
+                    &[],
+                    deadline,
+                ),
             )
             .await
             .unwrap();
@@ -777,7 +816,14 @@ mod tests {
         assert!(
             tokio::time::timeout_at(
                 deadline,
-                accept_reverse_io(inner, "default", Box::new(stream), None, deadline,),
+                accept_reverse_io(
+                    inner,
+                    "default",
+                    Box::new(stream),
+                    PeerAuthentication::Plaintext,
+                    &[],
+                    deadline,
+                ),
             )
             .await
             .is_err()

@@ -72,12 +72,16 @@ fn run_issue_broker(args: IssueBrokerArgs) -> anyhow::Result<()> {
     let key = read_private_key(args.key.key_pem.as_deref())?;
     let options = certificate_options(&args.key, args.validity_days, key.as_ref());
     let ca = load_ca_from_files(&args.ca_cert_pem, &args.ca_key_pem)?;
-    let broker = ca.issue_broker_cert_with_options(
-        &args.broker_common_name,
-        Some(&broker_id),
-        &sans,
-        &options,
-    )?;
+    let broker = if args.identity_only {
+        ca.issue_broker_identity_cert_with_options(&args.broker_common_name, &broker_id, &options)?
+    } else {
+        ca.issue_broker_cert_with_options(
+            &args.broker_common_name,
+            Some(&broker_id),
+            &sans,
+            &options,
+        )?
+    };
     let paths = remote_exec_pki::write_broker_pair(&broker, &args.out_dir, args.force)?;
 
     println!("Wrote broker cert: {}", paths.cert_pem.display());
@@ -269,7 +273,9 @@ fn build_single_daemon_spec(
 ) -> anyhow::Result<remote_exec_pki::DaemonCertSpec> {
     let daemon_id = principal_id(args.daemon_id.as_deref(), "daemon_id")?;
     let mut daemon = remote_exec_pki::DaemonCertSpec::localhost(&args.target, daemon_id);
-    if !args.sans.is_empty() {
+    if args.identity_only {
+        daemon.sans.clear();
+    } else if !args.sans.is_empty() {
         daemon.sans = args
             .sans
             .iter()

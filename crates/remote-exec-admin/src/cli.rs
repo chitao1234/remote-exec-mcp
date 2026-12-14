@@ -185,6 +185,10 @@ pub struct IssueBrokerArgs {
     #[arg(long = "san")]
     pub sans: Vec<String>,
 
+    /// Omit DNS/IP endpoint SANs; retain the broker UUID identity.
+    #[arg(long, conflicts_with = "sans")]
+    pub identity_only: bool,
+
     #[command(flatten)]
     pub key: KeyArgs,
 
@@ -212,6 +216,10 @@ pub struct IssueDaemonArgs {
 
     #[arg(long = "san")]
     pub sans: Vec<String>,
+
+    /// Omit DNS/IP endpoint SANs; retain the daemon UUID identity.
+    #[arg(long, conflicts_with = "sans")]
+    pub identity_only: bool,
 
     #[arg(long)]
     pub daemon_id: Option<String>,

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 #include "core/text_utils.h"
 #include "core/uuid.h"
@@ -83,7 +84,7 @@ private:
 };
 
 struct SubjectAlternativeNames {
-    std::vector<std::string> principals;
+    std::vector<std::pair<TlsPrincipalRole, std::string>> principals;
     std::vector<std::string> dns_names;
     std::vector<std::vector<unsigned char>> ip_addresses;
 };
@@ -129,8 +130,9 @@ void append_names(DerReader extensions, SubjectAlternativeNames& result) {
                 const auto id = uri.substr(broker ? broker_prefix.size() : daemon_prefix.size());
                 if (!is_canonical_uuid(id))
                     throw std::runtime_error("invalid TLS principal id");
-                if (broker)
-                    result.principals.push_back(id);
+                result.principals.push_back(
+                    std::make_pair(broker ? TlsPrincipalRole::Broker : TlsPrincipalRole::Daemon, id)
+                );
             }
         }
     }
@@ -191,18 +193,33 @@ std::vector<unsigned char> ipv4_bytes(const std::string& name) {
 
 } // namespace
 
+std::string require_tls_principal(
+    const std::vector<unsigned char>& leaf_der,
+    TlsPrincipalRole expected_role
+) {
+    const auto principals = certificate_names(leaf_der).principals;
+    if (principals.size() != 1U)
+        throw std::runtime_error("TLS certificate must carry exactly one remote-exec principal");
+    if (principals.front().first != expected_role)
+        throw std::runtime_error("TLS certificate principal has the wrong application role");
+    return principals.front().second;
+}
+
+void validate_tls_daemon_identity(
+    const std::vector<unsigned char>& leaf_der,
+    const std::string& daemon_id
+) {
+    if (require_tls_principal(leaf_der, TlsPrincipalRole::Daemon) != daemon_id)
+        throw std::runtime_error("TLS certificate daemon principal does not match daemon_id");
+}
+
 std::string authorize_tls_peer(
     const TlsPeerPolicy& policy,
     const std::vector<unsigned char>& leaf_der
 ) {
     if (!policy.pinned_leaf_der.empty() && policy.pinned_leaf_der != leaf_der)
         throw std::runtime_error("pinned TLS peer certificate mismatch");
-    if (policy.allowed_broker_ids.empty() && policy.expected_broker_id.empty())
-        return std::string();
-    const std::vector<std::string> principals = certificate_names(leaf_der).principals;
-    if (principals.size() != 1U)
-        throw std::runtime_error("TLS certificate must carry exactly one broker principal");
-    const std::string& principal = principals.front();
+    const std::string principal = require_tls_principal(leaf_der, policy.expected_role);
     if (!policy.allowed_broker_ids.empty()
         && std::find(policy.allowed_broker_ids.begin(), policy.allowed_broker_ids.end(), principal)
                == policy.allowed_broker_ids.end())

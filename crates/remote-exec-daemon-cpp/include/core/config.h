@@ -145,10 +145,12 @@ struct DaemonConfig {
     std::string tls_ca_pem;
     std::string tls_pinned_client_cert_pem;
     std::string reverse_broker_host;
+    std::string reverse_route;
     std::string reverse_tls_cert_pem;
     std::string reverse_tls_key_pem;
     std::string reverse_tls_ca_pem;
     std::string reverse_tls_server_name;
+    std::string reverse_tls_pinned_server_cert_pem;
     std::string expected_broker_id;
     // Empty disables the agent-facing transcript sink on this daemon.
     std::string exec_output_dir;

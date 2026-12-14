@@ -43,6 +43,29 @@ async fn load_config(
     BrokerConfig::load(&config_path).await
 }
 
+#[cfg(feature = "broker-tls")]
+#[tokio::test]
+async fn initial_tls_identity_is_imported_once_and_never_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = remote_exec_test_support::certs::write_test_certs(dir.path());
+    let config_path = dir.path().join("broker.toml");
+    tokio::fs::write(&config_path, format!(
+        "[targets.builder]\nbase_url = \"https://localhost:9443\"\nca_pem = {}\nclient_cert_pem = {}\nclient_key_pem = {}\n",
+        toml_string(&certs.ca_cert), toml_string(&certs.client_cert), toml_string(&certs.client_key),
+    )).await.unwrap();
+    let config = BrokerConfig::load(&config_path).await.unwrap();
+    assert_eq!(
+        config.broker_id,
+        remote_exec_test_support::certs::TEST_BROKER_ID
+    );
+    remote_exec_test_support::certs::replace_broker_uri_sans(
+        &certs,
+        &["remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-0000000000a2"],
+    );
+    let reloaded = BrokerConfig::load(&config_path).await.unwrap();
+    assert_eq!(reloaded.broker_id, config.broker_id);
+}
+
 #[tokio::test]
 async fn load_rejects_reserved_local_target_name() {
     let dir = tempfile::tempdir().unwrap();

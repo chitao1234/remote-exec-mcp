@@ -23,6 +23,20 @@ pub struct TlsClientConfig {
 
 impl TlsClientConfig {
     #[cfg(feature = "tls")]
+    pub(super) fn broker_id(&self) -> anyhow::Result<String> {
+        let pem = std::fs::read(&self.cert_pem)?;
+        let certificate = rustls_pemfile::certs(&mut &pem[..])
+            .next()
+            .transpose()?
+            .ok_or_else(|| anyhow::anyhow!("missing broker leaf"))?;
+        remote_exec_pki::required_principal_id(
+            certificate.as_ref(),
+            remote_exec_pki::Principal::Broker(String::new()),
+            "test broker",
+        )
+    }
+
+    #[cfg(feature = "tls")]
     pub fn from_certs(certs: &super::certs::TestCerts, server_name: impl Into<String>) -> Self {
         Self {
             cert_pem: certs.client_cert.clone(),
@@ -55,6 +69,18 @@ impl DaemonFixture {
         shutdown: oneshot::Sender<()>,
         server_thread: JoinHandle<anyhow::Result<()>>,
     ) -> Self {
+        let broker_id = {
+            #[cfg(feature = "tls")]
+            {
+                tls.as_ref()
+                    .map(|tls| tls.broker_id().unwrap())
+                    .unwrap_or_else(unique_broker_id)
+            }
+            #[cfg(not(feature = "tls"))]
+            {
+                unique_broker_id()
+            }
+        };
         Self::new_with_broker_id(
             tempdir,
             addr,
@@ -62,7 +88,7 @@ impl DaemonFixture {
             workdir,
             shutdown,
             server_thread,
-            unique_broker_id(),
+            broker_id,
         )
     }
 

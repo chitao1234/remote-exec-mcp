@@ -116,6 +116,9 @@ connects to the broker. Alternative addresses can be configured for failover.
 Temporarily unreachable targets do not prevent broker startup.
 
 Use the generated certificate snippets to configure mutual TLS on both ends.
+Certificates authenticate stable broker and daemon UUIDs; display names and
+reverse routing names can differ. See the
+[certificate guide](crates/remote-exec-admin/README.md) for issuance and migration.
 Plain transport requires explicit opt-in in the broker and has no connection
 authentication or encryption.
 

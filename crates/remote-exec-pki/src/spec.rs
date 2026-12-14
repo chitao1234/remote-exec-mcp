@@ -35,12 +35,6 @@ impl DaemonCertSpec {
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_target(&self.target)?;
         crate::validate_principal_id(&self.daemon_id)?;
-        ensure!(
-            !self.sans.is_empty(),
-            "target `{}` must have at least one SAN",
-            self.target
-        );
-
         for san in &self.sans {
             if let SubjectAltName::Dns(name) = san {
                 ensure!(

@@ -17,12 +17,15 @@ default_workdir = "/srv/work"
 #transport = "http"
 
 # --- Identity and broker access ---
-# Omit daemon_id to generate a UUID and save it into this file. state_dir
-# defaults to a directory derived from that ID. Keep both across restarts.
+# Omit daemon_id to import the provisioned TLS certificate UUID, or generate one
+# if no certificate is provisioned, and save it into this file. Existing IDs are
+# never replaced by certificates. state_dir defaults to a directory derived from
+# that ID. Keep both across restarts.
 # Configured identity IDs must use lowercase hyphenated UUID spelling.
 # Omitting allowed_brokers accepts any broker; an empty list is invalid.
-# TLS authenticates broker certificate identities. expected_broker_id is an
-# optional check for reverse connections. Plain TCP identity claims are not auth.
+# TLS always binds Hello to the certificate broker UUID, even without an allowlist.
+# expected_broker_id is an optional check in both listen and reverse modes.
+# Plain TCP UUID checks filter self-reported identities; they do not authenticate peers.
 # Certificate setup and renewal: crates/remote-exec-admin/README.md.
 #daemon_id = "00000000-0000-4000-8000-0000000000a1"
 #state_dir = "/var/lib/remote-exec/daemon-state"
@@ -172,11 +175,15 @@ ca_pem = "/etc/remote-exec/ca.pem"
 # --- Reverse connection settings ---
 # Requires connection_mode="reverse" above; the listener [tls] section is unused.
 # The broker needs a [reverse] listener and a target with base_url="reverse://".
-# Addresses are tried in order. server_name is checked against the broker cert.
+# Addresses are tried in order. An optional server_name checks the broker DNS/IP SAN.
+# Without server_name, TLS authenticates the CA-signed broker UUID without endpoint matching.
 # For plain TCP, set transport="http" and allow_insecure_http=true, and omit
 # [reverse.tls]. Plain TCP does not authenticate peers.
 #[reverse]
 #broker_addr = "broker.example.com:9555"
+# Route selects a broker static target independently of the advertised target name.
+# Omit it to use the top-level target value.
+#route = "builder-a"
 #alternative_addresses = ["broker-vpn.example.com:9555", "192.0.2.20:9555"]
 #transport = "tls"
 #allow_insecure_http = false
@@ -190,3 +197,4 @@ ca_pem = "/etc/remote-exec/ca.pem"
 #key_pem = "/etc/remote-exec/daemons/builder-a.key"
 #ca_pem = "/etc/remote-exec/ca.pem"
 #server_name = "broker.example.com"
+#pinned_server_cert_pem = "/etc/remote-exec/pins/broker.pem"

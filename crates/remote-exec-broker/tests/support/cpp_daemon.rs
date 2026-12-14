@@ -89,6 +89,8 @@ pub struct CppDaemonBrokerFixture {
     _tempdir: TempDir,
     #[cfg(feature = "broker-tls")]
     _cert_tempdir: Option<TempDir>,
+    #[cfg(feature = "broker-tls")]
+    tls_certs: Option<TestCerts>,
     pub client: RemoteExecClient,
     proxy: TunnelDropProxy,
     daemon: tokio::process::Child,
@@ -97,6 +99,40 @@ pub struct CppDaemonBrokerFixture {
 }
 
 impl CppDaemonBrokerFixture {
+    /// Use the transport directly to exercise peer rejection without the
+    /// production broker rejecting its own deliberately invalid identity first.
+    #[cfg(feature = "broker-tls")]
+    pub async fn connect_raw_tls(
+        &self,
+        broker_uris: Option<&[&str]>,
+    ) -> anyhow::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+        let mut certs = self.tls_certs.clone().expect("TLS fixture");
+        if let Some(uris) = broker_uris {
+            certs.client_cert = self._tempdir.path().join("raw-client.pem");
+            remote_exec_test_support::certs::replace_broker_uri_sans(&certs, uris);
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        for certificate in rustls_pemfile::certs(&mut std::fs::read(&certs.ca_cert)?.as_slice()) {
+            roots.add(certificate?)?;
+        }
+        let certificates =
+            rustls_pemfile::certs(&mut std::fs::read(&certs.client_cert)?.as_slice())
+                .collect::<Result<Vec<_>, _>>()?;
+        let key = rustls_pemfile::private_key(&mut std::fs::read(&certs.client_key)?.as_slice())?
+            .expect("client key");
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(certificates, key)?;
+        let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+        let stream = tokio::net::TcpStream::connect(self.proxy.listen_addr).await?;
+        Ok(connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost")?,
+                stream,
+            )
+            .await?)
+    }
+
     pub async fn shutdown(mut self) {
         tokio::time::timeout(Duration::from_secs(15), self.client.close())
             .await
@@ -200,8 +236,14 @@ impl CppDaemonBrokerFixture {
             )],
         };
         let certs = write_certs(cert_dir.path(), &spec);
-        let daemon_extra =
-            format!("daemon_id = {daemon_id}\nallowed_brokers = {allowed_brokers}\n");
+        let daemon_extra = format!(
+            "daemon_id = {daemon_id}\n{}",
+            if allowed_brokers.is_empty() {
+                String::new()
+            } else {
+                format!("allowed_brokers = {allowed_brokers}\n")
+            }
+        );
         Self::spawn_with_transport(
             &daemon_extra,
             "",
@@ -384,6 +426,8 @@ pty = "none"
             _tempdir: tempdir,
             #[cfg(feature = "broker-tls")]
             _cert_tempdir: cert_tempdir,
+            #[cfg(feature = "broker-tls")]
+            tls_certs: certs,
             client,
             proxy,
             daemon,
@@ -839,12 +883,13 @@ impl CppReverseBrokerFixture {
     }
 
     pub async fn spawn_with_target(target: &str) -> Self {
-        Self::spawn_with_transport(target, None).await
+        Self::spawn_with_transport(target, target, None).await
     }
 
     #[cfg(feature = "broker-tls")]
     pub async fn spawn_tls(server_name: &str, require_broker_id: bool) -> Self {
         Self::spawn_with_transport(
+            CPP_TARGET,
             CPP_TARGET,
             Some((
                 server_name,
@@ -859,13 +904,29 @@ impl CppReverseBrokerFixture {
     pub async fn spawn_rsa_tls(server_name: &str, require_broker_id: bool) -> Self {
         Self::spawn_with_transport(
             CPP_TARGET,
+            CPP_TARGET,
             Some((server_name, require_broker_id, write_rsa_test_certs)),
+        )
+        .await
+    }
+
+    #[cfg(feature = "broker-tls")]
+    pub async fn spawn_tls_with_separate_route(advertised_name: &str) -> Self {
+        Self::spawn_with_transport(
+            CPP_TARGET,
+            advertised_name,
+            Some((
+                "",
+                false,
+                remote_exec_test_support::certs::write_test_certs_for_spec,
+            )),
         )
         .await
     }
 
     async fn spawn_with_transport(
         target: &str,
+        advertised_name: &str,
         #[cfg(feature = "broker-tls")] tls: Option<(&str, bool, TestCertWriter)>,
         #[cfg(not(feature = "broker-tls"))] _tls: Option<()>,
     ) -> Self {
@@ -890,12 +951,16 @@ impl CppReverseBrokerFixture {
                 &remote_exec_pki::DevInitSpec {
                     broker_id: Some(broker_id.into()),
                     ca_common_name: "reverse-tls-test-ca".into(),
-                    broker_common_name: server_name.into(),
-                    daemon_specs: vec![remote_exec_pki::DaemonCertSpec::localhost(target, daemon_id)],
+                    broker_common_name: if server_name.is_empty() { "broker-certificate-label" } else { server_name }.into(),
+                    daemon_specs: vec![remote_exec_pki::DaemonCertSpec::localhost("daemon-certificate-label", daemon_id)],
                 },
             );
             let broker_identity = format!("broker_id = \"{broker_id}\"\n");
-            let target_identity = format!("expected_daemon_id = \"{daemon_id}\"\n");
+            let target_identity = if require_broker_id {
+                format!("expected_daemon_id = \"{daemon_id}\"\n")
+            } else {
+                String::new()
+            };
             let broker_transport = format!(
                 "transport = \"tls\"\n[reverse.tls]\ncert_pem = {}\nkey_pem = {}\nca_pem = {}\n",
                 super::test_helpers::toml_string(&certs.client_cert.display().to_string()),
@@ -930,6 +995,7 @@ impl CppReverseBrokerFixture {
             &tempdir.path().join("broker-state").display().to_string(),
         );
         let quoted_target = super::test_helpers::toml_string(target);
+        let quoted_advertised_name = super::test_helpers::toml_string(advertised_name);
         write_broker_config(
             &broker_config,
             format!(
@@ -937,7 +1003,7 @@ impl CppReverseBrokerFixture {
 
 [targets.{quoted_target}]
 base_url = "reverse://"
-expected_daemon_name = {quoted_target}
+expected_daemon_name = {quoted_advertised_name}
 {target_identity}
 [reverse]
 listen = "127.0.0.1:0"
@@ -957,7 +1023,7 @@ listen = "127.0.0.1:0"
         let replay_dir = tempdir.path().join("daemon-replay");
         let state_dir = tempdir.path().join("daemon-state");
         let daemon_body = format!(
-            "target = {target}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {rejected_reverse_port}\nreverse_broker_alternative_addresses = 127.0.0.1:{}\n{daemon_transport}reverse_reconnect_ms = 50\ndefault_workdir = {}\nexec_replay_dir = {}\nstate_dir = {}\n",
+            "target = {advertised_name}\nreverse_route = {target}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {rejected_reverse_port}\nreverse_broker_alternative_addresses = 127.0.0.1:{}\n{daemon_transport}reverse_reconnect_ms = 50\ndefault_workdir = {}\nexec_replay_dir = {}\nstate_dir = {}\n",
             reverse_addr.port(),
             cpp_config_path(&daemon_workdir),
             cpp_config_path(&replay_dir),

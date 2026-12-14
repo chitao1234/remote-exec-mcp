@@ -47,7 +47,7 @@ private:
 inline DaemonConfig configuration() {
     DaemonConfig config = tls_shared_test::configuration();
     config.target = "tls-timeout-test";
-    config.daemon_id = "tls-timeout-daemon";
+    config.daemon_id = "00000000-0000-4000-8000-0000000000d1";
     config.default_workdir = ".";
     config.listen_host = "127.0.0.1";
     config.listen_port = 0;
@@ -283,8 +283,11 @@ inline void listener_timeout_releases_capacity() {
 
     UniqueSocket socket(connect_port_forward_socket(running.endpoint(), "tcp"));
     TEST_ASSERT(socket_set_nonblocking(socket.get(), true));
-    const auto peer =
-        make_tls_client_stream(std::move(socket), make_tls_client_context(config), "localhost");
+    const auto peer = make_tls_client_stream(
+        std::move(socket),
+        make_tls_test_broker_client_context(config),
+        "localhost"
+    );
     TEST_ASSERT(stream_operation(peer, [&]() { return peer->handshake(); }));
 
     // Keep the new TLS transport idle past its old handshake timer while the
@@ -301,8 +304,11 @@ inline void client_rejects_a_mismatched_dns_name() {
 
     UniqueSocket socket(connect_port_forward_socket(running.endpoint(), "tcp"));
     TEST_ASSERT(socket_set_nonblocking(socket.get(), true));
-    const auto peer =
-        make_tls_client_stream(std::move(socket), make_tls_client_context(config), "wrong.invalid");
+    const auto peer = make_tls_client_stream(
+        std::move(socket),
+        make_tls_test_broker_client_context(config),
+        "wrong.invalid"
+    );
     IoStatus status = IoStatus::WouldBlock;
     TEST_ASSERT(!stream_operation(peer, [&]() {
         status = peer->handshake();
@@ -325,6 +331,9 @@ inline void reverse_handshake_timeout_retries() {
     config.reverse_broker_host = "127.0.0.1";
     config.reverse_broker_port = port;
     config.reverse_tls_server_name = "localhost";
+    config.reverse_route = "separate-route";
+    config.reverse_tls_cert_pem = config.tls_cert_pem;
+    config.reverse_tls_key_pem = config.tls_key_pem;
     config.reverse_reconnect_ms = 25UL;
     RunningServer running(config);
 
@@ -340,7 +349,10 @@ inline void reverse_handshake_timeout_retries() {
     UniqueSocket second(accept_port_forward_peer(listener.get(), nullptr, nullptr));
     TEST_ASSERT(second.valid());
     TEST_ASSERT(socket_set_nonblocking(second.get(), true));
-    const auto peer = make_tls_server_stream(std::move(second), make_tls_server_context(config));
+    const auto peer = make_tls_server_stream(
+        std::move(second),
+        make_tls_test_broker_server_context(tls_shared_test::configuration())
+    );
     TEST_ASSERT(stream_operation(peer, [&]() { return peer->handshake(); }));
     std::string registration;
     TEST_ASSERT(stream_operation(peer, [&]() {
@@ -364,6 +376,22 @@ inline void reverse_handshake_timeout_retries() {
         for (unsigned i = 10U; i < 14U; ++i)
             length = (length << 8U) | static_cast<unsigned char>(registration[i]);
         TEST_ASSERT(length <= 16384U);
+        if (registration.size() >= 14U + length) {
+            remote_exec::wire::ReverseRegistration message;
+            std::string error;
+            TEST_ASSERT(
+                remote_exec::id_tlv::decode(
+                    std::vector<std::uint8_t>(
+                        registration.begin() + 14U,
+                        registration.begin() + 14U + length
+                    ),
+                    &message,
+                    0U,
+                    &error
+                )
+            );
+            TEST_ASSERT_EQ((message.target), ("separate-route"));
+        }
         return registration.size() >= 14U + length ? IoStatus::Ok : IoStatus::WouldBlock;
     }));
     // Handshake succeeded, but registration is deliberately still waiting for

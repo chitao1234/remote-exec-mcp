@@ -18,6 +18,8 @@
 #include "platform/path_encoding.h"
 #include "platform/path_utils.h"
 #include "platform/scoped_file.h"
+#include "tls/features.h"
+#include "tls/tls_connection_transport.h"
 
 typedef std::map<std::string, std::string> ConfigValues;
 
@@ -291,6 +293,9 @@ static void read_listen_tls_config(const ConfigValues& values, DaemonConfig* con
         if (config->tls_handshake_timeout_ms == 0UL) {
             throw std::runtime_error("tls_handshake_timeout_ms must be greater than zero");
         }
+    } else if (!config->tls_cert_pem.empty() || !config->tls_key_pem.empty()
+               || !config->tls_ca_pem.empty() || !config->tls_pinned_client_cert_pem.empty()) {
+        throw std::runtime_error("TLS certificate settings require transport = tls");
     }
 }
 
@@ -303,11 +308,12 @@ static void read_reverse_tls_config(const ConfigValues& values, DaemonConfig* co
     config->reverse_tls_key_pem = read_optional_string(values, "reverse_tls_key_pem", "");
     config->reverse_tls_ca_pem = read_optional_string(values, "reverse_tls_ca_pem", "");
     config->reverse_tls_server_name = read_optional_string(values, "reverse_tls_server_name", "");
+    config->reverse_tls_pinned_server_cert_pem =
+        read_optional_string(values, "reverse_tls_pinned_server_cert_pem", "");
     if (config->reverse_transport == Transport::Tls) {
         require_nonempty_tls_path(config->reverse_tls_cert_pem, "reverse_tls_cert_pem");
         require_nonempty_tls_path(config->reverse_tls_key_pem, "reverse_tls_key_pem");
         require_nonempty_tls_path(config->reverse_tls_ca_pem, "reverse_tls_ca_pem");
-        require_nonempty_tls_path(config->reverse_tls_server_name, "reverse_tls_server_name");
         config->tls_handshake_timeout_ms = read_optional_unsigned_long(
             values,
             "tls_handshake_timeout_ms",
@@ -316,6 +322,12 @@ static void read_reverse_tls_config(const ConfigValues& values, DaemonConfig* co
         if (config->tls_handshake_timeout_ms == 0UL) {
             throw std::runtime_error("tls_handshake_timeout_ms must be greater than zero");
         }
+    } else if (!config->reverse_tls_cert_pem.empty() || !config->reverse_tls_key_pem.empty()
+               || !config->reverse_tls_ca_pem.empty() || !config->reverse_tls_server_name.empty()
+               || !config->reverse_tls_pinned_server_cert_pem.empty()) {
+        throw std::runtime_error(
+            "reverse TLS certificate settings require reverse_transport = tls"
+        );
     }
 }
 
@@ -471,7 +483,12 @@ void write_text(const std::string& path, const std::string& text) {
     }
 }
 
-void ensure_daemon_id(const std::string& path, std::string& text, DaemonConfig* config) {
+void ensure_daemon_id(
+    const std::string& path,
+    std::string& text,
+    DaemonConfig* config,
+    const std::string& initial_id
+) {
     if (!config->daemon_id.empty()) {
         return;
     }
@@ -518,7 +535,7 @@ void ensure_daemon_id(const std::string& path, std::string& text, DaemonConfig* 
             break;
         start = lf + 1U;
     }
-    const std::string daemon_id = generate_uuid();
+    const std::string daemon_id = initial_id.empty() ? generate_uuid() : initial_id;
     if (value_at != std::string::npos)
         text.insert(value_at, daemon_id);
     else
@@ -549,8 +566,27 @@ DaemonConfig load_config(const std::string& path) {
     config.connection_mode =
         connection_mode_str == "reverse" ? ConnectionMode::Reverse : ConnectionMode::Listen;
     config.target = read_required_string(values, "target");
+    config.reverse_route = read_optional_string(values, "reverse_route", config.target);
+    if (config.reverse_route.empty())
+        throw std::runtime_error("reverse_route must not be empty");
     config.daemon_id = read_optional_string(values, "daemon_id", "");
-    ensure_daemon_id(path, text, &config);
+    std::string initial_id;
+#ifdef REMOTE_EXEC_CPP_HAS_TLS
+    if (config.daemon_id.empty()) {
+        const bool reverse = config.connection_mode == ConnectionMode::Reverse;
+        if (read_optional_string(values, reverse ? "reverse_transport" : "transport", "http")
+            == "tls") {
+            const auto certificate = path_encoding::to_native_path(
+                read_optional_string(values, reverse ? "reverse_tls_cert_pem" : "tls_cert_pem", ""),
+                config.posix_filename_encoding
+            );
+            ScopedFile pem(path_utils::open_file(certificate, "rb"));
+            if (pem.valid())
+                initial_id = load_tls_daemon_id(certificate);
+        }
+    }
+#endif
+    ensure_daemon_id(path, text, &config, initial_id);
     if (!is_canonical_uuid(config.daemon_id)) {
         throw std::runtime_error("daemon_id must be a lowercase, hyphenated UUID");
     }
@@ -745,7 +781,8 @@ DaemonConfig load_config(const std::string& path) {
           &config.tls_pinned_client_cert_pem,
           &config.reverse_tls_cert_pem,
           &config.reverse_tls_key_pem,
-          &config.reverse_tls_ca_pem}) {
+          &config.reverse_tls_ca_pem,
+          &config.reverse_tls_pinned_server_cert_pem}) {
         *configured_path =
             path_encoding::to_native_path(*configured_path, config.posix_filename_encoding);
     }

@@ -36,6 +36,7 @@ pub(crate) fn ensure_broker_url_supported(_: &str) -> anyhow::Result<()> {
 
 pub(crate) async fn build_daemon_tls_connector(
     config: &TargetConfig,
+    broker_id: &str,
 ) -> anyhow::Result<tokio_rustls::TlsConnector> {
     let ca_pem = config
         .ca_pem
@@ -58,6 +59,18 @@ pub(crate) async fn build_daemon_tls_connector(
     let roots = load_roots(&ca_pem)?;
     let cert_chain = load_certs(&client_cert_pem)?;
     let key = load_key(&client_key_pem)?;
+    let certificate_id = remote_exec_pki::required_principal_id(
+        cert_chain
+            .first()
+            .context("broker certificate chain is empty")?
+            .as_ref(),
+        remote_exec_pki::Principal::Broker(String::new()),
+        "local broker",
+    )?;
+    anyhow::ensure!(
+        certificate_id == broker_id,
+        "local broker certificate principal `{certificate_id}` does not match broker_id `{broker_id}`"
+    );
     let pinned = match &config.pinned_server_cert_pem {
         Some(path) => {
             let certs = load_pinned_certs(&tokio::fs::read(path).await?)?;
@@ -70,25 +83,16 @@ pub(crate) async fn build_daemon_tls_connector(
         None => None,
     };
 
-    let tls = if config.skip_server_name_verification
-        || pinned.is_some()
-        || config.expected_daemon_id.is_some()
-    {
-        let verifier = Arc::new(PinnedServerCertificateVerifier::new(
-            roots,
-            config.skip_server_name_verification,
-            pinned.unwrap_or_default(),
-            config.expected_daemon_id.clone(),
-        )?);
-        rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_client_auth_cert(cert_chain, key)?
-    } else {
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_client_auth_cert(cert_chain, key)?
-    };
+    let verifier = Arc::new(PinnedServerCertificateVerifier::new(
+        roots,
+        config.skip_server_name_verification,
+        pinned.unwrap_or_default(),
+        config.expected_daemon_id.clone(),
+    )?);
+    let tls = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_auth_cert(cert_chain, key)?;
     Ok(tokio_rustls::TlsConnector::from(Arc::new(tls)))
 }
 
@@ -187,13 +191,13 @@ impl ServerCertVerifier for PinnedServerCertificateVerifier {
                 "pinned server certificate mismatch".to_string(),
             ));
         }
+        let actual = remote_exec_pki::required_principal_id(
+            end_entity.as_ref(),
+            remote_exec_pki::Principal::Daemon(String::new()),
+            "server",
+        )
+        .map_err(|error| rustls::Error::General(error.to_string()))?;
         if let Some(expected_daemon_id) = &self.expected_daemon_id {
-            let actual = remote_exec_pki::required_principal_id(
-                end_entity.as_ref(),
-                remote_exec_pki::Principal::Daemon(String::new()),
-                "server",
-            )
-            .map_err(|error| rustls::Error::General(error.to_string()))?;
             if actual != *expected_daemon_id {
                 return Err(rustls::Error::General(format!(
                     "server daemon principal `{actual}` does not match expected `{expected_daemon_id}`"
@@ -283,7 +287,12 @@ mod tests {
             config.skip_server_name_verification = skip_name;
             config.expected_daemon_id = principal.map(str::to_owned);
             config.pinned_server_cert_pem = Some(empty.clone());
-            let Err(error) = build_daemon_tls_connector(&config).await else {
+            let Err(error) = build_daemon_tls_connector(
+                &config,
+                remote_exec_test_support::certs::TEST_BROKER_ID,
+            )
+            .await
+            else {
                 panic!("connector accepted an empty pin with {skip_name:?}, {principal:?}");
             };
             assert!(
@@ -292,7 +301,14 @@ mod tests {
                     .contains("pinned_server_cert_pem must contain at least one certificate")
             );
             config.pinned_server_cert_pem = None;
-            assert!(build_daemon_tls_connector(&config).await.is_ok());
+            assert!(
+                build_daemon_tls_connector(
+                    &config,
+                    remote_exec_test_support::certs::TEST_BROKER_ID
+                )
+                .await
+                .is_ok()
+            );
         }
     }
 
@@ -341,7 +357,12 @@ mod tests {
         config.client_key_pem = Some(certs.client_key);
         for (pin, matches) in [(other_pin, false), (certs.daemon_cert, true)] {
             config.pinned_server_cert_pem = Some(pin);
-            let connector = build_daemon_tls_connector(&config).await.unwrap();
+            let connector = build_daemon_tls_connector(
+                &config,
+                remote_exec_test_support::certs::TEST_BROKER_ID,
+            )
+            .await
+            .unwrap();
             let (left, right) = tokio::io::duplex(32 * 1024);
             let (client, server) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 tokio::join!(
@@ -388,11 +409,20 @@ mod tests {
         config.ca_pem = Some(certs.ca_cert);
         config.client_cert_pem = Some(certs.client_cert.clone());
         config.client_key_pem = Some(certs.client_key);
-        assert!(build_daemon_tls_connector(&config).await.is_ok());
+        assert!(
+            build_daemon_tls_connector(&config, remote_exec_test_support::certs::TEST_BROKER_ID)
+                .await
+                .is_ok()
+        );
 
         for key in [&missing, &malformed, &certs.client_cert, &certs.daemon_key] {
             config.client_key_pem = Some(key.clone());
-            let Err(error) = build_daemon_tls_connector(&config).await else {
+            let Err(error) = build_daemon_tls_connector(
+                &config,
+                remote_exec_test_support::certs::TEST_BROKER_ID,
+            )
+            .await
+            else {
                 panic!("loaded unusable client key {}", key.display());
             };
             if key == &missing || key == &malformed {
@@ -481,5 +511,93 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("does not match expected"));
         let _ = Arc::new(verifier);
+    }
+
+    #[test]
+    fn ca_trust_still_requires_a_daemon_principal_without_an_expected_id() {
+        crate::broker_tls::install_crypto_provider().unwrap();
+        let ca = remote_exec_pki::generate_ca("test-ca").unwrap();
+        for broker_id in [None, Some("00000000-0000-4000-8000-0000000000a1")] {
+            let leaf = ca
+                .issue_broker_cert_with_principal("localhost", broker_id)
+                .unwrap();
+            let cert = super::load_certs(leaf.cert_pem.as_bytes())
+                .unwrap()
+                .remove(0);
+            let verifier = PinnedServerCertificateVerifier::new(
+                super::load_roots(ca.cert_pem().as_bytes()).unwrap(),
+                true,
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+            let error = verifier
+                .verify_server_cert(
+                    &cert,
+                    &[],
+                    &ServerName::try_from("localhost").unwrap(),
+                    &[],
+                    UnixTime::now(),
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("principal"), "{error}");
+        }
+    }
+
+    #[test]
+    fn ca_trust_accepts_identity_only_daemon_certificates() {
+        crate::broker_tls::install_crypto_provider().unwrap();
+        let ca = remote_exec_pki::generate_ca("test-ca").unwrap();
+        let leaf = ca
+            .issue_daemon_cert(&remote_exec_pki::DaemonCertSpec {
+                target: "display-name".into(),
+                daemon_id: "00000000-0000-4000-8000-0000000000a1".into(),
+                sans: Vec::new(),
+            })
+            .unwrap();
+        let cert = super::load_certs(leaf.cert_pem.as_bytes())
+            .unwrap()
+            .remove(0);
+        for (skip_name, accepted) in [(true, true), (false, false)] {
+            let verifier = PinnedServerCertificateVerifier::new(
+                super::load_roots(ca.cert_pem().as_bytes()).unwrap(),
+                skip_name,
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                verifier
+                    .verify_server_cert(
+                        &cert,
+                        &[],
+                        &ServerName::try_from("endpoint.example").unwrap(),
+                        &[],
+                        UnixTime::now(),
+                    )
+                    .is_ok(),
+                accepted
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn broker_certificate_must_match_the_local_uuid() {
+        crate::broker_tls::install_crypto_provider().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let certs = remote_exec_test_support::certs::write_test_certs(temp.path());
+        let mut config: crate::config::TargetConfig =
+            toml::from_str(r#"base_url = "https://localhost:443""#).unwrap();
+        config.ca_pem = Some(certs.ca_cert);
+        config.client_cert_pem = Some(certs.client_cert);
+        config.client_key_pem = Some(certs.client_key);
+        let error = build_daemon_tls_connector(&config, "00000000-0000-4000-8000-0000000000a2")
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("does not match broker_id"),
+            "{error}"
+        );
     }
 }

@@ -203,7 +203,10 @@ async fn active_transports_hold_their_admission_slot_until_the_driver_closes() {
 async fn shutdown_joins_a_silent_tls_client_and_an_unactivated_candidate() {
     let mut fixture = support::spawn::spawn_daemon_over_tls("tls-shutdown").await;
     let _silent = tokio::net::TcpStream::connect(fixture.addr).await.unwrap();
-    let candidate = fixture.connect_candidate_as("candidate").await.unwrap();
+    let candidate = fixture
+        .connect_candidate_as(remote_exec_test_support::certs::TEST_BROKER_ID)
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(2), fixture.shutdown())
         .await
         .expect("daemon shutdown waited for the TLS or application handshake timeout");

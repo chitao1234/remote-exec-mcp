@@ -104,6 +104,21 @@ impl CertificateAuthority {
         self.issue(params, options)
     }
 
+    /// Issue a broker identity without DNS/IP endpoint SANs. The common name
+    /// remains a descriptive label and is not an application identity.
+    pub fn issue_broker_identity_cert_with_options(
+        &self,
+        common_name: &str,
+        broker_id: &str,
+        options: &CertificateOptions<'_>,
+    ) -> anyhow::Result<GeneratedPemPair> {
+        let mut params = broker_params(common_name, Some(broker_id))?;
+        params
+            .subject_alt_names
+            .retain(|name| matches!(name, SanType::URI(_)));
+        self.issue(params, options)
+    }
+
     pub fn issue_daemon_cert(&self, daemon: &DaemonCertSpec) -> anyhow::Result<GeneratedPemPair> {
         self.issue_daemon_cert_with_options(daemon, &CertificateOptions::default())
     }

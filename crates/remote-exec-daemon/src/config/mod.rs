@@ -36,8 +36,8 @@ pub enum DaemonConnectionMode {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DaemonConfig {
     pub target: String,
-    /// Stable daemon identity advertised in `Welcome`. Empty means generate and
-    /// persist during identity initialization.
+    /// Stable daemon identity advertised in `Welcome`. If omitted, import the
+    /// provisioned TLS certificate UUID or generate a UUID, then persist on load.
     #[serde(default)]
     pub daemon_id: Option<String>,
     /// Dedicated daemon state directory. Defaults to a path derived from
@@ -99,12 +99,12 @@ pub struct DaemonConfig {
     pub process_environment: ProcessEnvironment,
     #[serde(default)]
     pub tls: Option<TlsConfig>,
-    /// Authenticated broker principals allowed to connect over TLS. Absent
-    /// allows any broker (legacy/self-asserted); an explicitly empty list is a
-    /// configuration error.
+    /// Accepted broker UUIDs. TLS authenticates claims; plaintext only filters them.
+    /// Absent allows every broker; an explicitly empty list is a configuration error.
     #[serde(default)]
     pub allowed_brokers: Option<Vec<String>>,
-    /// Broker principal expected for reverse connections.
+    /// Expected broker UUID in listen and reverse modes. TLS authenticates it;
+    /// plaintext checks only the broker claim.
     #[serde(default)]
     pub expected_broker_id: Option<String>,
     /// Maximum concurrent sessions owned by one broker.
@@ -121,6 +121,9 @@ pub struct DaemonConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReverseConnectionConfig {
     pub broker_addr: String,
+    /// Broker static target selected by reverse registration; defaults to target.
+    #[serde(default)]
+    pub route: Option<String>,
     #[serde(default)]
     pub alternative_addresses: Vec<String>,
     #[serde(default)]
@@ -144,6 +147,8 @@ pub struct ReverseClientTlsConfig {
     pub cert_pem: PathBuf,
     pub key_pem: PathBuf,
     pub ca_pem: PathBuf,
+    /// Optional endpoint constraint; omission uses CA and certificate identity only.
+    #[serde(default)]
     pub server_name: String,
     #[serde(default)]
     pub pinned_server_cert_pem: Option<PathBuf>,
@@ -307,15 +312,13 @@ impl DaemonConfig {
                         "reverse plain transport requires reverse.allow_insecure_http = true"
                     ),
                 }
-                if reverse
-                    .tls
-                    .as_ref()
-                    .is_some_and(|tls| tls.pinned_server_cert_pem.is_some())
-                {
-                    anyhow::bail!(
-                        "reverse.tls.pinned_server_cert_pem is not supported; use CA and server_name verification"
-                    );
+                if let Some(route) = &reverse.route {
+                    anyhow::ensure!(!route.trim().is_empty(), "reverse.route must not be empty");
                 }
+                anyhow::ensure!(
+                    reverse.transport != DaemonTransport::Http || reverse.tls.is_none(),
+                    "reverse.tls requires reverse.transport = \"tls\""
+                );
             }
         }
         crate::tls::validate_config(self)?;
@@ -328,7 +331,10 @@ impl DaemonConfig {
 
     pub fn into_validated(mut self) -> anyhow::Result<ValidatedDaemonConfig> {
         if self.daemon_id.as_deref().is_none_or(str::is_empty) {
-            self.daemon_id = Some(uuid::Uuid::new_v4().to_string());
+            self.daemon_id = Some(
+                crate::tls::initial_daemon_id(&self)?
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            );
         }
         remote_exec_host::config::normalize_configured_paths(
             &mut self.default_workdir,
@@ -350,7 +356,8 @@ impl DaemonConfig {
             .with_context(|| format!("reading {}", path.display()))?;
         let mut config: Self = toml::from_str(&text)?;
         if config.daemon_id.as_deref().is_none_or(str::is_empty) {
-            let daemon_id = uuid::Uuid::new_v4().to_string();
+            let daemon_id = crate::tls::initial_daemon_id(&config)?
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let updated = set_top_level_string(&text, "daemon_id", &daemon_id)?;
             std::fs::write(&path, updated.as_bytes())
                 .with_context(|| format!("writing generated daemon_id to {}", path.display()))?;
