@@ -249,7 +249,7 @@ async fn connect_reverse_candidate(
             .await
             .with_context(|| format!("connecting to reverse broker `{address}`"))?;
         stream.set_nodelay(true)?;
-        connect_transport(stream, prepared_transport, address).await
+        connect_transport(stream, prepared_transport).await
     };
     tokio::time::timeout(Duration::from_millis(reverse.connect_timeout_ms), connect)
         .await
@@ -402,10 +402,12 @@ async fn prepare_reverse_tls(
     } else {
         Vec::new()
     };
-    let verify_name = !tls.server_name.is_empty();
+    let configured_server_name = (tls.verify_server_name && !tls.server_name.is_empty())
+        .then(|| ServerName::try_from(tls.server_name.clone()))
+        .transpose()?;
     let verifier = ExpectedBrokerPrincipalVerifier::new(
         roots,
-        verify_name,
+        tls.verify_server_name,
         expected_broker_id.map(str::to_string),
         allowed_brokers.unwrap_or(&[]).to_vec(),
         pinned_leaf_certs,
@@ -414,13 +416,10 @@ async fn prepare_reverse_tls(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_client_auth_cert(certs, key)?;
-    let server_name = verify_name
-        .then(|| ServerName::try_from(tls.server_name.clone()))
-        .transpose()?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(builder));
     Ok(PreparedReverseTransport::Tls(PreparedReverseTls {
         connector,
-        server_name,
+        server_name: configured_server_name,
     }))
 }
 
@@ -437,12 +436,11 @@ async fn prepare_reverse_tls(
 async fn connect_transport(
     stream: TcpStream,
     prepared: &PreparedReverseTransport,
-    _address: &str,
 ) -> anyhow::Result<(BoxIo, PeerAuthentication)> {
     match prepared {
         PreparedReverseTransport::Http => Ok((Box::new(stream), PeerAuthentication::Plaintext)),
         #[cfg(feature = "tls")]
-        PreparedReverseTransport::Tls(tls) => connect_tls(stream, tls, _address).await,
+        PreparedReverseTransport::Tls(tls) => connect_tls(stream, tls).await,
     }
 }
 
@@ -450,20 +448,10 @@ async fn connect_transport(
 async fn connect_tls(
     stream: TcpStream,
     tls: &PreparedReverseTls,
-    address: &str,
 ) -> anyhow::Result<(BoxIo, PeerAuthentication)> {
     let server_name = match &tls.server_name {
         Some(server_name) => server_name.clone(),
-        None => {
-            let (host, _) = address
-                .rsplit_once(':')
-                .context("reverse broker address must have a port")?;
-            rustls::pki_types::ServerName::try_from(
-                host.trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .to_owned(),
-            )?
-        }
+        None => rustls::pki_types::ServerName::IpAddress(stream.peer_addr()?.ip().into()),
     };
     let stream = tls.connector.connect(server_name, stream).await?;
     let certificate = stream

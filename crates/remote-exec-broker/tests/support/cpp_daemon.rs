@@ -370,7 +370,7 @@ impl CppDaemonBrokerFixture {
         #[cfg(feature = "broker-tls")]
         let broker_target = if let Some(certs) = certs.as_ref() {
             format!(
-                "base_url = \"https://localhost:{}\"\nca_pem = {}\nclient_cert_pem = {}\nclient_key_pem = {}\nskip_server_name_verification = true\n{}",
+                "base_url = \"https://localhost:{}\"\nca_pem = {}\nclient_cert_pem = {}\nclient_key_pem = {}\nverify_server_name = false\n{}",
                 daemon_addr.port(),
                 super::test_helpers::toml_string(&certs.ca_cert.display().to_string()),
                 super::test_helpers::toml_string(&certs.client_cert.display().to_string()),
@@ -968,7 +968,7 @@ impl CppReverseBrokerFixture {
                 super::test_helpers::toml_string(&certs.ca_cert.display().to_string()),
             );
             let daemon_transport = format!(
-                "daemon_id = {daemon_id}\nreverse_transport = tls\nreverse_tls_cert_pem = {}\nreverse_tls_key_pem = {}\nreverse_tls_ca_pem = {}\nreverse_tls_server_name = {server_name}\n{}",
+                "daemon_id = {daemon_id}\nreverse_transport = tls\nreverse_tls_cert_pem = {}\nreverse_tls_key_pem = {}\nreverse_tls_ca_pem = {}\nreverse_tls_server_name = {server_name}\nreverse_tls_verify_server_name = true\n{}",
                 cpp_config_path(&certs.daemon_cert),
                 cpp_config_path(&certs.daemon_key),
                 cpp_config_path(&certs.ca_cert),

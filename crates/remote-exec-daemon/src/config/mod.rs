@@ -150,6 +150,9 @@ pub struct ReverseClientTlsConfig {
     /// Optional endpoint constraint; omission uses CA and certificate identity only.
     #[serde(default)]
     pub server_name: String,
+    /// Whether server_name is used for SNI and must match the broker certificate.
+    #[serde(default)]
+    pub verify_server_name: bool,
     #[serde(default)]
     pub pinned_server_cert_pem: Option<PathBuf>,
 }
@@ -319,6 +322,16 @@ impl DaemonConfig {
                     reverse.transport != DaemonTransport::Http || reverse.tls.is_none(),
                     "reverse.tls requires reverse.transport = \"tls\""
                 );
+                if let Some(tls) = &reverse.tls {
+                    anyhow::ensure!(
+                        !tls.verify_server_name || !tls.server_name.is_empty(),
+                        "reverse.tls.server_name is required when reverse.tls.verify_server_name = true"
+                    );
+                    anyhow::ensure!(
+                        tls.verify_server_name || tls.server_name.is_empty(),
+                        "reverse.tls.server_name requires reverse.tls.verify_server_name = true"
+                    );
+                }
             }
         }
         crate::tls::validate_config(self)?;

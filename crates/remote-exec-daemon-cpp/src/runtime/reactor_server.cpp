@@ -396,7 +396,9 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
                 stream = make_tls_client_stream(
                     std::move(socket),
                     server->tls_client_context_,
-                    server->config_.reverse_tls_server_name
+                    server->config_.reverse_tls_verify_server_name
+                        ? server->config_.reverse_tls_server_name
+                        : std::string()
                 );
             } else {
                 stream = make_socket_stream(std::move(socket));

@@ -249,9 +249,10 @@ the protocol Hello even when `allowed_brokers` is omitted. CN is descriptive.
 
 In reverse mode, `reverse_route` selects the broker static target and defaults to
 `target`; it can differ from the advertised daemon name and certificate CN.
-Omit `reverse_tls_server_name` for CA and UUID validation alone, or set it to
-add DNS/IP SAN matching. `reverse_tls_pinned_server_cert_pem` adds an exact leaf
-pin while retaining CA and UUID checks. For wolfSSL builds with a fixed-size TLS 1.3
+`reverse_tls_verify_server_name` enables DNS/IP SAN matching for the configured
+`reverse_tls_server_name`; it defaults to false. Without it, TLS uses CA and UUID
+validation alone. `reverse_tls_pinned_server_cert_pem` adds an exact leaf pin while
+retaining CA and UUID checks. For wolfSSL builds with a fixed-size TLS 1.3
 ticket nonce, the reverse connection uses TLS 1.2 for interoperability
 with rustls. Check the wolfSSL license for your distribution of the linked
 daemon. The 3.3.3 sources are GPL-2.0-or-later and wolfSSL also offers a

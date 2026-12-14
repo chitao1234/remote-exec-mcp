@@ -771,6 +771,7 @@ int main() {
     write_text(
         reverse_timeouts_path,
         reverse_config_text + "reverse_tls_server_name = localhost\n"
+            + "reverse_tls_verify_server_name = true\n"
     );
     assert_config_rejected_with(reverse_timeouts_path, "require reverse_transport = tls");
     for (const std::string key :
@@ -838,6 +839,7 @@ int main() {
         "reverse_tls_key_pem = daemon.key\n"
         "reverse_tls_ca_pem = ca.pem\n"
         "reverse_tls_server_name = broker.example.com\n"
+        "reverse_tls_verify_server_name = true\n"
         "tls_handshake_timeout_ms = 5678\n"
         "default_workdir = "
             + quote_config_value(default_workdir.string()) + "\n"

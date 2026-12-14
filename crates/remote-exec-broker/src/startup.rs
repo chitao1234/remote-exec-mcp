@@ -605,7 +605,7 @@ mod tests {
                 client_cert_pem: Some("/tmp/broker.pem".into()),
                 client_key_pem: Some("/tmp/broker.key".into()),
                 allow_insecure_http: false,
-                skip_server_name_verification: false,
+                verify_server_name: true,
                 pinned_server_cert_pem: None,
                 expected_daemon_name: None,
                 expected_daemon_id: None,

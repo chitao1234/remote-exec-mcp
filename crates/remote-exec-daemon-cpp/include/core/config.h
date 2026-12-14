@@ -173,6 +173,7 @@ struct DaemonConfig {
     bool allow_exec = true;
     bool allow_apply_patch = true;
     bool reverse_allow_insecure_http = false;
+    bool reverse_tls_verify_server_name = false;
     bool sandbox_configured = false;
     // Decode and re-encode file tool and patch targets using a detected
     // encoding instead of requiring UTF-8. Off by default.

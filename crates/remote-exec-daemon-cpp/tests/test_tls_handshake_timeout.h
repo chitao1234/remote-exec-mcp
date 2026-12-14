@@ -331,6 +331,7 @@ inline void reverse_handshake_timeout_retries() {
     config.reverse_broker_host = "127.0.0.1";
     config.reverse_broker_port = port;
     config.reverse_tls_server_name = "localhost";
+    config.reverse_tls_verify_server_name = true;
     config.reverse_route = "separate-route";
     config.reverse_tls_cert_pem = config.tls_cert_pem;
     config.reverse_tls_key_pem = config.tls_key_pem;

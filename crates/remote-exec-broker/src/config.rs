@@ -351,8 +351,8 @@ pub struct TargetConfig {
     pub client_key_pem: Option<PathBuf>,
     #[serde(default)]
     pub allow_insecure_http: bool,
-    #[serde(default)]
-    pub skip_server_name_verification: bool,
+    #[serde(default = "default_verify_server_name")]
+    pub verify_server_name: bool,
     #[serde(default)]
     pub pinned_server_cert_pem: Option<PathBuf>,
     pub expected_daemon_name: Option<String>,
@@ -471,10 +471,6 @@ impl TargetConfig {
                 self.alternative_addresses.is_empty(),
                 "target `{name}` uses reverse mode; configure alternative_addresses in the daemon reverse settings"
             );
-            anyhow::ensure!(
-                !self.skip_server_name_verification,
-                "target `{name}` cannot set skip_server_name_verification in reverse mode"
-            );
             return Ok(());
         }
 
@@ -530,8 +526,8 @@ impl TargetConfig {
             "target `{name}` uses http://; http:// targets require allow_insecure_http = true"
         );
         anyhow::ensure!(
-            !self.skip_server_name_verification,
-            "target `{name}` cannot set skip_server_name_verification for http:// targets"
+            self.verify_server_name,
+            "target `{name}` cannot disable verify_server_name for http:// targets"
         );
         anyhow::ensure!(
             self.pinned_server_cert_pem.is_none(),
@@ -955,6 +951,10 @@ fn default_allow_login_shell() -> bool {
 }
 
 fn default_enable_transfer_compression() -> bool {
+    true
+}
+
+fn default_verify_server_name() -> bool {
     true
 }
 

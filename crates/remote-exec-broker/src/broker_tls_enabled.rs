@@ -85,7 +85,7 @@ pub(crate) async fn build_daemon_tls_connector(
 
     let verifier = Arc::new(PinnedServerCertificateVerifier::new(
         roots,
-        config.skip_server_name_verification,
+        config.verify_server_name,
         pinned.unwrap_or_default(),
         config.expected_daemon_id.clone(),
     )?);
@@ -122,14 +122,14 @@ impl std::fmt::Debug for PinnedServerCertificateVerifier {
 impl PinnedServerCertificateVerifier {
     fn new(
         roots: RootCertStore,
-        skip_server_name_verification: bool,
+        verify_server_name: bool,
         pinned_leaf_certs: Vec<Vec<u8>>,
         expected_daemon_id: Option<String>,
     ) -> anyhow::Result<Self> {
         let provider = rustls::crypto::CryptoProvider::get_default()
             .context("failed to load rustls crypto provider")?;
         let signature_algorithms = provider.signature_verification_algorithms;
-        let mode = if skip_server_name_verification {
+        let mode = if !verify_server_name {
             NameVerificationMode::IgnoreName {
                 roots: Arc::new(roots),
             }
@@ -284,7 +284,7 @@ mod tests {
             (false, Some("00000000-0000-4000-8000-0000000000a1")),
             (true, Some("00000000-0000-4000-8000-0000000000a1")),
         ] {
-            config.skip_server_name_verification = skip_name;
+            config.verify_server_name = !skip_name;
             config.expected_daemon_id = principal.map(str::to_owned);
             config.pinned_server_cert_pem = Some(empty.clone());
             let Err(error) = build_daemon_tls_connector(

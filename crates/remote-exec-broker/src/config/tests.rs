@@ -737,7 +737,7 @@ expected_daemon_name = "builder-xp"
 }
 
 #[tokio::test]
-async fn load_rejects_server_name_skip_for_http_target() {
+async fn load_rejects_disabled_server_name_verification_for_http_target() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("broker.toml");
     tokio::fs::write(
@@ -745,7 +745,7 @@ async fn load_rejects_server_name_skip_for_http_target() {
         r#"[targets.builder-xp]
 base_url = "http://127.0.0.1:8181"
 allow_insecure_http = true
-skip_server_name_verification = true
+verify_server_name = false
 expected_daemon_name = "builder-xp"
 "#,
     )
@@ -755,7 +755,7 @@ expected_daemon_name = "builder-xp"
     let err = BrokerConfig::load(&config_path).await.unwrap_err();
     assert!(
         err.to_string()
-            .contains("cannot set skip_server_name_verification"),
+            .contains("cannot disable verify_server_name"),
         "unexpected error: {err}"
     );
 }

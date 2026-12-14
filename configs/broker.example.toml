@@ -48,8 +48,8 @@
 # expected_daemon_name checks only the daemon's advertised display name.
 # alternative_addresses are tried in order with the same transport/TLS settings.
 # pinned_server_cert_pem adds exact leaf pins (one or more PEM certificates).
-# skip_server_name_verification skips URL-host matching but still checks
-# CA/expiry and the certificate UUID. With no ID or pin it accepts any daemon
+# verify_server_name controls URL-host matching. CA/expiry and the certificate
+# UUID remain checked when it is false. With no ID or pin it accepts any daemon
 # identity issued by the trusted CA. Plain TCP UUID checks only check claims.
 [targets.builder-a]
 base_url = "https://builder-a.example.com:9443"
@@ -60,7 +60,7 @@ client_key_pem = "/etc/remote-exec/broker.key"
 #expected_daemon_name = "builder-a"
 #alternative_addresses = ["https://builder-a-vpn.example.com:9443", "https://192.0.2.10:9443"]
 #pinned_server_cert_pem = "/etc/remote-exec/pins/builder-a.pem"
-#skip_server_name_verification = false
+#verify_server_name = true
 
 # Target timeouts. connect_ms bounds dialing; startup_probe_ms bounds initial
 # metadata setup. request_ms bounds ordinary RPCs, including connection wait.

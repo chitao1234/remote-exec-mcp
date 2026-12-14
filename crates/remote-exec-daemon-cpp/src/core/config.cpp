@@ -308,6 +308,8 @@ static void read_reverse_tls_config(const ConfigValues& values, DaemonConfig* co
     config->reverse_tls_key_pem = read_optional_string(values, "reverse_tls_key_pem", "");
     config->reverse_tls_ca_pem = read_optional_string(values, "reverse_tls_ca_pem", "");
     config->reverse_tls_server_name = read_optional_string(values, "reverse_tls_server_name", "");
+    config->reverse_tls_verify_server_name =
+        read_optional_bool(values, "reverse_tls_verify_server_name", false);
     config->reverse_tls_pinned_server_cert_pem =
         read_optional_string(values, "reverse_tls_pinned_server_cert_pem", "");
     if (config->reverse_transport == Transport::Tls) {
@@ -322,8 +324,19 @@ static void read_reverse_tls_config(const ConfigValues& values, DaemonConfig* co
         if (config->tls_handshake_timeout_ms == 0UL) {
             throw std::runtime_error("tls_handshake_timeout_ms must be greater than zero");
         }
+        if (config->reverse_tls_verify_server_name && config->reverse_tls_server_name.empty()) {
+            throw std::runtime_error(
+                "reverse_tls_server_name is required when reverse_tls_verify_server_name is true"
+            );
+        }
+        if (!config->reverse_tls_verify_server_name && !config->reverse_tls_server_name.empty()) {
+            throw std::runtime_error(
+                "reverse_tls_server_name requires reverse_tls_verify_server_name = true"
+            );
+        }
     } else if (!config->reverse_tls_cert_pem.empty() || !config->reverse_tls_key_pem.empty()
                || !config->reverse_tls_ca_pem.empty() || !config->reverse_tls_server_name.empty()
+               || config->reverse_tls_verify_server_name
                || !config->reverse_tls_pinned_server_cert_pem.empty()) {
         throw std::runtime_error(
             "reverse TLS certificate settings require reverse_transport = tls"

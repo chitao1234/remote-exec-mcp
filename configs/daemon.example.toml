@@ -175,8 +175,9 @@ ca_pem = "/etc/remote-exec/ca.pem"
 # --- Reverse connection settings ---
 # Requires connection_mode="reverse" above; the listener [tls] section is unused.
 # The broker needs a [reverse] listener and a target with base_url="reverse://".
-# Addresses are tried in order. An optional server_name checks the broker DNS/IP SAN.
-# Without server_name, TLS authenticates the CA-signed broker UUID without endpoint matching.
+# Addresses are tried in order. verify_server_name controls broker DNS/IP SAN
+# matching. It defaults to false for reverse mode, so an omitted server_name
+# authenticates the CA-signed broker UUID without endpoint matching.
 # For plain TCP, set transport="http" and allow_insecure_http=true, and omit
 # [reverse.tls]. Plain TCP does not authenticate peers.
 #[reverse]
@@ -197,4 +198,5 @@ ca_pem = "/etc/remote-exec/ca.pem"
 #key_pem = "/etc/remote-exec/daemons/builder-a.key"
 #ca_pem = "/etc/remote-exec/ca.pem"
 #server_name = "broker.example.com"
+#verify_server_name = true
 #pinned_server_cert_pem = "/etc/remote-exec/pins/broker.pem"
