@@ -2128,6 +2128,9 @@ async fn reconnect_queue_does_not_stall_other_forwards_on_the_same_listen_link()
                     if let Ok(stream) = tokio::net::TcpStream::connect(&down_listen).await {
                         streams.push(stream);
                     }
+                    // Keep the mux link's shared preface dispatcher clear so
+                    // this only congests the reconnecting forward's queue.
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
                 streams
             })
