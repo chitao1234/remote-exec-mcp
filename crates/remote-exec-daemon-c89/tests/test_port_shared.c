@@ -5,6 +5,8 @@
 
 #include "rex/rex_mutex.h"
 #include "rex/rex_platform.h"
+#include "rex/rex_random.h"
+#include "rex/rex_random_test.h"
 #include "rex/rex_runtime.h"
 #include "rex/rex_time_raw.h"
 #include "test_port_shared.h"
@@ -578,9 +580,45 @@ static void test_capture_space_wakeup(void)
     }
 }
 
+static void test_random_bytes(void)
+{
+    rex_u8 first[80];
+    rex_u8 second[80];
+    rex_error error;
+    rex_bool different;
+    rex_size index;
+
+    rex_error_clear(&error);
+    CHECK(rex_random_bytes(NULL, 0U, &error) == REX_OK);
+    CHECK(rex_random_bytes(NULL, 1U, &error) == REX_ERR_INVALID);
+    CHECK(error.code == REX_ERR_INVALID && error.message[0] != '\0');
+    memset(first, 0, sizeof(first));
+    CHECK(rex_random_bytes(first, sizeof(first), &error) == REX_OK);
+    different = REX_FALSE;
+    for (index = 1U; index < sizeof(first); ++index) {
+        if (first[index] != first[0]) {
+            different = REX_TRUE;
+            break;
+        }
+    }
+    CHECK(different);
+    memset(second, 0, sizeof(second));
+    CHECK(rex_random_bytes(second, sizeof(second), &error) == REX_OK);
+    CHECK(memcmp(first, second, sizeof(first)) != 0);
+#if defined(REX_PORT_TEST)
+    rex_random_test_fail(1);
+    rex_error_clear(&error);
+    CHECK(rex_random_bytes(first, sizeof(first), &error) == REX_ERR_IO);
+    CHECK(error.code == REX_ERR_IO && error.message[0] != '\0');
+    rex_random_test_fail(0);
+    CHECK(rex_random_bytes(first, sizeof(first), &error) == REX_OK);
+#endif
+}
+
 int rex_test_port_shared_run(void)
 {
     failures = 0;
+    test_random_bytes();
     test_capture_close_and_exit();
     test_source_writable_timeout_and_clamp();
     test_loop_owner_guard();

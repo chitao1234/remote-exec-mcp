@@ -1,3 +1,4 @@
+#include "rex/rex_random.h"
 #include "rex/rex_runtime.h"
 #include "rex/rex_time_raw.h"
 #include "rex/rex_time_test.h"
@@ -219,4 +220,26 @@ void rex_proc_release_retired(rex_proc *proc)
 void rex_proc_release(rex_proc *proc)
 {
     REX_UNUSED(proc);
+}
+
+static rex_u32 fake_random_state = 0x9e3779b9U;
+
+rex_result rex_random_bytes(void *out, rex_size length, rex_error *err)
+{
+    rex_u8 *bytes = (rex_u8 *)out;
+
+    if (length == 0U)
+        return REX_OK;
+    if (out == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "random output buffer is null");
+        return REX_ERR_INVALID;
+    }
+    while (length != 0U) {
+        fake_random_state ^= fake_random_state << 13U;
+        fake_random_state ^= fake_random_state >> 17U;
+        fake_random_state ^= fake_random_state << 5U;
+        *bytes++ = (rex_u8)fake_random_state;
+        --length;
+    }
+    return REX_OK;
 }

@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "rex/rex_buf.h"
+#include "rex/rex_random.h"
 #include "rex/rex_text.h"
 #include "rex/rex_time_raw.h"
 #include "reverse_internal.h"
@@ -176,11 +177,15 @@ void detach_session(daemon_state *daemon, exec_session *session)
 
 exec_session *create_session(daemon_state *daemon, rex_u32 stream_id, rex_error *err)
 {
+    static const char hex[] = "0123456789abcdef";
     rex_core *core = daemon->core;
     exec_session *session;
+    rex_u8 random[24];
     rex_time now;
-    unsigned long counter;
     rex_text text;
+    rex_result result;
+    rex_u64 token;
+    rex_size index;
 
     if (session_count(&daemon->exec) >= daemon->exec.max_open_sessions) {
         rex_error_set(err, REX_ERR_CLOSED, "exec session limit reached");
@@ -191,12 +196,35 @@ exec_session *create_session(daemon_state *daemon, rex_u32 stream_id, rex_error 
         rex_error_set(err, REX_ERR_NOMEM, "exec session allocation failed");
         return NULL;
     }
-    counter = ++daemon->session_counter;
+    result = rex_random_bytes(random, sizeof(random), err);
+    if (result != REX_OK) {
+        free(session);
+        return NULL;
+    }
+    token = 0U;
+    for (index = 16U; index < 24U; ++index)
+        token = (token << 8U) | (rex_u64)random[index];
+    if (token == 0U)
+        token = 1U;
+    rex_text_init(&text, session->id, sizeof(session->id));
+    if (!rex_text_append(&text, "sess_")) {
+        rex_error_set(err, REX_ERR_INTERNAL, "exec session ID formatting failed");
+        free(session);
+        return NULL;
+    }
+    for (index = 0U; index < 16U; ++index) {
+        rex_u8 value = random[index];
+
+        if (!rex_text_append_char(&text, hex[value >> 4U])
+            || !rex_text_append_char(&text, hex[value & 0x0FU])) {
+            rex_error_set(err, REX_ERR_INTERNAL, "exec session ID formatting failed");
+            free(session);
+            return NULL;
+        }
+    }
     now = rex_time_now();
     reverse_exec_state_init(&session->state, stream_id);
-    session->token = rex_time_ms(now) * 1000U + (counter % 1000U);
-    if (session->token == 0U)
-        session->token = 1U;
+    session->token = token;
     if (rex_source_open(
             &session->source,
             core->loop,
@@ -211,15 +239,6 @@ exec_session *create_session(daemon_state *daemon, rex_u32 stream_id, rex_error 
         return NULL;
     }
     session->started = now;
-    rex_text_init(&text, session->id, sizeof(session->id));
-    if (!rex_text_append(&text, "c89s")
-        || !rex_text_append_ulong_padded(&text, (unsigned long)(rex_time_ms(now) % 10000000U), 7U)
-        || !rex_text_append_ulong_padded(&text, counter, 8U)) {
-        rex_error_set(err, REX_ERR_INTERNAL, "exec session ID formatting failed");
-        rex_source_release(session->source);
-        free(session);
-        return NULL;
-    }
     session->next = daemon->exec.sessions;
     daemon->exec.sessions = session;
     log_session_event(daemon, REX_LOG_DEBUG, "session created", session);

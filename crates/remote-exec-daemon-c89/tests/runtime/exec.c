@@ -1080,7 +1080,24 @@ static void test_shutdown_releases_source_ownership(void)
     fixture_close(&fixture);
 }
 
+static void test_session_id_format(void)
+{
+    static const char hex[] = "0123456789abcdef";
+    runtime_fixture fixture;
+    exec_session *session;
+    rex_size index;
+
+    fixture_open(&fixture);
+    session = fixture_session(&fixture);
+    CHECK(strncmp(session->id, "sess_", 5U) == 0);
+    CHECK(strlen(session->id) == 37U);
+    for (index = 5U; index < 37U; ++index)
+        CHECK(strchr(hex, session->id[index]) != NULL);
+    fixture_close(&fixture);
+}
+
 static const test_case cases[] = {
+    {"exec.session_id_format", test_session_id_format},
     {"exec.capture_event_order", test_capture_event_order},
     {"exec.abandoned_source_late_events", test_abandoned_source_late_events},
     {"exec.cleanup_survives_detach", test_cleanup_survives_detach},

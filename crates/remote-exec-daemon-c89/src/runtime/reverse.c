@@ -12,6 +12,7 @@
 #include "rex/rex_buf.h"
 #include "rex/rex_envelope.h"
 #include "rex/rex_net.h"
+#include "rex/rex_random.h"
 #include "rex/rex_runtime.h"
 #include "rex/rex_text.h"
 #include "rex/rex_time_raw.h"
@@ -70,29 +71,31 @@ static void fill_hostname(daemon_state *daemon)
 #endif
 }
 
-static void make_instance(daemon_state *daemon)
+static rex_result make_instance(daemon_state *daemon, rex_error *err)
 {
     static const char hex[] = "0123456789abcdef";
-    static unsigned long counter;
-    unsigned long seed;
     unsigned index;
     rex_text text;
+    rex_result result;
 
-    ++counter;
-    seed = (unsigned long)rex_time_ms(rex_time_now()) + counter * 2654435761UL;
-    for (index = 0U; index < 16U; ++index) {
-        seed = seed * 1103515245UL + 12345UL;
-        daemon->instance_id.value[index] = (rex_u8)((seed >> 16U) & 0xFFU);
-    }
+    result = rex_random_bytes(daemon->instance_id.value, 16U, err);
+    if (result != REX_OK)
+        return result;
     rex_text_init(&text, daemon->instance_text, sizeof(daemon->instance_text));
-    if (!rex_text_append(&text, "inst_"))
-        daemon->instance_text[0] = '\0';
+    if (!rex_text_append(&text, "inst_")) {
+        rex_error_set(err, REX_ERR_INTERNAL, "instance ID formatting failed");
+        return REX_ERR_INTERNAL;
+    }
     for (index = 0U; index < 16U; ++index) {
         rex_u8 value = daemon->instance_id.value[index];
+
         if (!rex_text_append_char(&text, hex[value >> 4U])
-            || !rex_text_append_char(&text, hex[value & 0x0FU]))
-            daemon->instance_text[0] = '\0';
+            || !rex_text_append_char(&text, hex[value & 0x0FU])) {
+            rex_error_set(err, REX_ERR_INTERNAL, "instance ID formatting failed");
+            return REX_ERR_INTERNAL;
+        }
     }
+    return REX_OK;
 }
 
 /* A lost output stream detaches only its delivery owner. The source and
@@ -315,7 +318,11 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
     if (result != REX_OK)
         return result;
     fill_hostname(&daemon);
-    make_instance(&daemon);
+    result = make_instance(&daemon, err);
+    if (result != REX_OK) {
+        reverse_exec_runtime_shutdown(&daemon);
+        return result;
+    }
     reverse_link_init(&link);
     reverse_startup_init(&startup);
 
@@ -518,7 +525,11 @@ static rex_result run_direct(rex_core *core, rex_error *err)
     if (result != REX_OK)
         return result;
     fill_hostname(&daemon);
-    make_instance(&daemon);
+    result = make_instance(&daemon, err);
+    if (result != REX_OK) {
+        reverse_exec_runtime_shutdown(&daemon);
+        return result;
+    }
     reverse_link_init(&links[0]);
     reverse_link_init(&links[1]);
 

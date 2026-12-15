@@ -755,7 +755,28 @@ static void test_backoff_and_stop_mapping(void)
     CHECK(core.stop_reason == REX_STOP_NONE);
 }
 
+static void test_connection_id_format(void)
+{
+    runtime_fixture fixture;
+    rex_error error;
+    rex_size index;
+    char first[17];
+
+    fixture_open(&fixture);
+    rex_error_clear(&error);
+    CHECK(reverse_link_make_connection(&fixture.daemon, &fixture.link, &error) == REX_OK);
+    CHECK(strncmp(fixture.link.connection, "c89-conn-", 9U) == 0);
+    CHECK(strlen(fixture.link.connection) == 16U);
+    for (index = 9U; index < 16U; ++index)
+        CHECK(fixture.link.connection[index] >= '0' && fixture.link.connection[index] <= '9');
+    memcpy(first, fixture.link.connection, sizeof(first));
+    CHECK(reverse_link_make_connection(&fixture.daemon, &fixture.link, &error) == REX_OK);
+    CHECK(strcmp(first, fixture.link.connection) != 0);
+    fixture_close(&fixture);
+}
+
 static const test_case cases[] = {
+    {"link.connection_id_format", test_connection_id_format},
     {"link.reverse_control_rejections", test_reverse_control_rejections},
     {"link.activate_rejections", test_activate_rejections},
     {"link.activate_reply_backpressure", test_activate_reply_backpressure},

@@ -185,7 +185,12 @@ static rex_result start_attempt(
     rex_result result;
 
     startup->retry_at = rex_time_from_ms(0U);
-    reverse_link_make_connection(daemon, link);
+    result = reverse_link_make_connection(daemon, link, err);
+    if (result != REX_OK) {
+        startup_fail(startup, result, err != NULL ? err->message : NULL);
+        step->action = STARTUP_STEP_FAILED;
+        return REX_OK;
+    }
     log_connecting(daemon);
     result = rex_net_connect_begin(
         daemon->core->config.reverse_broker_host,

@@ -62,9 +62,10 @@ FS_SRCS = src/port/posix/fs_posix.c
 NET_SRCS = src/net/net_posix.c
 STOP_SRCS = src/port/posix/stop_posix.c
 TIME_SRCS = src/port/posix/time_posix.c
+RAND_SRCS = src/port/posix/random_posix.c
 NATIVE_SRCS = src/port/posix/native_posix.c
 PORT_SRCS = src/port/posix/process_posix.c src/port/posix/loop_posix.c \
-	src/port/posix/platform_posix.c $(TIME_SRCS) \
+	src/port/posix/platform_posix.c $(TIME_SRCS) $(RAND_SRCS) \
 	$(NATIVE_SRCS) src/core/mutex_posix.c $(STOP_SRCS)
 ENC_SRCS =
 PEER_PROFILE = port-test
@@ -95,10 +96,11 @@ FS_SRCS = src/port/os2/fs_os2.c
 NET_SRCS = src/net/net_os2.c
 STOP_SRCS = src/port/os2/stop_os2.c
 TIME_SRCS = src/port/os2/time_os2.c
+RAND_SRCS = src/port/os2/random_os2.c
 NATIVE_SRCS = src/port/os2/native_os2.c
 PORT_SRCS = src/port/os2/process_os2.c src/port/os2/helper_os2.c \
 	src/port/os2/loop_os2.c src/port/os2/pipe_os2.c \
-	src/port/os2/platform_os2.c $(TIME_SRCS) \
+	src/port/os2/platform_os2.c $(TIME_SRCS) $(RAND_SRCS) \
 	$(NATIVE_SRCS) src/core/mutex_os2.c $(STOP_SRCS)
 ENC_SRCS = src/port/os2/encoding_os2.c
 PEER_PROFILE = os2-test

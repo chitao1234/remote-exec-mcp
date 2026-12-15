@@ -1,4 +1,5 @@
 #include "runtime_backend.h"
+#include "rex/rex_random.h"
 #include "rex/rex_time_raw.h"
 
 #include <assert.h>
@@ -21,12 +22,14 @@ struct rex_proc {
 runtime_test_state runtime_test;
 static rex_proc *processes;
 static rex_time test_now;
+static rex_u32 runtime_random_state;
 
 void runtime_test_begin(void)
 {
     assert(processes == NULL);
     memset(&runtime_test, 0, sizeof(runtime_test));
     test_now = rex_time_from_ms(1U);
+    runtime_random_state = 0x9e3779b9U;
     rex_stop_reset();
 }
 
@@ -208,4 +211,24 @@ void rex_proc_release_retired(rex_proc *proc)
 {
     ++runtime_test.retired;
     rex_proc_release(proc);
+}
+
+rex_result rex_random_bytes(void *out, rex_size length, rex_error *err)
+{
+    rex_u8 *bytes = (rex_u8 *)out;
+
+    if (length == 0U)
+        return REX_OK;
+    if (out == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "random output buffer is null");
+        return REX_ERR_INVALID;
+    }
+    while (length != 0U) {
+        runtime_random_state ^= runtime_random_state << 13U;
+        runtime_random_state ^= runtime_random_state >> 17U;
+        runtime_random_state ^= runtime_random_state << 5U;
+        *bytes++ = (rex_u8)runtime_random_state;
+        --length;
+    }
+    return REX_OK;
 }

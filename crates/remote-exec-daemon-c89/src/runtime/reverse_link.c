@@ -7,6 +7,7 @@
 #include "rex/rex_buf.h"
 #include "rex/rex_build_version.h"
 #include "rex/rex_envelope.h"
+#include "rex/rex_random.h"
 #include "rex/rex_runtime.h"
 #include "rex/rex_text.h"
 #include "rex/rex_time_raw.h"
@@ -58,19 +59,27 @@ static rex_bool str_equal(rex_str value, const char *expected)
     return value.len == length && (length == 0U || memcmp(value.data, expected, length) == 0);
 }
 
-void reverse_link_make_connection(daemon_state *daemon, link_state *link)
+rex_result reverse_link_make_connection(daemon_state *daemon, link_state *link, rex_error *err)
 {
-    static unsigned long counter;
-    unsigned long seed;
+    rex_u8 bytes[4];
+    rex_u32 value;
     rex_text text;
+    rex_result result;
 
     REX_UNUSED(daemon);
-    ++counter;
-    seed = (unsigned long)rex_time_ms(rex_time_now()) + counter;
+    link->connection[0] = '\0';
+    result = rex_random_bytes(bytes, sizeof(bytes), err);
+    if (result != REX_OK)
+        return result;
+    value = ((rex_u32)bytes[0] << 24U) | ((rex_u32)bytes[1] << 16U) | ((rex_u32)bytes[2] << 8U)
+            | (rex_u32)bytes[3];
     rex_text_init(&text, link->connection, sizeof(link->connection));
     if (!rex_text_append(&text, "c89-conn-")
-        || !rex_text_append_ulong_padded(&text, (seed ^ 0x5A5AUL) % 10000000UL, 7U))
-        link->connection[0] = '\0';
+        || !rex_text_append_ulong_padded(&text, (unsigned long)(value % 10000000U), 7U)) {
+        rex_error_set(err, REX_ERR_INTERNAL, "connection ID formatting failed");
+        return REX_ERR_INTERNAL;
+    }
+    return REX_OK;
 }
 
 exec_stream *find_stream(link_state *link, rex_u32 id)
@@ -1355,8 +1364,19 @@ rex_bool reverse_link_setup_candidate(
     rex_error *err
 )
 {
+    rex_result result;
+
     reverse_link_init(slot);
-    reverse_link_make_connection(daemon, slot);
+    result = reverse_link_make_connection(daemon, slot, err);
+    if (result != REX_OK) {
+        rex_log_line line;
+
+        rex_log_begin(&line, REX_LOG_WARN, "direct", "candidate setup failed");
+        rex_log_str(&line, "message", (err != NULL) ? err->message : "");
+        rex_log_flush(&line);
+        reverse_link_teardown(slot);
+        return REX_FALSE;
+    }
     reverse_transport_set_net(slot, net);
     slot->handshake_deadline = rex_time_add(now, rex_duration_ms(REVERSE_HANDSHAKE_TIMEOUT_MS));
     slot->mux = rex_yamux_create(REX_YAMUX_MODE_SERVER, NULL, err);

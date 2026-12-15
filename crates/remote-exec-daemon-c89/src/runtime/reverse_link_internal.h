@@ -97,7 +97,7 @@ rex_result reverse_link_finish_stream_error(
     rex_error *err
 );
 
-void reverse_link_make_connection(daemon_state *daemon, link_state *link);
+rex_result reverse_link_make_connection(daemon_state *daemon, link_state *link, rex_error *err);
 void reverse_link_init(link_state *link);
 void reverse_link_teardown(link_state *link);
 void reverse_link_disconnect(daemon_state *daemon, link_state *link);

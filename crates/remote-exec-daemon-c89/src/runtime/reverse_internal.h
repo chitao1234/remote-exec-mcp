@@ -116,7 +116,7 @@ struct exec_session {
     rex_proc *proc;
     rex_time started;
     char owner_broker_id[64];
-    char id[32];
+    char id[40];
     rex_source *source;
     reverse_exec_state state;
 };
@@ -181,7 +181,6 @@ typedef struct {
     char instance_text[40];
     char hostname[64];
     rex_wire_InstanceId instance_id;
-    unsigned long session_counter;
     exec_broker_state exec;
     reverse_link_registry links;
 } daemon_state;
