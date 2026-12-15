@@ -62,32 +62,26 @@ where
     let local_addr = listener.local_addr()?;
     tracing::info!(listen = %local_addr, "daemon tls listener bound");
     let tls = TlsAcceptor::from(Arc::new(server_config(daemon_config.as_ref()).await?));
-    let require_principal = daemon_config.allowed_brokers.is_some();
     let accept_stream: AcceptStream = Arc::new(move |stream| {
         let tls = tls.clone();
         Box::pin(async move {
             match tls.accept(stream).await {
                 Ok(stream) => {
-                    let authenticated_broker_id = if require_principal {
-                        let certificate = stream
-                            .get_ref()
-                            .1
-                            .peer_certificates()
-                            .and_then(|certificates| certificates.first())
-                            .ok_or_else(|| {
-                                anyhow::anyhow!("TLS client did not present a certificate")
-                            })?;
-                        Some(remote_exec_pki::required_principal_id(
-                            certificate.as_ref(),
-                            remote_exec_pki::Principal::Broker(String::new()),
-                            "client",
-                        )?)
-                    } else {
-                        None
-                    };
+                    let certificate = stream
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|certificates| certificates.first())
+                        .context("TLS client did not present a certificate")?;
+                    let peer_id = remote_exec_pki::required_principal_id(
+                        certificate.as_ref(),
+                        remote_exec_pki::Principal::Broker(String::new()),
+                        "client",
+                    )?;
                     Ok(Some(AcceptedConnection {
                         stream: Box::new(stream) as AcceptedStream,
-                        authenticated_broker_id,
+                        authentication:
+                            remote_exec_proto::identity::PeerAuthentication::MutualTls { peer_id },
                         shutdown: tokio_util::sync::CancellationToken::new(),
                         handshake_deadline: tokio::time::Instant::now(),
                     }))
@@ -122,6 +116,7 @@ async fn server_config(daemon_config: &DaemonConfig) -> anyhow::Result<ServerCon
     )?;
     let certs = load_certs(&cert_pem)?;
     let key = load_key(&key_pem)?;
+    verify_local_daemon_identity(&certs, daemon_config.daemon_id.as_deref())?;
     let client_roots = Arc::new(load_roots(&ca_pem)?);
     let inner = WebPkiClientVerifier::builder(client_roots).build()?;
     let verifier = if let Some(pinned_client_cert_pem) = &tls.pinned_client_cert_pem {
@@ -133,14 +128,10 @@ async fn server_config(daemon_config: &DaemonConfig) -> anyhow::Result<ServerCon
     } else {
         inner
     };
-    let verifier = if let Some(allowed_brokers) = &daemon_config.allowed_brokers {
-        Arc::new(PrincipalClientCertificateVerifier::new(
-            verifier,
-            allowed_brokers.clone(),
-        )) as Arc<dyn ClientCertVerifier>
-    } else {
-        verifier
-    };
+    let verifier = Arc::new(PrincipalClientCertificateVerifier::new(
+        verifier,
+        daemon_config.allowed_brokers.clone().unwrap_or_default(),
+    )) as Arc<dyn ClientCertVerifier>;
 
     Ok(ServerConfig::builder()
         .with_client_cert_verifier(verifier)
@@ -189,10 +180,11 @@ impl ClientCertVerifier for PrincipalClientCertificateVerifier {
             "client",
         )
         .map_err(|error| rustls::Error::General(error.to_string()))?;
-        if !self
-            .allowed_brokers
-            .iter()
-            .any(|allowed| allowed == &broker_id)
+        if !self.allowed_brokers.is_empty()
+            && !self
+                .allowed_brokers
+                .iter()
+                .any(|allowed| allowed == &broker_id)
         {
             return Err(rustls::Error::General(
                 "client certificate broker principal is not allowlisted".to_string(),
@@ -303,6 +295,25 @@ impl ClientCertVerifier for PinnedClientCertificateVerifier {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.inner.supported_verify_schemes()
     }
+}
+
+pub(crate) fn verify_local_daemon_identity(
+    certificates: &[CertificateDer<'_>],
+    daemon_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let certificate = certificates
+        .first()
+        .context("daemon certificate chain is empty")?;
+    let actual = remote_exec_pki::required_principal_id(
+        certificate.as_ref(),
+        remote_exec_pki::Principal::Daemon(String::new()),
+        "local daemon",
+    )?;
+    anyhow::ensure!(
+        Some(actual.as_str()) == daemon_id,
+        "local daemon certificate principal `{actual}` does not match configured daemon_id"
+    );
+    Ok(())
 }
 
 pub(crate) fn load_certs(pem_bytes: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
@@ -463,6 +474,7 @@ mod tests {
         std::fs::write(&pin, [&valid[..], &ambiguous[..]].concat()).unwrap();
         let config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
             "target": "builder-a", "default_workdir": temp.path(),
+            "daemon_id": "00000000-0000-4000-8000-0000000000b1",
             "transport": "tls", "allowed_brokers": [broker_id],
             "tls": {
                 "cert_pem": certs.daemon_cert, "key_pem": certs.daemon_key,

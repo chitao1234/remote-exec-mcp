@@ -18,6 +18,7 @@ use remote_exec_mux::{
 use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR, MessageKind};
 use remote_exec_proto::generated::messages::{Rpc, RpcRequest, RpcResponse, TlvMessage};
 use remote_exec_proto::id_tlv::value::{CodecError, Value};
+use remote_exec_proto::identity::PeerAuthentication;
 use remote_exec_proto::message_codec;
 use remote_exec_proto::transfer::{TransferFailure, TransferReply};
 use remote_exec_proto::wire_contract::{
@@ -384,8 +385,15 @@ impl DaemonLink {
             + config.timeouts.connect_timeout()
             + config.timeouts.startup_probe_timeout();
         tokio::time::timeout_at(deadline, async {
-            let io = connect_transport(config, address).await?;
-            let link = Self::connect_io_until(target_name, io, broker_id, deadline).await?;
+            let (io, authentication) = connect_transport(config, address, broker_id).await?;
+            let link = Self::connect_authenticated_io_until(
+                target_name,
+                io,
+                broker_id,
+                deadline,
+                authentication,
+            )
+            .await?;
             link.initialize(target_name, config).await?;
             let link = identity.activate(link).await?;
             Ok(link)
@@ -447,6 +455,23 @@ impl DaemonLink {
         broker_id: &str,
         deadline: tokio::time::Instant,
     ) -> Result<Self, DaemonClientError> {
+        Self::connect_authenticated_io_until(
+            target_name,
+            io,
+            broker_id,
+            deadline,
+            PeerAuthentication::Plaintext,
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_authenticated_io_until(
+        target_name: &str,
+        io: BoxedIo,
+        broker_id: &str,
+        deadline: tokio::time::Instant,
+        authentication: PeerAuthentication,
+    ) -> Result<Self, DaemonClientError> {
         let (handle, mut inbound, _state) = start_client(io, mux_config());
         let mut close_on_cancel = CandidateClose(Some(handle.clone()));
         let forward_routes = Arc::new(Mutex::new(HashMap::new()));
@@ -488,10 +513,7 @@ impl DaemonLink {
         })?;
         let info = &welcome.metadata;
         let checked = (|| -> anyhow::Result<()> {
-            remote_exec_proto::identity::validate_canonical_uuid(
-                &info.daemon_id,
-                "daemon identity",
-            )?;
+            authentication.verify_peer_id(&info.daemon_id)?;
             anyhow::ensure!(
                 info.daemon_id == welcome.daemon_id,
                 "daemon metadata identity differs from Welcome"
@@ -514,6 +536,8 @@ impl DaemonLink {
             Ok(())
         })();
         checked.map_err(DaemonClientError::ConnectionRejected)?;
+        tracing::debug!(target = target_name, daemon_id = %info.daemon_id, ?authentication,
+            "daemon identity admitted");
         handle
             .bind_protocol_minor(welcome.protocol_minor)
             .expect("a newly-created mux handle has no bound protocol minor");
@@ -1433,7 +1457,8 @@ fn transport_error(target_name: &str, error: anyhow::Error) -> DaemonClientError
 async fn connect_transport(
     config: &TargetConfig,
     address: &str,
-) -> Result<BoxedIo, DaemonClientError> {
+    _broker_id: &str,
+) -> Result<(BoxedIo, PeerAuthentication), DaemonClientError> {
     let url = reqwest::Url::parse(address)
         .map_err(|error| transport_error("daemon", anyhow::Error::new(error)))?;
     let host = url
@@ -1472,13 +1497,19 @@ async fn connect_transport(
         .map_err(|error| transport_error("daemon", error.into()))?;
 
     match config.transport_kind() {
-        crate::config::TargetTransportKind::Http => Ok(Box::new(connect) as Box<dyn BoxedIoStream>),
+        crate::config::TargetTransportKind::Http => Ok((
+            Box::new(connect) as Box<dyn BoxedIoStream>,
+            PeerAuthentication::Plaintext,
+        )),
         crate::config::TargetTransportKind::Https => {
             #[cfg(feature = "broker-tls")]
             {
-                let connector = crate::broker_tls::build_daemon_tls_connector(config)
-                    .await
-                    .map_err(|error| transport_error("daemon", error))?;
+                let connector = crate::broker_tls::build_daemon_tls_connector(
+                    config,
+                    &mux_broker_identity(_broker_id),
+                )
+                .await
+                .map_err(|error| transport_error("daemon", error))?;
                 let server_name = rustls::pki_types::ServerName::try_from(host.clone())
                     .with_context(|| format!("invalid TLS server name `{host}`"))
                     .map_err(|error| transport_error("daemon", error))?;
@@ -1506,7 +1537,23 @@ async fn connect_transport(
                         transport_error("daemon", error)
                     }
                 })?;
-                Ok(Box::new(tls) as Box<dyn BoxedIoStream>)
+                let certificate = tls
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|certificates| certificates.first())
+                    .context("TLS daemon did not present a certificate")
+                    .map_err(DaemonClientError::ConnectionRejected)?;
+                let peer_id = remote_exec_pki::required_principal_id(
+                    certificate.as_ref(),
+                    remote_exec_pki::Principal::Daemon(String::new()),
+                    "server",
+                )
+                .map_err(DaemonClientError::ConnectionRejected)?;
+                Ok((
+                    Box::new(tls) as Box<dyn BoxedIoStream>,
+                    PeerAuthentication::MutualTls { peer_id },
+                ))
             }
             #[cfg(not(feature = "broker-tls"))]
             {
@@ -2048,7 +2095,10 @@ mod tests {
         .await
         .unwrap();
         let daemon_id = first.daemon_id().to_owned();
-        assert_eq!(directory.target_for(&daemon_id).as_deref(), Some("first"));
+        assert_eq!(
+            directory.target_for(&daemon_id, None).as_deref(),
+            Some("first")
+        );
         let rejected = DaemonLink::connect_bound(
             "second",
             &config,
@@ -2070,8 +2120,11 @@ mod tests {
         }
         first.ping().await.unwrap();
         first_binding.slot().close_current();
-        assert_eq!(directory.target_for(&daemon_id).as_deref(), Some("first"));
-        assert!(directory.connection(&daemon_id).link.is_none());
+        assert_eq!(
+            directory.target_for(&daemon_id, None).as_deref(),
+            Some("first")
+        );
+        assert!(directory.connection(&daemon_id, None).link.is_none());
         drop(first);
         assert!(
             DaemonLink::connect_bound(
@@ -2132,7 +2185,9 @@ mod tests {
             .is_err()
         );
         first.ping().await.unwrap();
-        let io = connect_transport(&config, &config.base_url).await.unwrap();
+        let (io, _) = connect_transport(&config, &config.base_url, "broker")
+            .await
+            .unwrap();
         let candidate = DaemonLink::connect_io("builder-a", io, "broker")
             .await
             .unwrap();
@@ -2141,6 +2196,55 @@ mod tests {
         drop(first);
         let _ = shutdown.send(());
         server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_different_identity_cannot_replace_an_active_target() {
+        let (first_addr, _first_dir, first_stop, first_server) = spawn_daemon().await;
+        let (second_addr, _second_dir, second_stop, second_server) =
+            spawn_daemon_with_id("daemon-b").await;
+        let binding = crate::daemon_client::DaemonIdentityDirectory::default().target("builder");
+        let first = DaemonLink::connect_bound(
+            "builder",
+            &target_config(first_addr),
+            "broker",
+            &binding,
+            &mut ReconnectLog::new(1),
+        )
+        .await
+        .unwrap();
+        let error = DaemonLink::connect_bound(
+            "builder",
+            &target_config(second_addr),
+            "broker",
+            &binding,
+            &mut ReconnectLog::new(1),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            error.to_string().contains("already has a live daemon"),
+            "{error}"
+        );
+        first.ping().await.unwrap();
+        binding.slot().close_current();
+        let second = DaemonLink::connect_bound(
+            "builder",
+            &target_config(second_addr),
+            "broker",
+            &binding,
+            &mut ReconnectLog::new(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.daemon_id(), test_identity_id("daemon-b"));
+        drop(second);
+        drop(first);
+        let _ = first_stop.send(());
+        let _ = second_stop.send(());
+        first_server.await.unwrap().unwrap();
+        second_server.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -2182,7 +2286,7 @@ mod tests {
         let certs = remote_exec_test_support::certs::write_test_certs_for_spec(
             tempdir.path(),
             &DevInitSpec {
-                broker_id: None,
+                broker_id: Some(test_identity_id("broker-test")),
                 ca_common_name: "remote-exec-ca".to_string(),
                 broker_common_name: "remote-exec-broker".to_string(),
                 daemon_specs: vec![DaemonCertSpec {
@@ -2221,7 +2325,7 @@ mod tests {
             client_key_pem: Some(certs.client_key),
             allow_insecure_http: false,
             reverse_listener: None,
-            skip_server_name_verification: false,
+            verify_server_name: true,
             pinned_server_cert_pem: None,
             expected_daemon_name: Some("builder-a".to_string()),
             expected_daemon_id: Some("00000000-0000-4000-8000-0000000000b1".to_string()),
@@ -2257,7 +2361,7 @@ mod tests {
             client_key_pem: None,
             allow_insecure_http: true,
             reverse_listener: None,
-            skip_server_name_verification: false,
+            verify_server_name: true,
             pinned_server_cert_pem: None,
             expected_daemon_name: Some("builder-a".to_string()),
             expected_daemon_id: None,

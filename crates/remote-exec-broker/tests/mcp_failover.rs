@@ -8,6 +8,38 @@ use support::reverse_rust;
 use support::tunnel_drop_proxy::{TunnelDropProxy, TunnelDropProxyOptions};
 
 #[tokio::test]
+async fn plain_dynamic_reverse_registers_its_public_route_without_a_configured_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut broker =
+        reverse_rust::RustReverseBroker::spawn_dynamic(&dir.path().join("broker"), None, "").await;
+    let initial = broker
+        .call_tool("list_targets", serde_json::json!({}))
+        .await;
+    assert!(!initial.is_error, "{}", initial.text_output());
+    assert!(
+        initial.structured_content["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|target| { target["name"] != "plain-route" })
+    );
+    let mut daemon = reverse_rust::RustReverseDaemon::spawn_for_route(
+        &dir.path().join("daemon"),
+        ("daemon-label", reverse_rust::DAEMON_ID, "plain-route"),
+        broker.addr,
+        &[],
+        None,
+        None,
+        5000,
+    );
+    broker
+        .assert_exec_on("plain-route", "dynamic-plain-ok")
+        .await;
+    daemon.shutdown().await;
+    broker.shutdown().await;
+}
+
+#[tokio::test]
 async fn rust_reverse_tries_next_candidate_after_mux_rejection() {
     let dir = tempfile::tempdir().unwrap();
     let rejecting = support::reverse_peer::RejectingReversePeer::spawn().await;

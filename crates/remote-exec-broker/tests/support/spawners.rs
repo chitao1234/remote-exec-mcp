@@ -29,6 +29,10 @@ pub struct HttpBrokerFixture {
 }
 
 impl HttpBrokerFixture {
+    pub fn finish_stub_exec(&self) {
+        self._stub_state.exec_finished.send_replace(true);
+    }
+
     pub async fn shutdown(mut self) {
         remote_exec_test_support::process::shutdown_child(&mut self._child).await;
     }

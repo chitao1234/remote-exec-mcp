@@ -59,6 +59,240 @@ fn assert_exit_code(output: &std::process::Output, expected: i32) {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_streams_output_and_returns_the_remote_exit_code() {
+    let local = support::spawners::spawn_broker_config_local_only().await;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        run_cli(&[
+            "--broker-config",
+            local.config_path.to_str().unwrap(),
+            "exec",
+            "-S",
+            "local",
+            "-L",
+            "printf 'first'; printf ' last'; exit 7",
+        ]),
+    )
+    .await
+    .expect("stream did not finish");
+    assert_exit_code(&output, 7);
+    assert_eq!(output.stdout, b"first last");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Session sess_"));
+
+    let http = support::spawners::spawn_streamable_http_broker_with_stub_daemon().await;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_remote-exec"))
+        .args([
+            "--broker-url",
+            &http.url,
+            "exec",
+            "-S",
+            DEFAULT_TEST_TARGET,
+            "stub",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut first = [0; 5];
+    let timeout = std::time::Duration::from_secs(15);
+    tokio::time::timeout(timeout, stdout.read_exact(&mut first))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&first, b"ready");
+    assert!(child.try_wait().unwrap().is_none());
+    http.finish_stub_exec();
+    let mut tail = Vec::new();
+    let output = tokio::time::timeout(timeout, async {
+        stdout.read_to_end(&mut tail).await.unwrap();
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .expect("HTTP stream did not finish");
+    assert_exit_code(&output, 0);
+    assert_eq!(tail, b"poll output");
+    http.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_stream_reattaches_and_accepts_a_non_pty_interrupt_line() {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::AsyncBufReadExt;
+
+    let http = support::spawners::spawn_streamable_http_broker_with_stub_daemon().await;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_remote-exec"))
+        .args([
+            "--broker-url",
+            &http.url,
+            "exec",
+            "-S",
+            DEFAULT_TEST_TARGET,
+            "stub",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stderr = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut stdout = child.stdout.take().unwrap();
+    let timeout = Duration::from_secs(10);
+    let session = tokio::time::timeout(timeout, stderr.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let session = session.strip_prefix("Session ").unwrap();
+    let mut first = [0; 5];
+    tokio::time::timeout(timeout, stdout.read_exact(&mut first))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&first, b"ready");
+    // Wait until the broker accepts the stdout acknowledgement before detaching.
+    support::exec_observation::wait_for_session_record_in(
+        http._tempdir.path(),
+        session,
+        |record| record["delivery"]["through_offset"] == 5,
+        "broker did not commit the delivered prefix",
+    )
+    .await;
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id().unwrap() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    assert_eq!(
+        tokio::time::timeout(timeout, child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .code(),
+        Some(130)
+    );
+
+    let output = tokio::time::timeout(
+        timeout,
+        run_cli_with_stdin(
+            &["--broker-url", &http.url, "write-stdin", "-S", session],
+            "ordinary text\r\n^C\r\n",
+        ),
+    )
+    .await
+    .unwrap();
+    assert_exit_code(&output, 0);
+    assert_eq!(output.stdout, b"poll output");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("accepts only"));
+    http.shutdown().await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn cli_stream_pty_forwards_keys_and_size_and_restores_terminal() {
+    use nix::libc;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let fixture = support::spawners::spawn_broker_config_local_only().await;
+    let config = std::fs::read_to_string(&fixture.config_path).unwrap();
+    std::fs::write(
+        &fixture.config_path,
+        config.replace("pty = \"none\"", "pty = \"auto\""),
+    )
+    .unwrap();
+    let (mut master, mut slave) = (-1, -1);
+    let size = libc::winsize {
+        ws_row: 37,
+        ws_col: 91,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &size,
+            )
+        },
+        0
+    );
+    let mut master = tokio::fs::File::from_std(unsafe { std::fs::File::from_raw_fd(master) });
+    let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+    let terminal_flags = || {
+        let mut mode = std::mem::MaybeUninit::<libc::termios>::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), mode.as_mut_ptr()) },
+            0
+        );
+        unsafe { mode.assume_init() }.c_lflag
+    };
+    let original = terminal_flags();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_remote-exec"))
+        .arg("--broker-config").arg(&fixture.config_path)
+        .args(["exec", "-S", "-t", "-L", "local",
+            "stty -echo -icanon -isig; printf ready; dd bs=1 count=2 of=/dev/null 2>/dev/null; stty size; while [ \"$(stty size)\" != '42 101' ]; do sleep 0.01; done; printf resized"])
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut ready = [0; 5];
+    let timeout = Duration::from_secs(10);
+    tokio::time::timeout(timeout, stdout.read_exact(&mut ready))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&ready, b"ready");
+    assert_eq!(
+        terminal_flags() & (libc::ICANON | libc::ECHO | libc::ISIG),
+        0
+    );
+    master.write_all(b"x\x03").await.unwrap();
+    master.flush().await.unwrap();
+    let mut initial_size = [0; 7];
+    tokio::time::timeout(timeout, stdout.read_exact(&mut initial_size))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&initial_size, b"37 91\r\n");
+    let size = libc::winsize {
+        ws_row: 42,
+        ws_col: 101,
+        ..size
+    };
+    assert_eq!(
+        unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+        0
+    );
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id().unwrap() as i32),
+        nix::sys::signal::Signal::SIGWINCH,
+    )
+    .unwrap();
+    let mut tail = String::new();
+    let output = tokio::time::timeout(timeout, async {
+        stdout.read_to_string(&mut tail).await.unwrap();
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .unwrap();
+    assert_exit_code(&output, 0);
+    assert_eq!(tail, "resized");
+    assert_eq!(terminal_flags(), original);
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn remote_exec_cli_local_macos_shells_load_login_profiles() {

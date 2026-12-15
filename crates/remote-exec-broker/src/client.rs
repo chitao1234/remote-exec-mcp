@@ -6,15 +6,16 @@ use anyhow::Context;
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResult, ClientInfo, ClientRequest, ContentBlock,
-        CustomRequest, CustomResult, PaginatedRequestParams, ServerResult,
+        CallToolRequestParams, CallToolResult, ClientConfig, ClientRequest, ContentBlock,
+        CustomNotification, CustomRequest, CustomResult, PaginatedRequestParams, ServerResult,
     },
-    service::RunningService,
+    service::{ClientLifecycleMode, ClientServiceExt, RunningService, ServiceError},
     transport::StreamableHttpClientTransport,
     transport::streamable_http_client::StreamableHttpClientTransportConfig,
 };
 use serde_json::{Map, Value};
 
+use crate::exec_streaming::{self, Delivery, Event, StreamExec};
 use crate::tools::registry::BrokerTool;
 
 #[derive(Debug, Clone)]
@@ -252,13 +253,30 @@ impl ToolResponse {
 }
 
 #[derive(Debug, Clone, Default)]
-struct RemoteExecClientHandler;
+struct RemoteExecClientHandler {
+    streaming: Option<tokio::sync::mpsc::Sender<Delivery>>,
+}
 
 const CLIENT_NAME: &str = "remote-exec";
 
 impl ClientHandler for RemoteExecClientHandler {
-    fn get_info(&self) -> ClientInfo {
-        let mut info = ClientInfo::default();
+    async fn on_custom_notification(
+        &self,
+        notification: CustomNotification,
+        _context: rmcp::service::NotificationContext<RoleClient>,
+    ) {
+        if notification.method != exec_streaming::EVENT_METHOD {
+            return;
+        }
+        if let Some(sender) = &self.streaming {
+            if let Err(error) = exec_streaming::receive_notification(sender, notification).await {
+                tracing::warn!(%error, "failed to deliver exec stream notification to the CLI");
+            }
+        }
+    }
+
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::default();
         info.client_info.name = CLIENT_NAME.to_string();
         info.client_info.version = env!("REMOTE_EXEC_BUILD_VERSION").to_string();
         info
@@ -296,21 +314,217 @@ async fn connect_streamable_http_service(
     url: &str,
     admin_password: Option<&str>,
 ) -> anyhow::Result<RunningService<RoleClient, RemoteExecClientHandler>> {
+    connect_http(url, admin_password, RemoteExecClientHandler::default()).await
+}
+
+async fn connect_http(
+    url: &str,
+    admin_password: Option<&str>,
+    handler: RemoteExecClientHandler,
+) -> anyhow::Result<RunningService<RoleClient, RemoteExecClientHandler>> {
     crate::broker_tls::ensure_broker_url_supported(url)?;
     crate::install_crypto_provider()?;
     let client = reqwest::Client::builder()
         .build()
         .context("building streamable HTTP reqwest client")?;
-    let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.to_string());
+    let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.to_string())
+        .reinit_on_expired_session(handler.streaming.is_none());
     if let Some(password) = admin_password {
         transport_config = transport_config.auth_header(password.to_string());
     }
     let transport = StreamableHttpClientTransport::with_client(client, transport_config);
-    let service = RemoteExecClientHandler
-        .serve(transport)
+    let service = handler
+        .serve_with_lifecycle(transport, cli_lifecycle())
         .await
         .context("connecting to broker over streamable HTTP")?;
     Ok(service)
+}
+
+fn cli_lifecycle() -> ClientLifecycleMode {
+    ClientLifecycleMode::Auto {
+        preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+        legacy_version: Some(rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE),
+    }
+}
+
+pub async fn stream_exec(connection: Connection, request: StreamExec) -> anyhow::Result<i32> {
+    let (sender, mut events) = tokio::sync::mpsc::channel(1);
+    let handler = RemoteExecClientHandler {
+        streaming: Some(sender),
+    };
+    let broker;
+    let mut service = match connection {
+        Connection::StreamableHttp { url } => {
+            broker = None;
+            connect_http(&url, None, handler).await?
+        }
+        Connection::Config { config_path } => {
+            let state = connect_direct(&config_path).await?.state;
+            let router = crate::mcp_server::BrokerServer::shared_tool_router(&state);
+            let server = crate::mcp_server::BrokerServer::new(state.clone(), router);
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            broker = Some((
+                state,
+                tokio::spawn(async move {
+                    server.serve(server_io).await?.waiting().await?;
+                    anyhow::Ok(())
+                }),
+            ));
+            handler
+                .serve_with_lifecycle(client_io, cli_lifecycle())
+                .await?
+        }
+    };
+    let result = run_exec_stream(service.peer(), request, &mut events).await;
+    let _ = service
+        .close_with_timeout(std::time::Duration::from_secs(6))
+        .await;
+    if let Some((state, task)) = broker {
+        let _ = task.await;
+        state.shutdown_connections().await;
+    }
+    result
+}
+
+async fn run_exec_stream(
+    peer: &rmcp::service::Peer<RoleClient>,
+    request: StreamExec,
+    events: &mut tokio::sync::mpsc::Receiver<Delivery>,
+) -> anyhow::Result<i32> {
+    use crate::cli::terminal::Terminal;
+
+    let request = exec_streaming::request(request)?;
+    let mut handle = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        peer.send_cancellable_request(request, rmcp::service::PeerRequestOptions::no_options()),
+    )
+    .await??;
+    let (start, started) = tokio::sync::oneshot::channel::<(Terminal, String)>();
+    let input = async {
+        let (terminal, session_id) = started.await?;
+        terminal.input(peer, &session_id).await
+    };
+    let mut terminal = None;
+    let result = tokio::select! {
+        response = &mut handle.rx => return match response? {
+            Ok(ServerResult::CustomResult(CustomResult(value))) if value["stream_finished"] == true =>
+                terminal.context("broker ended the stream without a completion")?,
+            Err(ServiceError::McpError(error)) if error.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND =>
+                Err(anyhow::anyhow!("broker does not support exec streaming")),
+            Ok(_) => Err(anyhow::anyhow!("broker returned an unexpected exec streaming response")),
+            Err(error) => Err(error.into()),
+        },
+        result = output_events(peer, events, start, &mut terminal) => result,
+        result = input => result.and_then(|()| anyhow::bail!("terminal input ended unexpectedly")),
+        result = crate::cli::terminal::detach() => result.map(|()| 130).map_err(anyhow::Error::from),
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), handle.cancel(None)).await;
+    result
+}
+
+async fn output_events(
+    peer: &rmcp::service::Peer<RoleClient>,
+    events: &mut tokio::sync::mpsc::Receiver<Delivery>,
+    start: tokio::sync::oneshot::Sender<(crate::cli::terminal::Terminal, String)>,
+    terminal: &mut Option<anyhow::Result<i32>>,
+) -> anyhow::Result<i32> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut stdout = crate::stdio::Stdout::new(std::io::stdout())?;
+    let mut start = Some(start);
+    let mut session_id: Option<String> = None;
+    let mut attachment_token: Option<String> = None;
+    while let Some(Delivery {
+        event,
+        delivery_id,
+        reply,
+    }) = events.recv().await
+    {
+        match event {
+            Event::Probe => {
+                let session_id = session_id
+                    .as_deref()
+                    .context("broker probed before the exec stream was ready")?;
+                let attachment_token = attachment_token
+                    .as_deref()
+                    .context("broker probed without an exec attachment token")?;
+                exec_streaming::send_ack(
+                    peer,
+                    session_id.to_owned(),
+                    attachment_token.to_owned(),
+                    delivery_id,
+                )
+                .await?;
+            }
+            Event::Ready {
+                session_id: ready_session_id,
+                attachment_token: ready_attachment_token,
+                is_pty,
+                warnings,
+            } => {
+                let start = start.take().context("broker sent duplicate exec ready")?;
+                let terminal =
+                    crate::cli::terminal::Terminal::new(is_pty, ready_attachment_token.clone())?;
+                eprintln!("Session {ready_session_id}");
+                for warning in warnings {
+                    eprintln!("{}", warning.message);
+                }
+                session_id = Some(ready_session_id.clone());
+                attachment_token = Some(ready_attachment_token.clone());
+                exec_streaming::send_ack(
+                    peer,
+                    ready_session_id.clone(),
+                    ready_attachment_token,
+                    delivery_id,
+                )
+                .await?;
+                let _ = reply.send(());
+                let _ = start.send((terminal, ready_session_id));
+                continue;
+            }
+            Event::Output { text } => {
+                stdout.write_all(text.as_bytes()).await?;
+                stdout.flush().await?;
+                let session_id = session_id
+                    .as_deref()
+                    .context("broker sent output before the exec stream was ready")?;
+                let attachment_token = attachment_token
+                    .as_deref()
+                    .context("broker sent output without an exec attachment token")?;
+                exec_streaming::send_ack(
+                    peer,
+                    session_id.to_owned(),
+                    attachment_token.to_owned(),
+                    delivery_id,
+                )
+                .await?;
+            }
+            Event::Finished { exit_code, error } => {
+                *terminal = Some(match (exit_code, error) {
+                    (_, Some(error)) => Err(error.into()),
+                    (Some(code), None) => Ok(code),
+                    (None, None) => Err(anyhow::anyhow!(
+                        "exec output ended without a remote exit status"
+                    )),
+                });
+                let session_id = session_id
+                    .as_deref()
+                    .context("broker finished before the exec stream was ready")?;
+                let attachment_token = attachment_token
+                    .as_deref()
+                    .context("broker finished without an exec attachment token")?;
+                exec_streaming::send_ack(
+                    peer,
+                    session_id.to_owned(),
+                    attachment_token.to_owned(),
+                    delivery_id,
+                )
+                .await?;
+            }
+        }
+        let _ = reply.send(());
+    }
+    anyhow::bail!("broker closed the stream")
 }
 
 impl DirectBrokerClient {

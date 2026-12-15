@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use remote_exec_proto::handshake::{PREFACE_LEN, prefaced_body, protocol_preface};
 use remote_exec_proto::id_tlv::value;
+use remote_exec_proto::identity::PeerAuthentication;
 use remote_exec_proto::reverse::{
     MAX_REVERSE_REGISTRATION_BYTES, ReverseRegistration, ReverseRegistrationAck,
 };
@@ -18,7 +19,9 @@ use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{BrokerConfig, ReverseListenerConfig, ReverseTransport};
+use crate::config::{BrokerConfig, ReverseListenerConfig, ReverseTransport, TargetTimeoutConfig};
+use crate::daemon_client::DaemonClient;
+use crate::target::{TargetBackend, TargetHandle, TargetRoutes};
 
 type BoxIo = remote_exec_mux::BoxedIo;
 
@@ -28,9 +31,14 @@ struct ReverseTarget {
     identity: crate::daemon_client::TargetIdentityBinding,
 }
 
+#[derive(Default)]
 struct ReverseTransportInner {
     targets: BTreeMap<String, ReverseTarget>,
     broker_id: String,
+    routes: Arc<TargetRoutes>,
+    static_names: BTreeSet<String>,
+    static_daemon_ids: BTreeSet<String>,
+    liveness: crate::config::LivenessConfig,
 }
 
 #[derive(Clone)]
@@ -56,13 +64,14 @@ struct ReverseListenerTask {
     max_connections: u32,
 }
 
-struct BoundReverseListener {
+pub(crate) struct BoundReverseListener {
     name: Arc<str>,
     local_addr: SocketAddr,
     socket: TcpListener,
     acceptor: ReverseAcceptor,
     registration_timeout: Duration,
     max_connections: u32,
+    dynamic_registration: Option<ReverseTransport>,
 }
 
 impl BoundReverseListener {
@@ -70,8 +79,9 @@ impl BoundReverseListener {
         name: &str,
         config: &ReverseListenerConfig,
         socket: TcpListener,
+        broker_id: &str,
     ) -> anyhow::Result<Self> {
-        let acceptor = build_acceptor(config)
+        let acceptor = build_acceptor(config, broker_id)
             .await
             .with_context(|| format!("setting up reverse listener `{name}`"))?;
         Ok(Self {
@@ -82,6 +92,7 @@ impl BoundReverseListener {
             registration_timeout: Duration::from_millis(config.registration_timeout_ms),
             max_connections: u32::try_from(config.max_connections)
                 .context("reverse listener max_connections exceeds u32")?,
+            dynamic_registration: config.dynamic_registration.then_some(config.transport),
         })
     }
 }
@@ -116,34 +127,35 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for AdmittedIo<T> {
 }
 
 impl ReverseTransportManager {
-    pub(crate) async fn start(
-        config: &BrokerConfig,
+    pub(crate) async fn prepare_listeners(
+        configs: BTreeMap<&str, &ReverseListenerConfig>,
         broker_id: &str,
-        bindings: &BTreeMap<String, crate::daemon_client::TargetIdentityBinding>,
-    ) -> anyhow::Result<Option<Self>> {
-        if !config.targets.values().any(|target| target.is_reverse()) {
-            return Ok(None);
+        has_static_routes: bool,
+    ) -> anyhow::Result<Vec<BoundReverseListener>> {
+        if !has_static_routes
+            && !configs
+                .values()
+                .any(|listener| listener.dynamic_registration)
+        {
+            return Ok(Vec::new());
         }
-        let configs = config.reverse_listener_configs()?;
-        let routes = config.reverse_routes(&configs)?;
         let mut listeners = Vec::with_capacity(configs.len());
         for (name, listener) in configs {
             let socket = TcpListener::bind(listener.listen).await.with_context(|| {
                 format!("binding reverse listener `{name}` at {}", listener.listen)
             })?;
-            listeners.push(BoundReverseListener::prepare(name, listener, socket).await?);
+            listeners.push(BoundReverseListener::prepare(name, listener, socket, broker_id).await?);
         }
-        Ok(Some(Self::start_on_listeners(
-            config, broker_id, bindings, routes, listeners,
-        )))
+        Ok(listeners)
     }
 
-    fn start_on_listeners(
+    pub(crate) fn start_on_listeners(
         config: &BrokerConfig,
         broker_id: &str,
         bindings: &BTreeMap<String, crate::daemon_client::TargetIdentityBinding>,
         routes: BTreeMap<&str, &str>,
         listeners: Vec<BoundReverseListener>,
+        target_routes: Arc<TargetRoutes>,
     ) -> Self {
         let mut targets = BTreeMap::new();
         for (name, listener) in routes {
@@ -160,6 +172,14 @@ impl ReverseTransportManager {
         let inner = Arc::new(ReverseTransportInner {
             targets,
             broker_id: broker_id.to_string(),
+            routes: target_routes,
+            static_names: config.targets.keys().cloned().collect(),
+            static_daemon_ids: config
+                .targets
+                .values()
+                .filter_map(|target| target.expected_daemon_id.clone())
+                .collect(),
+            liveness: config.liveness,
         });
         let cancel = CancellationToken::new();
         let listeners = listeners
@@ -185,12 +205,21 @@ impl ReverseTransportManager {
                 listener.accept = None;
             }
         }
-        let links: Vec<_> = self
+        let mut links: Vec<_> = self
             .inner
             .targets
             .values()
             .filter_map(|target| target.identity.slot().close_current())
             .collect();
+        links.extend(self.inner.routes.snapshot().values().filter_map(|target| {
+            target.dynamic_reverse()?;
+            target
+                .backend()
+                .remote_client()?
+                .identity()
+                .slot()
+                .close_current()
+        }));
         for link in links {
             link.wait_closed().await;
         }
@@ -198,10 +227,6 @@ impl ReverseTransportManager {
             listener.wait_transports_released().await;
             listeners.pop();
         }
-    }
-
-    pub(crate) fn has_target(&self, target: &str) -> bool {
-        self.inner.targets.contains_key(target)
     }
 }
 
@@ -231,6 +256,7 @@ impl BoundReverseListener {
             acceptor,
             registration_timeout,
             max_connections,
+            dynamic_registration,
         } = self;
         tracing::info!(
             listener = %name,
@@ -283,16 +309,20 @@ impl BoundReverseListener {
                             inner: stream,
                             _permit: permit,
                         };
-                        let (io, principal) = match acceptor {
-                            ReverseAcceptor::Plain => (Box::new(stream) as BoxIo, None),
+                        let (io, authentication, leaf_der) = match acceptor {
+                            ReverseAcceptor::Plain => (
+                                Box::new(stream) as BoxIo,
+                                PeerAuthentication::Plaintext,
+                                Vec::new(),
+                            ),
                             #[cfg(feature = "broker-tls")]
                             ReverseAcceptor::Tls(acceptor) => {
                                 let stream = acceptor.accept(stream).await?;
-                                let principal = reverse_tls_client_identity(&stream)?;
-                                (Box::new(stream) as BoxIo, Some(principal))
+                                let (authentication, leaf_der) = reverse_tls_client_identity(&stream)?;
+                                (Box::new(stream) as BoxIo, authentication, leaf_der)
                             }
                         };
-                        accept_reverse_io(inner, &name, io, principal, deadline).await
+                        accept_reverse_io(&inner, &name, io, authentication, &leaf_der, deadline, dynamic_registration).await
                     };
                     let result = tokio::select! {
                         biased;
@@ -340,15 +370,21 @@ impl ReverseAcceptor {
     }
 }
 
-async fn build_acceptor(config: &ReverseListenerConfig) -> anyhow::Result<ReverseAcceptor> {
+async fn build_acceptor(
+    config: &ReverseListenerConfig,
+    broker_id: &str,
+) -> anyhow::Result<ReverseAcceptor> {
     match config.transport {
         ReverseTransport::Http => Ok(ReverseAcceptor::Plain),
-        ReverseTransport::Tls => build_tls_acceptor(config).await,
+        ReverseTransport::Tls => build_tls_acceptor(config, broker_id).await,
     }
 }
 
 #[cfg(feature = "broker-tls")]
-async fn build_tls_acceptor(config: &ReverseListenerConfig) -> anyhow::Result<ReverseAcceptor> {
+async fn build_tls_acceptor(
+    config: &ReverseListenerConfig,
+    broker_id: &str,
+) -> anyhow::Result<ReverseAcceptor> {
     use rustls::server::WebPkiClientVerifier;
 
     let tls = config
@@ -361,6 +397,18 @@ async fn build_tls_acceptor(config: &ReverseListenerConfig) -> anyhow::Result<Re
         tokio::fs::read(&tls.ca_pem),
     )?;
     let certs = crate::broker_tls::load_certs(&cert_pem)?;
+    let certificate_id = remote_exec_pki::required_principal_id(
+        certs
+            .first()
+            .context("broker certificate chain is empty")?
+            .as_ref(),
+        remote_exec_pki::Principal::Broker(String::new()),
+        "local broker",
+    )?;
+    anyhow::ensure!(
+        certificate_id == broker_id,
+        "local broker certificate principal `{certificate_id}` does not match broker_id `{broker_id}`"
+    );
     let key = crate::broker_tls::load_key(&key_pem)?;
     let roots = crate::broker_tls::load_roots(&ca_pem)?;
     let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
@@ -373,41 +421,41 @@ async fn build_tls_acceptor(config: &ReverseListenerConfig) -> anyhow::Result<Re
 }
 
 #[cfg(not(feature = "broker-tls"))]
-async fn build_tls_acceptor(_: &ReverseListenerConfig) -> anyhow::Result<ReverseAcceptor> {
+async fn build_tls_acceptor(_: &ReverseListenerConfig, _: &str) -> anyhow::Result<ReverseAcceptor> {
     anyhow::bail!("TLS reverse listener requires the remote-exec-broker `broker-tls` feature")
 }
 
 async fn accept_reverse_io(
-    inner: Arc<ReverseTransportInner>,
+    inner: &ReverseTransportInner,
     listener: &str,
     mut io: BoxIo,
-    _authenticated_principal: Option<(String, String)>,
+    authentication: PeerAuthentication,
+    leaf_der: &[u8],
     deadline: tokio::time::Instant,
+    dynamic_transport: Option<ReverseTransport>,
 ) -> anyhow::Result<()> {
     let registration = read_registration(&mut io).await?;
-    let target = inner
-        .targets
-        .get(&registration.target)
-        .context("reverse connection registered an unknown target")?;
-    anyhow::ensure!(
-        target.listener == listener,
-        "reverse target `{}` is assigned to listener `{}`",
-        registration.target,
-        target.listener
-    );
-    #[cfg(feature = "broker-tls")]
-    if let Some((authenticated_target, daemon_principal)) = &_authenticated_principal {
+    let route = &registration.target;
+    let configured = inner.targets.get(route);
+    let pending = if let Some(target) = configured {
+        check_static_admission(target, route, listener, &authentication, leaf_der).await?;
+        None
+    } else {
+        let transport =
+            dynamic_transport.context("reverse connection registered an unknown target")?;
         anyhow::ensure!(
-            authenticated_target == &registration.target,
-            "reverse TLS client certificate identity does not match registered target"
+            !inner.static_names.contains(route) && route != crate::local::TARGET_NAME,
+            "reverse route `{route}` is reserved for a configured target"
         );
-        if let Some(expected) = &target.config.expected_daemon_id {
-            anyhow::ensure!(
-                daemon_principal == expected,
-                "reverse TLS daemon principal `{daemon_principal}` does not match expected `{expected}`"
-            );
-        }
-    }
+        anyhow::ensure!(
+            !route.is_empty()
+                && route.trim() == route
+                && !route.contains([':', '/', '\\'])
+                && !route.chars().any(char::is_control),
+            "invalid dynamic reverse route"
+        );
+        Some((transport, inner.routes.reserve_dynamic(route, transport)?))
+    };
     write_ack(
         &mut io,
         &ReverseRegistrationAck {
@@ -416,56 +464,121 @@ async fn accept_reverse_io(
         },
     )
     .await?;
-    let link = crate::daemon_link::DaemonLink::connect_io_until(
-        &registration.target,
+    let link = crate::daemon_link::DaemonLink::connect_authenticated_io_until(
+        route,
         io,
         &inner.broker_id,
         deadline,
+        authentication,
     )
     .await?;
-    if let Some(expected) = &target.config.expected_daemon_id {
+    if let Some((transport, pending)) = pending {
         anyhow::ensure!(
-            link.daemon_id() == expected,
-            "reverse daemon `{}` welcomed as `{}` instead of expected `{expected}`",
-            registration.target,
-            link.daemon_id()
+            registration.daemon_instance_id == link.info().daemon_instance_id,
+            "reverse registration instance differs from Welcome"
+        );
+        anyhow::ensure!(
+            !inner.static_daemon_ids.contains(link.daemon_id()),
+            "daemon identity `{}` is reserved for a configured target",
+            link.daemon_id(),
+        );
+        if let Some(target) = &pending.existing {
+            link.initialize_metadata(route, None, target.expected_daemon_id())?;
+            target
+                .backend()
+                .remote_client()
+                .expect("dynamic reverse target has a remote client")
+                .identity()
+                .activate(link)
+                .await?;
+        } else {
+            let identity = inner
+                .routes
+                .identities
+                .target_with_transport(route, Some(transport));
+            let timeouts = TargetTimeoutConfig::default();
+            let client = DaemonClient::new_reverse(
+                route.clone(),
+                timeouts.request_timeout(),
+                timeouts.connect_timeout() + timeouts.startup_probe_timeout(),
+                inner.liveness,
+                identity.clone(),
+            );
+            let daemon_id = link.daemon_id().to_owned();
+            let handle = TargetHandle::unavailable(TargetBackend::remote(client), Some(daemon_id));
+            identity
+                .activate_and_publish(link, || pending.publish(handle))
+                .await?;
+        }
+    } else if let Some(target) = configured {
+        link.initialize(route, &target.config).await?;
+        target.identity.activate(link).await?;
+    }
+    tracing::info!(%listener, target = %route, "reverse mux connection established");
+    Ok(())
+}
+
+async fn check_static_admission(
+    target: &ReverseTarget,
+    route: &str,
+    listener: &str,
+    authentication: &PeerAuthentication,
+    leaf_der: &[u8],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        target.listener == listener,
+        "reverse target `{route}` is assigned to listener `{}`",
+        target.listener
+    );
+    if let PeerAuthentication::MutualTls { peer_id } = authentication {
+        if let Some(expected) = &target.config.expected_daemon_id {
+            anyhow::ensure!(
+                peer_id == expected,
+                "reverse TLS daemon principal `{peer_id}` does not match expected `{expected}`"
+            );
+        }
+        #[cfg(feature = "broker-tls")]
+        if let Some(path) = &target.config.pinned_server_cert_pem {
+            let pins = crate::broker_tls::load_certs(&tokio::fs::read(path).await?)?;
+            anyhow::ensure!(
+                !pins.is_empty(),
+                "pinned_server_cert_pem must contain at least one certificate"
+            );
+            anyhow::ensure!(
+                pins.iter().any(|pin| pin.as_ref() == leaf_der),
+                "pinned reverse daemon certificate mismatch"
+            );
+        }
+    } else {
+        anyhow::ensure!(
+            target.config.pinned_server_cert_pem.is_none(),
+            "certificate pins require a TLS reverse listener"
         );
     }
-    link.initialize(&registration.target, &target.config)
-        .await?;
-    target.identity.activate(link).await?;
-    tracing::info!(%listener, target = %registration.target, "reverse mux connection established");
+    #[cfg(not(feature = "broker-tls"))]
+    let _ = leaf_der;
     Ok(())
 }
 
 #[cfg(feature = "broker-tls")]
 fn reverse_tls_client_identity<S>(
     stream: &tokio_rustls::server::TlsStream<S>,
-) -> anyhow::Result<(String, String)> {
-    use x509_parser::prelude::FromDer;
-
+) -> anyhow::Result<(PeerAuthentication, Vec<u8>)> {
     let cert = stream
         .get_ref()
         .1
         .peer_certificates()
         .and_then(|certs| certs.first())
         .context("reverse TLS client did not present a certificate")?;
-    let (_, parsed) = x509_parser::certificate::X509Certificate::from_der(cert.as_ref())
-        .map_err(|err| anyhow::anyhow!("parsing reverse TLS client certificate: {err}"))?;
-    let common_name = parsed
-        .subject()
-        .iter_common_name()
-        .next()
-        .context("reverse TLS client certificate is missing a common name")?
-        .as_str()
-        .map(str::to_string)
-        .map_err(anyhow::Error::from)?;
     let daemon_id = remote_exec_pki::required_principal_id(
         cert.as_ref(),
         remote_exec_pki::Principal::Daemon(String::new()),
         "reverse client",
     )?;
-    Ok((common_name, daemon_id))
+    Ok((
+        PeerAuthentication::MutualTls { peer_id: daemon_id },
+        cert.as_ref().to_vec(),
+    ))
 }
 
 async fn read_registration(io: &mut BoxIo) -> anyhow::Result<ReverseRegistration> {
@@ -525,29 +638,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_live_reverse_transport_exhausts_admission_and_shutdown_joins_it() {
+    async fn dynamic_route_is_published_after_activation_and_holds_admission_until_closed() {
         use remote_exec_proto::generated::contract::{MIN_PROTOCOL_MINOR, MessageKind};
         use remote_exec_proto::wire_contract::{Activate, Activated, InstanceId, Welcome};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config: BrokerConfig = toml::from_str(&format!(
-            "[reverse]\nlisten = \"{addr}\"\ntransport = \"http\"\nallow_insecure_http = true\nregistration_timeout_ms = 1000\nmax_connections = 1\n[targets.reverse-target]\nbase_url = \"reverse://\"\n"
+            "[reverse]\nlisten = \"{addr}\"\ntransport = \"http\"\nallow_insecure_http = true\ndynamic_registration = true\nregistration_timeout_ms = 5000\nmax_connections = 1\n"
         )).unwrap();
-        let bindings = BTreeMap::from([(
-            "reverse-target".into(),
-            crate::daemon_client::DaemonIdentityDirectory::default().target("reverse-target"),
-        )]);
         let configs = config.reverse_listener_configs().unwrap();
         let routes = config.reverse_routes(&configs).unwrap();
-        let listener = BoundReverseListener::prepare("default", configs["default"], listener)
-            .await
-            .unwrap();
+        let listener =
+            BoundReverseListener::prepare("default", configs["default"], listener, "broker")
+                .await
+                .unwrap();
         let manager = ReverseTransportManager::start_on_listeners(
             &config,
             "broker",
-            &bindings,
+            &BTreeMap::new(),
             routes,
             vec![listener],
+            Default::default(),
         );
         let admission = manager.lifetime.listeners.lock().await[0].admission.clone();
         let mut peer = TcpStream::connect(addr).await.unwrap();
@@ -582,6 +693,8 @@ mod tests {
         .unwrap();
         let (kind, body) = remote_exec_mux::read_frame(&mut control).await.unwrap();
         assert_eq!(kind, MessageKind::Activate);
+        assert!(manager.inner.routes.get("reverse-target").is_none());
+        let mut changes = manager.inner.routes.identities.subscribe();
         let activate: Activate = remote_exec_proto::message_codec::decode::<
             remote_exec_proto::generated::messages::message::Activate,
         >(&body, control.protocol_minor())
@@ -594,11 +707,12 @@ mod tests {
         .await
         .unwrap();
         control.shutdown().await.unwrap();
-        let slot = manager.inner.targets["reverse-target"].identity.slot();
-        let mut installed = slot.subscribe();
-        while installed.borrow_and_update().link.is_none() {
-            installed.changed().await.unwrap();
-        }
+        tokio::time::timeout(Duration::from_secs(1), changes.changed())
+            .await
+            .expect("activation must publish the dynamic route")
+            .unwrap();
+        let target = manager.inner.routes.get("reverse-target").unwrap();
+        assert!(target.daemon_link().is_some());
         assert_eq!(admission.available_permits(), 0);
         let mut rejected = TcpStream::connect(addr).await.unwrap();
         let mut byte = [0; 1];
@@ -618,6 +732,18 @@ mod tests {
             .expect("reverse shutdown must join actual transports");
         assert_eq!(admission.available_permits(), 1);
         server.wait_closed().await;
+        let daemon_id = target.cached_daemon_info().unwrap().daemon_id.clone();
+        let cutoff = tokio::time::Instant::now();
+        manager
+            .inner
+            .routes
+            .expire_dynamic(&[(ReverseTransport::Http, daemon_id)].into(), cutoff);
+        assert!(manager.inner.routes.get("reverse-target").is_some());
+        manager
+            .inner
+            .routes
+            .expire_dynamic(&Default::default(), cutoff);
+        assert!(manager.inner.routes.get("reverse-target").is_none());
     }
 
     fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
@@ -630,8 +756,10 @@ mod tests {
     }
 
     fn registration_wire() -> (ReverseRegistration, Vec<u8>) {
-        let registration =
-            ReverseRegistration::new("reverse-target".into(), "daemon-instance".into());
+        let registration = ReverseRegistration::new(
+            "reverse-target".into(),
+            "inst_01010101010101010101010101010101".into(),
+        );
         let payload = value::encode(&registration, 0).unwrap();
         let mut bytes = protocol_preface().to_vec();
         bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -721,6 +849,7 @@ mod tests {
                 },
             )]),
             broker_id: "broker-test".into(),
+            ..Default::default()
         });
         for cut in 0..wire.len() {
             let mut peer = TcpStream::connect(listener.local_addr().unwrap())
@@ -732,7 +861,15 @@ mod tests {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             let result = tokio::time::timeout_at(
                 deadline,
-                accept_reverse_io(inner.clone(), "default", Box::new(stream), None, deadline),
+                accept_reverse_io(
+                    &inner,
+                    "default",
+                    Box::new(stream),
+                    PeerAuthentication::Plaintext,
+                    &[],
+                    deadline,
+                    None,
+                ),
             )
             .await
             .unwrap();
@@ -772,12 +909,21 @@ mod tests {
                 },
             )]),
             broker_id: "broker-test".into(),
+            ..Default::default()
         });
         let deadline = tokio::time::Instant::now();
         assert!(
             tokio::time::timeout_at(
                 deadline,
-                accept_reverse_io(inner, "default", Box::new(stream), None, deadline,),
+                accept_reverse_io(
+                    &inner,
+                    "default",
+                    Box::new(stream),
+                    PeerAuthentication::Plaintext,
+                    &[],
+                    deadline,
+                    None,
+                ),
             )
             .await
             .is_err()

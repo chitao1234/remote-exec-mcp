@@ -989,9 +989,26 @@ async fn mux_public_tools_against_real_cpp_daemon() {
 #[tokio::test]
 #[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn reverse_mode_cpp_daemon_serves_mux_rpc() {
+    assert_reverse_mode_cpp_daemon_serves_mux_rpc(
+        support::cpp_daemon::CppReverseBrokerFixture::spawn().await,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
+async fn cpp_daemon_registers_a_dynamic_reverse_route() {
+    assert_reverse_mode_cpp_daemon_serves_mux_rpc(
+        support::cpp_daemon::CppReverseBrokerFixture::spawn_dynamic().await,
+    )
+    .await;
+}
+
+async fn assert_reverse_mode_cpp_daemon_serves_mux_rpc(
+    fixture: support::cpp_daemon::CppReverseBrokerFixture,
+) {
     use remote_exec_proto::public::ExecCommandInput;
 
-    let fixture = support::cpp_daemon::CppReverseBrokerFixture::spawn().await;
     assert!(
         fixture
             .rejecting_peer

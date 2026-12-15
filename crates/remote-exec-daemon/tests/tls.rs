@@ -22,6 +22,7 @@ fn config_for_listener(
         PtyMode::None,
         ProcessEnvironment::capture_current(),
     );
+    config.daemon_id = Some("00000000-0000-4000-8000-0000000000b1".into());
     config.transport = DaemonTransport::Tls;
     config.tls = Some(TlsConfig {
         cert_pem: certs.daemon_cert.clone(),
@@ -164,7 +165,8 @@ async fn silent_tls_peer_releases_its_connection_slot_after_handshake_timeout() 
             let io = support::fixture::connect_io(addr, Some(&client_tls))
                 .await
                 .unwrap();
-            support::mux_client::connect_io(io, "after-tls-timeout").await
+            support::mux_client::connect_io(io, remote_exec_test_support::certs::TEST_BROKER_ID)
+                .await
         })
         .await
         .expect("a valid TLS client should acquire the released slot");
@@ -230,4 +232,147 @@ async fn tls_allowlist_binds_the_hello_broker_id_to_the_certificate_principal() 
         Err(error) => error,
     };
     assert!(!error.to_string().is_empty());
+}
+
+#[tokio::test]
+async fn tls_without_an_allowlist_still_binds_hello_to_the_certificate() {
+    let fixture = support::spawn::spawn_daemon_over_tls("builder-a").await;
+    fixture.metadata().await;
+    assert!(
+        fixture
+            .connect_mux_as("00000000-0000-4000-8000-0000000000ff")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn listener_rejects_a_certificate_for_a_different_local_daemon() {
+    let temp = tempfile::tempdir().unwrap();
+    let certs = write_test_certs(temp.path());
+    let workdir = temp.path().join("workdir");
+    std::fs::create_dir(&workdir).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = config_for_listener(&listener, &workdir, &certs);
+    config.daemon_id = Some("00000000-0000-4000-8000-0000000000ff".into());
+    let config = config.into_validated().unwrap();
+    assert_eq!(
+        config.daemon_id.as_deref(),
+        Some("00000000-0000-4000-8000-0000000000ff")
+    );
+    let error = remote_exec_daemon::run_until_on_listener(config, listener, pending())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not match configured daemon_id"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
+async fn tls_without_an_allowlist_rejects_missing_wrong_role_and_ambiguous_principals() {
+    let broker_uri =
+        "remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-0000000000a1";
+    let daemon_uri =
+        "remote-exec://remote-exec.invalid/daemon/00000000-0000-4000-8000-0000000000b1";
+    for uris in [
+        vec![],
+        vec![daemon_uri],
+        vec![broker_uri, broker_uri],
+        vec![broker_uri, daemon_uri],
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let certs = write_test_certs(temp.path());
+        let workdir = temp.path().join("workdir");
+        std::fs::create_dir(&workdir).unwrap();
+        remote_exec_test_support::certs::replace_broker_uri_sans(&certs, &uris);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = config_for_listener(&listener, &workdir, &certs)
+            .into_validated()
+            .unwrap();
+        let tls = support::fixture::TlsClientConfig::from_certs(&certs, "localhost");
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = remote_exec_daemon::run_until_on_listener(config, listener, async {
+            let _ = stopped.await;
+        });
+        let client = async {
+            let result = async {
+                let io = support::fixture::connect_io(addr, Some(&tls)).await?;
+                support::mux_client::try_connect_io(
+                    io,
+                    remote_exec_test_support::certs::TEST_BROKER_ID,
+                )
+                .await?;
+                anyhow::Ok(())
+            }
+            .await;
+            assert!(
+                result.is_err(),
+                "accepted invalid broker principal {uris:?}"
+            );
+            let _ = shutdown.send(());
+        };
+        let (server, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        server.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn expected_broker_id_filters_direct_plaintext_and_tls_connections() {
+    remote_exec_daemon::install_crypto_provider().unwrap();
+    for transport in [DaemonTransport::Http, DaemonTransport::Tls] {
+        for matches in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let workdir = temp.path().join("workdir");
+            std::fs::create_dir(&workdir).unwrap();
+            let certs = write_test_certs(temp.path());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut config = config_for_listener(&listener, &workdir, &certs);
+            config.transport = transport;
+            config.expected_broker_id = Some(if matches {
+                remote_exec_test_support::certs::TEST_BROKER_ID.into()
+            } else {
+                "00000000-0000-4000-8000-0000000000ff".into()
+            });
+            let tls = (transport == DaemonTransport::Tls)
+                .then(|| support::fixture::TlsClientConfig::from_certs(&certs, "localhost"));
+            if tls.is_none() {
+                config.tls = None;
+            }
+            let config = config.into_validated().unwrap();
+            let (shutdown, stopped) = tokio::sync::oneshot::channel();
+            let server = remote_exec_daemon::run_until_on_listener(config, listener, async {
+                let _ = stopped.await;
+            });
+            let client = async {
+                let result = async {
+                    let io = support::fixture::connect_io(addr, tls.as_ref()).await?;
+                    let mux = support::mux_client::try_connect_io(
+                        io,
+                        remote_exec_test_support::certs::TEST_BROKER_ID,
+                    )
+                    .await?;
+                    drop(mux);
+                    anyhow::Ok(())
+                }
+                .await;
+                assert_eq!(result.is_ok(), matches, "{transport:?}: {result:?}");
+                let _ = shutdown.send(());
+            };
+            let (server, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(server, client)
+            })
+            .await
+            .unwrap();
+            server.unwrap();
+        }
+    }
 }

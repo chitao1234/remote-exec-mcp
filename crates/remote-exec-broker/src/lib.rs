@@ -7,6 +7,7 @@ mod daemon_client;
 mod daemon_link;
 mod error_context;
 mod exec_stream;
+mod exec_streaming;
 mod exec_transcripts;
 mod identity;
 mod image_data;
@@ -24,8 +25,9 @@ mod target;
 mod tools;
 mod transcript_sink;
 
-pub use client::{Connection, RemoteExecClient, ToolResponse};
+pub use client::{Connection, RemoteExecClient, ToolResponse, stream_exec};
 pub use config::{BrokerConfig, ValidatedBrokerConfig};
+pub use exec_streaming::StreamExec;
 pub use logging::init_logging;
 pub use startup::{build_state, run, run_until};
 pub use state::BrokerState;

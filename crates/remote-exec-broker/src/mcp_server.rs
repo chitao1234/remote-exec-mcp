@@ -5,7 +5,7 @@ use rmcp::{
     handler::server::{router::tool::ToolRoute, router::tool::ToolRouter, tool::ToolCallContext},
     model::{
         CallToolResult, ContentBlock, CustomRequest, CustomResult, ErrorCode, ServerCapabilities,
-        ServerInfo,
+        ServerConfig,
     },
     service::RequestContext as McpRequestContext,
     tool_handler,
@@ -288,11 +288,24 @@ fn format_correlated_error(
 pub struct BrokerServer {
     state: crate::BrokerState,
     tool_router: Arc<ToolRouter<Self>>,
+    exec_attachment: Arc<crate::exec_streaming::Attachment>,
 }
 
 impl BrokerServer {
     pub(crate) fn new(state: crate::BrokerState, tool_router: Arc<ToolRouter<Self>>) -> Self {
-        Self { state, tool_router }
+        Self::with_exec_attachment(state, tool_router, Arc::default())
+    }
+
+    fn with_exec_attachment(
+        state: crate::BrokerState,
+        tool_router: Arc<ToolRouter<Self>>,
+        exec_attachment: Arc<crate::exec_streaming::Attachment>,
+    ) -> Self {
+        Self {
+            state,
+            tool_router,
+            exec_attachment,
+        }
     }
 
     fn tool_router(
@@ -308,7 +321,7 @@ impl BrokerServer {
         tool_router
     }
 
-    fn shared_tool_router(state: &crate::BrokerState) -> Arc<ToolRouter<Self>> {
+    pub(crate) fn shared_tool_router(state: &crate::BrokerState) -> Arc<ToolRouter<Self>> {
         Arc::new(Self::tool_router(state.prepend_tool_names, &state.tools))
     }
 
@@ -337,7 +350,7 @@ fn tool_route(tool: BrokerTool, prepend_tool_names: bool) -> ToolRoute<BrokerSer
                     _ = cancel.cancelled() => Err(rmcp::ErrorData::new(
                         rmcp::model::ErrorCode(-32800), "request cancelled", None,
                     )),
-                    result = call => result,
+                    result = call => result.map(rmcp::model::CallToolResponse::from),
                 }
             })
         },
@@ -396,8 +409,8 @@ pub(crate) async fn finish_scoped_tool_call_named(
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for BrokerServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions("Remote exec MCP broker")
     }
 
@@ -406,6 +419,21 @@ impl ServerHandler for BrokerServer {
         request: CustomRequest,
         context: McpRequestContext<rmcp::RoleServer>,
     ) -> Result<CustomResult, rmcp::model::ErrorData> {
+        if request.method == crate::exec_streaming::STREAM_METHOD {
+            return crate::exec_streaming::serve(
+                &self.state,
+                &self.exec_attachment,
+                request,
+                context,
+            )
+            .await;
+        }
+        if request.method == crate::exec_streaming::INPUT_METHOD {
+            return crate::exec_streaming::input(&self.state, &self.exec_attachment, request).await;
+        }
+        if request.method == crate::exec_streaming::ACK_METHOD {
+            return crate::exec_streaming::acknowledge(&self.exec_attachment, request);
+        }
         if request.method != crate::admin::CUSTOM_METHOD {
             return Err(rmcp::model::ErrorData::new(
                 ErrorCode::METHOD_NOT_FOUND,
@@ -437,7 +465,7 @@ impl ServerHandler for BrokerServer {
                 .and_then(|value| value.strip_prefix("Bearer ")),
             None => params.password.as_deref(),
         };
-        if !self.state.admin_password_matches(password) {
+        if params.command.requires_password() && !self.state.admin_password_matches(password) {
             return Err(rmcp::model::ErrorData::new(
                 ErrorCode(-32001),
                 "admin authentication failed",
@@ -447,6 +475,44 @@ impl ServerHandler for BrokerServer {
         let result = match params.command {
             crate::admin::AdminCommand::Status => {
                 crate::admin::AdminResponse::Status(self.state.admin_status().await)
+            }
+            crate::admin::AdminCommand::TargetsList => {
+                crate::admin::AdminResponse::Targets(self.state.admin_targets())
+            }
+            crate::admin::AdminCommand::TargetsShow { target } => {
+                crate::admin::AdminResponse::Target(self.state.admin_target(&target).map_err(
+                    |error| {
+                        rmcp::model::ErrorData::new(
+                            ErrorCode::INVALID_PARAMS,
+                            format!("showing target failed: {error:#}"),
+                            None,
+                        )
+                    },
+                )?)
+            }
+            crate::admin::AdminCommand::TargetsReconnect { target } => {
+                crate::admin::AdminResponse::TargetAction(
+                    self.state
+                        .admin_reconnect_target(&target)
+                        .map_err(|error| {
+                            rmcp::model::ErrorData::new(
+                                ErrorCode::INVALID_PARAMS,
+                                format!("reconnecting target failed: {error:#}"),
+                                None,
+                            )
+                        })?,
+                )
+            }
+            crate::admin::AdminCommand::TargetsEvict { target } => {
+                crate::admin::AdminResponse::TargetAction(
+                    self.state.admin_evict_target(&target).map_err(|error| {
+                        rmcp::model::ErrorData::new(
+                            ErrorCode::INVALID_PARAMS,
+                            format!("evicting target failed: {error:#}"),
+                            None,
+                        )
+                    })?,
+                )
             }
             crate::admin::AdminCommand::SessionsList { target } => {
                 crate::admin::AdminResponse::Sessions(self.state.admin_sessions(target.as_deref()))
@@ -474,6 +540,23 @@ impl ServerHandler for BrokerServer {
                             rmcp::model::ErrorData::new(
                                 ErrorCode::INVALID_PARAMS,
                                 format!("stopping exec session failed: {message}"),
+                                None,
+                            )
+                        })?,
+                )
+            }
+            crate::admin::AdminCommand::ForwardsList => {
+                crate::admin::AdminResponse::Forwards(self.state.admin_forwards().await)
+            }
+            crate::admin::AdminCommand::ForwardsClose { forward_ids } => {
+                crate::admin::AdminResponse::ForwardClose(
+                    self.state
+                        .admin_close_forwards(&forward_ids)
+                        .await
+                        .map_err(|error| {
+                            rmcp::model::ErrorData::new(
+                                ErrorCode::INVALID_PARAMS,
+                                format!("closing forwards failed: {error:#}"),
                                 None,
                             )
                         })?,
@@ -684,16 +767,24 @@ pub async fn serve(
             let cancellation_token = CancellationToken::new();
             let server_state = state.clone();
             let tool_router = BrokerServer::shared_tool_router(&state);
+            let exec_attachment = Arc::new(crate::exec_streaming::Attachment::default());
+            let service_attachment = exec_attachment.clone();
             let service: StreamableHttpService<
                 _,
                 rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
             > = StreamableHttpService::new(
-                move || Ok(BrokerServer::new(server_state.clone(), tool_router.clone())),
+                move || {
+                    Ok(BrokerServer::with_exec_attachment(
+                        server_state.clone(),
+                        tool_router.clone(),
+                        service_attachment.clone(),
+                    ))
+                },
                 Default::default(),
                 StreamableHttpServerConfig::default()
                     .with_sse_keep_alive(sse_keep_alive)
                     .with_sse_retry(sse_retry)
-                    .with_stateful_mode(stateful)
+                    .with_legacy_session_mode(stateful)
                     .with_cancellation_token(cancellation_token.child_token()),
             );
             let router = Router::new().nest_service(path.as_str(), service);

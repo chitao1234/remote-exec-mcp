@@ -82,6 +82,25 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
     .await
     .context("failed to load broker session state")?;
 
+    let listener_configs = config.reverse_listener_configs()?;
+    let reverse_routes = config.reverse_routes(&listener_configs)?;
+    let mut dynamic_reverse = BTreeMap::new();
+    for listener in listener_configs
+        .values()
+        .filter(|listener| listener.dynamic_registration)
+    {
+        let budget = Duration::from_millis(listener.registration_timeout_ms);
+        dynamic_reverse
+            .entry(listener.transport)
+            .and_modify(|current: &mut Duration| *current = (*current).max(budget))
+            .or_insert(budget);
+    }
+    let listeners = ReverseTransportManager::prepare_listeners(
+        listener_configs,
+        &identity.broker_id,
+        !reverse_routes.is_empty(),
+    )
+    .await?;
     // Complete fallible local preparation before launching remote supervisors.
     // No remote handshake participates in broker readiness.
     let mut targets = BTreeMap::new();
@@ -111,11 +130,8 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
             (name.clone(), directory.target(public_name))
         })
         .collect();
-    let reverse_transport =
-        ReverseTransportManager::start(&config, &identity.broker_id, &bindings).await?;
     let configured = insert_remote_targets(
         &config.targets,
-        reverse_transport.as_ref(),
         &identity.broker_id,
         config.liveness,
         &bindings,
@@ -124,9 +140,6 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
     if let Err(error) = configured {
         let backends: Vec<_> = targets.values().map(TargetHandle::backend).collect();
         futures_util::future::join_all(backends.iter().map(TargetBackend::shutdown)).await;
-        if let Some(reverse) = &reverse_transport {
-            reverse.shutdown().await;
-        }
         return Err(error);
     }
     if matches!(config.local, Some(config::LocalConfig::Remote(_))) {
@@ -134,6 +147,22 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
         insert_local_target(&config, &identity.local_daemon_id, &mut targets).await?;
     }
 
+    let routes = std::sync::Arc::new(crate::target::TargetRoutes::new(
+        targets,
+        directory,
+        local_binding,
+        dynamic_reverse,
+    ));
+    let reverse_transport = (!listeners.is_empty()).then(|| {
+        ReverseTransportManager::start_on_listeners(
+            &config,
+            &identity.broker_id,
+            &bindings,
+            reverse_routes,
+            listeners,
+            routes.clone(),
+        )
+    });
     let state = BrokerState::new(BrokerStateInit {
         broker_id: config.broker_id.clone(),
         admin_enabled: config.admin.is_some(),
@@ -161,11 +190,7 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
         sessions,
         state_lock,
         port_forwards: port_forward::PortForwardStore::default(),
-        routes: crate::target::TargetRoutes {
-            targets,
-            identities: directory,
-            _local_binding: local_binding,
-        },
+        routes,
         reverse_transport,
     });
     Ok(state)
@@ -243,7 +268,6 @@ fn default_local_target_config(_config: &config::BrokerConfig) -> config::LocalT
 
 fn insert_remote_targets(
     target_configs: &BTreeMap<String, config::TargetConfig>,
-    reverse_transport: Option<&ReverseTransportManager>,
     broker_id: &str,
     liveness: config::LivenessConfig,
     bindings: &BTreeMap<String, crate::daemon_client::TargetIdentityBinding>,
@@ -253,7 +277,6 @@ fn insert_remote_targets(
         let handle = build_remote_target_handle(
             name,
             target_config,
-            reverse_transport,
             broker_id,
             liveness,
             bindings[name].clone(),
@@ -266,7 +289,6 @@ fn insert_remote_targets(
 fn build_remote_target_handle(
     name: &str,
     target_config: &config::TargetConfig,
-    reverse_transport: Option<&ReverseTransportManager>,
     broker_id: &str,
     liveness: config::LivenessConfig,
     identity: crate::daemon_client::TargetIdentityBinding,
@@ -274,7 +296,7 @@ fn build_remote_target_handle(
     let client = DaemonClient::new(
         name.to_string(),
         target_config,
-        reverse_transport.is_some_and(|transport| transport.has_target(name)),
+        target_config.is_reverse(),
         broker_id,
         liveness,
         identity,
@@ -343,7 +365,8 @@ async fn periodic_maintenance_loop(state: BrokerState, cancel: CancellationToken
             _ = rotation_timer.tick(), if state.connection_rotate_after.is_some() => {
                 state.rotate_connections_if_due().await;
             },
-            _ = history_timer.tick(), if state.exec_transcripts.is_some() => {
+            _ = history_timer.tick() => {
+                state.expire_dynamic_targets();
                 if let Some(transcripts) = &state.exec_transcripts {
                     if let Err(error) = transcripts.maintain_local_if_initialized().await {
                         tracing::warn!(%error, "exec transcript history maintenance failed");
@@ -605,7 +628,7 @@ mod tests {
                 client_cert_pem: Some("/tmp/broker.pem".into()),
                 client_key_pem: Some("/tmp/broker.key".into()),
                 allow_insecure_http: false,
-                skip_server_name_verification: false,
+                verify_server_name: true,
                 pinned_server_cert_pem: None,
                 expected_daemon_name: None,
                 expected_daemon_id: None,

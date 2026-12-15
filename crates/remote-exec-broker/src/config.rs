@@ -23,8 +23,8 @@ const LEGACY_REVERSE_LISTENER: &str = "default";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BrokerConfig {
-    /// Explicit stable broker principal. Empty means generate/persist during
-    /// identity initialization.
+    /// Stable broker identity. Omission imports a provisioned certificate UUID,
+    /// or generates/persists a UUID for plaintext and later provisioning.
     #[serde(default = "default_broker_id")]
     pub broker_id: String,
     /// Dedicated broker state directory for durable mappings. Defaults to a
@@ -115,7 +115,9 @@ impl From<remote_exec_host::exec::transcript_store::TranscriptConfig> for Broker
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, Default, Deserialize, serde::Serialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum ReverseTransport {
     #[default]
@@ -135,6 +137,8 @@ impl ReverseTransport {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReverseListenerConfig {
     pub listen: SocketAddr,
+    #[serde(default)]
+    pub dynamic_registration: bool,
     #[serde(default)]
     pub transport: ReverseTransport,
     #[serde(default)]
@@ -351,8 +355,8 @@ pub struct TargetConfig {
     pub client_key_pem: Option<PathBuf>,
     #[serde(default)]
     pub allow_insecure_http: bool,
-    #[serde(default)]
-    pub skip_server_name_verification: bool,
+    #[serde(default = "default_verify_server_name")]
+    pub verify_server_name: bool,
     #[serde(default)]
     pub pinned_server_cert_pem: Option<PathBuf>,
     pub expected_daemon_name: Option<String>,
@@ -462,16 +466,14 @@ impl TargetConfig {
 
         if self.is_reverse() {
             anyhow::ensure!(
+                self.ca_pem.is_none()
+                    && self.client_cert_pem.is_none()
+                    && self.client_key_pem.is_none(),
+                "target `{name}` must configure reverse TLS credentials on its listener"
+            );
+            anyhow::ensure!(
                 self.alternative_addresses.is_empty(),
                 "target `{name}` uses reverse mode; configure alternative_addresses in the daemon reverse settings"
-            );
-            anyhow::ensure!(
-                !self.skip_server_name_verification,
-                "target `{name}` cannot set skip_server_name_verification in reverse mode"
-            );
-            anyhow::ensure!(
-                self.pinned_server_cert_pem.is_none(),
-                "target `{name}` cannot set pinned_server_cert_pem in reverse mode; reverse TLS identity is bound by the client certificate common name"
             );
             return Ok(());
         }
@@ -528,12 +530,14 @@ impl TargetConfig {
             "target `{name}` uses http://; http:// targets require allow_insecure_http = true"
         );
         anyhow::ensure!(
-            !self.skip_server_name_verification,
-            "target `{name}` cannot set skip_server_name_verification for http:// targets"
-        );
-        anyhow::ensure!(
             self.pinned_server_cert_pem.is_none(),
             "target `{name}` cannot set pinned_server_cert_pem for http:// targets"
+        );
+        anyhow::ensure!(
+            self.ca_pem.is_none()
+                && self.client_cert_pem.is_none()
+                && self.client_key_pem.is_none(),
+            "target `{name}` cannot set TLS credentials for http:// targets"
         );
         Ok(())
     }
@@ -742,6 +746,11 @@ impl BrokerConfig {
                     }
                 }
             };
+            anyhow::ensure!(
+                listeners[name].transport == ReverseTransport::Tls
+                    || target.pinned_server_cert_pem.is_none(),
+                "target `{target_name}` certificate pin requires a TLS reverse listener"
+            );
             routes.insert(target_name.as_str(), name);
         }
         Ok(routes)
@@ -812,9 +821,6 @@ impl BrokerConfig {
     }
 
     pub fn into_validated(mut self) -> anyhow::Result<ValidatedBrokerConfig> {
-        if self.broker_id.is_empty() {
-            self.broker_id = uuid::Uuid::new_v4().to_string();
-        }
         if let Some(LocalConfig::Embedded(local)) = &mut self.local {
             remote_exec_host::config::normalize_configured_paths(
                 &mut local.default_workdir,
@@ -822,7 +828,61 @@ impl BrokerConfig {
             )?;
         }
         self.validate()?;
+        if self.broker_id.is_empty() {
+            self.broker_id = self.initial_broker_id()?;
+        }
         Ok(ValidatedBrokerConfig(self))
+    }
+
+    fn initial_broker_id(&self) -> anyhow::Result<String> {
+        #[cfg(feature = "broker-tls")]
+        {
+            let direct = self
+                .targets
+                .values()
+                .filter(|target| target.base_url.starts_with("https://"))
+                .filter_map(|target| target.client_cert_pem.as_ref());
+            let reverse = self
+                .reverse
+                .iter()
+                .chain(self.reverse_listeners.values())
+                .filter(|listener| listener.transport == ReverseTransport::Tls)
+                .filter_map(|listener| listener.tls.as_ref().map(|tls| &tls.cert_pem));
+            let mut identity = None;
+            for path in direct.chain(reverse) {
+                let pem = match std::fs::read(path) {
+                    Ok(pem) => pem,
+                    // Targets retry missing credentials independently. Persist a
+                    // new identity if no provisioned certificate exists yet.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("reading local broker certificate {}", path.display())
+                        });
+                    }
+                };
+                let certificates = crate::broker_tls::load_certs(&pem)?;
+                let id = remote_exec_pki::required_principal_id(
+                    certificates
+                        .first()
+                        .context("broker certificate chain is empty")?
+                        .as_ref(),
+                    remote_exec_pki::Principal::Broker(String::new()),
+                    "local broker",
+                )?;
+                if let Some(previous) = &identity {
+                    anyhow::ensure!(
+                        previous == &id,
+                        "local broker certificates have different UUIDs; provision one stable broker identity"
+                    );
+                }
+                identity = Some(id);
+            }
+            if let Some(identity) = identity {
+                return Ok(identity);
+            }
+        }
+        Ok(uuid::Uuid::new_v4().to_string())
     }
 
     pub async fn load(path: impl AsRef<std::path::Path>) -> anyhow::Result<ValidatedBrokerConfig> {
@@ -853,7 +913,10 @@ impl BrokerConfig {
         }
         let mut config: Self = value.try_into()?;
         if config.broker_id.is_empty() {
-            let broker_id = uuid::Uuid::new_v4().to_string();
+            // Validate configured transports before consulting their credentials.
+            // An existing UUID is never replaced by a certificate's UUID.
+            config.validate()?;
+            let broker_id = config.initial_broker_id()?;
             let updated = set_top_level_string(&text, "broker_id", &broker_id)?;
             std::fs::write(&path, updated.as_bytes())
                 .with_context(|| format!("writing generated broker_id to {}", path.display()))?;
@@ -889,6 +952,10 @@ fn default_allow_login_shell() -> bool {
 
 fn default_enable_transfer_compression() -> bool {
     true
+}
+
+fn default_verify_server_name() -> bool {
+    false
 }
 
 fn default_reverse_registration_timeout_ms() -> u64 {

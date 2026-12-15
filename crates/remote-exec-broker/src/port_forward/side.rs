@@ -49,10 +49,12 @@ impl SideHandle {
         daemon_id: String,
         daemon_instance_id: String,
     ) -> Self {
+        let mut instance = DaemonInstance::new(daemon_id, daemon_instance_id);
+        instance.dynamic_reverse = handle.dynamic_reverse();
         Self {
             name,
             handle,
-            instance: DaemonInstance::new(daemon_id, daemon_instance_id),
+            instance,
         }
     }
 

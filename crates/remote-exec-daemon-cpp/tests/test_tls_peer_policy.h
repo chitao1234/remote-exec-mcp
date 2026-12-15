@@ -151,9 +151,23 @@ inline void run_tls_peer_policy_tests() {
     const Bytes good = certificate(std::vector<std::string>(1U, broker));
     const Bytes anonymous = certificate(std::vector<std::string>());
     TlsPeerPolicy policy;
-    TEST_ASSERT(authorize_tls_peer(policy, anonymous).empty());
+    TEST_ASSERT(rejected(policy, anonymous));
+    TEST_ASSERT_EQ((authorize_tls_peer(policy, good)), ("00000000-0000-4000-8000-0000000000a1"));
+    TEST_ASSERT(rejected(
+        policy,
+        certificate(
+            {broker,
+             "remote-exec://remote-exec.invalid/daemon/00000000-0000-4000-8000-0000000000d1"}
+        )
+    ));
+    validate_tls_daemon_identity(
+        certificate(
+            {"remote-exec://remote-exec.invalid/daemon/00000000-0000-4000-8000-0000000000d1"}
+        ),
+        "00000000-0000-4000-8000-0000000000d1"
+    );
     policy.pinned_leaf_der = good;
-    TEST_ASSERT(authorize_tls_peer(policy, good).empty());
+    TEST_ASSERT_EQ((authorize_tls_peer(policy, good)), ("00000000-0000-4000-8000-0000000000a1"));
     TEST_ASSERT(rejected(policy, anonymous));
     policy.pinned_leaf_der.clear();
     policy.expected_broker_id = "00000000-0000-4000-8000-0000000000a1";
@@ -229,10 +243,7 @@ inline void run_tls_peer_policy_tests() {
         TEST_ASSERT_EQ((authorize_tls_peer(policy, certificate({prefix + id}))), (id));
     }
     policy.expected_broker_id = "00000000-0000-4000-8000-0000000000a1";
-    TEST_ASSERT_EQ(
-        (authorize_tls_peer(policy, certificate({broker, unrelated[6]}))),
-        ("00000000-0000-4000-8000-0000000000a1")
-    );
+    TEST_ASSERT(rejected(policy, certificate({broker, unrelated[6]})));
     TEST_ASSERT(
         rejected(policy, certificate({broker, "remote-exec://remote-exec.invalid/daemon/.."}))
     );

@@ -13,7 +13,7 @@ Agents connect to a broker over MCP stdio or streamable HTTP. The broker routes
 operations to a daemon on each remote machine. It can also expose its own host
 or a selected remote machine as the logical `local` endpoint.
 
-The Rust and C++ daemons provide the broad feature set. The C++ daemon supports
+The Rust and C++ daemons provide the same core tools. The C++ daemon supports
 POSIX systems and both modern and legacy Windows, including Windows 95/98,
 NT 3.x/4.0, and XP. The smaller C89 daemon supports OS/2 and POSIX with a
 limited feature set. Platform-specific build instructions are in the
@@ -118,12 +118,16 @@ The example configs document available settings and defaults:
 
 The Rust and C++ daemons support direct connections and reverse mode, with
 alternative addresses for failover. The C89 daemon supports direct and reverse
-modes. Temporarily unreachable targets do not prevent broker startup.
+modes.
+Temporarily unreachable targets do not prevent broker startup.
 
 Use the generated certificate snippets to configure mutual TLS with the Rust
-and C++ daemons. The C89 daemon supports plain TCP only. Plain transport
-requires explicit opt-in in the broker and has no connection authentication or
-encryption.
+and C++ daemons. The C89 daemon supports plain TCP only.
+Certificates authenticate stable broker and daemon UUIDs; display names and
+reverse routing names can differ. See the
+[certificate guide](crates/remote-exec-admin/README.md) for issuance and migration.
+Plain transport requires explicit opt-in in the broker and has no connection
+authentication or encryption.
 
 `default_workdir` must exist before starting the daemon or embedded local
 runtime. Use paths native to each machine, such as `/srv/work` on Linux,
@@ -221,17 +225,3 @@ prevent enabled command execution from modifying files.
 
 Forwarding can expose services beyond loopback addresses. Choose bind addresses
 and network access accordingly. Path sandbox rules do not restrict forwarding.
-
-## Development
-
-Basic workspace checks:
-
-```bash
-cargo test --workspace
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-```
-
-See [AGENTS.md](AGENTS.md) for repository conventions and focused checks, and the
-[C++ daemon guide](crates/remote-exec-daemon-cpp/README.md) for its build and test
-commands. Files under `docs/` are historical planning and audit context.

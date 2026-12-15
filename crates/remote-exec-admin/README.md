@@ -15,9 +15,10 @@ remote-exec-admin certs dev-init --out-dir ./certs \
 ```
 
 The bundle contains a CA, a broker certificate, one certificate per daemon, and
-a manifest. The output includes configuration snippets. Broker and daemon
-certificates each support both client and server roles, so direct and reverse
-connections use the same pair for their owner.
+a manifest. The output includes configuration snippets with the provisioned
+UUID constraints. Broker and daemon certificates each support both TLS client
+and server usages, so direct and reverse connections use the same pair for
+their owner. Their application roles remain broker and daemon in either mode.
 
 New keys default to `ecdsa-p256`. `--key-algorithm` also accepts `ecdsa-p384`,
 `rsa-2048`, `rsa-3072`, and `rsa-4096`. In `dev-init` this option selects the keys
@@ -75,13 +76,18 @@ remote-exec-admin certs issue-daemon --out-dir ./daemon \
 
 Broker `--san` and `dev-init --broker-san` accept repeated `dns:<name>` and
 `ip:<address>` entries. Without them the broker CN becomes an endpoint SAN;
-an IP literal is recognized as an IP SAN, otherwise it is a DNS SAN. The
-reverse daemon configuration snippet chooses a DNS SAN without a wildcard
-first, then an IP SAN, for `server_name`. If only wildcard DNS SANs are present,
-the snippet includes an explicit placeholder: replace it with a concrete broker
-hostname matching the wildcard. The CN is a fallback for manifests written
-before broker SANs were recorded. Daemon SAN defaults remain `localhost` and
-`127.0.0.1`.
+an IP literal is recognized as an IP SAN, otherwise it is a DNS SAN. Daemon SAN
+defaults remain `localhost` and `127.0.0.1`. `issue-broker` and `issue-daemon`
+accept `--identity-only` to omit these endpoint SANs and retain only the UUID
+URI SAN; this conflicts with `--san`. The subject CN remains a descriptive
+label. Endpoint SANs are needed only when enabling DNS/IP name verification.
+
+The reverse daemon snippet sets `reverse.route` to the broker's static target
+key independently of the daemon's advertised `target` name. Its optional
+`reverse.tls.server_name` example chooses a non-wildcard broker DNS SAN first,
+then an IP SAN. For a wildcard, replace the placeholder with a matching concrete
+hostname. Omitting `server_name` uses CA and certificate identity verification.
+The certificate CN does not need to equal either name or the reverse route.
 
 ## Re-sign an owner and reuse its private key
 
@@ -92,8 +98,20 @@ or target name does not preserve that identity.
 
 Principal IDs in certificates must be lowercase, hyphenated UUIDs. The admin
 commands normalize UUID input before issuance and use that same ID in manifests
-and configuration snippets. Externally issued certificates with non-UUID
-principals must be reissued before using an identity policy.
+and configuration snippets. Every TLS leaf must carry exactly one remote-exec
+principal across both roles; missing, repeated, mixed-role, malformed, and
+wrong-role principals are rejected even without a configured UUID restriction.
+Reissue existing certificates that fail this rule using the node's existing
+UUID. Do not change a configured or persisted UUID to fit a replacement
+certificate. Plain TCP uses that same stable UUID as an unauthenticated claim;
+moving an existing node to TLS requires a certificate for its existing role
+and UUID.
+
+Without a configured expected UUID or allowlist, TLS accepts valid peers of
+the appropriate role from its trusted CA. Protocol Hello/Welcome UUIDs must
+still match the certificate. DNS/IP verification and exact leaf pins add
+constraints; disabling endpoint-name matching does not disable CA, validity,
+signature, or certificate identity checks.
 
 ```sh
 remote-exec-admin certs issue-broker --out-dir ./renewed-broker \

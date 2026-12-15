@@ -18,10 +18,18 @@ pub async fn wait_for_session_record(
     predicate: impl Fn(&serde_json::Value) -> bool,
     context: &str,
 ) {
-    let config =
-        remote_exec_broker::BrokerConfig::load(fixture._tempdir.path().join("broker.toml"))
-            .await
-            .unwrap();
+    wait_for_session_record_in(fixture._tempdir.path(), session_id, predicate, context).await;
+}
+
+pub async fn wait_for_session_record_in(
+    directory: &Path,
+    session_id: &str,
+    predicate: impl Fn(&serde_json::Value) -> bool,
+    context: &str,
+) {
+    let config = remote_exec_broker::BrokerConfig::load(directory.join("broker.toml"))
+        .await
+        .unwrap();
     let path = config.state_dir().join("sessions.tlv");
     let outcome = poll_until_ready(
         Duration::from_secs(10),

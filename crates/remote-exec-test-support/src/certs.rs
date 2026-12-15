@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+pub const TEST_BROKER_ID: &str = "00000000-0000-4000-8000-0000000000a1";
+
 #[derive(Clone)]
 pub struct TestCerts {
     pub ca_cert: PathBuf,
@@ -26,7 +28,7 @@ pub fn write_test_certs_for_daemon_spec(
     write_test_certs_for_spec(
         dir,
         &remote_exec_pki::DevInitSpec {
-            broker_id: None,
+            broker_id: Some(TEST_BROKER_ID.to_string()),
             ca_common_name: "remote-exec-ca".to_string(),
             broker_common_name: "remote-exec-broker".to_string(),
             daemon_specs: vec![daemon_spec],

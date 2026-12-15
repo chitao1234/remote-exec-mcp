@@ -27,6 +27,7 @@ namespace tls_shared_test {
 
 inline DaemonConfig configuration() {
     DaemonConfig config;
+    config.daemon_id = "00000000-0000-4000-8000-0000000000d1";
     config.tls_cert_pem = test_fs::bundle_fixture("tests/fixtures/tls/server.pem").string();
     config.tls_key_pem = test_fs::bundle_fixture("tests/fixtures/tls/server.key").string();
     config.tls_ca_pem = test_fs::bundle_fixture("tests/fixtures/tls/ca.pem").string();
@@ -34,6 +35,28 @@ inline DaemonConfig configuration() {
     config.reverse_tls_key_pem = test_fs::bundle_fixture("tests/fixtures/tls/client.key").string();
     config.reverse_tls_ca_pem = test_fs::bundle_fixture("tests/fixtures/tls/ca.pem").string();
     return config;
+}
+
+inline void local_identity_is_required() {
+    auto config = configuration();
+    config.daemon_id = "00000000-0000-4000-8000-0000000000d2";
+    bool rejected = false;
+    try {
+        (void)make_tls_server_context(config);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    TEST_ASSERT(rejected);
+    config = configuration();
+    config.tls_cert_pem = config.reverse_tls_cert_pem;
+    config.tls_key_pem = config.reverse_tls_key_pem;
+    rejected = false;
+    try {
+        (void)make_tls_server_context(config);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    TEST_ASSERT(rejected);
 }
 
 inline const char* status_name(IoStatus status) {
@@ -125,7 +148,7 @@ inline void test_tls_context_shared_across_connection_threads() {
     // The listener creates all sessions from the same immutable material. Each
     // session then moves to its own connection thread before any handshake I/O.
     std::shared_ptr<TlsContext> server_context = make_tls_server_context(config);
-    std::shared_ptr<TlsContext> client_context = make_tls_client_context(config);
+    std::shared_ptr<TlsContext> client_context = make_tls_test_broker_client_context(config);
     std::vector<std::shared_ptr<Stream>> servers;
     std::vector<std::shared_ptr<Stream>> clients;
     for (unsigned i = 0U; i < 8U; ++i) {
@@ -149,7 +172,9 @@ inline void test_tls_context_shared_across_connection_threads() {
         clients.push_back(make_tls_client_stream(
             UniqueSocket(sockets[1]),
             client_context,
-            i % 2U ? "127.0.0.1" : "localhost"
+            i % 3U == 0U   ? ""
+            : i % 3U == 1U ? "127.0.0.1"
+                           : "localhost"
         ));
     }
     // Streams retain the immutable material after the listener gives up its

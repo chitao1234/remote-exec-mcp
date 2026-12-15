@@ -17,7 +17,7 @@ pub type AcceptedStream = Box<dyn AcceptedStreamIo>;
 
 pub struct AcceptedConnection {
     pub stream: AcceptedStream,
-    pub authenticated_broker_id: Option<String>,
+    pub authentication: remote_exec_proto::identity::PeerAuthentication,
     pub shutdown: CancellationToken,
     pub handshake_deadline: tokio::time::Instant,
 }

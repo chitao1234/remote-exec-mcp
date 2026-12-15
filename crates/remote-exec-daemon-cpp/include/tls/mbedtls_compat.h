@@ -499,7 +499,7 @@ public:
                 check(
                     mbedtls_ssl_set_hostname(
                         &ssl_,
-                        expected_ip_.empty() ? expected_dns_name_.c_str() : nullptr
+                        !expected_dns_name_.empty() ? expected_dns_name_.c_str() : nullptr
                     ),
                     "setting TLS expected server name"
                 );
@@ -586,6 +586,8 @@ public:
             "checking TLS peer certificate purpose"
         );
         auto der = certificate_der(peer);
+        if (!expected_dns_name_.empty())
+            verify_tls_peer_dns_name(der, expected_dns_name_);
         if (!expected_ip_.empty())
             verify_tls_peer_ip_address(der, expected_ip_);
         return der;

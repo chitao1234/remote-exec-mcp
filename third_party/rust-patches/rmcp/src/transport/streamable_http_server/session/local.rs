@@ -1,14 +1,18 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     num::ParseIntError,
-    time::{Duration, Instant},
+    sync::Arc,
+    time::Duration,
 };
 
 use futures::{Stream, StreamExt};
 use thiserror::Error;
-use tokio::sync::{
-    mpsc::{Receiver, Sender},
-    oneshot,
+use tokio::{
+    sync::{
+        mpsc::{Receiver, Sender},
+        oneshot,
+    },
+    time::Instant,
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::instrument;
@@ -32,6 +36,29 @@ use crate::{
 pub struct LocalSessionManager {
     pub sessions: tokio::sync::RwLock<HashMap<SessionId, LocalSessionHandle>>,
     pub session_config: SessionConfig,
+    event_store: Option<Arc<dyn EventStore>>,
+}
+
+impl LocalSessionManager {
+    /// Configure this session manager to use a shared event store.
+    pub fn with_event_store(mut self, event_store: Arc<dyn EventStore>) -> Self {
+        self.event_store = Some(event_store);
+        self
+    }
+
+    /// Clone the session handle out of the map, so the lock is released
+    /// before the caller waits on the session worker.
+    async fn session_handle(
+        &self,
+        id: &SessionId,
+    ) -> Result<LocalSessionHandle, LocalSessionManagerError> {
+        self.sessions
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| LocalSessionManagerError::SessionNotFound(id.clone()))
+    }
 }
 
 #[derive(Debug, Error)]
@@ -49,7 +76,11 @@ impl SessionManager for LocalSessionManager {
     type Transport = WorkerTransport<LocalSessionWorker>;
     async fn create_session(&self) -> Result<(SessionId, Self::Transport), Self::Error> {
         let id = session_id();
-        let (handle, worker) = create_local_session(id.clone(), self.session_config.clone());
+        let (handle, worker) = create_local_session_with_event_store(
+            id.clone(),
+            self.session_config.clone(),
+            self.event_store.clone(),
+        );
         self.sessions.write().await.insert(id.clone(), handle);
         Ok((id, WorkerTransport::spawn(worker)))
     }
@@ -58,10 +89,7 @@ impl SessionManager for LocalSessionManager {
         id: &SessionId,
         message: ClientJsonRpcMessage,
     ) -> Result<ServerJsonRpcMessage, Self::Error> {
-        let sessions = self.sessions.read().await;
-        let handle = sessions
-            .get(id)
-            .ok_or(LocalSessionManagerError::SessionNotFound(id.clone()))?;
+        let handle = self.session_handle(id).await?;
         let response = handle.initialize(message).await?;
         Ok(response)
     }
@@ -88,32 +116,18 @@ impl SessionManager for LocalSessionManager {
         id: &SessionId,
         message: ClientJsonRpcMessage,
     ) -> Result<impl Stream<Item = ServerSseMessage> + Send + 'static, Self::Error> {
-        let sessions = self.sessions.read().await;
-        let handle = sessions
-            .get(id)
-            .ok_or(LocalSessionManagerError::SessionNotFound(id.clone()))?;
+        let handle = self.session_handle(id).await?;
         let receiver = handle.establish_request_wise_channel().await?;
         let http_request_id = receiver.http_request_id;
         handle.push_message(message, http_request_id).await?;
-
-        let priming = self.session_config.sse_retry.map(|retry| {
-            let event_id = match http_request_id {
-                Some(id) => format!("0/{id}"),
-                None => "0".into(),
-            };
-            ServerSseMessage::priming(event_id, retry)
-        });
-        Ok(futures::stream::iter(priming).chain(ReceiverStream::new(receiver.inner)))
+        Ok(ReceiverStream::new(receiver.inner))
     }
 
     async fn create_standalone_stream(
         &self,
         id: &SessionId,
     ) -> Result<impl Stream<Item = ServerSseMessage> + Send + 'static, Self::Error> {
-        let sessions = self.sessions.read().await;
-        let handle = sessions
-            .get(id)
-            .ok_or(LocalSessionManagerError::SessionNotFound(id.clone()))?;
+        let handle = self.session_handle(id).await?;
         let receiver = handle.establish_common_channel().await?;
         Ok(ReceiverStream::new(receiver.inner))
     }
@@ -123,12 +137,16 @@ impl SessionManager for LocalSessionManager {
         id: &SessionId,
         last_event_id: String,
     ) -> Result<impl Stream<Item = ServerSseMessage> + Send + 'static, Self::Error> {
-        let sessions = self.sessions.read().await;
-        let handle = sessions
-            .get(id)
-            .ok_or(LocalSessionManagerError::SessionNotFound(id.clone()))?;
+        if let Some(event_store) = &self.event_store {
+            let stream = event_store
+                .replay_events_after(&last_event_id)
+                .await
+                .map_err(SessionError::EventStore)?;
+            return Ok(stream.left_stream());
+        }
+        let handle = self.session_handle(id).await?;
         let receiver = handle.resume(last_event_id.parse()?).await?;
-        Ok(ReceiverStream::new(receiver.inner))
+        Ok(ReceiverStream::new(receiver.inner).right_stream())
     }
 
     async fn accept_message(
@@ -136,10 +154,7 @@ impl SessionManager for LocalSessionManager {
         id: &SessionId,
         message: ClientJsonRpcMessage,
     ) -> Result<(), Self::Error> {
-        let sessions = self.sessions.read().await;
-        let handle = sessions
-            .get(id)
-            .ok_or(LocalSessionManagerError::SessionNotFound(id.clone()))?;
+        let handle = self.session_handle(id).await?;
         handle.push_message(message, None).await?;
         Ok(())
     }
@@ -153,9 +168,17 @@ impl SessionManager for LocalSessionManager {
             // A concurrent request already restored this session.
             return Ok(RestoreOutcome::AlreadyPresent);
         }
-        let (handle, worker) = create_local_session(id.clone(), self.session_config.clone());
+        let (handle, worker) = create_local_session_with_event_store(
+            id.clone(),
+            self.session_config.clone(),
+            self.event_store.clone(),
+        );
         sessions.insert(id, handle);
         Ok(RestoreOutcome::Restored(WorkerTransport::spawn(worker)))
+    }
+
+    fn event_store(&self) -> Option<Arc<dyn EventStore>> {
+        self.event_store.clone()
     }
 }
 
@@ -164,6 +187,14 @@ impl SessionManager for LocalSessionManager {
 pub struct EventId {
     http_request_id: Option<HttpRequestId>,
     index: usize,
+}
+
+impl EventId {
+    /// The index of the first event to replay on resume. `Last-Event-ID`
+    /// names the last event the client received, so replay starts after it.
+    fn next_index(&self) -> usize {
+        self.index.saturating_add(1)
+    }
 }
 
 impl std::fmt::Display for EventId {
@@ -209,7 +240,9 @@ impl std::str::FromStr for EventId {
     }
 }
 
-use super::{RestoreOutcome, ServerSseMessage, SessionManager};
+use super::{
+    EventStore, EventStoreError, RestoreOutcome, ServerSseMessage, SessionManager, StreamId,
+};
 
 struct CachedTx {
     tx: Sender<ServerSseMessage>,
@@ -217,6 +250,8 @@ struct CachedTx {
     http_request_id: Option<HttpRequestId>,
     capacity: usize,
     starting_index: usize,
+    stream_id: StreamId,
+    event_store: Option<Arc<dyn EventStore>>,
 }
 
 impl CachedTx {
@@ -224,6 +259,8 @@ impl CachedTx {
         tx: Sender<ServerSseMessage>,
         http_request_id: Option<HttpRequestId>,
         starting_index: usize,
+        stream_id: StreamId,
+        event_store: Option<Arc<dyn EventStore>>,
     ) -> Self {
         Self {
             cache: VecDeque::with_capacity(tx.capacity()),
@@ -231,10 +268,19 @@ impl CachedTx {
             tx,
             http_request_id,
             starting_index,
+            stream_id,
+            event_store,
         }
     }
-    fn new_common(tx: Sender<ServerSseMessage>) -> Self {
-        Self::new(tx, None, 0)
+    fn new_common(
+        tx: Sender<ServerSseMessage>,
+        session_id: &SessionId,
+        event_store: Option<Arc<dyn EventStore>>,
+    ) -> Self {
+        // Index 0 is the priming event that opens a standalone stream, which
+        // is not cached. Events start at 1, so `Last-Event-ID: 0` always
+        // means that no event has been read yet.
+        Self::new(tx, None, 1, format!("{session_id}:common"), event_store)
     }
 
     fn next_event_id(&self) -> EventId {
@@ -253,16 +299,31 @@ impl CachedTx {
         }
     }
 
-    async fn send(&mut self, message: ServerJsonRpcMessage) {
-        let event_id = self.next_event_id();
-        let message = ServerSseMessage::new(event_id.to_string(), message);
-        self.cache_and_send(message).await;
+    async fn send(&mut self, message: ServerJsonRpcMessage) -> Result<(), SessionError> {
+        self.store_cache_and_send(ServerSseMessage::from_message(message))
+            .await
     }
 
-    async fn send_priming(&mut self, retry: Duration) {
-        let event_id = self.next_event_id();
-        let message = ServerSseMessage::priming(event_id.to_string(), retry);
-        self.cache_and_send(message).await;
+    async fn send_priming(&mut self, retry: Duration) -> Result<(), SessionError> {
+        self.store_cache_and_send(ServerSseMessage::retry(retry))
+            .await
+    }
+
+    async fn store_cache_and_send(
+        &mut self,
+        mut event: ServerSseMessage,
+    ) -> Result<(), SessionError> {
+        let event_id = if let Some(event_store) = &self.event_store {
+            event_store
+                .store_event(&self.stream_id, &event)
+                .await
+                .map_err(SessionError::EventStore)?
+        } else {
+            self.next_event_id().to_string()
+        };
+        event.event_id = Some(event_id);
+        self.cache_and_send(event).await;
+        Ok(())
     }
 
     async fn cache_and_send(&mut self, message: ServerSseMessage) {
@@ -278,7 +339,8 @@ impl CachedTx {
         });
     }
 
-    async fn sync(&mut self, index: usize) -> Result<(), SessionError> {
+    /// Replays the cached events whose index is at least `from_index`.
+    async fn sync(&mut self, from_index: usize) -> Result<(), SessionError> {
         let Some(front) = self.cache.front() else {
             return Ok(());
         };
@@ -287,7 +349,7 @@ impl CachedTx {
             .as_deref()
             .unwrap_or_default()
             .parse::<EventId>()?;
-        let sync_index = index.saturating_sub(front_event_id.index);
+        let sync_index = from_index.saturating_sub(front_event_id.index);
         if sync_index > self.cache.len() {
             // invalid index
             return Err(SessionError::InvalidEventId);
@@ -330,6 +392,7 @@ pub struct LocalSessionWorker {
     shadow_txs: Vec<Sender<ServerSseMessage>>,
     event_rx: Receiver<SessionEvent>,
     session_config: SessionConfig,
+    event_store: Option<Arc<dyn EventStore>>,
 }
 
 impl LocalSessionWorker {
@@ -353,6 +416,8 @@ pub enum SessionError {
     InvalidEventId,
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("Event store error: {0}")]
+    EventStore(#[source] EventStoreError),
 }
 
 impl From<SessionError> for std::io::Error {
@@ -376,18 +441,11 @@ pub struct StreamableHttpMessageReceiver {
 }
 
 impl LocalSessionWorker {
-    fn unregister_resource(&mut self, resource: &ResourceKey) {
-        let Some(http_request_id) = self.resource_router.remove(resource) else {
-            return;
-        };
-        tracing::trace!(?resource, http_request_id, "unregister resource");
+    fn complete_request_wise_channel(&mut self, http_request_id: HttpRequestId) {
         let Some(channel) = self.tx_router.get_mut(&http_request_id) else {
             tracing::warn!(http_request_id, "http request wise channel not found");
             return;
         };
-        if !channel.resources.is_empty() && !matches!(resource, ResourceKey::McpRequestId(_)) {
-            return;
-        }
         tracing::debug!(http_request_id, "close http request wise channel");
         let resources: Vec<_> = channel.resources.drain().collect();
         channel.completed_at = Some(Instant::now());
@@ -399,6 +457,20 @@ impl LocalSessionWorker {
         for resource in resources {
             self.resource_router.remove(&resource);
         }
+    }
+    fn unregister_resource(&mut self, resource: &ResourceKey) {
+        let Some(http_request_id) = self.resource_router.remove(resource) else {
+            return;
+        };
+        tracing::trace!(?resource, http_request_id, "unregister resource");
+        let Some(channel) = self.tx_router.get(&http_request_id) else {
+            tracing::warn!(http_request_id, "http request wise channel not found");
+            return;
+        };
+        if !channel.resources.is_empty() && !matches!(resource, ResourceKey::McpRequestId(_)) {
+            return;
+        }
+        self.complete_request_wise_channel(http_request_id);
     }
     fn register_resource(&mut self, resource: ResourceKey, http_request_id: HttpRequestId) {
         tracing::trace!(?resource, http_request_id, "register resource");
@@ -435,10 +507,37 @@ impl LocalSessionWorker {
             }
         }
     }
+    /// Whether a client is still connected to the stream of an unanswered request.
+    fn has_awaited_request(&self) -> bool {
+        self.resource_router.iter().any(|(resource, id)| {
+            matches!(resource, ResourceKey::McpRequestId(_))
+                && self
+                    .tx_router
+                    .get(id)
+                    .is_some_and(|channel| !channel.tx.tx.is_closed())
+        })
+    }
+    /// Whether a client is still connected to a standalone stream.
+    fn has_standalone_listener(&self) -> bool {
+        !self.common.tx.is_closed() || self.shadow_txs.iter().any(|tx| !tx.is_closed())
+    }
+    fn next_idle_deadline(&self) -> Option<Instant> {
+        self.session_config
+            .keep_alive
+            .and_then(|keep_alive| Instant::now().checked_add(keep_alive))
+    }
     fn evict_expired_channels(&mut self) {
         let ttl = self.session_config.completed_cache_ttl;
         self.tx_router
             .retain(|_, rw| rw.completed_at.is_none_or(|at| at.elapsed() < ttl));
+    }
+    fn next_completed_eviction_deadline(&self) -> Option<Instant> {
+        let ttl = self.session_config.completed_cache_ttl;
+        self.tx_router
+            .values()
+            .filter_map(|rw| rw.completed_at)
+            .filter_map(|at| at.checked_add(ttl))
+            .min()
     }
     fn next_http_request_id(&mut self) -> HttpRequestId {
         let id = self.next_http_request_id;
@@ -450,12 +549,21 @@ impl LocalSessionWorker {
     ) -> Result<StreamableHttpMessageReceiver, SessionError> {
         let http_request_id = self.next_http_request_id();
         let (tx, rx) = tokio::sync::mpsc::channel(self.session_config.channel_capacity);
-        let starting_index = usize::from(self.session_config.sse_retry.is_some());
+        let mut cached_tx = CachedTx::new(
+            tx,
+            Some(http_request_id),
+            0,
+            uuid::Uuid::new_v4().to_string(),
+            self.event_store.clone(),
+        );
+        if let Some(retry) = self.session_config.sse_retry {
+            cached_tx.send_priming(retry).await?;
+        }
         self.tx_router.insert(
             http_request_id,
             HttpRequestWise {
                 resources: Default::default(),
-                tx: CachedTx::new(tx, Some(http_request_id), starting_index),
+                tx: cached_tx,
                 completed_at: None,
             },
         );
@@ -467,7 +575,36 @@ impl LocalSessionWorker {
     }
     fn resolve_outbound_channel(&self, message: &ServerJsonRpcMessage) -> OutboundChannel {
         match &message {
-            ServerJsonRpcMessage::Request(_) => OutboundChannel::Common,
+            // SEP-2260: requests carrying an OriginatingRequestId marker ride the
+            // originating request's SSE stream, never the standalone GET stream.
+            ServerJsonRpcMessage::Request(json_rpc_request) => {
+                use crate::model::GetExtensions;
+                let originating = json_rpc_request
+                    .request
+                    .extensions()
+                    .get::<crate::service::OriginatingRequestId>();
+                match originating {
+                    Some(originating) => match self
+                        .resource_router
+                        .get(&ResourceKey::McpRequestId(originating.0.clone()))
+                    {
+                        Some(id) => OutboundChannel::RequestWise {
+                            id: *id,
+                            close: false,
+                        },
+                        None => {
+                            tracing::warn!(
+                                originating_request_id = %originating.0,
+                                "associated server request could not be routed to its \
+                                 originating stream (request completed or association \
+                                 lost); falling back to standalone stream"
+                            );
+                            OutboundChannel::Common
+                        }
+                    },
+                    None => OutboundChannel::Common,
+                }
+            }
             ServerJsonRpcMessage::Notification(JsonRpcNotification {
                 notification:
                     ServerNotification::ProgressNotification(Notification {
@@ -548,19 +685,15 @@ impl LocalSessionWorker {
         match outbound_channel {
             OutboundChannel::RequestWise { id, close } => {
                 if let Some(request_wise) = self.tx_router.get_mut(&id) {
-                    request_wise.tx.send(message).await;
+                    request_wise.tx.send(message).await?;
                     if close {
-                        if let Some(channel) = self.tx_router.remove(&id) {
-                            for resource in channel.resources {
-                                self.resource_router.remove(&resource);
-                            }
-                        }
+                        self.complete_request_wise_channel(id);
                     }
                 } else {
                     return Err(SessionError::ChannelClosed(Some(id)));
                 }
             }
-            OutboundChannel::Common => self.common.send(message).await,
+            OutboundChannel::Common => self.common.send(message).await?,
         }
         Ok(())
     }
@@ -568,6 +701,7 @@ impl LocalSessionWorker {
         &mut self,
         last_event_id: EventId,
     ) -> Result<StreamableHttpMessageReceiver, SessionError> {
+        self.evict_expired_channels();
         // Clean up closed shadow senders before processing
         self.shadow_txs.retain(|tx| !tx.is_closed());
 
@@ -580,8 +714,7 @@ impl LocalSessionWorker {
                 let is_completed = request_wise.completed_at.is_some();
                 let (tx, rx) = tokio::sync::mpsc::channel(self.session_config.channel_capacity);
                 request_wise.tx.tx = tx;
-                let index = last_event_id.index;
-                request_wise.tx.sync(index).await?;
+                request_wise.tx.sync(last_event_id.next_index()).await?;
                 if is_completed {
                     // Drop the sender after replaying so the stream ends
                     // instead of hanging indefinitely.
@@ -593,8 +726,19 @@ impl LocalSessionWorker {
                     inner: rx,
                 })
             }
-            None => self.resume_or_shadow_common(last_event_id.index).await,
+            None => {
+                self.resume_or_shadow_common(Some(last_event_id.next_index()))
+                    .await
+            }
         }
+    }
+
+    async fn establish_common_channel(
+        &mut self,
+    ) -> Result<StreamableHttpMessageReceiver, SessionError> {
+        // A new stream has read nothing: replay the whole cache.
+        let from_index = self.event_store.is_none().then_some(0);
+        self.resume_or_shadow_common(from_index).await
     }
 
     /// Resume the common channel, or create a shadow stream if the primary is
@@ -602,7 +746,7 @@ impl LocalSessionWorker {
     ///
     /// When the primary common channel is dead (receiver dropped), replace it
     /// so this stream becomes the new primary notification channel. Cached
-    /// messages are replayed from `last_event_index` so the client receives
+    /// messages are replayed from `from_index` so the client receives
     /// any events it missed (including server-initiated requests).
     ///
     /// When the primary is still active, create a "shadow" stream — an idle SSE
@@ -611,7 +755,7 @@ impl LocalSessionWorker {
     /// killing each other by repeatedly replacing the common channel sender.
     async fn resume_or_shadow_common(
         &mut self,
-        last_event_index: usize,
+        from_index: Option<usize>,
     ) -> Result<StreamableHttpMessageReceiver, SessionError> {
         let is_replacing_dead_primary = self.common.tx.is_closed();
         let capacity = if is_replacing_dead_primary {
@@ -624,9 +768,9 @@ impl LocalSessionWorker {
             // Primary common channel is dead — replace it.
             tracing::debug!("Replacing dead common channel with new primary");
             self.common.tx = tx;
-            // Replay cached messages from where the client left off so
-            // server-initiated requests and notifications are not lost.
-            self.common.sync(last_event_index).await?;
+            if let Some(from_index) = from_index {
+                self.common.sync(from_index).await?;
+            }
         } else {
             // Primary common channel is still active. Create a shadow stream
             // that stays alive via SSE keep-alive but doesn't receive
@@ -664,11 +808,12 @@ impl LocalSessionWorker {
                 let request_wise = self
                     .tx_router
                     .get_mut(&id)
+                    .filter(|rw| rw.completed_at.is_none())
                     .ok_or(SessionError::ChannelClosed(Some(id)))?;
 
                 // Send priming event if retry interval is specified
                 if let Some(interval) = retry_interval {
-                    request_wise.tx.send_priming(interval).await;
+                    request_wise.tx.send_priming(interval).await?;
                 }
 
                 // Close the stream by dropping the sender
@@ -685,7 +830,7 @@ impl LocalSessionWorker {
             None => {
                 // Send priming event if retry interval is specified
                 if let Some(interval) = retry_interval {
-                    self.common.send_priming(interval).await;
+                    self.common.send_priming(interval).await?;
                 }
 
                 // Close the stream by dropping the sender
@@ -731,6 +876,9 @@ pub enum SessionEvent {
         /// Optional retry interval. If provided, a priming event is sent before closing.
         retry_interval: Option<Duration>,
         responder: oneshot::Sender<Result<(), SessionError>>,
+    },
+    EstablishCommonChannel {
+        responder: oneshot::Sender<Result<StreamableHttpMessageReceiver, SessionError>>,
     },
 }
 
@@ -820,13 +968,7 @@ impl LocalSessionHandle {
     ) -> Result<StreamableHttpMessageReceiver, SessionError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.event_tx
-            .send(SessionEvent::Resume {
-                last_event_id: EventId {
-                    http_request_id: None,
-                    index: 0,
-                },
-                responder: tx,
-            })
+            .send(SessionEvent::EstablishCommonChannel { responder: tx })
             .await
             .map_err(|_| SessionError::SessionServiceTerminated)?;
         rx.await
@@ -938,9 +1080,6 @@ pub enum LocalSessionWorkerError {
     FailToSendInitializeRequest(SessionError),
     #[error("fail to handle message: {0}")]
     FailToHandleMessage(SessionError),
-    #[deprecated(note = "idle timeout now surfaces as WorkerQuitReason::IdleTimeout")]
-    #[error("keep alive timeout after {}ms", _0.as_millis())]
-    KeepAliveTimeout(Duration),
     #[error("init timeout after {}ms", _0.as_millis())]
     InitTimeout(Duration),
     #[error("Transport closed")]
@@ -1013,10 +1152,10 @@ impl Worker for LocalSessionWorker {
             .send(Ok(()))
             .map_err(|_| WorkerQuitReason::HandlerTerminated)?;
         let ct = context.cancellation_token.clone();
-        let keep_alive = self.session_config.keep_alive.unwrap_or(Duration::MAX);
+        let mut idle_deadline = self.next_idle_deadline();
         loop {
             self.evict_expired_channels();
-            let keep_alive_timeout = tokio::time::sleep(keep_alive);
+            let next_eviction = self.next_completed_eviction_deadline();
             let event = tokio::select! {
                 event = self.event_rx.recv() => {
                     if let Some(event) = event {
@@ -1031,12 +1170,34 @@ impl Worker for LocalSessionWorker {
                 _ = ct.cancelled() => {
                     return Err(WorkerQuitReason::Cancelled)
                 }
-                _ = keep_alive_timeout => {
-                    return Err(WorkerQuitReason::IdleTimeout(keep_alive))
+                _ = async {
+                    match idle_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if !self.has_standalone_listener() && !self.has_awaited_request() {
+                        return Err(WorkerQuitReason::IdleTimeout(
+                            self.session_config.keep_alive.unwrap_or(Duration::MAX),
+                        ))
+                    }
+                    idle_deadline = self.next_idle_deadline();
+                    continue;
+                }
+                _ = async {
+                    match next_eviction {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    continue;
                 }
             };
+            idle_deadline = self.next_idle_deadline();
             match event {
-                InnerEvent::FromHandler(WorkerSendRequest { message, responder }) => {
+                InnerEvent::FromHandler(WorkerSendRequest {
+                    message, responder, ..
+                }) => {
                     // catch response
                     let to_unregister = match &message {
                         crate::model::JsonRpcMessage::Response(json_rpc_response) => {
@@ -1085,6 +1246,10 @@ impl Worker for LocalSessionWorker {
                     let handle_result = self.establish_request_wise_channel().await;
                     let _ = responder.send(handle_result);
                 }
+                InnerEvent::FromHttpService(SessionEvent::EstablishCommonChannel { responder }) => {
+                    let handle_result = self.establish_common_channel().await;
+                    let _ = responder.send(handle_result);
+                }
                 InnerEvent::FromHttpService(SessionEvent::CloseRequestWiseChannel {
                     id,
                     responder,
@@ -1125,6 +1290,10 @@ pub struct SessionConfig {
     /// the capacity of the channel for the session. Default is 16.
     pub channel_capacity: usize,
     /// The session will be closed after this duration of inactivity.
+    /// A standalone (`GET`) stream or an unanswered request extends the
+    /// session for as long as the client stays connected to its stream. Once
+    /// the client disconnects, the session closes within this duration even
+    /// if the request never completes.
     ///
     /// This serves as a safety net for cleaning up sessions whose HTTP
     /// connections have silently dropped (e.g., due to an HTTP/2
@@ -1180,10 +1349,18 @@ pub fn create_local_session(
     id: impl Into<SessionId>,
     config: SessionConfig,
 ) -> (LocalSessionHandle, LocalSessionWorker) {
+    create_local_session_with_event_store(id, config, None)
+}
+
+fn create_local_session_with_event_store(
+    id: impl Into<SessionId>,
+    config: SessionConfig,
+    event_store: Option<Arc<dyn EventStore>>,
+) -> (LocalSessionHandle, LocalSessionWorker) {
     let id = id.into();
     let (event_tx, event_rx) = tokio::sync::mpsc::channel(config.channel_capacity);
     let (common_tx, _) = tokio::sync::mpsc::channel(config.channel_capacity);
-    let common = CachedTx::new_common(common_tx);
+    let common = CachedTx::new_common(common_tx, &id, event_store.clone());
     tracing::info!(session_id = ?id, "create new session");
     let handle = LocalSessionHandle {
         event_tx,
@@ -1198,6 +1375,765 @@ pub fn create_local_session(
         shadow_txs: Vec::new(),
         event_rx,
         session_config: config.clone(),
+        event_store,
     };
     (handle, session_worker)
+}
+
+#[cfg(test)]
+mod sep2260_routing_tests {
+    use super::*;
+    use crate::service::OriginatingRequestId;
+
+    fn roots_request(originating: Option<RequestId>) -> ServerJsonRpcMessage {
+        #[expect(
+            deprecated,
+            reason = "roots is SEP-2577-deprecated; any restricted request works here"
+        )]
+        let mut request = crate::model::ListRootsRequest {
+            method: Default::default(),
+            extensions: Default::default(),
+        };
+        if let Some(id) = originating {
+            request.extensions.insert(OriginatingRequestId(id));
+        }
+        ServerJsonRpcMessage::request(
+            crate::model::ServerRequest::ListRootsRequest(request),
+            RequestId::Number(1000),
+        )
+    }
+
+    #[tokio::test]
+    async fn associated_server_request_routes_to_originating_stream() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let receiver = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        let originating_id = RequestId::Number(7);
+        worker.register_resource(
+            ResourceKey::McpRequestId(originating_id.clone()),
+            http_request_id,
+        );
+
+        let channel = worker.resolve_outbound_channel(&roots_request(Some(originating_id)));
+        assert!(
+            matches!(channel, OutboundChannel::RequestWise { id, close: false } if id == http_request_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn unassociated_server_request_routes_to_common_stream() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let _receiver = worker.establish_request_wise_channel().await.unwrap();
+        let channel = worker.resolve_outbound_channel(&roots_request(None));
+        assert!(matches!(channel, OutboundChannel::Common));
+    }
+
+    #[tokio::test]
+    async fn associated_request_for_completed_request_falls_back_to_common() {
+        // Originating request already unregistered (completion race / re-scoped
+        // task op): must fall back to Common, never a closed request-wise channel.
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let receiver = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        let originating_id = RequestId::Number(7);
+        worker.register_resource(
+            ResourceKey::McpRequestId(originating_id.clone()),
+            http_request_id,
+        );
+        worker.unregister_resource(&ResourceKey::McpRequestId(originating_id.clone()));
+
+        let channel = worker.resolve_outbound_channel(&roots_request(Some(originating_id)));
+        assert!(matches!(channel, OutboundChannel::Common));
+    }
+}
+
+#[cfg(test)]
+mod completed_channel_resume_tests {
+    use super::*;
+    use crate::model::{EmptyResult, ErrorData, NumberOrString, ServerResult};
+
+    async fn drain_receiver(mut receiver: StreamableHttpMessageReceiver) -> Vec<ServerSseMessage> {
+        let mut events = Vec::new();
+        while let Some(msg) = receiver.inner.recv().await {
+            events.push(msg);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn completed_request_wise_channel_retains_cache_for_resume_within_ttl() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let receiver = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        assert_eq!(http_request_id, 0);
+
+        let req_id = RequestId::Number(2);
+        worker.register_resource(ResourceKey::McpRequestId(req_id.clone()), http_request_id);
+        worker.register_resource(
+            ResourceKey::ProgressToken(ProgressToken(NumberOrString::Number(9))),
+            http_request_id,
+        );
+
+        worker
+            .handle_server_message(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                req_id.clone(),
+            ))
+            .await
+            .unwrap();
+
+        let initial_events = drain_receiver(receiver).await;
+        assert_eq!(initial_events.len(), 2);
+        assert_eq!(initial_events[0].event_id.as_deref(), Some("0/0"));
+        assert_eq!(initial_events[1].event_id.as_deref(), Some("1/0"));
+        assert!(matches!(
+            initial_events[1].message.as_deref(),
+            Some(ServerJsonRpcMessage::Response(resp)) if resp.id == req_id
+        ));
+
+        assert!(worker.resource_router.is_empty());
+        assert!(
+            worker
+                .tx_router
+                .get(&http_request_id)
+                .is_some_and(|ch| ch.completed_at.is_some())
+        );
+
+        let close_err = worker
+            .close_sse_stream(Some(http_request_id), Some(Duration::from_secs(1)))
+            .await
+            .unwrap_err();
+        assert!(matches!(close_err, SessionError::ChannelClosed(Some(0))));
+
+        let resumed = worker
+            .resume(EventId {
+                http_request_id: Some(http_request_id),
+                index: 0,
+            })
+            .await
+            .unwrap();
+        let replayed = drain_receiver(resumed).await;
+        assert!(
+            replayed
+                .iter()
+                .all(|ev| ev.retry != Some(Duration::from_secs(1))),
+            "closing an already-completed channel must not append priming events"
+        );
+        assert!(
+            replayed.iter().any(|ev| {
+                ev.event_id.as_deref() == Some("1/0")
+                    && matches!(
+                        ev.message.as_deref(),
+                        Some(ServerJsonRpcMessage::Response(resp)) if resp.id == req_id
+                    )
+            }),
+            "expected response 1/0 to be replayed on resume, got: {replayed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_error_response_retains_cache_for_resume() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let receiver = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        let req_id = RequestId::Number(3);
+        worker.register_resource(ResourceKey::McpRequestId(req_id.clone()), http_request_id);
+
+        worker
+            .handle_server_message(ServerJsonRpcMessage::error(
+                ErrorData::internal_error("boom", None),
+                Some(req_id.clone()),
+            ))
+            .await
+            .unwrap();
+
+        let initial_events = drain_receiver(receiver).await;
+        assert_eq!(initial_events.len(), 2);
+
+        let resumed = worker
+            .resume(EventId {
+                http_request_id: Some(http_request_id),
+                index: 0,
+            })
+            .await
+            .unwrap();
+        let replayed = drain_receiver(resumed).await;
+        assert!(
+            replayed.iter().any(|ev| {
+                ev.event_id.as_deref() == Some("1/0")
+                    && matches!(
+                        ev.message.as_deref(),
+                        Some(ServerJsonRpcMessage::Error(err)) if err.id.as_ref() == Some(&req_id)
+                    )
+            }),
+            "expected error response 1/0 to be replayed on resume, got: {replayed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_after_close_sse_stream_replays_completed_response() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let receiver = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        let req_id = RequestId::Number(4);
+        worker.register_resource(ResourceKey::McpRequestId(req_id.clone()), http_request_id);
+
+        worker
+            .close_sse_stream(Some(http_request_id), Some(Duration::from_millis(50)))
+            .await
+            .unwrap();
+        let disconnected = drain_receiver(receiver).await;
+        assert_eq!(disconnected.len(), 2);
+        assert_eq!(disconnected[0].event_id.as_deref(), Some("0/0"));
+        assert_eq!(disconnected[1].event_id.as_deref(), Some("1/0"));
+
+        worker
+            .handle_server_message(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                req_id.clone(),
+            ))
+            .await
+            .unwrap();
+
+        let resumed = worker
+            .resume(EventId {
+                http_request_id: Some(http_request_id),
+                index: 1,
+            })
+            .await
+            .unwrap();
+        let replayed = drain_receiver(resumed).await;
+        assert!(
+            replayed.iter().any(|ev| {
+                ev.event_id.as_deref() == Some("2/0")
+                    && matches!(
+                        ev.message.as_deref(),
+                        Some(ServerJsonRpcMessage::Response(resp)) if resp.id == req_id
+                    )
+            }),
+            "expected response 2/0 to be replayed after close_sse_stream, got: {replayed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_evicts_expired_completed_channel_without_other_events() {
+        let config = SessionConfig {
+            completed_cache_ttl: Duration::ZERO,
+            ..SessionConfig::default()
+        };
+        let (_handle, mut worker) = create_local_session("test-session", config);
+        let _receiver = worker.establish_request_wise_channel().await.unwrap();
+        let req_id = RequestId::Number(5);
+        worker.register_resource(ResourceKey::McpRequestId(req_id.clone()), 0);
+
+        worker
+            .handle_server_message(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                req_id,
+            ))
+            .await
+            .unwrap();
+
+        let err = worker
+            .resume(EventId {
+                http_request_id: Some(0),
+                index: 0,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SessionError::ChannelClosed(Some(0))));
+        assert!(worker.tx_router.is_empty());
+    }
+
+    struct DropDetector(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropDetector {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone)]
+    #[allow(dead_code)]
+    struct DropFlag(Arc<DropDetector>);
+
+    async fn spawn_initialized_session(
+        config: SessionConfig,
+    ) -> (LocalSessionHandle, WorkerTransport<LocalSessionWorker>) {
+        use crate::{
+            model::{
+                ClientCapabilities, Implementation, InitializeRequest, InitializeRequestParams,
+                InitializeResult, ProtocolVersion, ServerCapabilities,
+            },
+            transport::Transport,
+        };
+
+        let (handle, worker) = create_local_session("test-session", config);
+        let mut transport = WorkerTransport::spawn(worker);
+        let init_handle = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                let init_req = ClientJsonRpcMessage::request(
+                    ClientRequest::InitializeRequest(InitializeRequest::new(
+                        InitializeRequestParams::new(
+                            ClientCapabilities::default(),
+                            Implementation::new("test", "1.0"),
+                        ),
+                    )),
+                    RequestId::Number(1),
+                );
+                handle.initialize(init_req).await
+            }
+        });
+        let received = transport.receive().await.expect("initialize forwarded");
+        assert!(matches!(received, ClientJsonRpcMessage::Request(_)));
+        transport
+            .send(ServerJsonRpcMessage::response(
+                crate::model::ServerResult::InitializeResult(
+                    InitializeResult::new(ServerCapabilities::default())
+                        .with_protocol_version(ProtocolVersion::default()),
+                ),
+                RequestId::Number(1),
+            ))
+            .await
+            .unwrap();
+        init_handle.await.unwrap().unwrap();
+        (handle, transport)
+    }
+
+    async fn start_ping_request(
+        handle: &LocalSessionHandle,
+        transport: &mut WorkerTransport<LocalSessionWorker>,
+        request_id: RequestId,
+    ) -> StreamableHttpMessageReceiver {
+        use crate::{model::PingRequest, transport::Transport};
+
+        let receiver = handle.establish_request_wise_channel().await.unwrap();
+        handle
+            .push_message(
+                ClientJsonRpcMessage::request(
+                    ClientRequest::PingRequest(PingRequest::default()),
+                    request_id,
+                ),
+                receiver.http_request_id,
+            )
+            .await
+            .unwrap();
+        assert!(transport.receive().await.is_some());
+        receiver
+    }
+
+    async fn advance(duration: Duration) {
+        tokio::time::advance(duration).await;
+        tokio::task::yield_now().await;
+    }
+
+    const KEEP_ALIVE: Duration = Duration::from_secs(10);
+
+    fn keep_alive_config() -> SessionConfig {
+        SessionConfig {
+            keep_alive: Some(KEEP_ALIVE),
+            sse_retry: None,
+            ..SessionConfig::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_not_close_session_when_client_awaits_request() {
+        use crate::transport::Transport;
+
+        let (handle, mut transport) = spawn_initialized_session(keep_alive_config()).await;
+        let req_id = RequestId::Number(2);
+        let receiver = start_ping_request(&handle, &mut transport, req_id.clone()).await;
+
+        advance(KEEP_ALIVE * 3).await;
+        transport
+            .send(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                req_id,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(drain_receiver(receiver).await.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_close_session_when_client_abandons_request() {
+        let (handle, mut transport) = spawn_initialized_session(keep_alive_config()).await;
+        let receiver = start_ping_request(&handle, &mut transport, RequestId::Number(2)).await;
+
+        drop(receiver);
+        advance(KEEP_ALIVE).await;
+
+        assert!(handle.event_tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_not_close_session_when_client_holds_standalone_stream() {
+        let (handle, _transport) = spawn_initialized_session(keep_alive_config()).await;
+        let _receiver = handle.establish_common_channel().await.unwrap();
+
+        advance(KEEP_ALIVE * 3).await;
+
+        assert!(!handle.event_tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_not_close_session_when_client_holds_shadow_stream() {
+        let (handle, _transport) = spawn_initialized_session(keep_alive_config()).await;
+        let primary = handle.establish_common_channel().await.unwrap();
+        let _shadow = handle.establish_common_channel().await.unwrap();
+
+        drop(primary);
+        advance(KEEP_ALIVE * 3).await;
+
+        assert!(!handle.event_tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_close_session_when_client_drops_standalone_stream() {
+        let (handle, _transport) = spawn_initialized_session(keep_alive_config()).await;
+        let receiver = handle.establish_common_channel().await.unwrap();
+
+        drop(receiver);
+        advance(KEEP_ALIVE).await;
+
+        assert!(handle.event_tx.is_closed());
+    }
+
+    async fn spawn_session_idle_since_response()
+    -> (LocalSessionHandle, WorkerTransport<LocalSessionWorker>) {
+        use crate::transport::Transport;
+
+        let (handle, mut transport) = spawn_initialized_session(keep_alive_config()).await;
+        let req_id = RequestId::Number(2);
+        let receiver = start_ping_request(&handle, &mut transport, req_id.clone()).await;
+        advance(KEEP_ALIVE * 3 / 2).await;
+        transport
+            .send(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                req_id,
+            ))
+            .await
+            .unwrap();
+        drain_receiver(receiver).await;
+        (handle, transport)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_restart_when_awaited_request_completes() {
+        let (handle, _transport) = spawn_session_idle_since_response().await;
+
+        advance(KEEP_ALIVE - Duration::from_millis(1)).await;
+
+        assert!(!handle.event_tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_close_session_after_awaited_request_completes() {
+        let (handle, _transport) = spawn_session_idle_since_response().await;
+
+        advance(KEEP_ALIVE).await;
+
+        assert!(handle.event_tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_session_evicts_completed_cache_at_ttl_without_keep_alive() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::{
+            model::{PingRequest, ServerRequest},
+            service::OriginatingRequestId,
+            transport::Transport,
+        };
+
+        let config = SessionConfig {
+            keep_alive: None,
+            completed_cache_ttl: Duration::from_secs(60),
+            ..SessionConfig::default()
+        };
+        let (handle, mut transport) = spawn_initialized_session(config).await;
+
+        let receiver = handle.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        let req_id = RequestId::Number(2);
+        handle
+            .push_message(
+                ClientJsonRpcMessage::request(
+                    ClientRequest::PingRequest(PingRequest::default()),
+                    req_id.clone(),
+                ),
+                Some(http_request_id),
+            )
+            .await
+            .unwrap();
+        assert!(transport.receive().await.is_some());
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        #[expect(
+            deprecated,
+            reason = "roots is SEP-2577-deprecated; any restricted request works here"
+        )]
+        let mut associated = crate::model::ListRootsRequest {
+            method: Default::default(),
+            extensions: Default::default(),
+        };
+        associated
+            .extensions
+            .insert(OriginatingRequestId(req_id.clone()));
+        associated
+            .extensions
+            .insert(DropFlag(Arc::new(DropDetector(dropped.clone()))));
+        transport
+            .send(ServerJsonRpcMessage::request(
+                ServerRequest::ListRootsRequest(associated),
+                RequestId::Number(100),
+            ))
+            .await
+            .unwrap();
+
+        transport
+            .send(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                req_id,
+            ))
+            .await
+            .unwrap();
+
+        let events = drain_receiver(receiver).await;
+        assert_eq!(events.len(), 3);
+        drop(events);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::task::yield_now().await;
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "completed cache must be evicted at TTL even when idle without keep_alive"
+        );
+
+        let err = handle
+            .resume(EventId {
+                http_request_id: Some(http_request_id),
+                index: 0,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SessionError::ChannelClosed(Some(id)) if id == http_request_id));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_cache_eviction_does_not_extend_keep_alive_timeout() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::{
+            model::{PingRequest, ServerRequest},
+            service::OriginatingRequestId,
+            transport::Transport,
+        };
+
+        let config = SessionConfig {
+            keep_alive: Some(Duration::from_secs(100)),
+            completed_cache_ttl: Duration::from_secs(60),
+            ..SessionConfig::default()
+        };
+        let (handle, mut transport) = spawn_initialized_session(config).await;
+
+        let receiver = handle.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        let req_id = RequestId::Number(2);
+        handle
+            .push_message(
+                ClientJsonRpcMessage::request(
+                    ClientRequest::PingRequest(PingRequest::default()),
+                    req_id.clone(),
+                ),
+                Some(http_request_id),
+            )
+            .await
+            .unwrap();
+        assert!(transport.receive().await.is_some());
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        #[expect(
+            deprecated,
+            reason = "roots is SEP-2577-deprecated; any restricted request works here"
+        )]
+        let mut associated = crate::model::ListRootsRequest {
+            method: Default::default(),
+            extensions: Default::default(),
+        };
+        associated
+            .extensions
+            .insert(OriginatingRequestId(req_id.clone()));
+        associated
+            .extensions
+            .insert(DropFlag(Arc::new(DropDetector(dropped.clone()))));
+        transport
+            .send(ServerJsonRpcMessage::request(
+                ServerRequest::ListRootsRequest(associated),
+                RequestId::Number(100),
+            ))
+            .await
+            .unwrap();
+
+        transport
+            .send(ServerJsonRpcMessage::response(
+                ServerResult::EmptyResult(EmptyResult {}),
+                req_id,
+            ))
+            .await
+            .unwrap();
+
+        let events = drain_receiver(receiver).await;
+        assert_eq!(events.len(), 3);
+        drop(events);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "completed cache must be evicted at TTL"
+        );
+
+        tokio::time::advance(Duration::from_secs(40)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            transport.receive().await.is_none(),
+            "idle keep_alive timeout must not be extended by cache eviction wakeup"
+        );
+        drop(handle);
+    }
+}
+
+#[cfg(test)]
+mod resume_replay_tests {
+    use super::*;
+    use crate::model::{NumberOrString, ProgressNotification, ToolListChangedNotification};
+
+    /// Takes what a resume has replayed. `sync` sends before `resume` returns,
+    /// so nothing is still on its way when this runs.
+    fn replayed_ids(receiver: &mut StreamableHttpMessageReceiver) -> Vec<String> {
+        let mut ids = Vec::new();
+        while let Ok(event) = receiver.inner.try_recv() {
+            ids.push(event.event_id.expect("cached events carry an id"));
+        }
+        ids
+    }
+
+    fn progress(token: &ProgressToken, progress: f64) -> ServerJsonRpcMessage {
+        ServerJsonRpcMessage::notification(
+            ProgressNotification::new(ProgressNotificationParam::new(token.clone(), progress))
+                .into(),
+        )
+    }
+
+    fn tool_list_changed() -> ServerJsonRpcMessage {
+        ServerJsonRpcMessage::notification(ToolListChangedNotification::default().into())
+    }
+
+    #[tokio::test]
+    async fn request_wise_resume_replays_only_events_after_last_event_id() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let mut receiver = worker.establish_request_wise_channel().await.unwrap();
+        let http_request_id = receiver.http_request_id.unwrap();
+        let token = ProgressToken(NumberOrString::Number(9));
+        worker.register_resource(ResourceKey::ProgressToken(token.clone()), http_request_id);
+
+        worker
+            .handle_server_message(progress(&token, 1.0))
+            .await
+            .unwrap();
+        worker
+            .handle_server_message(progress(&token, 2.0))
+            .await
+            .unwrap();
+        // The priming event, then the two progress notifications.
+        assert_eq!(replayed_ids(&mut receiver), ["0/0", "1/0", "2/0"]);
+        drop(receiver);
+
+        // The client read up to the first progress notification.
+        let mut resumed = worker.resume("1/0".parse().unwrap()).await.unwrap();
+        assert_eq!(replayed_ids(&mut resumed), ["2/0"]);
+        drop(resumed);
+
+        // The client read everything: there is nothing to replay.
+        let mut resumed = worker.resume("2/0".parse().unwrap()).await.unwrap();
+        assert!(replayed_ids(&mut resumed).is_empty());
+        drop(resumed);
+
+        // The client read only the priming event.
+        let mut resumed = worker.resume("0/0".parse().unwrap()).await.unwrap();
+        assert_eq!(replayed_ids(&mut resumed), ["1/0", "2/0"]);
+    }
+
+    #[tokio::test]
+    async fn request_wise_resume_rejects_an_event_id_that_was_never_sent() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let receiver = worker.establish_request_wise_channel().await.unwrap();
+        drop(receiver);
+
+        // Only the priming event `0/0` exists.
+        let result = worker.resume("1/0".parse().unwrap()).await;
+        assert!(matches!(result, Err(SessionError::InvalidEventId)));
+    }
+
+    #[tokio::test]
+    async fn common_resume_replays_only_events_after_last_event_id() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let mut receiver = worker.establish_common_channel().await.unwrap();
+        worker
+            .handle_server_message(tool_list_changed())
+            .await
+            .unwrap();
+        worker
+            .handle_server_message(tool_list_changed())
+            .await
+            .unwrap();
+        let sent = replayed_ids(&mut receiver);
+        assert_eq!(sent.len(), 2);
+        // `0` is the id of the priming event that opens a standalone stream.
+        // An event must not share it, or `Last-Event-ID: 0` could not tell
+        // "read the priming event only" from "read the first event".
+        assert!(!sent.contains(&"0".to_owned()), "{sent:?}");
+        drop(receiver);
+
+        // The client read up to the first event.
+        let mut resumed = worker.resume(sent[0].parse().unwrap()).await.unwrap();
+        assert_eq!(replayed_ids(&mut resumed), [sent[1].as_str()]);
+        drop(resumed);
+
+        // The client read everything: there is nothing to replay.
+        let mut resumed = worker.resume(sent[1].parse().unwrap()).await.unwrap();
+        assert!(replayed_ids(&mut resumed).is_empty());
+        drop(resumed);
+
+        // The client read only the priming event.
+        let mut resumed = worker.resume("0".parse().unwrap()).await.unwrap();
+        assert_eq!(replayed_ids(&mut resumed), sent);
+    }
+
+    #[tokio::test]
+    async fn new_standalone_stream_replays_every_cached_event() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        // Sent before any standalone stream is open: cached for the first one.
+        worker
+            .handle_server_message(tool_list_changed())
+            .await
+            .unwrap();
+        worker
+            .handle_server_message(tool_list_changed())
+            .await
+            .unwrap();
+
+        let mut receiver = worker.establish_common_channel().await.unwrap();
+        assert_eq!(replayed_ids(&mut receiver).len(), 2);
+    }
 }

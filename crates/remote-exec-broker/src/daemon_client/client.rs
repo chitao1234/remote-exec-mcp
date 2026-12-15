@@ -37,6 +37,10 @@ pub struct DaemonClient {
 }
 
 impl DaemonClient {
+    pub(crate) fn identity(&self) -> &super::TargetIdentityBinding {
+        &self._lifetime.identity
+    }
+
     pub(crate) fn new(
         target_name: impl Into<String>,
         config: &TargetConfig,
@@ -52,43 +56,92 @@ impl DaemonClient {
             "https:// support requires the remote-exec-broker `broker-tls` Cargo feature"
         );
         crate::install_crypto_provider()?;
+        let request_timeout = config.timeouts.request_timeout();
+        let admission_timeout = config
+            .timeouts
+            .connect_timeout()
+            .saturating_add(config.timeouts.startup_probe_timeout())
+            .saturating_mul(config.alternative_addresses.len() as u32 + 1);
+        if reverse {
+            return Ok(Self::new_reverse(
+                target_name,
+                request_timeout,
+                admission_timeout,
+                liveness,
+                identity,
+            ));
+        }
+        Ok(Self::spawn(
+            target_name,
+            request_timeout,
+            admission_timeout,
+            identity,
+            false,
+            |slot, name, cancel, identity| {
+                spawn_forward_reconnect(
+                    slot,
+                    name,
+                    config.clone(),
+                    broker_id.to_string(),
+                    liveness,
+                    cancel,
+                    identity,
+                )
+            },
+        ))
+    }
+
+    pub(crate) fn new_reverse(
+        target_name: String,
+        request_timeout: Duration,
+        admission_timeout: Duration,
+        liveness: LivenessConfig,
+        identity: super::TargetIdentityBinding,
+    ) -> Self {
+        Self::spawn(
+            target_name,
+            request_timeout,
+            admission_timeout,
+            identity,
+            true,
+            |slot, name, cancel, _| spawn_reverse_link_supervisor(slot, name, liveness, cancel),
+        )
+    }
+
+    fn spawn(
+        target_name: String,
+        request_timeout: Duration,
+        admission_timeout: Duration,
+        identity: super::TargetIdentityBinding,
+        reverse: bool,
+        supervisor: impl FnOnce(
+            DaemonLinkSlot,
+            String,
+            CancellationToken,
+            super::TargetIdentityBinding,
+        ) -> tokio::task::JoinHandle<()>,
+    ) -> Self {
         let slot = identity.slot();
         let cancel = CancellationToken::new();
-        let task = if reverse {
-            spawn_reverse_link_supervisor(
-                slot.clone(),
-                target_name.clone(),
-                liveness,
-                cancel.clone(),
-            )
-        } else {
-            spawn_forward_reconnect(
-                slot.clone(),
-                target_name.clone(),
-                config.clone(),
-                broker_id.to_string(),
-                liveness,
-                cancel.clone(),
-                identity.clone(),
-            )
-        };
-        Ok(Self {
+        let task = supervisor(
+            slot.clone(),
+            target_name.clone(),
+            cancel.clone(),
+            identity.clone(),
+        );
+        Self {
             link: slot.clone(),
             reverse,
             target_name,
-            request_timeout: config.timeouts.request_timeout(),
-            admission_timeout: config
-                .timeouts
-                .connect_timeout()
-                .saturating_add(config.timeouts.startup_probe_timeout())
-                .saturating_mul(config.alternative_addresses.len() as u32 + 1),
+            request_timeout,
+            admission_timeout,
             _lifetime: Arc::new(ConnectionLifetime {
                 cancel,
-                slot: slot.clone(),
+                slot,
                 identity,
                 task: std::sync::Mutex::new(Some(task)),
             }),
-        })
+        }
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -167,6 +220,17 @@ impl DaemonClient {
     }
     pub(crate) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
         self.link.current_link()
+    }
+
+    /// Close the current link while leaving the supervisor and its reconnect
+    /// ownership intact. A dynamic reverse daemon will register again through
+    /// the normal listener path.
+    pub(crate) fn request_reconnect(&self) -> bool {
+        let Some(link) = self.daemon_link() else {
+            return false;
+        };
+        self.link.clear(&link);
+        true
     }
     pub(crate) fn rpc_link(
         &self,

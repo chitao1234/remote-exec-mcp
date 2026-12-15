@@ -242,8 +242,17 @@ separate build directories for custom libraries. A library built with
 on the include path. Windows builds need a dependency targeting the same
 architecture and OS as the daemon.
 
-In reverse mode, the broker certificate needs a DNS or IP SAN matching
-`reverse_tls_server_name`. For wolfSSL builds with a fixed-size TLS 1.3
+TLS certificates must carry exactly one remote-exec role/UUID URI SAN. Reissue
+older certificates without it, keeping the existing daemon or broker UUID. The
+daemon certificate UUID must match `daemon_id`; broker certificates are bound to
+the protocol Hello even when `allowed_brokers` is omitted. CN is descriptive.
+
+In reverse mode, `reverse_route` selects the broker static target and defaults to
+`target`; it can differ from the advertised daemon name and certificate CN.
+`reverse_tls_verify_server_name` enables DNS/IP SAN matching for the configured
+`reverse_tls_server_name`; it defaults to false. Without it, TLS uses CA and UUID
+validation alone. `reverse_tls_pinned_server_cert_pem` adds an exact leaf pin while
+retaining CA and UUID checks. For wolfSSL builds with a fixed-size TLS 1.3
 ticket nonce, the reverse connection uses TLS 1.2 for interoperability
 with rustls. Check the wolfSSL license for your distribution of the linked
 daemon. The 3.3.3 sources are GPL-2.0-or-later and wolfSSL also offers a
@@ -373,16 +382,6 @@ boundaries, see the [main usage notes](../../README.md#behavior-to-know).
 
 ## Testing
 
-Use the `check-*` command for the selected build path. It builds and runs local
-tests and stages the test bundle. A focused native mux check is:
-
-```sh
-make test-host-mux-connection
-```
-
-Set `TEST_RUNNER` to prefix test invocations with a runner. GNU Windows tests
-default to Wine on non-Windows hosts. For cross-tests that launch other target
-executables, run the bundle on the target or use an environment that can also
-run those child executables. See [AGENTS.md](../../AGENTS.md) for
-repository-wide checks and cross-crate tests. The Makefiles are the reference
-for available targets; the example config is the reference for daemon settings.
+Use the `check-*` command for the selected build path. GNU Windows checks use
+Wine by default on non-Windows hosts. To test on a separate machine, build a
+test bundle as described above and run it on the matching OS and architecture.

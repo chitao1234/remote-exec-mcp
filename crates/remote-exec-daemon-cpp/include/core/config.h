@@ -145,10 +145,12 @@ struct DaemonConfig {
     std::string tls_ca_pem;
     std::string tls_pinned_client_cert_pem;
     std::string reverse_broker_host;
+    std::string reverse_route;
     std::string reverse_tls_cert_pem;
     std::string reverse_tls_key_pem;
     std::string reverse_tls_ca_pem;
     std::string reverse_tls_server_name;
+    std::string reverse_tls_pinned_server_cert_pem;
     std::string expected_broker_id;
     // Empty disables the agent-facing transcript sink on this daemon.
     std::string exec_output_dir;
@@ -171,6 +173,7 @@ struct DaemonConfig {
     bool allow_exec = true;
     bool allow_apply_patch = true;
     bool reverse_allow_insecure_http = false;
+    bool reverse_tls_verify_server_name = false;
     bool sandbox_configured = false;
     // Decode and re-encode file tool and patch targets using a detected
     // encoding instead of requiring UTF-8. Off by default.

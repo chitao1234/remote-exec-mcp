@@ -924,3 +924,83 @@ async fn generated_daemon_id_handles_no_trailing_newline_and_nested_keys() {
     let second = DaemonConfig::load(&path).await.unwrap();
     assert_eq!(first.daemon_id, second.daemon_id);
 }
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn certificate_identity_is_persisted_once_and_survives_a_plaintext_transition() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = remote_exec_test_support::certs::write_test_certs(dir.path());
+    let config = format!(
+        "target = \"different-display-name\"\ndefault_workdir = {}\ntransport = \"tls\"\n[tls]\ncert_pem = {}\nkey_pem = {}\nca_pem = {}\n",
+        neutral_workdir(&dir),
+        neutral_toml_path(&certs.daemon_cert),
+        neutral_toml_path(&certs.daemon_key),
+        neutral_toml_path(&certs.ca_cert),
+    );
+    let first = load_config(&dir, config).await.unwrap();
+    assert_eq!(
+        first.daemon_id.as_deref(),
+        Some("00000000-0000-4000-8000-0000000000b1")
+    );
+    let path = dir.path().join("daemon.toml");
+    let mut persisted: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(persisted["daemon_id"].as_str(), first.daemon_id.as_deref());
+    persisted["transport"] = toml::Value::String("http".into());
+    persisted.as_table_mut().unwrap().remove("tls");
+    std::fs::write(&path, toml::to_string(&persisted).unwrap()).unwrap();
+    let second = DaemonConfig::load(&path).await.unwrap();
+    assert_eq!(first.daemon_id, second.daemon_id);
+}
+
+#[tokio::test]
+async fn reverse_route_must_be_nonempty_and_plaintext_rejects_tls_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = "connection_mode = \"reverse\"\n[reverse]\nbroker_addr = \"127.0.0.1:9555\"\ntransport = \"http\"\nallow_insecure_http = true\n";
+    let config = load_http_config_with_extra(&dir, &format!("{prefix}route = \"build-linux\"\n"))
+        .await
+        .unwrap();
+    assert_eq!(
+        config.reverse.as_ref().unwrap().route.as_deref(),
+        Some("build-linux")
+    );
+    let error = load_http_config_error(&dir, &format!("{prefix}route = \" \"\n")).await;
+    assert!(error.contains("reverse.route must not be empty"), "{error}");
+    let error = load_http_config_error(&dir, &format!("{prefix}[reverse.tls]\ncert_pem = \"unused\"\nkey_pem = \"unused\"\nca_pem = \"unused\"\n")).await;
+    assert!(
+        error.contains("reverse.tls requires reverse.transport"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn plaintext_listener_rejects_ignored_tls_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = load_http_config_error(
+        &dir,
+        "[tls]\ncert_pem = \"unused\"\nkey_pem = \"unused\"\nca_pem = \"unused\"\n",
+    )
+    .await;
+    assert!(error.contains("tls config requires transport"), "{error}");
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn invalid_provisioned_certificate_does_not_persist_a_random_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let certificate = dir.path().join("invalid.pem");
+    std::fs::write(&certificate, "not a certificate").unwrap();
+    let config = format!(
+        "target = \"builder-a\"\ndefault_workdir = {}\ntransport = \"tls\"\n[tls]\ncert_pem = {}\nkey_pem = \"unused\"\nca_pem = \"unused\"\n",
+        neutral_workdir(&dir),
+        neutral_toml_path(&certificate),
+    );
+    let path = dir.path().join("daemon.toml");
+    std::fs::write(&path, &config).unwrap();
+    let error = DaemonConfig::load(&path).await.unwrap_err();
+    assert!(
+        error.to_string().contains("certificate chain is empty"),
+        "{error:#}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), config);
+}

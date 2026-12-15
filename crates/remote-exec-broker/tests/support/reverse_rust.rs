@@ -37,11 +37,36 @@ impl RustReverseBroker {
         tls: Option<&TestCerts>,
         extra_config: &str,
     ) -> Self {
-        std::fs::create_dir_all(root).unwrap();
-        let config_path = root.join("broker.toml");
         let identity = expected_daemon_id
             .map(|id| format!("expected_daemon_id = {}\n", toml_string(id)))
             .unwrap_or_default();
+        let targets =
+            format!("[targets.{DEFAULT_TEST_TARGET}]\nbase_url = \"reverse://\"\n{identity}");
+        Self::spawn_broker(root, broker_id, &targets, "", tls, extra_config).await
+    }
+
+    pub async fn spawn_dynamic(root: &Path, tls: Option<&TestCerts>, extra_config: &str) -> Self {
+        Self::spawn_broker(
+            root,
+            BROKER_ID,
+            "",
+            "dynamic_registration = true\n",
+            tls,
+            extra_config,
+        )
+        .await
+    }
+
+    async fn spawn_broker(
+        root: &Path,
+        broker_id: &str,
+        targets: &str,
+        listener_options: &str,
+        tls: Option<&TestCerts>,
+        extra_config: &str,
+    ) -> Self {
+        std::fs::create_dir_all(root).unwrap();
+        let config_path = root.join("broker.toml");
         let transport = match tls {
             Some(certs) => format!(
                 "transport = \"tls\"\n[reverse.tls]\ncert_pem = {}\nkey_pem = {}\nca_pem = {}\n",
@@ -54,7 +79,7 @@ impl RustReverseBroker {
         std::fs::write(
             &config_path,
             format!(
-                "broker_id = {}\nstate_dir = {}\n[exec_output]\ndir = {}\n[targets.{DEFAULT_TEST_TARGET}]\nbase_url = \"reverse://\"\n{identity}[reverse]\nlisten = \"127.0.0.1:0\"\n{transport}\n{extra_config}",
+                "broker_id = {}\nstate_dir = {}\n[exec_output]\ndir = {}\n{targets}[reverse]\nlisten = \"127.0.0.1:0\"\n{listener_options}{transport}\n{extra_config}",
                 toml_string(broker_id),
                 toml_string(&root.join("state").display().to_string()),
                 toml_string(&root.join("transcripts").display().to_string()),
@@ -179,13 +204,33 @@ impl RustReverseDaemon {
         tls: Option<&TestCerts>,
         registration_timeout_ms: u64,
     ) -> Self {
+        Self::spawn_for_route(
+            root,
+            (target, daemon_id, target),
+            address,
+            alternatives,
+            expected_broker_id,
+            tls,
+            registration_timeout_ms,
+        )
+    }
+
+    pub fn spawn_for_route(
+        root: &Path,
+        (target, daemon_id, route): (&str, &str, &str),
+        address: SocketAddr,
+        alternatives: &[SocketAddr],
+        expected_broker_id: Option<&str>,
+        tls: Option<&TestCerts>,
+        registration_timeout_ms: u64,
+    ) -> Self {
         std::fs::create_dir_all(root).unwrap();
         let identity = expected_broker_id
             .map(|id| format!("expected_broker_id = {}\n", toml_string(id)))
             .unwrap_or_default();
         let transport = match tls {
             Some(certs) => format!(
-                "transport = \"tls\"\n[reverse.tls]\ncert_pem = {}\nkey_pem = {}\nca_pem = {}\nserver_name = \"localhost\"\n",
+                "transport = \"tls\"\n[reverse.tls]\ncert_pem = {}\nkey_pem = {}\nca_pem = {}\n",
                 toml_string(&certs.daemon_cert.display().to_string()),
                 toml_string(&certs.daemon_key.display().to_string()),
                 toml_string(&certs.ca_cert.display().to_string()),
@@ -199,13 +244,14 @@ impl RustReverseDaemon {
                 .collect(),
         );
         let config: remote_exec_daemon::config::DaemonConfig = toml::from_str(&format!(
-            "target = {}\ndaemon_id = {}\nstate_dir = {}\ndefault_workdir = {}\npty = \"none\"\nconnection_mode = \"reverse\"\n{identity}[exec_replay]\ndir = {}\n[exec_output]\ndir = {}\n[reverse]\nbroker_addr = \"{address}\"\nalternative_addresses = {alternatives}\nconnect_timeout_ms = 1000\nregistration_timeout_ms = {registration_timeout_ms}\nreconnect_min_ms = 50\nreconnect_max_ms = 100\n{transport}",
+            "target = {}\ndaemon_id = {}\nstate_dir = {}\ndefault_workdir = {}\npty = \"none\"\nconnection_mode = \"reverse\"\n{identity}[exec_replay]\ndir = {}\n[exec_output]\ndir = {}\n[reverse]\nroute = {}\nbroker_addr = \"{address}\"\nalternative_addresses = {alternatives}\nconnect_timeout_ms = 1000\nregistration_timeout_ms = {registration_timeout_ms}\nreconnect_min_ms = 50\nreconnect_max_ms = 100\n{transport}",
             toml_string(target),
             toml_string(daemon_id),
             toml_string(&root.join("state").display().to_string()),
             toml_string(&root.display().to_string()),
             toml_string(&root.join("replay").display().to_string()),
             toml_string(&root.join("transcripts").display().to_string()),
+            toml_string(route),
         ))
         .unwrap();
         assert_eq!(config.expected_broker_id.as_deref(), expected_broker_id);
@@ -236,5 +282,89 @@ impl RustReverseDaemon {
 impl Drop for RustReverseDaemon {
     fn drop(&mut self) {
         self.stop.cancel();
+    }
+}
+
+/// A TLS peer without production identity validation, for rejection tests that
+/// must present malformed principals which a real broker refuses at startup.
+#[cfg(feature = "broker-tls")]
+pub struct InvalidTlsBroker {
+    pub addr: SocketAddr,
+    pub attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub registrations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(feature = "broker-tls")]
+impl InvalidTlsBroker {
+    pub async fn spawn(certs: &TestCerts) -> Self {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+
+        remote_exec_broker::install_crypto_provider().unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for certificate in
+            rustls_pemfile::certs(&mut std::fs::read(&certs.ca_cert).unwrap().as_slice())
+        {
+            roots.add(certificate.unwrap()).unwrap();
+        }
+        let certificates =
+            rustls_pemfile::certs(&mut std::fs::read(&certs.client_cert).unwrap().as_slice())
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+        let key =
+            rustls_pemfile::private_key(&mut std::fs::read(&certs.client_key).unwrap().as_slice())
+                .unwrap()
+                .unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certificates, key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let registrations = Arc::new(AtomicUsize::new(0));
+        let (accepted, registered) = (attempts.clone(), registrations.clone());
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    connection = listener.accept() => {
+                        let Ok((stream, _)) = connection else { break };
+                        accepted.fetch_add(1, Ordering::SeqCst);
+                        let acceptor = acceptor.clone();
+                        let registered = registered.clone();
+                        connections.spawn(async move {
+                            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                                if let Ok(mut stream) = acceptor.accept(stream).await {
+                                    if stream.read(&mut [0; 1]).await.is_ok_and(|n| n > 0) {
+                                        registered.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                }
+                            }).await;
+                        });
+                    }
+                    _ = connections.join_next(), if !connections.is_empty() => {}
+                }
+            }
+        });
+        Self {
+            addr,
+            attempts,
+            registrations,
+            task,
+        }
+    }
+}
+
+#[cfg(feature = "broker-tls")]
+impl Drop for InvalidTlsBroker {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }

@@ -1,6 +1,6 @@
 use rmcp::{
     ClientHandler, RoleClient,
-    model::{CallToolRequestParams, CallToolResult, ClientInfo},
+    model::{CallToolRequestParams, CallToolResult, ClientConfig},
     service::RunningService,
 };
 use tempfile::TempDir;
@@ -410,7 +410,7 @@ impl ToolResult {
 pub struct DummyClientHandler;
 
 impl ClientHandler for DummyClientHandler {
-    fn get_info(&self) -> ClientInfo {
-        ClientInfo::default()
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::default()
     }
 }

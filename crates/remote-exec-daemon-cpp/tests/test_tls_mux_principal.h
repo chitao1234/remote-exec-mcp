@@ -142,7 +142,6 @@ inline void run() {
     write_client_certificate(config.reverse_tls_key_pem, certificate);
     config.tls_ca_pem = certificate.string();
     config.reverse_tls_cert_pem = certificate.string();
-    config.daemon_id = "tls-principal-daemon";
     auto client_config = config;
     // Both Hello IDs pass the allowlist. The certificate binds only the first.
     config.allowed_brokers = {
@@ -150,7 +149,7 @@ inline void run() {
         "00000000-0000-4000-8000-0000000000b2"
     };
     const auto server_context = make_tls_server_context(config);
-    const auto client_context = make_tls_client_context(client_config);
+    const auto client_context = make_tls_test_broker_client_context(client_config);
     check_hello(
         server_context,
         client_context,
@@ -160,6 +159,15 @@ inline void run() {
     );
     check_hello(
         server_context,
+        client_context,
+        config,
+        "00000000-0000-4000-8000-0000000000b2",
+        false
+    );
+    config.allowed_brokers.clear();
+    const auto unrestricted_context = make_tls_server_context(config);
+    check_hello(
+        unrestricted_context,
         client_context,
         config,
         "00000000-0000-4000-8000-0000000000b2",

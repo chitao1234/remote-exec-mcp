@@ -1,20 +1,34 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
+
+enum class TlsPrincipalRole : std::uint8_t { Broker, Daemon };
 
 struct TlsPeerPolicy {
     std::vector<unsigned char> pinned_leaf_der;
     std::vector<std::string> allowed_broker_ids;
     std::string expected_broker_id;
+    TlsPrincipalRole expected_role = TlsPrincipalRole::Broker;
 };
 
 // The provider must first validate the certificate chain, time, usage, and
-// (for clients) server name. This only enforces the configured leaf pin and
-// broker principal policy. An identity is optional when no ID policy is set.
+// any configured endpoint name. Every TLS peer has exactly one authenticated
+// application identity, independently of optional pins and ID constraints.
 std::string authorize_tls_peer(
     const TlsPeerPolicy& policy,
     const std::vector<unsigned char>& leaf_der
+);
+
+std::string require_tls_principal(
+    const std::vector<unsigned char>& leaf_der,
+    TlsPrincipalRole expected_role
+);
+
+void validate_tls_daemon_identity(
+    const std::vector<unsigned char>& leaf_der,
+    const std::string& daemon_id
 );
 
 // Parse numeric server names without newer Winsock APIs or DNS lookups. A DNS

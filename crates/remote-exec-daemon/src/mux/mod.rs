@@ -76,7 +76,7 @@ async fn serve_connection(
             connection.shutdown.clone(),
             daemon_id,
             request_timeout,
-            connection.authenticated_broker_id,
+            connection.authentication,
             Some(connection.handshake_deadline),
             || {},
         )
@@ -105,7 +105,7 @@ pub(crate) async fn serve_stream(
     shutdown: CancellationToken,
     daemon_id: Option<String>,
     request_timeout: Duration,
-    authenticated_broker_id: Option<String>,
+    authentication: remote_exec_proto::identity::PeerAuthentication,
     handshake_deadline: Option<tokio::time::Instant>,
     on_activated: impl FnOnce() + Send,
 ) -> anyhow::Result<()> {
@@ -134,12 +134,9 @@ pub(crate) async fn serve_stream(
                     "mux link was already bound to protocol minor {previous}"
                 ))
             })?;
-            if !remote_exec_proto::identity::is_canonical_uuid(&hello.broker_id)
+            if authentication.verify_peer_id(&hello.broker_id).is_err()
                 || !registry.broker_expected(&hello.broker_id)
                 || !registry.broker_allowed(&hello.broker_id)
-                || authenticated_broker_id
-                    .as_ref()
-                    .is_some_and(|id| id != &hello.broker_id)
             {
                 return Err(remote_exec_mux::MuxError::Protocol(
                     "invalid protocol or broker identity".into(),

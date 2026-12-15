@@ -637,13 +637,12 @@ bool MuxSession::handle_hello(const OwnedBytes& body) {
         request_close();
         return false;
     }
-    if (options_.config != nullptr && options_.config->connection_mode == ConnectionMode::Reverse
-        && !options_.config->expected_broker_id.empty()
+    if (options_.config != nullptr && !options_.config->expected_broker_id.empty()
         && hello.broker_id != options_.config->expected_broker_id) {
         REMOTE_EXEC_CPP_LOG(
             LOG_ERROR,
             "mux",
-            "reverse mux broker id `" + hello.broker_id + "` does not match expected `"
+            "mux broker id `" + hello.broker_id + "` does not match expected `"
                 + options_.config->expected_broker_id + "`"
         );
         request_close();

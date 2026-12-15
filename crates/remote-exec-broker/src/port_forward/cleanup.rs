@@ -30,17 +30,18 @@ impl CleanupSource {
                 Self::Remote(directory) => {
                     let mut changes = directory.subscribe();
                     loop {
-                        let snapshot = directory.connection(&instance.daemon_id);
-                        let current = snapshot.last_info.as_deref().map(DaemonInstance::from);
-                        if current
-                            .as_ref()
-                            .is_some_and(|current| instance.superseded_by(current))
+                        let snapshot =
+                            directory.connection(&instance.daemon_id, instance.dynamic_reverse);
+                        if snapshot
+                            .last_info
+                            .as_deref()
+                            .is_some_and(|info| !instance.matches(info))
                         {
                             return Ok(());
                         }
                         if let Some(link) = snapshot
                             .link
-                            .filter(|link| current.as_ref() == Some(instance) && !link.is_closed())
+                            .filter(|link| instance.matches(link.info()) && !link.is_closed())
                         {
                             if try_remove(&link, id).await? {
                                 return Ok(());

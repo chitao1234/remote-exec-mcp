@@ -20,6 +20,7 @@
 #include "platform/scoped_file.h"
 #include "test_contract_fixtures.h"
 #include "test_filesystem.h"
+#include "tls/features.h"
 
 namespace fs = test_fs;
 
@@ -612,9 +613,9 @@ static void assert_filename_encoding_config(const fs::path& root, const fs::path
     }
     if (!gbk_supported)
         return;
-    const auto native = fs::path::physical(root.string() + "/\xD6\xD0");
-    fs::create_directories(native);
-    const auto utf8 = fs::path::physical(root.string() + "/\xE4\xB8\xAD");
+    const auto utf8 = root / "\xE4\xB8\xAD";
+    const auto native = fs::path::physical(path_encoding::to_native_path(utf8.string(), "GBK"));
+    path_utils::make_directory_if_missing(native.string());
     const auto path = root / "encoding-gbk.ini";
     write_text(path, minimal_config_text(utf8) + "posix_filename_encoding = GBK\n");
     const auto config = load_config(path.string());
@@ -736,6 +737,7 @@ int main() {
     write_text(reverse_config_path, reverse_config_text);
     const DaemonConfig reverse_config = load_config(reverse_config_path.string());
     TEST_ASSERT_EQ((reverse_config.connection_mode), (ConnectionMode::Reverse));
+    TEST_ASSERT_EQ((reverse_config.reverse_route), ("builder-cpp"));
     TEST_ASSERT_EQ((reverse_config.reverse_broker_host), ("broker.example.com"));
     TEST_ASSERT_EQ((reverse_config.reverse_broker_port), (9555));
     TEST_ASSERT_EQ((reverse_config.reverse_connect_timeout_ms), (15000UL));
@@ -760,6 +762,18 @@ int main() {
     const DaemonConfig reverse_timeouts = load_config(reverse_timeouts_path.string());
     TEST_ASSERT_EQ((reverse_timeouts.reverse_connect_timeout_ms), (2345UL));
     TEST_ASSERT_EQ((reverse_timeouts.reverse_registration_timeout_ms), (6789UL));
+    write_text(reverse_timeouts_path, reverse_config_text + "reverse_route = build-linux\n");
+    const auto routed = load_config(reverse_timeouts_path.string());
+    TEST_ASSERT_EQ((routed.target), ("builder-cpp"));
+    TEST_ASSERT_EQ((routed.reverse_route), ("build-linux"));
+    write_text(reverse_timeouts_path, reverse_config_text + "reverse_route =\n");
+    assert_config_rejected_with(reverse_timeouts_path, "reverse_route must not be empty");
+    write_text(
+        reverse_timeouts_path,
+        reverse_config_text + "reverse_tls_server_name = localhost\n"
+            + "reverse_tls_verify_server_name = true\n"
+    );
+    assert_config_rejected_with(reverse_timeouts_path, "require reverse_transport = tls");
     for (const std::string key :
          {"reverse_connect_timeout_ms", "reverse_registration_timeout_ms"}) {
         write_text(reverse_timeouts_path, reverse_config_text + key + " = 0\n");
@@ -786,6 +800,32 @@ int main() {
     TEST_ASSERT_EQ((tls_config.tls_cert_pem), ("daemon.pem"));
     TEST_ASSERT_EQ((tls_config.tls_pinned_client_cert_pem), ("broker.pem"));
     TEST_ASSERT_EQ((tls_config.tls_handshake_timeout_ms), (4321UL));
+#ifdef REMOTE_EXEC_CPP_HAS_TLS
+    const std::string fixture_tls =
+        "target = display-name\n"
+        "listen_host = 127.0.0.1\n"
+        "listen_port = 8181\n"
+        "transport = tls\n"
+        "tls_cert_pem = "
+        + quote_config_value(test_fs::bundle_fixture("tests/fixtures/tls/server.pem").string())
+        + "\ntls_key_pem = "
+        + quote_config_value(test_fs::bundle_fixture("tests/fixtures/tls/server.key").string())
+        + "\ntls_ca_pem = "
+        + quote_config_value(test_fs::bundle_fixture("tests/fixtures/tls/ca.pem").string())
+        + "\ndefault_workdir = " + quote_config_value(default_workdir.string()) + "\n";
+    write_text(tls_config_path, fixture_tls);
+    const auto certificate_identity = load_config(tls_config_path.string());
+    TEST_ASSERT_EQ((certificate_identity.daemon_id), ("00000000-0000-4000-8000-0000000000d1"));
+    TEST_ASSERT_EQ(
+        (load_config(tls_config_path.string()).daemon_id),
+        (certificate_identity.daemon_id)
+    );
+    write_text(tls_config_path, fixture_tls + "daemon_id = 00000000-0000-4000-8000-0000000000d2\n");
+    TEST_ASSERT_EQ(
+        (load_config(tls_config_path.string()).daemon_id),
+        ("00000000-0000-4000-8000-0000000000d2")
+    );
+#endif
 
     const fs::path reverse_tls_config_path = root / "daemon-cpp-reverse-tls.ini";
     write_text(
@@ -799,6 +839,7 @@ int main() {
         "reverse_tls_key_pem = daemon.key\n"
         "reverse_tls_ca_pem = ca.pem\n"
         "reverse_tls_server_name = broker.example.com\n"
+        "reverse_tls_verify_server_name = true\n"
         "tls_handshake_timeout_ms = 5678\n"
         "default_workdir = "
             + quote_config_value(default_workdir.string()) + "\n"
@@ -807,6 +848,22 @@ int main() {
     TEST_ASSERT_EQ((reverse_tls_config.reverse_transport), (Transport::Tls));
     TEST_ASSERT_EQ((reverse_tls_config.reverse_tls_server_name), ("broker.example.com"));
     TEST_ASSERT_EQ((reverse_tls_config.tls_handshake_timeout_ms), (5678UL));
+    const std::string ca_only_config = "target = visible-name\n"
+                                       "connection_mode = reverse\n"
+                                       "reverse_route = build-linux\n"
+                                       "reverse_broker_host = broker.example.com\n"
+                                       "reverse_broker_port = 9555\n"
+                                       "reverse_transport = tls\n"
+                                       "reverse_tls_cert_pem = daemon.pem\n"
+                                       "reverse_tls_key_pem = daemon.key\n"
+                                       "reverse_tls_ca_pem = ca.pem\n"
+                                       "reverse_tls_pinned_server_cert_pem = broker.pem\n"
+                                       "default_workdir = "
+                                       + quote_config_value(default_workdir.string()) + "\n";
+    write_text(reverse_timeouts_path, ca_only_config);
+    const auto ca_only = load_config(reverse_timeouts_path.string());
+    TEST_ASSERT(ca_only.reverse_tls_server_name.empty());
+    TEST_ASSERT_EQ((ca_only.reverse_tls_pinned_server_cert_pem), ("broker.pem"));
     TEST_ASSERT_EQ((config.default_workdir), (spaced_workdir.string()));
     TEST_ASSERT_EQ((config.default_shell), ("/bin/sh"));
     TEST_ASSERT_EQ((config.windows_posix_root), (root.string()));

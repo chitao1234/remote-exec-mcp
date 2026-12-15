@@ -66,6 +66,7 @@
 #include "test_filesystem.h"
 #include "test_message_traits.h"
 #include "test_mux_peer.h"
+#include "test_tls_handshake_timeout.h"
 #include "test_tls_mux_principal.h"
 #include "test_tls_peer_policy.h"
 #include "test_tls_shared_context.h"
@@ -456,7 +457,7 @@ TlsPinExchangeResult run_tls_pinned_client_certificate_case(const std::string& p
         make_tls_server_stream(UniqueSocket(sockets[0]), make_tls_server_context(config));
     const auto client = make_tls_client_stream(
         UniqueSocket(sockets[1]),
-        make_tls_client_context(config),
+        make_tls_test_broker_client_context(config),
         "localhost"
     );
     auto server_exchange = std::async(std::launch::async, [server]() {
@@ -502,7 +503,7 @@ void test_tls_bidirectional_backpressure() {
             (0)
         );
     }
-    DaemonConfig config;
+    DaemonConfig config = tls_shared_test::configuration();
     config.tls_cert_pem = test_fs::bundle_fixture("tests/fixtures/tls/server.pem").string();
     config.tls_key_pem = test_fs::bundle_fixture("tests/fixtures/tls/server.key").string();
     config.tls_ca_pem = test_fs::bundle_fixture("tests/fixtures/tls/ca.pem").string();
@@ -513,7 +514,7 @@ void test_tls_bidirectional_backpressure() {
         make_tls_server_stream(UniqueSocket(sockets[0]), make_tls_server_context(config));
     const auto client = make_tls_client_stream(
         UniqueSocket(sockets[1]),
-        make_tls_client_context(config),
+        make_tls_test_broker_client_context(config),
         "localhost"
     );
     const std::string data(256U * 1024U, 't');
@@ -5885,6 +5886,27 @@ int main(int argc, char** argv) {
         return 0;
     }
 #endif
+    if (argc == 2 && std::string(argv[1]) == "--tls-policy") {
+        TEST_RUN(run_tls_peer_policy_tests());
+        TEST_RUN(test_mux_hello_enforces_authenticated_broker_policy());
+        return 0;
+    }
+#ifdef REMOTE_EXEC_CPP_HAS_TLS
+    if (argc == 2 && std::string(argv[1]) == "--tls-identity") {
+        TEST_RUN(run_tls_peer_policy_tests());
+        TEST_RUN(tls_shared_test::local_identity_is_required());
+        TEST_RUN(test_tls_pinned_client_certificate());
+        TEST_RUN(test_tls_bidirectional_backpressure());
+        TEST_RUN(test_tls_context_shared_across_connection_threads());
+        TEST_RUN(tls_timeout_test::listener_timeout_releases_capacity());
+        TEST_RUN(tls_timeout_test::client_rejects_a_mismatched_dns_name());
+        TEST_RUN(tls_timeout_test::reverse_handshake_timeout_retries());
+#ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
+        TEST_RUN(tls_mux_principal_test::run());
+#endif
+        return 0;
+    }
+#endif
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     if (argc == 2 && std::string(argv[1]) == "--daemon-lifecycle") {
         TEST_RUN(test_daemon_process_lifecycle(argv[0]));
@@ -5941,6 +5963,7 @@ int main(int argc, char** argv) {
     TEST_RUN(test_forward_registry_sweep_expiry());
     TEST_RUN(test_forward_role_retirement_across_loops());
 #ifdef REMOTE_EXEC_CPP_HAS_TLS
+    TEST_RUN(tls_shared_test::local_identity_is_required());
     TEST_RUN(test_tls_pinned_client_certificate());
 #ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
     TEST_RUN(tls_mux_principal_test::run());

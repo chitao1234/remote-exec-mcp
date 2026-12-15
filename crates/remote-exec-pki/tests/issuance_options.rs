@@ -94,6 +94,35 @@ fn reissuing_with_the_same_key_keeps_identity_and_changes_serial_and_sans() {
 }
 
 #[test]
+fn identity_only_leaves_keep_a_single_principal_and_both_tls_usages() {
+    let ca = generate_ca("identity-ca").unwrap();
+    let broker_id = "00000000-0000-4000-8000-0000000000a1";
+    let daemon_id = "00000000-0000-4000-8000-0000000000b1";
+    let broker = ca
+        .issue_broker_identity_cert_with_options("broker-label", broker_id, &Default::default())
+        .unwrap();
+    let daemon = ca
+        .issue_daemon_cert(&DaemonCertSpec {
+            target: "daemon-label".into(),
+            daemon_id: daemon_id.into(),
+            sans: Vec::new(),
+        })
+        .unwrap();
+    for (pair, role, id) in [
+        (broker, Principal::broker(""), broker_id),
+        (daemon, Principal::daemon(""), daemon_id),
+    ] {
+        let leaf = der(&pair.cert_pem);
+        assert_eq!(required_principal_id(&leaf, role, "leaf").unwrap(), id);
+        let (_, certificate) = x509_parser::parse_x509_certificate(&leaf).unwrap();
+        let sans = certificate.subject_alternative_name().unwrap().unwrap();
+        assert_eq!(sans.value.general_names.len(), 1);
+        let usage = certificate.extended_key_usage().unwrap().unwrap();
+        assert!(usage.value.client_auth && usage.value.server_auth);
+    }
+}
+
+#[test]
 fn leaf_validity_is_backdated_and_bounded_by_both_ends_of_the_ca_window() {
     let ca = generate_ca_with_options(
         "short-ca",

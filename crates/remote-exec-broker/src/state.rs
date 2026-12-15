@@ -40,7 +40,7 @@ pub(crate) struct BrokerStateInit {
     pub(crate) sessions: SessionStore,
     pub(crate) state_lock: Arc<remote_exec_host::state_lock::StateLock>,
     pub(crate) port_forwards: port_forward::PortForwardStore,
-    pub(crate) routes: TargetRoutes,
+    pub(crate) routes: Arc<TargetRoutes>,
     pub(crate) reverse_transport: Option<crate::reverse_transport::ReverseTransportManager>,
 }
 
@@ -126,7 +126,7 @@ impl BrokerState {
             ))),
             _state_lock: init.state_lock,
             port_forwards: init.port_forwards,
-            routes: Arc::new(init.routes),
+            routes: init.routes,
             _reverse_transport: init.reverse_transport,
         };
         state.restore_exec_retirements();
@@ -163,7 +163,7 @@ impl BrokerState {
     }
 
     pub(crate) fn configured_target_count(&self) -> usize {
-        self.routes.targets.len()
+        self.routes.len()
     }
 
     pub(crate) async fn shutdown_connections(&self) {
@@ -180,16 +180,16 @@ impl BrokerState {
         if let Some(transcripts) = &self.exec_transcripts {
             transcripts.shutdown().await;
         }
-        let backends: Vec<_> = self
-            .routes
-            .targets
-            .values()
-            .map(|target| target.backend())
-            .collect();
-        futures_util::future::join_all(backends.iter().map(|backend| backend.shutdown())).await;
         if let Some(reverse) = &self._reverse_transport {
             reverse.shutdown().await;
         }
+        let backends: Vec<_> = self
+            .routes
+            .snapshot()
+            .values()
+            .map(TargetHandle::backend)
+            .collect();
+        futures_util::future::join_all(backends.iter().map(|backend| backend.shutdown())).await;
         if let Err(error) = self.sessions.shutdown().await {
             tracing::warn!(%error, "failed to save final exec session updates");
         }
@@ -279,7 +279,7 @@ impl BrokerState {
         let Some(min_age) = self.connection_rotate_after else {
             return;
         };
-        for (name, handle) in &self.routes.targets {
+        for (name, handle) in self.routes.snapshot() {
             if handle.backend().remote_client().is_some_and(|client| {
                 client.rotate_connection_if_idle(min_age, |instance| {
                     self.port_forwards.has_forward_involving(instance)
@@ -291,17 +291,29 @@ impl BrokerState {
     }
 
     pub(crate) async fn target_status_snapshots(&self) -> Vec<TargetStatusSnapshot> {
-        let mut snapshots = Vec::with_capacity(self.routes.targets.len());
-        for (name, handle) in &self.routes.targets {
+        let targets = self.routes.snapshot();
+        let mut snapshots = Vec::with_capacity(targets.len());
+        for (name, handle) in targets {
             let status = handle.cached_status().await;
             snapshots.push(TargetStatusSnapshot {
-                name: name.clone(),
+                name,
                 healthy: status.healthy,
                 health_status: status.health_status,
                 daemon_info: status.daemon_info,
             });
         }
         snapshots
+    }
+
+    pub(crate) fn expire_dynamic_targets(&self) {
+        if !self.routes.has_dynamic_reverse() {
+            return;
+        }
+        let mut protected = self.port_forwards.live_dynamic_daemons();
+        self.sessions.protect_dynamic_targets(&mut protected);
+        // Match the daemon's disconnected-owner retention for idle routes.
+        let cutoff = tokio::time::Instant::now() - Duration::from_secs(3600);
+        self.routes.expire_dynamic(&protected, cutoff);
     }
 
     pub(crate) fn admin_password_matches(&self, password: Option<&str>) -> bool {
@@ -332,6 +344,93 @@ impl BrokerState {
                 .await
                 .len(),
         }
+    }
+
+    pub(crate) fn admin_targets(&self) -> Vec<crate::admin::AdminTarget> {
+        self.routes
+            .snapshot()
+            .into_iter()
+            .map(|(name, target)| admin_target(&name, &target))
+            .collect()
+    }
+
+    pub(crate) fn admin_target(&self, name: &str) -> anyhow::Result<crate::admin::AdminTarget> {
+        let target = self
+            .routes
+            .get(name)
+            .with_context(|| format!("unknown target `{name}`"))?;
+        Ok(admin_target(name, &target))
+    }
+
+    pub(crate) fn admin_reconnect_target(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<crate::admin::AdminTargetActionResult> {
+        let target = self
+            .routes
+            .get(name)
+            .with_context(|| format!("unknown target `{name}`"))?;
+        let action = match target.request_reconnect() {
+            Some(true) => crate::admin::AdminTargetAction::ReconnectStarted,
+            Some(false) => crate::admin::AdminTargetAction::AlreadyDisconnected,
+            None => anyhow::bail!("target `{name}` does not have a reconnectable remote link"),
+        };
+        Ok(crate::admin::AdminTargetActionResult {
+            target: name.to_owned(),
+            action,
+        })
+    }
+
+    pub(crate) fn admin_evict_target(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<crate::admin::AdminTargetActionResult> {
+        let target = self
+            .routes
+            .get(name)
+            .with_context(|| format!("unknown target `{name}`"))?;
+        let transport = target.dynamic_reverse().with_context(|| {
+            format!("target `{name}` is statically configured and cannot be evicted")
+        })?;
+        anyhow::ensure!(
+            !self.sessions.has_dynamic_target_work(name, transport),
+            "dynamic target `{name}` still has unfinished exec or cleanup work"
+        );
+        anyhow::ensure!(
+            !self.port_forwards.has_target_work(name),
+            "dynamic target `{name}` still has active forward or unconfirmed cleanup"
+        );
+        self.routes.evict_dynamic(name)?;
+        Ok(crate::admin::AdminTargetActionResult {
+            target: name.to_owned(),
+            action: crate::admin::AdminTargetAction::Evicted,
+        })
+    }
+
+    pub(crate) async fn admin_forwards(&self) -> Vec<remote_exec_proto::public::ForwardPortEntry> {
+        self.port_forwards
+            .list(&crate::port_forward::PortForwardFilter {
+                listen_side: None,
+                connect_side: None,
+                forward_ids: Vec::new(),
+            })
+            .await
+    }
+
+    pub(crate) async fn admin_close_forwards(
+        &self,
+        forward_ids: &[String],
+    ) -> anyhow::Result<Vec<remote_exec_proto::public::ForwardPortEntry>> {
+        anyhow::ensure!(
+            !forward_ids.is_empty(),
+            "at least one forward id is required"
+        );
+        let ids = forward_ids
+            .iter()
+            .cloned()
+            .map(remote_exec_proto::port_forward::ForwardId::from)
+            .collect::<Vec<_>>();
+        self.port_forwards.close(&ids).await
     }
 
     pub(crate) fn admin_sessions(&self, target: Option<&str>) -> Vec<crate::admin::AdminSession> {
@@ -377,14 +476,13 @@ impl BrokerState {
         Ok(crate::admin::AdminStopResult { session_id, status })
     }
 
-    fn configured_target(&self, name: &str) -> anyhow::Result<&TargetHandle> {
+    fn configured_target(&self, name: &str) -> anyhow::Result<TargetHandle> {
         self.routes
-            .targets
             .get(name)
             .with_context(|| format!("unknown target `{name}`"))
     }
 
-    async fn verified_target(&self, name: &str) -> anyhow::Result<VerifiedTarget<'_>> {
+    async fn verified_target(&self, name: &str) -> anyhow::Result<VerifiedTarget> {
         self.configured_target(name)?.resolve_ready().await
     }
 
@@ -395,7 +493,7 @@ impl BrokerState {
     pub(crate) fn session_target_name(&self, record: &SessionRecord) -> Arc<str> {
         self.routes
             .identities
-            .target_for(&record.daemon_id)
+            .target_for(&record.daemon_id, record.dynamic_reverse)
             .unwrap_or_else(|| Arc::from(record.target.as_str()))
     }
 
@@ -405,7 +503,7 @@ impl BrokerState {
     ) -> remote_exec_proto::wire_contract::ExecYieldPolicy {
         self.routes
             .identities
-            .connection(&record.daemon_id)
+            .connection(&record.daemon_id, record.dynamic_reverse)
             .last_info
             .map(|info| info.exec_yield_policy)
             .unwrap_or_else(|| remote_exec_host::config::YieldTimeConfig::default().into())
@@ -422,6 +520,14 @@ impl BrokerState {
             .record_for_request(session_id, wants_control)?;
         crate::request_context::set_current_target(self.session_target_name(&record).as_ref());
         if let Some(target) = requested_target {
+            // The saved name still identifies the request while a dynamic
+            // daemon is waiting to register again after broker startup.
+            if record.dynamic_reverse.is_some()
+                && target == record.target
+                && self.routes.get(target).is_none()
+            {
+                return Ok(record);
+            }
             let handle = self.configured_target(target)?;
             let daemon_id = if let Some(info) = handle.cached_daemon_info() {
                 info.daemon_id.clone()
@@ -429,7 +535,7 @@ impl BrokerState {
                 handle.resolve_ready().await?.info().daemon_id.clone()
             };
             anyhow::ensure!(
-                daemon_id == record.daemon_id,
+                daemon_id == record.daemon_id && handle.dynamic_reverse() == record.dynamic_reverse,
                 "session does not belong to target `{target}`"
             );
         }
@@ -514,7 +620,7 @@ impl BrokerState {
             TranscriptEndpoint::Daemon { daemon_id } => {
                 let (_, local) = self
                     .routes
-                    .resolve(daemon_id)
+                    .resolve(daemon_id, None)
                     .await?
                     .context("transcript endpoint daemon is not configured")?;
                 if local.info().supports_transcript_sink {
@@ -544,10 +650,10 @@ impl BrokerState {
     async fn resolve_session_target(
         &self,
         record: &SessionRecord,
-    ) -> anyhow::Result<Option<(Arc<str>, VerifiedTarget<'_>)>> {
+    ) -> anyhow::Result<Option<(Arc<str>, VerifiedTarget)>> {
         let (name, target) = self
             .routes
-            .resolve(&record.daemon_id)
+            .resolve(&record.daemon_id, record.dynamic_reverse)
             .await?
             .with_context(|| {
                 format!(
@@ -671,6 +777,7 @@ impl BrokerState {
             target: target_name.clone(),
             is_pty: request.tty,
             daemon_id: info.daemon_id.clone(),
+            dynamic_reverse: target.handle().dynamic_reverse(),
             daemon_session_id: String::new(),
             daemon_instance_id: info.daemon_instance_id.clone(),
             captured_through: 0,
@@ -850,11 +957,14 @@ impl BrokerState {
             .sessions
             .snapshot(&record.session_id)
             .ok_or_else(|| unavailable("execution session was removed before observer recovery"))?;
-        let configured = match self.routes.classify(&record.daemon_id) {
+        let configured = match self
+            .routes
+            .classify(&record.daemon_id, record.dynamic_reverse)
+        {
             DaemonEndpoint::Removed => false,
             DaemonEndpoint::AwaitingIdentity(_) if record.completion.is_none() => self
                 .routes
-                .resolve(&record.daemon_id)
+                .resolve(&record.daemon_id, record.dynamic_reverse)
                 .await
                 .map_err(|error| {
                     unavailable(&format!("execution endpoint is unavailable: {error:#}"))
@@ -935,7 +1045,7 @@ impl BrokerState {
         Ok(response)
     }
 
-    async fn file_tool_target(&self, name: &str) -> anyhow::Result<VerifiedTarget<'_>> {
+    async fn file_tool_target(&self, name: &str) -> anyhow::Result<VerifiedTarget> {
         let target = self.verified_target(name).await?;
         let info = target.info();
         if !info.capabilities.supports_file_tools {
@@ -1014,11 +1124,53 @@ impl BrokerState {
     }
 }
 
-fn is_non_pty_interrupt_command(chars: &str) -> bool {
+pub(crate) fn is_non_pty_interrupt_command(chars: &str) -> bool {
     chars == "\x03"
         || chars.eq_ignore_ascii_case("^C")
         || chars.eq_ignore_ascii_case("Ctrl+C")
         || chars.eq_ignore_ascii_case("Ctrl-C")
+}
+
+fn admin_target(name: &str, target: &TargetHandle) -> crate::admin::AdminTarget {
+    let (connected, health, info, disconnected_for_seconds) = target.admin_connection_snapshot();
+    let daemon = info.map(|info| crate::admin::AdminDaemon {
+        daemon_id: info.daemon_id.clone(),
+        daemon_instance_id: info.daemon_instance_id.clone(),
+        daemon_version: info.identity.daemon_version.clone(),
+        hostname: info.identity.hostname.clone(),
+        platform: info.identity.platform.clone(),
+        arch: info.identity.arch.clone(),
+        capabilities: info.capabilities.clone(),
+        supports_image_read: info.supports_image_read,
+        supports_transcript_sink: info.supports_transcript_sink,
+    });
+    crate::admin::AdminTarget {
+        name: name.to_owned(),
+        kind: if target.dynamic_reverse().is_some() {
+            crate::admin::AdminTargetKind::Dynamic
+        } else {
+            crate::admin::AdminTargetKind::Configured
+        },
+        transport: target.dynamic_reverse().map(|transport| match transport {
+            crate::config::ReverseTransport::Tls => crate::admin::AdminTargetTransport::Tls,
+            crate::config::ReverseTransport::Http => crate::admin::AdminTargetTransport::Plaintext,
+        }),
+        connected,
+        health: match health {
+            None => crate::admin::AdminTargetHealth::Unknown,
+            Some(crate::target::CachedTargetHealthStatus::Healthy) => {
+                crate::admin::AdminTargetHealth::Healthy
+            }
+            Some(crate::target::CachedTargetHealthStatus::MaybeUnhealthy) => {
+                crate::admin::AdminTargetHealth::MaybeUnhealthy
+            }
+            Some(crate::target::CachedTargetHealthStatus::Unhealthy) => {
+                crate::admin::AdminTargetHealth::Unhealthy
+            }
+        },
+        daemon,
+        disconnected_for_seconds,
+    }
 }
 
 fn admin_session(record: &SessionRecord, target: &str) -> crate::admin::AdminSession {
@@ -1100,7 +1252,7 @@ mod recovery_tests {
             "broker_id":"a30fbd32-9e0a-48ab-a42a-90cdf032596e", "state_dir":dir.path().join("state"),
             "exec_output":{"dir":dir.path().join("transcripts")},
         })).unwrap();
-        let mut state = crate::build_state(config.into_validated().unwrap())
+        let state = crate::build_state(config.into_validated().unwrap())
             .await
             .unwrap();
         let (link, _peer, mut inbound, _gate) = peer_link().await;
@@ -1112,8 +1264,7 @@ mod recovery_tests {
             binding
         })
         .unwrap();
-        let routes = std::sync::Arc::get_mut(&mut state.routes).unwrap();
-        routes.targets.insert(
+        state.routes.insert_for_test(
             "test".into(),
             TargetHandle::unavailable(TargetBackend::remote(client), None),
         );
@@ -1253,12 +1404,15 @@ mod recovery_tests {
         let sink = transcripts
             .remote_sink(
                 state.routes.identities.clone(),
-                state.routes.targets["local"]
+                state
+                    .routes
+                    .get("local")
+                    .unwrap()
                     .cached_daemon_info()
                     .unwrap()
                     .daemon_id
                     .clone(),
-                state.routes.targets["local"].request_timeout(),
+                state.routes.get("local").unwrap().request_timeout(),
                 "idle-archive".into(),
                 0,
             )
@@ -1339,7 +1493,7 @@ mod recovery_tests {
                 .unwrap();
             assert!(
                 matches!(
-                    state.routes.classify("missing-daemon"),
+                    state.routes.classify("missing-daemon", None),
                     super::DaemonEndpoint::AwaitingIdentity(_)
                 ) == expected.is_none()
             );

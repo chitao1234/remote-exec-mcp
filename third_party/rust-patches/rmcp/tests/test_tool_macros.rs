@@ -10,7 +10,7 @@ use std::sync::Arc;
 use rmcp::{
     ClientHandler, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{CallToolRequestParams, ClientInfo, ServerCapabilities, ServerInfo},
+    model::{CallToolRequestParams, ClientConfig, ServerCapabilities, ServerConfig},
     tool, tool_handler, tool_router,
 };
 use schemars::JsonSchema;
@@ -61,6 +61,37 @@ impl Server {
 
     #[tool]
     async fn empty_param(&self) {}
+
+    #[tool(description = CONST_TOOL_DESCRIPTION)]
+    async fn const_description_tool(&self) {}
+
+    #[tool(description = concat!("part-a-", "part-b"))]
+    async fn concat_description_tool(&self) {}
+
+    /// Description from a doc comment.
+    #[tool]
+    #[allow(clippy::unused_async)]
+    async fn doc_before_attribute_tool(&self) {}
+}
+
+const CONST_TOOL_DESCRIPTION: &str = "Description from a const";
+
+#[test]
+fn test_description_accepts_const_and_concat_exprs() {
+    let tool = Server::const_description_tool_tool_attr();
+    assert_eq!(tool.description.as_deref(), Some(CONST_TOOL_DESCRIPTION));
+
+    let tool = Server::concat_description_tool_tool_attr();
+    assert_eq!(tool.description.as_deref(), Some("part-a-part-b"));
+}
+
+#[test]
+fn test_doc_comment_description_survives_a_following_attribute() {
+    let tool = Server::doc_before_attribute_tool_tool_attr();
+    assert_eq!(
+        tool.description.as_deref(),
+        Some("Description from a doc comment.")
+    );
 }
 
 /// Generic service trait.
@@ -287,8 +318,8 @@ fn test_optional_field_schema_generation_via_macro() {
 struct DummyClientHandler {}
 
 impl ClientHandler for DummyClientHandler {
-    fn get_info(&self) -> ClientInfo {
-        ClientInfo::default()
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::default()
     }
 }
 
@@ -397,8 +428,8 @@ fn test_minimal_server_get_info_auto_generated() {
         "prompts should not be auto-enabled"
     );
     assert!(
-        info.capabilities.tasks.is_none(),
-        "tasks should not be auto-enabled"
+        !info.capabilities.supports_tasks(),
+        "tasks extension should not be auto-enabled"
     );
     assert!(
         !info.server_info.name.is_empty(),
@@ -549,8 +580,8 @@ impl ManualInfoServer {
 
 #[tool_handler]
 impl ServerHandler for ManualInfoServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
@@ -572,4 +603,314 @@ fn test_manual_get_info_not_overridden() {
         info.capabilities.resources.is_some(),
         "manual resources should be preserved"
     );
+}
+
+/// Server whose tools come from a `macro_rules!` helper wrapping the whole annotated impl.
+#[derive(Debug, Clone)]
+struct MacroGeneratedServer;
+
+macro_rules! define_tools {
+    ($($name:ident => $description:literal),* $(,)?) => {
+        #[tool_router]
+        impl MacroGeneratedServer {
+            $(
+                #[tool(description = $description)]
+                async fn $name(&self) -> String {
+                    stringify!($name).to_owned()
+                }
+            )*
+        }
+    };
+}
+
+define_tools!(probe => "what a capability would own");
+
+#[test]
+fn test_macro_rules_around_the_impl_registers_tools() {
+    let tools = MacroGeneratedServer::tool_router().list_all();
+
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "probe");
+    assert_eq!(
+        tools[0].description.as_deref(),
+        Some("what a capability would own")
+    );
+}
+
+/// Server that opts in to a router with no tools.
+#[derive(Debug, Clone)]
+struct EmptyRouterServer;
+
+#[tool_router(allow_empty)]
+impl EmptyRouterServer {}
+
+#[test]
+fn test_allow_empty_builds_a_router_without_tools() {
+    assert!(EmptyRouterServer::tool_router().list_all().is_empty());
+}
+
+/// Regression cover for <https://github.com/modelcontextprotocol/rust-sdk/issues/1092>.
+///
+/// An `async fn` tool is rewritten into `-> Pin<Box<dyn Future<Output = T> + Send + '_>>`,
+/// so the whole call tree has to pass the `Send` check. A closure taking a reference and
+/// returning an `async move` block, buffered by a `futures` combinator, fails that check
+/// on current rustc (rust-lang/rust#104382). Both shapes below are the documented ways
+/// round it; this test exists so they keep compiling.
+#[derive(Debug, Clone)]
+struct BufferedStreamServer;
+
+impl BufferedStreamServer {
+    /// Fan out over borrowed items, boxing the stream so the closure drops out of the
+    /// `Send` computation.
+    async fn fan_out_borrowed(&self, items: &[String]) -> Vec<String> {
+        use futures::stream::{self, StreamExt};
+        stream::iter(items.iter())
+            .map(|item| async move { item.to_uppercase() })
+            .boxed()
+            .buffer_unordered(4)
+            .collect()
+            .await
+    }
+
+    /// Fan out over owned items, so the closure argument is not a reference at all.
+    async fn fan_out_owned(&self, items: Vec<String>) -> Vec<String> {
+        use futures::stream::{self, StreamExt};
+        stream::iter(items)
+            .map(|item| async move { item.to_uppercase() })
+            .buffer_unordered(4)
+            .collect()
+            .await
+    }
+}
+
+#[tool_router]
+impl BufferedStreamServer {
+    /// Uppercase a fixed list through a boxed, buffered stream over borrowed items.
+    #[tool(description = "Fan out over borrowed items")]
+    async fn borrowed(&self) -> String {
+        let items = vec!["a".to_string(), "b".to_string()];
+        let mut out = self.fan_out_borrowed(&items).await;
+        out.sort();
+        out.join(",")
+    }
+
+    /// Uppercase a fixed list through a buffered stream over owned items.
+    #[tool(description = "Fan out over owned items")]
+    async fn owned(&self) -> String {
+        let mut out = self
+            .fan_out_owned(vec!["c".to_string(), "d".to_string()])
+            .await;
+        out.sort();
+        out.join(",")
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for BufferedStreamServer {}
+
+#[tokio::test]
+async fn test_async_tool_with_buffered_stream() {
+    let server = BufferedStreamServer;
+    assert_eq!(server.borrowed().await, "A,B");
+    assert_eq!(server.owned().await, "C,D");
+
+    let router = BufferedStreamServer::tool_router();
+    assert!(router.has_route("borrowed"));
+    assert!(router.has_route("owned"));
+}
+
+async fn assert_null_arguments_rejected<S>(service: S) -> anyhow::Result<()>
+where
+    S: rmcp::Service<rmcp::RoleServer> + Send + 'static,
+{
+    use rmcp::{
+        model::{ClientJsonRpcMessage, ErrorCode, ServerJsonRpcMessage},
+        transport::{IntoTransport, Transport},
+    };
+
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle = tokio::spawn(async move {
+        let server = service.serve(server_transport).await?;
+        server.waiting().await?;
+        anyhow::Ok(())
+    });
+
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+    let init: ClientJsonRpcMessage = serde_json::from_str(
+        r#"{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "0.0.1" }
+            }
+        }"#,
+    )?;
+    client.send(init).await?;
+    let _ = client.receive().await.expect("init response");
+    let initialized: ClientJsonRpcMessage =
+        serde_json::from_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?;
+    client.send(initialized).await?;
+
+    // Explicit null on optional CallToolRequestParams fields violates the schema and must yield -32602 Invalid params naming the offending field.
+    for (id, field, payload) in [
+        (
+            2,
+            "arguments",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hi","arguments":null}}"#,
+        ),
+        (
+            3,
+            "inputResponses",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hi","inputResponses":null}}"#,
+        ),
+        (
+            4,
+            "requestState",
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hi","requestState":null}}"#,
+        ),
+    ] {
+        let call_null: ClientJsonRpcMessage = serde_json::from_str(payload)?;
+        client.send(call_null).await?;
+        let resp = client.receive().await.expect("error response");
+        match resp {
+            ServerJsonRpcMessage::Error(err) => {
+                assert_eq!(
+                    err.error.code,
+                    ErrorCode::INVALID_PARAMS,
+                    "unexpected code for request {id}"
+                );
+                assert!(
+                    err.error
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("detail"))
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.contains(field)),
+                    "expected error detail naming `{field}` in data for request {id}, got {:?}",
+                    err.error.data
+                );
+            }
+            other => {
+                panic!("expected JSON-RPC INVALID_PARAMS (-32602) for request {id}, got {other:?}")
+            }
+        }
+    }
+
+    // Other malformed params still fall back to deserialization errors with detail.
+    let call_bad_type: ClientJsonRpcMessage = serde_json::from_str(
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"hi","arguments":5}}"#,
+    )?;
+    client.send(call_bad_type).await?;
+    match client.receive().await.expect("error response") {
+        ServerJsonRpcMessage::Error(err) => {
+            assert_eq!(err.error.code, ErrorCode::INVALID_PARAMS);
+            assert!(
+                err.error
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("detail"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty()),
+                "expected fallback error detail, got {:?}",
+                err.error.data
+            );
+        }
+        other => panic!("expected JSON-RPC INVALID_PARAMS (-32602), got {other:?}"),
+    }
+
+    // Omitting `"arguments"` entirely still succeeds.
+    let call_omitted: ClientJsonRpcMessage = serde_json::from_str(
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"hi"}}"#,
+    )?;
+    client.send(call_omitted).await?;
+    let ok_resp = client.receive().await.expect("ok response");
+    assert!(
+        matches!(ok_resp, ServerJsonRpcMessage::Response(_)),
+        "expected tool response when arguments are omitted, got {ok_resp:?}"
+    );
+
+    drop(client);
+    server_handle.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_tools_call_rejects_explicit_null_arguments_with_invalid_params() -> anyhow::Result<()>
+{
+    assert_null_arguments_rejected(ElidedToolHandlerServer).await
+}
+
+#[tokio::test]
+async fn test_router_tools_call_rejects_explicit_null_arguments_with_invalid_params()
+-> anyhow::Result<()> {
+    use std::sync::Arc;
+
+    use rmcp::{
+        handler::server::{router::Router, tool::ToolRoute},
+        model::{CallToolResult, Tool},
+    };
+
+    struct PlainHandler;
+    impl ServerHandler for PlainHandler {}
+
+    let router = Router::new(PlainHandler).with_tool(ToolRoute::new_dyn(
+        Tool::new("hi", "say hi", Arc::new(Default::default())),
+        |_ctx| Box::pin(async { Ok(CallToolResult::default().into()) }),
+    ));
+    assert_null_arguments_rejected(router).await
+}
+
+#[tokio::test]
+async fn test_direct_service_tools_call_rejects_explicit_null_arguments_with_invalid_params()
+-> anyhow::Result<()> {
+    use rmcp::{
+        ErrorData as McpError, RoleServer, Service,
+        model::{
+            CallToolResult, ClientNotification, ClientRequest, InitializeResult, ServerConfig,
+            ServerResult,
+        },
+        service::{NotificationContext, RequestContext},
+    };
+
+    #[derive(Clone, Default)]
+    struct DirectService;
+
+    impl Service<RoleServer> for DirectService {
+        async fn handle_request(
+            &self,
+            request: ClientRequest,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ServerResult, McpError> {
+            match request {
+                ClientRequest::InitializeRequest(_) => {
+                    Ok(ServerResult::InitializeResult(InitializeResult::default()))
+                }
+                ClientRequest::CallToolRequest(_) => Ok(CallToolResult::default().into()),
+                ClientRequest::CustomRequest(req) => {
+                    panic!("malformed tools/call reached CustomRequest handler: {req:?}");
+                }
+                other => Err(McpError::internal_error(
+                    format!("unexpected request: {other:?}"),
+                    None,
+                )),
+            }
+        }
+
+        async fn handle_notification(
+            &self,
+            _notification: ClientNotification,
+            _context: NotificationContext<RoleServer>,
+        ) -> Result<(), McpError> {
+            Ok(())
+        }
+
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::default()
+        }
+    }
+
+    assert_null_arguments_rejected(DirectService).await
 }

@@ -523,7 +523,7 @@ async fn open_with_mode(
     let gaps_from_offset = manager.gaps_from_offset.unwrap_or_default();
     let link = manager
         .directory
-        .connection(&manager.daemon_id)
+        .connection(&manager.daemon_id, None)
         .link
         .ok_or_else(|| sink_failure(RpcErrorCode::DaemonUnavailable, "open", "unavailable"))?;
     let opened = link

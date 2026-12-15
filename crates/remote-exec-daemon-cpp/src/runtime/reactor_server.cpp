@@ -396,7 +396,9 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
                 stream = make_tls_client_stream(
                     std::move(socket),
                     server->tls_client_context_,
-                    server->config_.reverse_tls_server_name
+                    server->config_.reverse_tls_verify_server_name
+                        ? server->config_.reverse_tls_server_name
+                        : std::string()
                 );
             } else {
                 stream = make_socket_stream(std::move(socket));
@@ -803,8 +805,10 @@ bool ReactorServer::start(std::string* error) {
 #endif
     if (config_.connection_mode == ConnectionMode::Reverse) {
         try {
-            reverse_registration_ =
-                encode_reverse_registration(config_.target, metadata_.daemon_instance_id);
+            reverse_registration_ = encode_reverse_registration(
+                config_.reverse_route.empty() ? config_.target : config_.reverse_route,
+                metadata_.daemon_instance_id
+            );
         } catch (...) {
             if (error)
                 *error = exception_message(std::current_exception());

@@ -41,7 +41,6 @@ tokio-rustls = { workspace = true, optional = true }
 x509-parser = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 toml = { workspace = true }
@@ -50,7 +49,14 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 yamux = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
+
 [dev-dependencies]
+tempfile = { workspace = true }
 gethostname = { workspace = true }
 image = { workspace = true }
 remote-exec-daemon = { path = "../remote-exec-daemon", default-features = false, features = ["test-support", "tls", "transcript-sink"] }

@@ -81,7 +81,8 @@ pub fn certificate_principals(cert_der: &[u8]) -> anyhow::Result<Vec<Principal>>
     Ok(principals)
 }
 
-/// Require exactly one principal of the expected role and return its id.
+/// Require exactly one remote-exec principal across both roles, then check its
+/// role. Unrelated SANs do not affect the node identity.
 pub fn required_principal_id(
     cert_der: &[u8],
     expected_role: Principal,
@@ -89,14 +90,14 @@ pub fn required_principal_id(
 ) -> anyhow::Result<String> {
     let principals = certificate_principals(cert_der)
         .with_context(|| format!("reading {description} principal"))?;
-    let matches = principals
-        .into_iter()
-        .filter(|principal| {
-            std::mem::discriminant(principal) == std::mem::discriminant(&expected_role)
-        })
-        .collect::<Vec<_>>();
-    match matches.as_slice() {
-        [principal] => Ok(principal.id().to_string()),
+    match principals.as_slice() {
+        [principal] => {
+            ensure!(
+                std::mem::discriminant(principal) == std::mem::discriminant(&expected_role),
+                "{description} certificate principal has the wrong role"
+            );
+            Ok(principal.id().to_string())
+        }
         [] => anyhow::bail!("{description} certificate is missing a principal URI SAN"),
         _ => anyhow::bail!("{description} certificate has multiple principal URI SANs"),
     }
@@ -203,22 +204,25 @@ mod tests {
     }
 
     #[test]
-    fn required_role_is_unique_and_invalid_companions_are_not_ignored() {
+    fn certificate_identity_is_unique_across_roles_and_invalid_companions_are_not_ignored() {
         let broker =
             "remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-000000000001";
         let daemon =
             "remote-exec://remote-exec.invalid/daemon/00000000-0000-4000-8000-000000000002";
-        let der = certificate_with_uris(&["https://example.invalid/other", broker, daemon]);
+        let der = certificate_with_uris(&["https://example.invalid/other", broker]);
         assert_eq!(
             required_principal_id(&der, Principal::broker(""), "broker").unwrap(),
             "00000000-0000-4000-8000-000000000001"
         );
+        assert!(required_principal_id(&der, Principal::daemon(""), "daemon").is_err());
+        let der = certificate_with_uris(&["https://example.invalid/other", daemon]);
         assert_eq!(
             required_principal_id(&der, Principal::daemon(""), "daemon").unwrap(),
             "00000000-0000-4000-8000-000000000002"
         );
         for uris in [
             vec![broker, broker],
+            vec![broker, daemon],
             vec![
                 broker,
                 "remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-000000000003",

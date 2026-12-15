@@ -58,6 +58,8 @@ pub struct SessionRecord {
     pub target: String,
     pub is_pty: bool,
     pub daemon_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dynamic_reverse: Option<crate::config::ReverseTransport>,
     pub daemon_session_id: String,
     pub daemon_instance_id: String,
     pub captured_through: u64,
@@ -70,10 +72,11 @@ pub struct SessionRecord {
 
 impl SessionRecord {
     pub(crate) fn daemon_instance(&self) -> crate::daemon_client::DaemonInstance {
-        crate::daemon_client::DaemonInstance::new(
-            self.daemon_id.clone(),
-            self.daemon_instance_id.clone(),
-        )
+        crate::daemon_client::DaemonInstance {
+            daemon_id: self.daemon_id.clone(),
+            instance_id: self.daemon_instance_id.clone(),
+            dynamic_reverse: self.dynamic_reverse,
+        }
     }
     pub(crate) fn release_mode(&self) -> ExecReleaseMode {
         match &self.completion {
@@ -424,6 +427,32 @@ impl SessionStore {
             .values()
             .cloned()
             .collect()
+    }
+
+    pub(crate) fn protect_dynamic_targets(
+        &self,
+        protected: &mut std::collections::HashSet<(crate::config::ReverseTransport, String)>,
+    ) {
+        let file = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        protected.extend(file.sessions.values().filter_map(|record| {
+            let transport = record.dynamic_reverse?;
+            (record.completion.is_none() || file.cleanup_deadlines.contains_key(&record.session_id))
+                .then(|| (transport, record.daemon_id.clone()))
+        }));
+    }
+
+    pub(crate) fn has_dynamic_target_work(
+        &self,
+        target: &str,
+        transport: crate::config::ReverseTransport,
+    ) -> bool {
+        let file = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        file.sessions.values().any(|record| {
+            record.target == target
+                && record.dynamic_reverse == Some(transport)
+                && (record.completion.is_none()
+                    || file.cleanup_deadlines.contains_key(&record.session_id))
+        })
     }
     pub fn pending_count(&self) -> usize {
         self.pending.load(Ordering::Acquire)
@@ -791,6 +820,7 @@ impl SessionStore {
                 target,
                 is_pty: false,
                 daemon_id,
+                dynamic_reverse: None,
                 daemon_session_id,
                 daemon_instance_id,
                 captured_through: 0,
@@ -836,6 +866,10 @@ fn session_view(session: &SessionRecord) -> layout::SessionRef<'_> {
         target: &session.target,
         is_pty: u8::from(session.is_pty),
         daemon_id: &session.daemon_id,
+        dynamic_reverse: session.dynamic_reverse.map(|transport| match transport {
+            crate::config::ReverseTransport::Http => layout::DynamicReverseTransport::Plaintext,
+            crate::config::ReverseTransport::Tls => layout::DynamicReverseTransport::Tls,
+        }),
         daemon_session_id: &session.daemon_session_id,
         daemon_instance_id: &session.daemon_instance_id,
         captured_through: session.captured_through,
@@ -877,6 +911,10 @@ fn decode_session(bytes: &[u8]) -> anyhow::Result<SessionRecord> {
             value => anyhow::bail!("invalid stored PTY flag {value}"),
         },
         daemon_id: session.daemon_id,
+        dynamic_reverse: session.dynamic_reverse.map(|transport| match transport {
+            layout::DynamicReverseTransport::Plaintext => crate::config::ReverseTransport::Http,
+            layout::DynamicReverseTransport::Tls => crate::config::ReverseTransport::Tls,
+        }),
         daemon_session_id: session.daemon_session_id,
         daemon_instance_id: session.daemon_instance_id,
         captured_through: session.captured_through,

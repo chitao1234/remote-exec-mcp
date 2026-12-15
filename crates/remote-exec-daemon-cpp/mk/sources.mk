@@ -149,10 +149,14 @@ RUNTIME_SRCS = $(SOURCE_PREFIX)src/runtime/server.cpp
 
 PLATFORM_SRCS = $(SOURCE_PREFIX)src/platform/platform.cpp
 
-TLS_SRCS = \
+TLS_IDENTITY_SRCS = \
 	$(SOURCE_PREFIX)src/tls/openssl_compat.cpp \
+	$(SOURCE_PREFIX)src/tls/tls_identity.cpp \
+	$(SOURCE_PREFIX)src/tls/tls_peer_policy.cpp
+
+TLS_SRCS = \
+	$(TLS_IDENTITY_SRCS) \
 	$(SOURCE_PREFIX)src/tls/tls_connection_transport.cpp \
-	$(SOURCE_PREFIX)src/tls/tls_peer_policy.cpp \
 	$(SOURCE_PREFIX)src/tls/tls_openssl.cpp \
 	$(SOURCE_PREFIX)src/tls/tls_buffered.cpp
 
@@ -298,6 +302,7 @@ WINDOWS_PATCH_TEST_SRCS = \
 CONFIG_TEST_COMMON_SRCS = \
 	$(SOURCE_PREFIX)tests/test_config.cpp \
 	$(CONFIG_SRCS) \
+	$(TLS_IDENTITY_SRCS) \
 	$(TEXT_UTILS_SRCS) \
 	$(TEXT_ENCODING_ACTIVE_SRCS) \
 	$(SOURCE_PREFIX)src/platform/host_path.cpp
