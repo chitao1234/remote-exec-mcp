@@ -383,9 +383,21 @@ async fn broker_http_admin_requires_bearer_password() {
         "stateful = false\n[admin]\npassword = \"admin-secret\"\n",
     )
     .await;
-    let denied =
+    let status_without_password =
         RemoteExecClient::admin(&fixture.url, Some("wrong-secret"), AdminCommand::Status).await;
-    assert!(denied.is_err(), "incorrect admin password was accepted");
+    assert!(matches!(
+        status_without_password,
+        Ok(AdminResponse::Status(_))
+    ));
+    let denied = RemoteExecClient::admin(
+        &fixture.url,
+        Some("wrong-secret"),
+        AdminCommand::TargetsReconnect {
+            target: "builder-a".into(),
+        },
+    )
+    .await;
+    assert!(denied.is_err(), "incorrect L3 admin password was accepted");
 
     let status = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {

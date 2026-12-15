@@ -414,7 +414,7 @@ impl ServerHandler for BrokerServer {
                 .and_then(|value| value.strip_prefix("Bearer ")),
             None => params.password.as_deref(),
         };
-        if !self.state.admin_password_matches(password) {
+        if params.command.requires_password() && !self.state.admin_password_matches(password) {
             return Err(rmcp::model::ErrorData::new(
                 ErrorCode(-32001),
                 "admin authentication failed",

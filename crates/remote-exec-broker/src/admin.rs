@@ -21,6 +21,15 @@ pub enum AdminCommand {
     ForwardsClose { forward_ids: Vec<String> },
 }
 
+impl AdminCommand {
+    pub(crate) fn requires_password(&self) -> bool {
+        matches!(
+            self,
+            Self::TargetsReconnect { .. } | Self::TargetsEvict { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminRequest {
@@ -199,5 +208,43 @@ mod tests {
             forwards: 0,
         });
         assert!(serde_json::to_value(status).unwrap()["result"] == "status");
+    }
+
+    #[test]
+    fn only_connection_lifecycle_operations_require_passwords() {
+        assert!(!AdminCommand::Status.requires_password());
+        assert!(!AdminCommand::TargetsList.requires_password());
+        assert!(
+            !AdminCommand::TargetsShow {
+                target: "builder".into()
+            }
+            .requires_password()
+        );
+        assert!(
+            AdminCommand::TargetsReconnect {
+                target: "builder".into()
+            }
+            .requires_password()
+        );
+        assert!(
+            AdminCommand::TargetsEvict {
+                target: "builder".into()
+            }
+            .requires_password()
+        );
+        assert!(!AdminCommand::SessionsList { target: None }.requires_password());
+        assert!(
+            !AdminCommand::SessionsStop {
+                session_id: "sess_a".into()
+            }
+            .requires_password()
+        );
+        assert!(!AdminCommand::ForwardsList.requires_password());
+        assert!(
+            !AdminCommand::ForwardsClose {
+                forward_ids: vec!["fwd_a".into()]
+            }
+            .requires_password()
+        );
     }
 }
