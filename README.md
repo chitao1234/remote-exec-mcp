@@ -13,16 +13,19 @@ Agents connect to a broker over MCP stdio or streamable HTTP. The broker routes
 operations to a daemon on each remote machine. It can also expose its own host
 or a selected remote machine as the logical `local` endpoint.
 
-The Rust and C++ daemons provide the same core tools. The C++ daemon supports
+The Rust and C++ daemons provide the broad feature set. The C++ daemon supports
 POSIX systems and both modern and legacy Windows, including Windows 95/98,
-NT 3.x/4.0, and XP. Platform-specific build instructions are in the
-[C++ daemon guide](crates/remote-exec-daemon-cpp/README.md).
+NT 3.x/4.0, and XP. The smaller C89 daemon supports OS/2 and POSIX with a
+limited feature set. Platform-specific build instructions are in the
+[C++ daemon guide](crates/remote-exec-daemon-cpp/README.md) and
+[C89 daemon guide](crates/remote-exec-daemon-c89/README.md).
 
 | Program | Purpose |
 | --- | --- |
 | `remote-exec-broker` | MCP server and target configuration. |
 | `remote-exec-daemon` | Rust daemon for each remote machine. |
 | `remote-exec-daemon-cpp` | C++11 daemon with native POSIX and Windows builds. |
+| `remote-exec-daemon-c89` | Small C89 daemon for OS/2 and POSIX. |
 | `remote-exec` | CLI for invoking tools through a broker. |
 | `remote-exec-admin` | Certificate and bootstrap utilities. |
 | `apply_patch` | Standalone local patch CLI. |
@@ -99,7 +102,8 @@ crates/remote-exec-daemon-cpp/build/remote-exec-daemon-cpp \
 ```
 
 Use the [C++ daemon guide](crates/remote-exec-daemon-cpp/README.md) for TLS
-libraries, Windows builds, and other platform options.
+libraries and Windows builds. The [C89 daemon guide](crates/remote-exec-daemon-c89/README.md)
+covers its build requirements and supported feature set.
 
 ## Configuration
 
@@ -110,14 +114,16 @@ The example configs document available settings and defaults:
 | [broker.example.toml](configs/broker.example.toml) | MCP transport, targets, TLS, `local`, tools, and broker limits. |
 | [daemon.example.toml](configs/daemon.example.toml) | Rust daemon connection, work directory, shell, sandbox, and resource limits. |
 | [daemon-cpp.example.ini](crates/remote-exec-daemon-cpp/config/daemon-cpp.example.ini) | C++ daemon settings and platform options. |
+| [daemon-c89.example.ini](crates/remote-exec-daemon-c89/config/daemon-c89.example.ini) | C89 daemon settings for OS/2 and POSIX. |
 
-Both daemons support direct connections and reverse mode, where the daemon
-connects to the broker. Alternative addresses can be configured for failover.
-Temporarily unreachable targets do not prevent broker startup.
+The Rust and C++ daemons support direct connections and reverse mode, with
+alternative addresses for failover. The C89 daemon supports direct and reverse
+modes. Temporarily unreachable targets do not prevent broker startup.
 
-Use the generated certificate snippets to configure mutual TLS on both ends.
-Plain transport requires explicit opt-in in the broker and has no connection
-authentication or encryption.
+Use the generated certificate snippets to configure mutual TLS with the Rust
+and C++ daemons. The C89 daemon supports plain TCP only. Plain transport
+requires explicit opt-in in the broker and has no connection authentication or
+encryption.
 
 `default_workdir` must exist before starting the daemon or embedded local
 runtime. Use paths native to each machine, such as `/srv/work` on Linux,

@@ -41,9 +41,11 @@ without a concrete need.
 
 ## Project and Component Map
 
-This Rust 2024 workspace provides a remote-first MCP server with Rust and C++11
-daemons for POSIX and Windows, including legacy Windows. See the
-[C++ guide](crates/remote-exec-daemon-cpp/README.md) for OS/toolchain combinations.
+This Rust 2024 workspace provides a remote-first MCP server with Rust, C++11,
+and C89 daemons. The C++ daemon supports POSIX and Windows, including legacy
+Windows. The smaller C89 daemon supports OS/2 and POSIX. See the
+[C++ guide](crates/remote-exec-daemon-cpp/README.md) and
+[C89 guide](crates/remote-exec-daemon-c89/README.md) for OS/toolchain combinations.
 Keep daemon API compatibility separate from compiler runtime and vendored PTY
 compatibility when changing legacy Windows code.
 
@@ -53,11 +55,12 @@ compatibility when changing legacy Windows code.
 | `crates/remote-exec-host/` | Shared host execution, files, patch, images, transfer, forwarding, paths, sandbox enforcement. |
 | `crates/remote-exec-daemon/` | Rust daemon configuration, transport, and host-runtime integration. |
 | `crates/remote-exec-daemon-cpp/` | C++11 daemon, GNU/BSD/NMAKE builds, native platform support. |
+| `crates/remote-exec-daemon-c89/` | C89 daemon for OS/2 and POSIX with a smaller supported feature set. |
 | `crates/remote-exec-mux/` | Shared Rust transport and framing. |
 | `crates/remote-exec-proto/` | MCP schemas, wire types, errors, and configuration types. |
 | `crates/remote-exec-admin/`, `crates/remote-exec-pki/` | Certificate/bootstrap CLI and shared PKI helpers. |
 | `contract/`, `xtask/` | Protocol/store declarations and code generation. |
-| `configs/*.example.toml`, C++ `config/daemon-cpp.example.ini` | Canonical operator configuration references. |
+| `configs/*.example.toml`, C++ `config/daemon-cpp.example.ini`, C89 `config/daemon-c89.example.ini` | Canonical operator configuration references. |
 | `yamux/`, `portable-pty/`, `winptyrs/` | Maintained transport/PTY dependencies. |
 
 Avoid broad abstraction layers unless the supported platform split needs them.
@@ -180,6 +183,10 @@ For C++, use `make -C crates/remote-exec-daemon-cpp check-posix` or
 `test-host-mux-connection` for focused mux coverage. The C++ guide has dependency
 preparation and GNU/BSD/NMAKE platform commands. Keep those build entry points
 aligned. Use Wine when relevant and available.
+
+For C89, run `make -C crates/remote-exec-daemon-c89 test` for the POSIX test
+suite and `make -C crates/remote-exec-daemon-c89 TARGET=posix format-check` for
+formatting. Use the C89 guide for OS/2 cross-build commands.
 
 For cross-cutting implementation or MCP behavior changes, finish with:
 

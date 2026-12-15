@@ -32,11 +32,15 @@ value when iconv is supplied by the compiler's default libraries.
 ```
 
 Configuration: `config/daemon-c89.example.ini`.
+In reverse mode, `reverse_route` selects the broker target and defaults to
+`target`, which remains the daemon's advertised name. Set it when the broker's
+target name differs.
 
 ## Scope
 
 Reverse and direct modes, exec with replay/resume, file transfer, the read,
-write, and edit file tools, and apply_patch. Plain TCP.
+write, and edit file tools, and apply_patch. Connections use plain TCP, so use
+the daemon only on a trusted network.
 No TLS, PTY, forwarding, transcript, or sandbox.
 
 `apply_patch` accepts the Codex patch format (add, delete, update, move, hunk
