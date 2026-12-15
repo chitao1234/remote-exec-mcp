@@ -325,6 +325,10 @@ impl BrokerState {
         })
     }
 
+    pub(crate) fn admin_enabled(&self) -> bool {
+        self.admin_enabled
+    }
+
     pub(crate) async fn admin_status(&self) -> crate::admin::AdminStatus {
         let targets = self.target_status_snapshots().await;
         crate::admin::AdminStatus {

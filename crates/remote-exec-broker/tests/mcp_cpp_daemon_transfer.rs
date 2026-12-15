@@ -142,7 +142,14 @@ async fn cpp_posix_filename_encoding_crosses_mcp_and_rust_transfer_boundaries() 
         .daemon_workdir()
         .join(OsStr::from_bytes(b"\xD6\xD0\xCE\xC4"));
     let wire_root = fixture.daemon_workdir().join("中文");
-    std::fs::create_dir(&native_root).unwrap();
+    if let Err(error) = std::fs::create_dir(&native_root) {
+        if error.raw_os_error() == Some(nix::libc::EILSEQ) {
+            eprintln!("[ SKIPPED ] non-UTF-8 filename integration test (filesystem limitation)");
+            fixture.shutdown().await;
+            return;
+        }
+        panic!("unable to create native non-UTF-8 test directory: {error}");
+    }
     // C2 A3 is valid in both encodings: GBK gives 拢, UTF-8 gives £.
     // The daemon must consistently use its selected codeset for this name.
     let native_name = OsStr::from_bytes(b"\xC2\xA3.txt");

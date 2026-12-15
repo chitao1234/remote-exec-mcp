@@ -120,6 +120,22 @@ inline void run(const test_fs::path& root) {
 
         const std::string directory = (root / "native-codec").string();
         test_fs::create_directories(test_fs::path::physical(directory));
+        const auto native_file = test_fs::path::physical(directory + "/\xD6\xD0.txt");
+        errno = 0;
+        FILE* probe = test_fs::open_file(native_file, "wb");
+        if (probe == nullptr) {
+            if (errno == EILSEQ || errno == EINVAL) {
+                std::fprintf(
+                    stderr,
+                    "[ SKIPPED ] native filename conversion filesystem checks "
+                    "(filesystem rejects non-UTF-8 filenames)\n"
+                );
+                return;
+            }
+            TEST_FAIL_MESSAGE("unable to probe native non-UTF-8 filename support");
+        }
+        TEST_ASSERT_EQ((std::fclose(probe)), (0));
+        TEST_ASSERT_EQ((std::remove(native_file.c_str())), (0));
         const std::string empty;
         PathResolutionContext paths(directory, empty, nullptr, "GBK");
         FileWriteRequestSpec write;
@@ -127,7 +143,6 @@ inline void run(const test_fs::path& root) {
         write.content = "before\n";
         write.max_bytes = 1024U;
         TEST_ASSERT(write_file_text(paths, TextDecodeSettings(), write).created);
-        const auto native_file = test_fs::path::physical(directory + "/\xD6\xD0.txt");
         TEST_ASSERT_EQ((test_fs::read_file_bytes(native_file)), (write.content));
         FileReadRequestSpec read;
         read.path = write.path;

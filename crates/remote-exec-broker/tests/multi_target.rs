@@ -17,6 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // Reconnect and restored-identity reconciliation use backoff. This is a hang
 // guard for eventual recovery, not a performance assertion about that retry.
+#[cfg(unix)]
 const RECONCILE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[cfg(unix)]

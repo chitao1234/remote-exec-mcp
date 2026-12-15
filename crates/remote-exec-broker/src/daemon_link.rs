@@ -2637,7 +2637,7 @@ pub(crate) mod health_tests {
             Err(error) => error,
         };
         assert!(error.is_connection_rejected(), "{error}");
-        assert!(error.to_string().contains("daemon identity must be"));
+        assert!(error.to_string().contains("peer identity must be"));
     }
 
     pub(crate) async fn peer_link() -> (

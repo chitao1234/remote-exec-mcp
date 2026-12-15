@@ -4360,6 +4360,7 @@ bool run_forward_interop(
 int run_mux_client(
     const std::string& endpoint,
     const std::string& expected_target,
+    const std::string& expected_daemon_id,
     const std::string& tcp_echo,
     const std::string& udp_echo
 ) {
@@ -4386,7 +4387,7 @@ int run_mux_client(
     std::string decode_error;
     TEST_ASSERT(remote_exec::mux::handshake_codec::decode_welcome(body, &welcome));
     TEST_ASSERT_EQ((welcome.protocol_minor), (remote_exec::contract::kMaxProtocolMinor));
-    TEST_ASSERT_EQ((welcome.daemon_id), (expected_target));
+    TEST_ASSERT_EQ((welcome.daemon_id), (expected_daemon_id));
 
     native_ping(client, fd, 7U);
 
@@ -5937,14 +5938,21 @@ int main(int argc, char** argv) {
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     if (run_exec_escape_fixture(argc, argv))
         return 0;
-    if ((argc == 4 || argc == 6) && std::string(argv[1]) == "--client") {
-        return run_mux_client(argv[2], argv[3], argc == 6 ? argv[4] : "", argc == 6 ? argv[5] : "");
+    if ((argc == 5 || argc == 7) && std::string(argv[1]) == "--client") {
+        return run_mux_client(
+            argv[2],
+            argv[3],
+            argv[4],
+            argc == 7 ? argv[5] : "",
+            argc == 7 ? argv[6] : ""
+        );
     }
 #endif
     if (argc != 1) {
         std::fprintf(
             stderr,
-            "usage: %s [--client <host:port> <target> [<tcp-echo> <udp-echo>]]\n",
+            "usage: %s [--client <host:port> <target> <daemon-id> "
+            "[<tcp-echo> <udp-echo>]]\n",
             argv[0]
         );
         return 2;

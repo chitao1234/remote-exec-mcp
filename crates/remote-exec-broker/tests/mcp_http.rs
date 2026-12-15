@@ -383,12 +383,8 @@ async fn broker_http_admin_requires_bearer_password() {
         "stateful = false\n[admin]\npassword = \"admin-secret\"\n",
     )
     .await;
-    let status_without_password =
-        RemoteExecClient::admin(&fixture.url, Some("wrong-secret"), AdminCommand::Status).await;
-    assert!(matches!(
-        status_without_password,
-        Ok(AdminResponse::Status(_))
-    ));
+    let public_status = RemoteExecClient::admin(&fixture.url, None, AdminCommand::Status).await;
+    assert!(matches!(public_status, Ok(AdminResponse::Status(_))));
     let denied = RemoteExecClient::admin(
         &fixture.url,
         Some("wrong-secret"),
@@ -511,7 +507,14 @@ async fn broker_http_admin_without_password_is_open_only_when_enabled() {
     open.shutdown().await;
 
     let disabled = support::spawners::spawn_streamable_http_broker_with_stub_daemon().await;
-    let response = RemoteExecClient::admin(&disabled.url, None, AdminCommand::Status).await;
+    let response = RemoteExecClient::admin(
+        &disabled.url,
+        None,
+        AdminCommand::TargetsReconnect {
+            target: "builder-a".into(),
+        },
+    )
+    .await;
     assert!(response.is_err(), "admin requests worked without [admin]");
     disabled.shutdown().await;
 }

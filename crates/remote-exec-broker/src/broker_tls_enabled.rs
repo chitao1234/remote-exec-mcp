@@ -558,10 +558,10 @@ mod tests {
         let cert = super::load_certs(leaf.cert_pem.as_bytes())
             .unwrap()
             .remove(0);
-        for (skip_name, accepted) in [(true, true), (false, false)] {
+        for (verify_server_name, accepted) in [(false, true), (true, false)] {
             let verifier = PinnedServerCertificateVerifier::new(
                 super::load_roots(ca.cert_pem().as_bytes()).unwrap(),
-                skip_name,
+                verify_server_name,
                 Vec::new(),
                 None,
             )

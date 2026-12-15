@@ -280,6 +280,7 @@ impl BrokerFixture {
         );
     }
 
+    #[cfg(unix)]
     pub async fn restart(&mut self) {
         self.stop().await;
         let config_path = self._tempdir.path().join("broker.toml");

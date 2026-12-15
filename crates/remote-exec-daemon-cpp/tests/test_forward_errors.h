@@ -203,9 +203,15 @@ inline void refused_connect_preserves_the_native_result() {
         TEST_ASSERT(error.system().has);
         TEST_ASSERT(error.system().value.os_code.has);
         const int native_error = error.system().value.os_code.value;
-        if (!test_net::is_refused_connect_error(native_error))
+        bool expected_native_result = test_net::is_refused_connect_error(native_error);
+#ifdef REMOTE_EXEC_CPP_PLATFORM_MACOS
+        // Hosted macOS runners may filter closed loopback ports rather than
+        // returning an immediate TCP reset to the process.
+        expected_native_result = expected_native_result || native_error == ETIMEDOUT;
+#endif
+        if (!expected_native_result)
             TEST_FAIL_MESSAGE(
-                "expected a native refusal result, got " + error.system().value.kind + ": "
+                "expected a native connect failure, got " + error.system().value.kind + ": "
                 + error.what()
             );
         TEST_ASSERT_EQ((error.system().value.kind), (socket_error_kind(native_error)));

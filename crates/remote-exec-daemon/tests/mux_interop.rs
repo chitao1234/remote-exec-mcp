@@ -31,6 +31,7 @@ async fn cpp_mux_client_interops_with_rust_daemon() {
     let client = cpp_mux_client_binary();
 
     let target = "cpp-mux-interop-rust-daemon";
+    let daemon_id = support::spawn::test_daemon_id(target);
     let fixture = support::spawn::spawn_daemon(target).await;
     let tcp_echo = support::spawn_tcp_echo_with_summary().await;
     let udp_echo = support::spawn_udp_echo().await;
@@ -40,6 +41,7 @@ async fn cpp_mux_client_interops_with_rust_daemon() {
             .arg("--client")
             .arg(fixture.addr.to_string())
             .arg(target)
+            .arg(&daemon_id)
             .arg(tcp_echo.to_string())
             .arg(udp_echo.to_string())
             .stdin(Stdio::null())

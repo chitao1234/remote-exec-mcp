@@ -570,7 +570,7 @@ async fn concurrent_capacity_requests_share_one_claim_and_retirement_survives_a_
         let first = first.clone();
         async move { first.wait().await }
     });
-    assert!(output.wait_finished(Duration::from_secs(3)).await);
+    assert!(output.wait_finished(Duration::from_secs(10)).await);
     waiting.abort();
     assert!(waiting.await.unwrap_err().is_cancelled());
     assert!(

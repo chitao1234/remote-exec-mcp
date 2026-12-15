@@ -457,6 +457,13 @@ impl ServerHandler for BrokerServer {
                     None,
                 )
             })?;
+        if !self.state.admin_enabled() {
+            return Err(rmcp::model::ErrorData::new(
+                ErrorCode(-32001),
+                "admin operations are disabled",
+                None,
+            ));
+        }
         let password = match context.extensions.get::<axum::http::request::Parts>() {
             Some(parts) => parts
                 .headers

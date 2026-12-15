@@ -209,20 +209,21 @@ async fn cli_stream_pty_forwards_keys_and_size_and_restores_terminal() {
     )
     .unwrap();
     let (mut master, mut slave) = (-1, -1);
-    let size = libc::winsize {
+    let mut size = libc::winsize {
         ws_row: 37,
         ws_col: 91,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    let size_ptr = &mut size as *mut libc::winsize;
     assert_eq!(
         unsafe {
             libc::openpty(
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                &size,
+                std::ptr::null_mut(),
+                size_ptr,
             )
         },
         0
@@ -376,12 +377,12 @@ async fn broker_admin_custom_request_works_over_stdio_mcp() {
     use remote_exec_broker::admin::{AdminCommand, AdminRequest, AdminResponse, CUSTOM_METHOD};
     use rmcp::model::{ClientRequest, CustomRequest, CustomResult, ServerResult};
 
-    let request = |password: &str| {
+    let request = |command: AdminCommand, password: &str| {
         ClientRequest::CustomRequest(CustomRequest::new(
             CUSTOM_METHOD,
             Some(
                 serde_json::to_value(AdminRequest {
-                    command: AdminCommand::Status,
+                    command,
                     password: Some(password.to_string()),
                 })
                 .unwrap(),
@@ -391,7 +392,12 @@ async fn broker_admin_custom_request_works_over_stdio_mcp() {
     assert!(
         broker
             .client
-            .send_request(request("wrong-secret"))
+            .send_request(request(
+                AdminCommand::TargetsReconnect {
+                    target: DEFAULT_TEST_TARGET.to_string(),
+                },
+                "wrong-secret",
+            ))
             .await
             .is_err(),
         "incorrect admin password was accepted"
@@ -399,7 +405,7 @@ async fn broker_admin_custom_request_works_over_stdio_mcp() {
 
     let response = broker
         .client
-        .send_request(request("admin-secret"))
+        .send_request(request(AdminCommand::Status, "admin-secret"))
         .await
         .unwrap();
     let ServerResult::CustomResult(CustomResult(value)) = response else {

@@ -1187,7 +1187,7 @@ void ExecService::interrupt_session(const std::shared_ptr<ExecSession>& session)
     const std::weak_ptr<ExecSession> weak = session;
     session->close->interrupt_grace = session->loop->add_timer(
         platform::monotonic_ms() + INTERRUPT_GRACE_MS,
-        [this, weak](const EventLoop::TimerKey& fired) {
+        [this, weak, cause](const EventLoop::TimerKey& fired) {
             const auto held = weak.lock();
             if (held && held->close->interrupt_grace.consume(fired))
                 stop_session(held, false, cause);

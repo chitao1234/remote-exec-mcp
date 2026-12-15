@@ -613,6 +613,22 @@ static void assert_filename_encoding_config(const fs::path& root, const fs::path
     }
     if (!gbk_supported)
         return;
+    const auto probe_path = fs::path::physical(root.string() + "/\xD6\xD0");
+    errno = 0;
+    FILE* probe = fs::open_file(probe_path, "wb");
+    if (probe == nullptr) {
+        if (errno == EILSEQ || errno == EINVAL) {
+            std::fprintf(
+                stderr,
+                "[ SKIPPED ] filename encoding config filesystem checks "
+                "(filesystem rejects non-UTF-8 filenames)\n"
+            );
+            return;
+        }
+        TEST_FAIL_MESSAGE("unable to probe native non-UTF-8 filename support");
+    }
+    TEST_ASSERT_EQ((std::fclose(probe)), (0));
+    TEST_ASSERT_EQ((std::remove(probe_path.c_str())), (0));
     const auto utf8 = root / "\xE4\xB8\xAD";
     const auto native = fs::path::physical(path_encoding::to_native_path(utf8.string(), "GBK"));
     path_utils::make_directory_if_missing(native.string());
