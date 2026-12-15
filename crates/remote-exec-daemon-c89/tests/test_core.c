@@ -748,6 +748,7 @@ static void test_config_string_limits(void)
     } cases[] = {
         {"target", 64U},
         {"daemon_id", 64U},
+        {"reverse_route", 64U},
         {"default_shell", 256U},
         {"workdir", 512U},
         {"reverse_broker_host", 128U},
@@ -781,6 +782,8 @@ static void test_config(void)
 
     rex_config_defaults(&config);
     CHECK(strcmp(config.target, "c89-daemon") == 0);
+    CHECK(config.reverse_route[0] == '\0');
+    CHECK(!config.reverse_route_set);
     CHECK(strcmp(config.default_shell, "") == 0);
     CHECK(strcmp(config.workdir, "") == 0);
     CHECK(strcmp(config.allowed_brokers, "") == 0);
@@ -935,6 +938,7 @@ static void test_config(void)
     CHECK(config_load_fails("max_envelope_bytes = 4095\n"));
     CHECK(config_load_fails("log_level = loud\n"));
     CHECK(config_load_fails("reverse_allow_insecure_http = maybe\n"));
+    CHECK(config_load_fails("reverse_route =\n"));
     CHECK(config_load_fails("daemon_id = broker-a\n"));
     CHECK(config_load_fails("daemon_id = " TEST_UUID_UPPER "\n"));
     CHECK(config_load_fails("daemon_id = 000000000000400080000000000000a1\n"));
@@ -980,8 +984,24 @@ static void test_config(void)
         CHECK(fclose(file) == 0);
         CHECK(rex_config_load(&config, path, &err) == REX_OK);
         CHECK(strcmp(config.target, "quoted-target") == 0);
+        CHECK(strcmp(config.reverse_route, "quoted-target") == 0);
+        CHECK(!config.reverse_route_set);
         CHECK(strcmp(config.default_shell, "/bin/sh") == 0);
     }
+
+    file = fopen(path, "w");
+    CHECK(file != NULL);
+    if (file != NULL) {
+        fprintf(file, "target = advertised-name\n");
+        fprintf(file, "reverse_route = public-route\n");
+        CHECK(fclose(file) == 0);
+        rex_config_defaults(&config);
+        CHECK(rex_config_load(&config, path, &err) == REX_OK);
+        CHECK(strcmp(config.target, "advertised-name") == 0);
+        CHECK(strcmp(config.reverse_route, "public-route") == 0);
+        CHECK(config.reverse_route_set);
+    }
+    remove(path);
 
     file = fopen(path, "w");
     CHECK(file != NULL);

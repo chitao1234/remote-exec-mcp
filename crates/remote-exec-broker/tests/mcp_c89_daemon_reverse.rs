@@ -162,19 +162,36 @@ struct Deployment {
     _tempdir: tempfile::TempDir,
     broker: BrokerProcess,
     daemon: tokio::process::Child,
+    broker_target: String,
 }
 
 impl Deployment {
     async fn spawn() -> Self {
-        Self::spawn_inner(false).await.0
+        Self::spawn_inner(false, TARGET, TARGET, TARGET).await.0
     }
 
     async fn spawn_with_proxy() -> (Self, PauseProxy) {
-        let (deployment, proxy) = Self::spawn_inner(true).await;
+        let (deployment, proxy) = Self::spawn_inner(true, TARGET, TARGET, TARGET).await;
         (deployment, proxy.expect("proxy"))
     }
 
-    async fn spawn_inner(use_proxy: bool) -> (Self, Option<PauseProxy>) {
+    async fn spawn_with_route() -> Self {
+        Self::spawn_inner(
+            false,
+            "c89-public-route",
+            "c89-advertised-name",
+            "c89-public-route",
+        )
+        .await
+        .0
+    }
+
+    async fn spawn_inner(
+        use_proxy: bool,
+        broker_target: &str,
+        daemon_target: &str,
+        route: &str,
+    ) -> (Self, Option<PauseProxy>) {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let workdir = tempdir.path().display();
         let file_tools = support::c89_file_tools::CONFIG;
@@ -183,7 +200,7 @@ impl Deployment {
         std::fs::write(
             &broker_config,
             format!(
-                "state_dir = \"{}\"\n\n[targets.\"{TARGET}\"]\nbase_url = \"reverse://\"\nexpected_daemon_name = \"{TARGET}\"\n\n[reverse]\nlisten = \"127.0.0.1:0\"\ntransport = \"http\"\nallow_insecure_http = true\n{file_tools}",
+                "state_dir = \"{}\"\n\n[targets.\"{broker_target}\"]\nbase_url = \"reverse://\"\nexpected_daemon_name = \"{daemon_target}\"\n\n[reverse]\nlisten = \"127.0.0.1:0\"\ntransport = \"http\"\nallow_insecure_http = true\n{file_tools}",
                 broker_state.display()
             ),
         )
@@ -205,7 +222,7 @@ impl Deployment {
         std::fs::write(
             &daemon_config,
             format!(
-                "target = {TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {}\nreverse_transport = http\nreverse_allow_insecure_http = true\ndaemon_id = {DAEMON_ID}\nlog_level = info\nworkdir = {workdir}\n",
+                "target = {daemon_target}\nreverse_route = {route}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {}\nreverse_transport = http\nreverse_allow_insecure_http = true\ndaemon_id = {DAEMON_ID}\nlog_level = info\nworkdir = {workdir}\n",
                 reverse_port
             ),
         )
@@ -225,6 +242,7 @@ impl Deployment {
             _tempdir: tempdir,
             broker,
             daemon,
+            broker_target: broker_target.to_owned(),
         };
         deployment.wait_healthy().await;
         (deployment, proxy)
@@ -243,7 +261,7 @@ impl Deployment {
                 .as_array()
                 .expect("targets array")
                 .iter()
-                .any(|target| target["name"] == TARGET && target["healthy"] == true);
+                .any(|target| target["name"] == self.broker_target && target["healthy"] == true);
             if healthy {
                 return;
             }
@@ -276,7 +294,7 @@ impl Deployment {
             .call_tool(
                 "exec_command",
                 &json!({
-                    "target": TARGET,
+                    "target": self.broker_target,
                     "cmd": cmd,
                     "shell": "/bin/sh",
                     "login": false,
@@ -295,6 +313,16 @@ impl Drop for Deployment {
     fn drop(&mut self) {
         let _ = self.daemon.start_kill();
     }
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_reverse_route_is_independent_of_the_advertised_target() {
+    let deployment = Deployment::spawn_with_route().await;
+    let result = deployment.exec("printf route-ok", 2_000).await;
+    assert_eq!(result["status"], "exited", "{result}");
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert_eq!(result["output"], "route-ok", "{result}");
 }
 
 #[tokio::test]

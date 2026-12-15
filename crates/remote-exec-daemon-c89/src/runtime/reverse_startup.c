@@ -109,7 +109,10 @@ static rex_result build_registration(daemon_state *daemon, rex_buf *out, rex_err
 
     rex_buf_clear(out);
     memset(&registration, 0, sizeof(registration));
-    registration.target = str_of(daemon->core->config.target);
+    registration.target = str_of(
+        daemon->core->config.reverse_route[0] != '\0' ? daemon->core->config.reverse_route
+                                                      : daemon->core->config.target
+    );
     registration.daemon_instance_id = str_of(daemon->instance_text);
     rex_buf_init(&tlv);
     result = rex_wire_ReverseRegistration_write(&tlv, &registration, 0U, err);

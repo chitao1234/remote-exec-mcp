@@ -17,6 +17,8 @@ typedef enum {
 typedef struct {
     char target[64];
     char daemon_id[64];
+    char reverse_route[64];
+    rex_bool reverse_route_set;
     char default_shell[256];
     char workdir[512];
     char reverse_broker_host[128];

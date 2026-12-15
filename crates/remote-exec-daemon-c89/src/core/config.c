@@ -272,6 +272,8 @@ void rex_config_defaults(rex_config *config)
         return;
     memset(config, 0, sizeof(*config));
     rex_strlcpy(config->target, "c89-daemon", sizeof(config->target));
+    config->reverse_route[0] = '\0';
+    config->reverse_route_set = REX_FALSE;
     config->default_shell[0] = '\0';
     config->workdir[0] = '\0';
     config->expected_broker_id[0] = '\0';
@@ -349,6 +351,13 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
                 result = REX_ERR_INVALID;
                 break;
             }
+        } else if (strcmp(key, "reverse_route") == 0) {
+            if (!rex_copy_string(config->reverse_route, sizeof(config->reverse_route), value)) {
+                rex_error_set(err, REX_ERR_INVALID, "reverse_route is too long");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            config->reverse_route_set = REX_TRUE;
         } else if (strcmp(key, "daemon_id") == 0) {
             char normalized[37];
 
@@ -610,6 +619,12 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
     }
     if (result != REX_OK)
         return result;
+    if (!config->reverse_route_set)
+        rex_strlcpy(config->reverse_route, config->target, sizeof(config->reverse_route));
+    if (config->reverse_route_set && config->reverse_route[0] == '\0') {
+        rex_error_set(err, REX_ERR_INVALID, "reverse_route must not be empty");
+        return REX_ERR_INVALID;
+    }
     if (config->max_open_sessions == 0U || config->request_timeout_ms == 0U
         || config->spawn_timeout_ms == 0U || config->abandon_timeout_ms == 0U
         || config->replay_window_bytes == 0U || config->broker_disconnect_ttl_seconds == 0U
