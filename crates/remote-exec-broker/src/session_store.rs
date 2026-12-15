@@ -440,6 +440,20 @@ impl SessionStore {
                 .then(|| (transport, record.daemon_id.clone()))
         }));
     }
+
+    pub(crate) fn has_dynamic_target_work(
+        &self,
+        target: &str,
+        transport: crate::config::ReverseTransport,
+    ) -> bool {
+        let file = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        file.sessions.values().any(|record| {
+            record.target == target
+                && record.dynamic_reverse == Some(transport)
+                && (record.completion.is_none()
+                    || file.cleanup_deadlines.contains_key(&record.session_id))
+        })
+    }
     pub fn pending_count(&self) -> usize {
         self.pending.load(Ordering::Acquire)
     }

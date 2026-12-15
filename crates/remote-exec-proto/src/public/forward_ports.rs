@@ -3,14 +3,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::port_forward::ForwardId;
 
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct ForwardUnconfirmed {
     pub side: String,
     pub roles: Vec<crate::wire_contract::ForwardRole>,
     pub error: crate::error::Error,
 }
 
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct ForwardCleanupResult {
     pub listen_endpoint: String,
     pub connect_endpoint: String,
@@ -115,7 +115,7 @@ pub enum ForwardPortsAction {
 }
 
 /// A snapshot of one broker-owned forward runtime.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct ForwardPortEntry {
     pub forward_id: ForwardId,
     pub listen_side: String,

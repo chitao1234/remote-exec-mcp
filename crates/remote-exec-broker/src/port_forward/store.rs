@@ -277,6 +277,20 @@ impl PortForwardStore {
         daemons
     }
 
+    pub(crate) fn has_target_work(&self, target: &str) -> bool {
+        let records = self
+            .state
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        records.values().any(|runtime| {
+            let runtime = runtime_lock(runtime);
+            if runtime.listen_side != target && runtime.connect_side != target {
+                return false;
+            }
+            !matches!(runtime.state, RuntimeState::Finished { cleanup: None, .. })
+        })
+    }
+
     pub async fn reserve_open_batch(
         &self,
         listen_side: &SideHandle,

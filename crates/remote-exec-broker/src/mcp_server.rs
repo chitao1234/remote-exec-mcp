@@ -425,6 +425,44 @@ impl ServerHandler for BrokerServer {
             crate::admin::AdminCommand::Status => {
                 crate::admin::AdminResponse::Status(self.state.admin_status().await)
             }
+            crate::admin::AdminCommand::TargetsList => {
+                crate::admin::AdminResponse::Targets(self.state.admin_targets())
+            }
+            crate::admin::AdminCommand::TargetsShow { target } => {
+                crate::admin::AdminResponse::Target(self.state.admin_target(&target).map_err(
+                    |error| {
+                        rmcp::model::ErrorData::new(
+                            ErrorCode::INVALID_PARAMS,
+                            format!("showing target failed: {error:#}"),
+                            None,
+                        )
+                    },
+                )?)
+            }
+            crate::admin::AdminCommand::TargetsReconnect { target } => {
+                crate::admin::AdminResponse::TargetAction(
+                    self.state
+                        .admin_reconnect_target(&target)
+                        .map_err(|error| {
+                            rmcp::model::ErrorData::new(
+                                ErrorCode::INVALID_PARAMS,
+                                format!("reconnecting target failed: {error:#}"),
+                                None,
+                            )
+                        })?,
+                )
+            }
+            crate::admin::AdminCommand::TargetsEvict { target } => {
+                crate::admin::AdminResponse::TargetAction(
+                    self.state.admin_evict_target(&target).map_err(|error| {
+                        rmcp::model::ErrorData::new(
+                            ErrorCode::INVALID_PARAMS,
+                            format!("evicting target failed: {error:#}"),
+                            None,
+                        )
+                    })?,
+                )
+            }
             crate::admin::AdminCommand::SessionsList { target } => {
                 crate::admin::AdminResponse::Sessions(self.state.admin_sessions(target.as_deref()))
             }
@@ -451,6 +489,23 @@ impl ServerHandler for BrokerServer {
                             rmcp::model::ErrorData::new(
                                 ErrorCode::INVALID_PARAMS,
                                 format!("stopping exec session failed: {message}"),
+                                None,
+                            )
+                        })?,
+                )
+            }
+            crate::admin::AdminCommand::ForwardsList => {
+                crate::admin::AdminResponse::Forwards(self.state.admin_forwards().await)
+            }
+            crate::admin::AdminCommand::ForwardsClose { forward_ids } => {
+                crate::admin::AdminResponse::ForwardClose(
+                    self.state
+                        .admin_close_forwards(&forward_ids)
+                        .await
+                        .map_err(|error| {
+                            rmcp::model::ErrorData::new(
+                                ErrorCode::INVALID_PARAMS,
+                                format!("closing forwards failed: {error:#}"),
                                 None,
                             )
                         })?,

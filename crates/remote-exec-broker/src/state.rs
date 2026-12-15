@@ -346,6 +346,93 @@ impl BrokerState {
         }
     }
 
+    pub(crate) fn admin_targets(&self) -> Vec<crate::admin::AdminTarget> {
+        self.routes
+            .snapshot()
+            .into_iter()
+            .map(|(name, target)| admin_target(&name, &target))
+            .collect()
+    }
+
+    pub(crate) fn admin_target(&self, name: &str) -> anyhow::Result<crate::admin::AdminTarget> {
+        let target = self
+            .routes
+            .get(name)
+            .with_context(|| format!("unknown target `{name}`"))?;
+        Ok(admin_target(name, &target))
+    }
+
+    pub(crate) fn admin_reconnect_target(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<crate::admin::AdminTargetActionResult> {
+        let target = self
+            .routes
+            .get(name)
+            .with_context(|| format!("unknown target `{name}`"))?;
+        let action = match target.request_reconnect() {
+            Some(true) => crate::admin::AdminTargetAction::ReconnectStarted,
+            Some(false) => crate::admin::AdminTargetAction::AlreadyDisconnected,
+            None => anyhow::bail!("target `{name}` does not have a reconnectable remote link"),
+        };
+        Ok(crate::admin::AdminTargetActionResult {
+            target: name.to_owned(),
+            action,
+        })
+    }
+
+    pub(crate) fn admin_evict_target(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<crate::admin::AdminTargetActionResult> {
+        let target = self
+            .routes
+            .get(name)
+            .with_context(|| format!("unknown target `{name}`"))?;
+        let transport = target.dynamic_reverse().with_context(|| {
+            format!("target `{name}` is statically configured and cannot be evicted")
+        })?;
+        anyhow::ensure!(
+            !self.sessions.has_dynamic_target_work(name, transport),
+            "dynamic target `{name}` still has unfinished exec or cleanup work"
+        );
+        anyhow::ensure!(
+            !self.port_forwards.has_target_work(name),
+            "dynamic target `{name}` still has active forward or unconfirmed cleanup"
+        );
+        self.routes.evict_dynamic(name)?;
+        Ok(crate::admin::AdminTargetActionResult {
+            target: name.to_owned(),
+            action: crate::admin::AdminTargetAction::Evicted,
+        })
+    }
+
+    pub(crate) async fn admin_forwards(&self) -> Vec<remote_exec_proto::public::ForwardPortEntry> {
+        self.port_forwards
+            .list(&crate::port_forward::PortForwardFilter {
+                listen_side: None,
+                connect_side: None,
+                forward_ids: Vec::new(),
+            })
+            .await
+    }
+
+    pub(crate) async fn admin_close_forwards(
+        &self,
+        forward_ids: &[String],
+    ) -> anyhow::Result<Vec<remote_exec_proto::public::ForwardPortEntry>> {
+        anyhow::ensure!(
+            !forward_ids.is_empty(),
+            "at least one forward id is required"
+        );
+        let ids = forward_ids
+            .iter()
+            .cloned()
+            .map(remote_exec_proto::port_forward::ForwardId::from)
+            .collect::<Vec<_>>();
+        self.port_forwards.close(&ids).await
+    }
+
     pub(crate) fn admin_sessions(&self, target: Option<&str>) -> Vec<crate::admin::AdminSession> {
         let mut records = self
             .sessions
@@ -1042,6 +1129,48 @@ pub(crate) fn is_non_pty_interrupt_command(chars: &str) -> bool {
         || chars.eq_ignore_ascii_case("^C")
         || chars.eq_ignore_ascii_case("Ctrl+C")
         || chars.eq_ignore_ascii_case("Ctrl-C")
+}
+
+fn admin_target(name: &str, target: &TargetHandle) -> crate::admin::AdminTarget {
+    let (connected, health, info, disconnected_for_seconds) = target.admin_connection_snapshot();
+    let daemon = info.map(|info| crate::admin::AdminDaemon {
+        daemon_id: info.daemon_id.clone(),
+        daemon_instance_id: info.daemon_instance_id.clone(),
+        daemon_version: info.identity.daemon_version.clone(),
+        hostname: info.identity.hostname.clone(),
+        platform: info.identity.platform.clone(),
+        arch: info.identity.arch.clone(),
+        capabilities: info.capabilities.clone(),
+        supports_image_read: info.supports_image_read,
+        supports_transcript_sink: info.supports_transcript_sink,
+    });
+    crate::admin::AdminTarget {
+        name: name.to_owned(),
+        kind: if target.dynamic_reverse().is_some() {
+            crate::admin::AdminTargetKind::Dynamic
+        } else {
+            crate::admin::AdminTargetKind::Configured
+        },
+        transport: target.dynamic_reverse().map(|transport| match transport {
+            crate::config::ReverseTransport::Tls => crate::admin::AdminTargetTransport::Tls,
+            crate::config::ReverseTransport::Http => crate::admin::AdminTargetTransport::Plaintext,
+        }),
+        connected,
+        health: match health {
+            None => crate::admin::AdminTargetHealth::Unknown,
+            Some(crate::target::CachedTargetHealthStatus::Healthy) => {
+                crate::admin::AdminTargetHealth::Healthy
+            }
+            Some(crate::target::CachedTargetHealthStatus::MaybeUnhealthy) => {
+                crate::admin::AdminTargetHealth::MaybeUnhealthy
+            }
+            Some(crate::target::CachedTargetHealthStatus::Unhealthy) => {
+                crate::admin::AdminTargetHealth::Unhealthy
+            }
+        },
+        daemon,
+        disconnected_for_seconds,
+    }
 }
 
 fn admin_session(record: &SessionRecord, target: &str) -> crate::admin::AdminSession {

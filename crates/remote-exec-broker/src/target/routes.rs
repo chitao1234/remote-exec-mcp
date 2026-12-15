@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use tokio::time::Instant;
 
 use super::{TargetHandle, VerifiedTarget};
@@ -91,6 +92,33 @@ impl TargetRoutes {
 
     pub(crate) fn get(&self, name: &str) -> Option<TargetHandle> {
         self.table.lock().unwrap().targets.get(name).cloned()
+    }
+
+    pub(crate) fn evict_dynamic(&self, name: &str) -> anyhow::Result<()> {
+        let mut table = self.table.lock().unwrap();
+        anyhow::ensure!(
+            !table.pending_reverse.contains(name),
+            "dynamic target `{name}` has a registration in progress"
+        );
+        let target = table
+            .targets
+            .get(name)
+            .cloned()
+            .with_context(|| format!("unknown target `{name}`"))?;
+        anyhow::ensure!(
+            target.dynamic_reverse().is_some(),
+            "target `{name}` is statically configured and cannot be evicted"
+        );
+        let backend = target.backend();
+        let client = backend
+            .remote_client()
+            .context("dynamic target `{name}` has no remote client")?;
+        anyhow::ensure!(
+            client.connection_snapshot().link.is_none(),
+            "dynamic target `{name}` is still connected"
+        );
+        table.targets.remove(name);
+        Ok(())
     }
 
     pub(crate) fn snapshot(&self) -> BTreeMap<String, TargetHandle> {

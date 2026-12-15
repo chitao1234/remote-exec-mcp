@@ -221,6 +221,17 @@ impl DaemonClient {
     pub(crate) fn daemon_link(&self) -> Option<Arc<crate::daemon_link::DaemonLink>> {
         self.link.current_link()
     }
+
+    /// Close the current link while leaving the supervisor and its reconnect
+    /// ownership intact. A dynamic reverse daemon will register again through
+    /// the normal listener path.
+    pub(crate) fn request_reconnect(&self) -> bool {
+        let Some(link) = self.daemon_link() else {
+            return false;
+        };
+        self.link.clear(&link);
+        true
+    }
     pub(crate) fn rpc_link(
         &self,
     ) -> Result<Arc<crate::daemon_link::DaemonLink>, DaemonClientError> {

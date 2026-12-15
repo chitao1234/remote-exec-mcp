@@ -36,6 +36,8 @@ Exit codes:
 Examples:
   remote-exec --broker-config configs/broker.example.toml list-targets
   remote-exec --broker-url http://127.0.0.1:8787/mcp admin sessions list
+  remote-exec --broker-url http://127.0.0.1:8787/mcp admin targets list
+  remote-exec --broker-url http://127.0.0.1:8787/mcp admin forwards list
   remote-exec --broker-url http://127.0.0.1:8787/mcp exec builder-a \"uname -a\"
 ";
 
@@ -208,10 +210,43 @@ enum Command {
 enum AdminCommandArgs {
     #[command(about = "Show broker identity, uptime, and resource counts.")]
     Status,
+    #[command(about = "Inspect or control broker target connections.")]
+    Targets {
+        #[command(subcommand)]
+        command: AdminTargetsCommandArgs,
+    },
     #[command(about = "Inspect or stop exec sessions.")]
     Sessions {
         #[command(subcommand)]
         command: AdminSessionsCommandArgs,
+    },
+    #[command(about = "Inspect or close broker port forwards.")]
+    Forwards {
+        #[command(subcommand)]
+        command: AdminForwardsCommandArgs,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AdminTargetsCommandArgs {
+    #[command(about = "List configured and dynamically registered targets.")]
+    List,
+    #[command(about = "Show one target's cached connection and daemon state.")]
+    Show { target: String },
+    #[command(about = "Close a target link and let its supervisor reconnect.")]
+    Reconnect { target: String },
+    #[command(about = "Evict a disconnected dynamic target without active work.")]
+    Evict { target: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum AdminForwardsCommandArgs {
+    #[command(about = "List all retained broker forward records.")]
+    List,
+    #[command(about = "Close one or more forwards and wait for cleanup.")]
+    Close {
+        #[arg(short = 'f', long = "forward-id", value_name = "ID")]
+        forward_ids: Vec<String>,
     },
 }
 
@@ -806,6 +841,14 @@ async fn run_admin(connection: Connection, args: AdminCommandArgs, json: bool) -
 
     let command = match args {
         AdminCommandArgs::Status => AdminCommand::Status,
+        AdminCommandArgs::Targets { command } => match command {
+            AdminTargetsCommandArgs::List => AdminCommand::TargetsList,
+            AdminTargetsCommandArgs::Show { target } => AdminCommand::TargetsShow { target },
+            AdminTargetsCommandArgs::Reconnect { target } => {
+                AdminCommand::TargetsReconnect { target }
+            }
+            AdminTargetsCommandArgs::Evict { target } => AdminCommand::TargetsEvict { target },
+        },
         AdminCommandArgs::Sessions { command } => match command {
             AdminSessionsCommandArgs::List { target } => AdminCommand::SessionsList { target },
             AdminSessionsCommandArgs::Show { session_id } => {
@@ -813,6 +856,12 @@ async fn run_admin(connection: Connection, args: AdminCommandArgs, json: bool) -
             }
             AdminSessionsCommandArgs::Stop { session_id } => {
                 AdminCommand::SessionsStop { session_id }
+            }
+        },
+        AdminCommandArgs::Forwards { command } => match command {
+            AdminForwardsCommandArgs::List => AdminCommand::ForwardsList,
+            AdminForwardsCommandArgs::Close { forward_ids } => {
+                AdminCommand::ForwardsClose { forward_ids }
             }
         },
     };
@@ -847,6 +896,16 @@ fn emit_admin_response(
             println!("Exec sessions: {}", status.sessions);
             println!("Port forwards: {}", status.forwards);
         }
+        AdminResponse::Targets(targets) => {
+            println!("TARGET\tKIND\tTRANSPORT\tCONNECTED\tHEALTH\tDAEMON");
+            for target in targets {
+                print_admin_target(target);
+            }
+        }
+        AdminResponse::Target(target) => print_admin_target_details(target),
+        AdminResponse::TargetAction(result) => {
+            println!("Target {}: {:?}", result.target, result.action);
+        }
         AdminResponse::Sessions(sessions) => {
             println!("SESSION\tTARGET\tSTATE\tEXIT\tCAPTURED\tDELIVERED");
             for session in sessions {
@@ -857,8 +916,60 @@ fn emit_admin_response(
         AdminResponse::Stop(result) => {
             println!("Session {}: {:?}", result.session_id, result.status);
         }
+        AdminResponse::Forwards(forwards) | AdminResponse::ForwardClose(forwards) => {
+            println!("FORWARD\tLISTEN\tCONNECT\tPROTOCOL\tPHASE\tSTREAMS");
+            for forward in forwards {
+                println!(
+                    "{}\t{}:{}\t{}:{}\t{:?}\t{:?}\t{}",
+                    forward.forward_id,
+                    forward.listen_side,
+                    forward.listen_endpoint,
+                    forward.connect_side,
+                    forward.connect_endpoint,
+                    forward.protocol,
+                    forward.phase,
+                    forward.active_tcp_streams,
+                );
+            }
+        }
     }
     Ok(())
+}
+
+fn print_admin_target(target: &remote_exec_broker::admin::AdminTarget) {
+    let daemon = target
+        .daemon
+        .as_ref()
+        .map_or("-", |daemon| daemon.daemon_id.as_str());
+    println!(
+        "{}\t{:?}\t{}\t{}\t{:?}\t{}",
+        target.name,
+        target.kind,
+        target
+            .transport
+            .map_or_else(|| "-".to_owned(), |transport| format!("{transport:?}")),
+        target.connected,
+        target.health,
+        daemon,
+    );
+}
+
+fn print_admin_target_details(target: &remote_exec_broker::admin::AdminTarget) {
+    println!("Target {}", target.name);
+    println!("Kind: {:?}", target.kind);
+    println!("Transport: {:?}", target.transport);
+    println!("Connected: {}", target.connected);
+    println!("Health: {:?}", target.health);
+    if let Some(seconds) = target.disconnected_for_seconds {
+        println!("Disconnected for: {seconds} seconds");
+    }
+    if let Some(daemon) = &target.daemon {
+        println!("Daemon: {}", daemon.daemon_id);
+        println!("Daemon instance: {}", daemon.daemon_instance_id);
+        println!("Version: {}", daemon.daemon_version);
+        println!("Host: {}", daemon.hostname);
+        println!("Platform: {}/{}", daemon.platform, daemon.arch);
+    }
 }
 
 fn print_admin_session(session: &remote_exec_broker::admin::AdminSession) {

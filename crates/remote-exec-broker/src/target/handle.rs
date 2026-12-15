@@ -43,6 +43,40 @@ impl TargetHandle {
     pub(crate) fn backend(&self) -> TargetBackend {
         self.backend.clone()
     }
+
+    pub(crate) fn request_reconnect(&self) -> Option<bool> {
+        self.backend
+            .remote_client()
+            .map(crate::daemon_client::DaemonClient::request_reconnect)
+    }
+
+    pub(crate) fn admin_connection_snapshot(
+        &self,
+    ) -> (
+        bool,
+        Option<CachedTargetHealthStatus>,
+        Option<Arc<TargetInfoResponse>>,
+        Option<u64>,
+    ) {
+        if let Some(client) = self.backend.remote_client() {
+            let snapshot = client.connection_snapshot();
+            let connected = snapshot.link.as_ref().is_some_and(|link| !link.is_closed());
+            return (
+                connected,
+                snapshot.health,
+                snapshot.last_info,
+                snapshot.disconnected_at.map(|at| at.elapsed().as_secs()),
+            );
+        }
+        (
+            self.local_info.is_some(),
+            self.local_info
+                .as_ref()
+                .map(|_| CachedTargetHealthStatus::Healthy),
+            self.local_info.clone(),
+            None,
+        )
+    }
     pub(crate) fn verified(
         backend: TargetBackend,
         expected_daemon_id: Option<String>,

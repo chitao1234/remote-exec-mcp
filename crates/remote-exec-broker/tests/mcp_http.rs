@@ -406,6 +406,28 @@ async fn broker_http_admin_requires_bearer_password() {
     .unwrap();
     assert_eq!(status.configured_targets, 2);
 
+    let targets = RemoteExecClient::admin(
+        &fixture.url,
+        Some("admin-secret"),
+        AdminCommand::TargetsList,
+    )
+    .await
+    .unwrap();
+    let AdminResponse::Targets(targets) = targets else {
+        panic!("expected target list response");
+    };
+    assert_eq!(targets.len(), 2);
+    assert!(targets.iter().all(|target| target.connected));
+
+    let forwards = RemoteExecClient::admin(
+        &fixture.url,
+        Some("admin-secret"),
+        AdminCommand::ForwardsList,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(forwards, AdminResponse::Forwards(forwards) if forwards.is_empty()));
+
     let connection = Connection::StreamableHttp {
         url: fixture.url.clone(),
     };
