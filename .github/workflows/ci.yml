@@ -76,6 +76,47 @@ jobs:
       - name: Check formatting
         run: crates/remote-exec-daemon-c89/scripts/clang_format.sh check
 
+  c89-posix:
+    name: C89 POSIX tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.85.0
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Build and test C89 POSIX daemon
+        run: make -C crates/remote-exec-daemon-c89 TARGET=posix test
+
+      - name: Build C89 yamux peer
+        run: make -C crates/remote-exec-daemon-c89 TARGET=posix test-yamux-peer
+
+      - name: Run C89 broker and protocol interop tests
+        shell: bash
+        env:
+          REMOTE_EXEC_C89_DAEMON: ${{ github.workspace }}/crates/remote-exec-daemon-c89/build/posix/bin/remote-exec-daemon-c89
+          REMOTE_EXEC_C89_YAMUX_PEER: ${{ github.workspace }}/crates/remote-exec-daemon-c89/build/posix/bin/test-yamux-peer
+        run: |
+          set -eu
+          cargo test -p remote-exec-broker --locked \
+            --test mcp_c89_daemon_direct \
+            --test mcp_c89_daemon_reverse \
+            --test mcp_c89_daemon_scripted \
+            --test mcp_c89_rust_daemon_transfer -- --ignored
+          cargo test -p remote-exec-daemon --locked --test yamux_c89_interop -- --ignored
+
   contract:
     name: Contract generation
     runs-on: ubuntu-latest

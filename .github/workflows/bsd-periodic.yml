@@ -328,6 +328,12 @@ jobs:
           export CARGO_TARGET_DIR="$cargo_target_dir"
           export TMPDIR="$tmp_dir"
 
+          if [ "$BSD_NAME" = omnios ]; then
+            # The 6 GiB OmniOS guest can run out of memory when rustc links
+            # several large test binaries concurrently.
+            export CARGO_BUILD_JOBS=1
+          fi
+
           ensure_make_tool
           ensure_cxx_tool
           setup_rust
