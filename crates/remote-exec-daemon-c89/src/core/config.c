@@ -350,8 +350,16 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
                 break;
             }
         } else if (strcmp(key, "daemon_id") == 0) {
+            char normalized[37];
+
             if (!rex_copy_string(config->daemon_id, sizeof(config->daemon_id), value)) {
                 rex_error_set(err, REX_ERR_INVALID, "daemon_id is too long");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            if (!uuid_normalize(config->daemon_id, strlen(config->daemon_id), normalized)
+                || strcmp(normalized, config->daemon_id) != 0) {
+                rex_error_set(err, REX_ERR_INVALID, "daemon_id must be a lowercase UUID");
                 result = REX_ERR_INVALID;
                 break;
             }

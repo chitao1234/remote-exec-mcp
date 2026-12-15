@@ -791,6 +791,7 @@ static void test_config(void)
     CHECK(file != NULL);
     if (file == NULL)
         return;
+    fprintf(file, "daemon_id = " TEST_UUID_A "\n");
     fprintf(file, "workdir = .\n");
     fprintf(file, "default_shell = /bin/sh\n");
     fprintf(file, "log_level = trace\n");
@@ -809,6 +810,7 @@ static void test_config(void)
     rex_error_clear(&err);
     CHECK(rex_config_load(&config, path, &err) == REX_OK);
     CHECK(rex_config_load(&config, path, NULL) == REX_OK);
+    CHECK(strcmp(config.daemon_id, TEST_UUID_A) == 0);
     CHECK(strcmp(config.workdir, ".") == 0);
     CHECK(strcmp(config.default_shell, "/bin/sh") == 0);
     CHECK(config.log_level == REX_LOG_TRACE);
@@ -933,6 +935,9 @@ static void test_config(void)
     CHECK(config_load_fails("max_envelope_bytes = 4095\n"));
     CHECK(config_load_fails("log_level = loud\n"));
     CHECK(config_load_fails("reverse_allow_insecure_http = maybe\n"));
+    CHECK(config_load_fails("daemon_id = broker-a\n"));
+    CHECK(config_load_fails("daemon_id = " TEST_UUID_UPPER "\n"));
+    CHECK(config_load_fails("daemon_id = 000000000000400080000000000000a1\n"));
     CHECK(config_load_fails("expected_broker_id = broker-a\n"));
     CHECK(config_load_fails("expected_broker_id =\n"));
     CHECK(config_load_fails("expected_broker_id = 000000000000400080000000000000a1\n"));
