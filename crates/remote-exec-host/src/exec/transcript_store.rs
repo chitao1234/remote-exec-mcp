@@ -2879,15 +2879,7 @@ mod tests {
             "failure remains sticky while retained"
         );
         std::fs::remove_dir(&failed.path).unwrap();
-        store
-            .root
-            .next_maintenance_ms
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        let rotations = store
-            .append("healthy", 0, b"new-data")
-            .await
-            .unwrap()
-            .rotations;
+        let rotations = store.maintain().await.unwrap();
         assert_eq!(
             rotations,
             vec![super::TranscriptRotation {

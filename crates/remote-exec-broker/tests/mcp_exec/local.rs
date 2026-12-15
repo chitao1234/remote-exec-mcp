@@ -14,6 +14,17 @@ const LOCAL_LONG_RUNNING_CMD: &str = "echo ready & ping -n 3 127.0.0.1 >nul";
 const LOCAL_PIPE_MODE_STDOUT_STDERR_CMD: &str =
     "echo stdout-1&echo stderr-1>&2&echo stdout-2&echo stderr-2>&2";
 
+#[cfg(unix)]
+const LOCAL_ARCHIVE_OUTPUT_CMD: &str = "printf first; sleep 1.5; printf second";
+#[cfg(windows)]
+const LOCAL_ARCHIVE_OUTPUT_CMD: &str = "echo first & ping -n 3 127.0.0.1 >nul & echo second";
+
+#[cfg(unix)]
+const LOCAL_STREAMED_OUTPUT_CMD: &str =
+    "printf 'one\\n'; printf 'two\\n' >&2; sleep 0.5; printf 'three\\n'; printf 'four\\n' >&2";
+#[cfg(windows)]
+const LOCAL_STREAMED_OUTPUT_CMD: &str = "echo one & echo two >&2 & ping -n 2 127.0.0.1 >nul & echo three & echo four >&2 & ping -n 3 127.0.0.1 >nul";
+
 #[tokio::test]
 async fn exec_command_and_write_stdin_work_for_enabled_local_target() {
     let fixture = support::spawners::spawn_broker_with_local_target().await;
@@ -331,7 +342,7 @@ async fn exec_output_is_archived_with_a_text_preview() {
             "exec_command",
             serde_json::json!({
                 "target": "local",
-                "cmd": "printf first; sleep 1.5; printf second",
+                "cmd": LOCAL_ARCHIVE_OUTPUT_CMD,
                 "shell": LOCAL_TEST_SHELL,
                 "login": false,
                 "tty": false,
@@ -397,7 +408,7 @@ async fn streamed_output_preserves_pipe_order_and_never_repeats() {
             "exec_command",
             serde_json::json!({
                 "target": "local",
-                "cmd": "printf 'one\\n'; printf 'two\\n' >&2; sleep 0.5; printf 'three\\n'; printf 'four\\n' >&2",
+                "cmd": LOCAL_STREAMED_OUTPUT_CMD,
                 "shell": LOCAL_TEST_SHELL,
                 "login": false,
                 "tty": false,

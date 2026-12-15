@@ -192,20 +192,22 @@ int test_event_loop_observes_failed_nonblocking_connect() {
     bool completed = false;
     int native_error = 0;
     SocketReadyEvents completion_events;
-    TEST_ASSERT(loop.add(socket.get(), IO_WRITE, [&](const SocketReadyEvents& events) {
-        completion_events = events;
+    const bool watcher_added =
+        loop.add(socket.get(), IO_WRITE, [&](const SocketReadyEvents& events) {
+            completion_events = events;
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
-        errno = EDOM;
-        TEST_ASSERT_EQ((wait_socket_readable(socket.get(), 0U)), (1));
+            errno = EDOM;
+            TEST_ASSERT_EQ((wait_socket_readable(socket.get(), 0U)), (1));
 #endif
-        const SocketConnectResult result = finish_socket_connect(socket.get(), events);
-        if (result.status == SocketConnectStatus::Pending)
-            return;
-        TEST_ASSERT(result.status == SocketConnectStatus::Failed);
-        native_error = result.native_error;
-        completed = true;
-        loop.stop();
-    }));
+            const SocketConnectResult result = finish_socket_connect(socket.get(), events);
+            if (result.status == SocketConnectStatus::Pending)
+                return;
+            TEST_ASSERT(result.status == SocketConnectStatus::Failed);
+            native_error = result.native_error;
+            completed = true;
+            loop.stop();
+        });
+    TEST_ASSERT(watcher_added);
     auto timer = loop.add_timer(
         platform::monotonic_ms() + test_net::refused_connect_timeout_ms(),
         [&](const EventLoop::TimerKey&) { loop.stop(); }

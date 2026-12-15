@@ -1,5 +1,4 @@
 use super::*;
-#[cfg(feature = "winpty")]
 use crate::support::rpc_codec::read_reply;
 
 const WINDOWS_PIPE_MODE_EXTERNAL_PIPELINE_CMD: &str =
