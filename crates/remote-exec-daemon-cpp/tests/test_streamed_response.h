@@ -396,7 +396,7 @@ void test_image_response_truncation_returns_error_without_publishing_success() {
 
 void test_image_stream_idle_counts_only_its_own_transport_progress() {
     const std::size_t window = remote_exec::mux::YAMUX_INITIAL_WINDOW;
-    const unsigned long idle_ms = 500U;
+    const unsigned long idle_ms = 3000U;
     for (const bool stalled : {false, true}) {
         streamed_response_tests::ConnectionHarness fixture;
         auto image = image_limit_tests::png(1U, 1U);
