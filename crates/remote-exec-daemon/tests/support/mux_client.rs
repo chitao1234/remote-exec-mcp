@@ -11,7 +11,6 @@ use remote_exec_mux::{
 use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR, MessageKind};
 use remote_exec_proto::generated::messages::TlvMessage;
 use remote_exec_proto::wire_contract::Hello;
-use tokio::net::TcpStream;
 use yamux::Config;
 
 pub struct TestMux {
@@ -22,7 +21,7 @@ pub struct TestMux {
 }
 
 pub async fn connect(addr: SocketAddr, broker_id: &str) -> TestMux {
-    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tcp = remote_exec_util::connect_tcp(addr).await.unwrap();
     connect_io(Box::new(tcp) as Box<dyn BoxedIoStream>, broker_id).await
 }
 

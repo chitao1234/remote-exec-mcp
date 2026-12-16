@@ -174,19 +174,21 @@ mod tests {
     use std::os::fd::{FromRawFd, IntoRawFd};
     use std::time::Duration;
 
+    fn raw_pty() -> nix::pty::OpenptyResult {
+        use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
+
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut termios = tcgetattr(&pty.slave).unwrap();
+        cfmakeraw(&mut termios);
+        tcsetattr(&pty.slave, SetArg::TCSANOW, &termios).unwrap();
+        pty
+    }
+
     fn pipe() -> (OutputReader, os_pipe::PipeWriter, ReaderWake) {
         let (read, write) = os_pipe::pipe().unwrap();
         let fd = unsafe { OwnedFd::from_raw_fd(read.into_raw_fd()) };
         let (reader, wake) = OutputReader::from_fd(fd).unwrap();
         (reader, write, wake)
-    }
-
-    fn raw_terminal(fd: RawFd) {
-        use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
-        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-        let mut settings = tcgetattr(fd).unwrap();
-        cfmakeraw(&mut settings);
-        tcsetattr(fd, SetArg::TCSANOW, &settings).unwrap();
     }
 
     #[test]
@@ -213,8 +215,7 @@ mod tests {
 
     #[test]
     fn stop_ends_pty_capture_without_waiting_for_slave_close() {
-        let pty = nix::pty::openpty(None, None).unwrap();
-        raw_terminal(pty.slave.as_raw_fd());
+        let pty = raw_pty();
         let (mut reader, wake) = OutputReader::from_fd(pty.master).unwrap();
         let mut writer = std::fs::File::from(pty.slave);
         writer.write_all(b"pty-tail").unwrap();
@@ -234,8 +235,7 @@ mod tests {
     #[test]
     #[cfg(not(target_os = "macos"))]
     fn pty_eof_preserves_buffered_output() {
-        let pty = nix::pty::openpty(None, None).unwrap();
-        raw_terminal(pty.slave.as_raw_fd());
+        let pty = raw_pty();
         let (mut reader, _wake) = OutputReader::from_fd(pty.master).unwrap();
         let mut writer = std::fs::File::from(pty.slave);
         writer.write_all(b"pty-final-tail").unwrap();

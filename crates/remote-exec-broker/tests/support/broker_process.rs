@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use anyhow::Context;
 use remote_exec_broker::ToolResponse;
 use rmcp::{RoleClient, ServiceExt, model::CallToolRequestParams, service::RunningService};
 use serde::Serialize;
@@ -94,7 +95,8 @@ impl BrokerProcess {
     pub async fn close(&mut self) -> anyhow::Result<()> {
         tokio::time::timeout(PROCESS_TIMEOUT, self.client.close())
             .await
-            .expect("broker did not complete shutdown")?;
+            .with_context(|| format!("broker did not complete shutdown:\n{}", self.logs()))?
+            .with_context(|| format!("broker shutdown failed:\n{}", self.logs()))?;
         Ok(())
     }
 }

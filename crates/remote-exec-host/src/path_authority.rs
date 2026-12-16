@@ -285,11 +285,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let allowed = temp.path().join("allowed");
         std::fs::create_dir(&allowed).unwrap();
-        let probe = allowed.join(OsString::from_vec(b"non-utf8-probe-\xff".to_vec()));
-        if std::fs::write(&probe, []).is_err() {
+        if !remote_exec_test_support::test_helpers::non_utf8_paths_supported(&allowed).unwrap() {
             return;
         }
-        std::fs::remove_file(probe).unwrap();
         let secret = temp.path().join("secret");
         std::fs::write(&secret, b"secret").unwrap();
         let link = allowed.join(OsString::from_vec(vec![0xff]));

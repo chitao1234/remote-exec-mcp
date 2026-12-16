@@ -245,7 +245,7 @@ async fn connect_reverse_candidate(
     prepared_transport: &PreparedReverseTransport,
 ) -> anyhow::Result<(BoxIo, PeerAuthentication)> {
     let connect = async {
-        let stream = TcpStream::connect(address)
+        let stream = remote_exec_util::connect_tcp(address)
             .await
             .with_context(|| format!("connecting to reverse broker `{address}`"))?;
         stream.set_nodelay(true)?;

@@ -719,7 +719,8 @@ async fn exec_output_uses_one_pipe_for_stdout_and_stderr_in_pipe_mode_on_windows
 
 #[tokio::test]
 async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon_on_windows() {
-    use std::time::{Duration, Instant};
+    use remote_exec_test_support::test_helpers::within;
+    use std::time::Duration;
 
     for_each_windows_pty_backend!(backend, fixture, {
         let slow = fixture
@@ -729,8 +730,38 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon_on_windows(
             )
             .await;
         let fast = fixture
-            .exec_start_and_collect(&windows_cmd_start_request("setlocal EnableDelayedExpansion & set /P line= & echo !line! & ping -n 30 127.0.0.1 >nul", true), std::time::Duration::from_millis(250))
+            .exec_start_and_collect(
+                &windows_start_request(&windows_probe_command("read_line"), true),
+                Duration::from_millis(250),
+            )
             .await;
+        let fast_session_id = fast.daemon_session_id().expect("fast session").to_string();
+        within(
+            Duration::from_secs(10),
+            "fast PTY reader readiness",
+            async {
+                let mut output = fast.output;
+                while !strip_terminal_noise(&output).contains("READY") {
+                    let poll = fixture
+                        .exec_write_and_collect(
+                            &ExecWriteRequest {
+                                daemon_session_id: fast_session_id.clone(),
+                                chars: String::new(),
+                                pty_size: None,
+                            },
+                            Duration::from_millis(250),
+                        )
+                        .await;
+                    assert!(
+                        poll.running(),
+                        "{} reader exited before input: {poll:#?}",
+                        backend.name()
+                    );
+                    output.push_str(&poll.output);
+                }
+            },
+        )
+        .await;
 
         let slow_mux = fixture.connect_mux().await;
         let slow_session_id = slow.daemon_session_id().expect("slow session").to_string();
@@ -753,42 +784,28 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon_on_windows(
             .expect("empty write must acknowledge without output")
             .unwrap();
 
-        let started = Instant::now();
-        let fast_session_id = fast.daemon_session_id().expect("fast session").to_string();
-        let fast_response = fixture
-            .exec_write_and_collect(
-                &ExecWriteRequest {
-                    daemon_session_id: fast_session_id.clone(),
-                    chars: "ping\n".to_string(),
-                    pty_size: None,
-                },
-                std::time::Duration::from_millis(250),
-            )
-            .await;
-
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "{} fast session waited behind unrelated session for {:?}",
-            backend.name(),
-            started.elapsed()
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.exec_write(&ExecWriteRequest {
+                daemon_session_id: fast_session_id.clone(),
+                chars: "ping\n".to_string(),
+                pty_size: None,
+            }),
+        )
+        .await
+        .expect("fast stdin must be acknowledged while the other session is active")
+        .unwrap();
+        let (exit_code, fast_output) =
+            write_and_collect_session_output(&fixture, &fast_session_id, "", "").await;
+        assert_eq!(
+            exit_code,
+            Some(0),
+            "{} output: {fast_output:?}",
+            backend.name()
         );
-        let mut fast_output = fast_response.output.clone();
-        if fast_output.is_empty() && fast_response.running() {
-            let poll = fixture
-                .exec_write_and_collect(
-                    &ExecWriteRequest {
-                        daemon_session_id: fast_session_id,
-                        chars: String::new(),
-                        pty_size: None,
-                    },
-                    std::time::Duration::from_millis(1_000),
-                )
-                .await;
-            fast_output.push_str(&poll.output);
-        }
         assert!(
-            fast_output.contains("ping"),
-            "{} fast response: {fast_response:#?}; accumulated output: {fast_output:?}",
+            strip_terminal_noise(&fast_output).contains("LINE:ping"),
+            "{} fast output: {fast_output:?}",
             backend.name()
         );
     });

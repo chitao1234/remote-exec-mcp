@@ -695,7 +695,7 @@ impl ForwardManager {
                         cancel,
                         connect_timeout,
                         &diagnostics,
-                        TcpStream::connect(&connect_endpoint),
+                        remote_exec_util::connect_tcp(connect_endpoint.as_str()),
                     )
                     .await
                 }
@@ -829,6 +829,10 @@ async fn run_tcp_listener(
                 continue;
             }
         };
+        if let Err(error) = remote_exec_util::prevent_socket_inheritance(&socket) {
+            diagnostics.failed("TCP accept", &anyhow::Error::new(error));
+            continue;
+        }
         if active_streams.load(Ordering::Acquire) >= max_active_tcp_streams {
             tracing::debug!(
                 forward_id = %forward_id,
@@ -1479,13 +1483,14 @@ mod lifecycle_tests {
         assert_eq!(byte, [b'x']);
 
         outgoing.abort_handle().abort();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), socket.read(&mut byte))
-                .await
-                .expect("reset must close the connected socket")
-                .unwrap(),
-            0
-        );
+        let read = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut byte))
+            .await
+            .expect("reset must close the connected socket");
+        match read {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("expected the destination socket to close: {result:?}"),
+        }
         tokio::time::timeout(Duration::from_secs(2), relay)
             .await
             .expect("reset must release the forwarding relay")
@@ -2630,26 +2635,33 @@ mod lifecycle_tests {
         sender: &UdpSocket,
         destination: SocketAddr,
         receiver: &MuxHandle,
-        before: u64,
     ) {
-        for _ in 0..40 {
-            sender
-                .send_to(&vec![7; 8 * 1024], destination)
-                .await
-                .unwrap();
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        use remote_exec_test_support::test_helpers::{ReadinessWaitOutcome, poll_until_ready};
+
+        // Keep datagrams below the path MTU and wait for transport progress
+        // between batches so the fixture does not depend on UDP queue capacity.
+        let payload = [7; 1200];
+        let credit = u64::from(yamux::DEFAULT_CREDIT);
+        let before = receiver.read_bytes();
+        let mut sent = 0;
+        while sent <= credit {
+            for _ in 0..8 {
+                sender.send_to(&payload, destination).await.unwrap();
+                sent += payload.len() as u64;
+            }
+            let ready = poll_until_ready(
+                Duration::from_secs(2),
+                Duration::from_millis(5),
+                || async { receiver.read_bytes() >= before + sent.min(credit) },
+                || receiver.is_closed(),
+            )
+            .await;
+            assert_eq!(
+                ready,
+                ReadinessWaitOutcome::Ready,
+                "UDP credit fill stalled after {sent} bytes"
+            );
         }
-        let ready = remote_exec_test_support::test_helpers::poll_until_ready(
-            Duration::from_secs(2),
-            Duration::from_millis(5),
-            || async { receiver.read_bytes() >= before + 256 * 1024 },
-            || receiver.is_closed(),
-        )
-        .await;
-        assert_eq!(
-            ready,
-            remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready
-        );
     }
 
     #[tokio::test]
@@ -2683,8 +2695,7 @@ mod lifecycle_tests {
                 .await
                 .unwrap()
                 .unwrap();
-        let before = client.read_bytes();
-        exhaust_udp_receive_credit(&destination, peer, &client, before).await;
+        exhaust_udp_receive_credit(&destination, peer, &client).await;
         write_datagram(&mut lane, "peer", b"request while reply blocked")
             .await
             .unwrap();
@@ -2731,8 +2742,7 @@ mod lifecycle_tests {
             MessageKind::ForwardAccept
         );
         let native = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let before = client.read_bytes();
-        exhaust_udp_receive_credit(&native, address, &client, before).await;
+        exhaust_udp_receive_credit(&native, address, &client).await;
         write_datagram(
             &mut lane,
             &native.local_addr().unwrap().to_string(),

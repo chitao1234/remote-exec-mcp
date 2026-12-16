@@ -5,33 +5,14 @@ use std::process::Command;
 
 use rmcp::model::PaginatedRequestParams;
 use support::fixture::ToolResult;
-use support::test_helpers::DEFAULT_TEST_TARGET;
+use support::test_helpers::{
+    DEFAULT_TEST_TARGET, canonical_destination_path, canonical_parent_path as authorized_path,
+};
 
 fn local_dir(fixture: &support::fixture::BrokerFixture) -> std::path::PathBuf {
     let path = fixture.local_workdir();
     std::fs::create_dir_all(&path).unwrap();
     path
-}
-
-fn authorized_path(value: &std::path::Path) -> String {
-    let mut missing = Vec::new();
-    let mut probe = value.parent().unwrap_or(value);
-    if let Some(name) = value.file_name() {
-        missing.push(name.to_os_string());
-    }
-    while !probe.exists() {
-        if let Some(name) = probe.file_name() {
-            missing.push(name.to_os_string());
-        }
-        probe = probe
-            .parent()
-            .expect("temporary path has an existing parent");
-    }
-    let mut resolved = std::fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
-    for name in missing.iter().rev() {
-        resolved.push(name);
-    }
-    resolved.display().to_string()
 }
 
 fn transfer_payload(
@@ -204,13 +185,14 @@ async fn transfer_files_copies_local_file_and_reports_summary() {
     let result = transfer(&fixture, &source, &destination, Some("fail"), false).await;
 
     assert_eq!(std::fs::read_to_string(&destination).unwrap(), "hello\n");
+    let destination_reported = canonical_destination_path(&destination);
     assert_eq!(
         result.text_output(),
         format!(
             "Transfer complete.\nSource: file `{}` on `local`\nDestination: `{}` on `local`\nDestination state: created\nResolved destination mode: exact\nDestination symlink mode: replace\nCommitted paths: {}\nFiles copied: 1\nDirectories copied: 0\nBytes copied: 6",
             authorized_path(&source),
-            authorized_path(&destination),
-            authorized_path(&destination)
+            destination_reported,
+            destination_reported
         )
     );
     assert_eq!(result.structured_content["destination_state"], "created");
@@ -220,7 +202,7 @@ async fn transfer_files_copies_local_file_and_reports_summary() {
     );
     assert_eq!(
         result.structured_content["committed_paths"],
-        serde_json::json!([authorized_path(&destination)])
+        serde_json::json!([destination_reported])
     );
     assert_eq!(result.structured_content["source_type"], "file");
     assert_eq!(result.structured_content["files_copied"], 1);
@@ -231,7 +213,7 @@ async fn transfer_files_copies_local_file_and_reports_summary() {
     assert_eq!(result.structured_content["symlink_mode"], "preserve");
     assert_eq!(
         result.structured_content["resolved_destination"]["path"],
-        authorized_path(&destination)
+        destination_reported
     );
     fixture.shutdown().await;
 }
@@ -288,13 +270,9 @@ async fn transfer_files_replace_distinguishes_native_names_from_replacement_char
     use std::os::unix::ffi::OsStringExt;
 
     let probe = tempfile::tempdir().unwrap();
-    let probe_path = probe
-        .path()
-        .join(OsString::from_vec(b"non-utf8-probe-\xff".to_vec()));
-    if std::fs::write(&probe_path, []).is_err() {
+    if !support::test_helpers::non_utf8_paths_supported(probe.path()).unwrap() {
         return;
     }
-    let _ = std::fs::remove_file(probe_path);
 
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     let source = local_dir(&fixture).join("source");
@@ -359,7 +337,7 @@ async fn transfer_files_into_directory_resolves_single_source_basename() {
     );
     assert_eq!(
         result.structured_content["resolved_destination"]["path"],
-        authorized_path(&destination.join("artifact.txt"))
+        canonical_destination_path(&destination.join("artifact.txt"))
     );
     assert_eq!(
         result.structured_content["destination_mode"],
@@ -371,7 +349,9 @@ async fn transfer_files_into_directory_resolves_single_source_basename() {
     );
     assert_eq!(
         result.structured_content["committed_paths"],
-        serde_json::json!([authorized_path(&destination.join("artifact.txt"))])
+        serde_json::json!([canonical_destination_path(
+            &destination.join("artifact.txt")
+        )])
     );
     fixture.shutdown().await;
 }
@@ -392,7 +372,7 @@ async fn transfer_files_auto_mode_treats_existing_directory_as_directory() {
     );
     assert_eq!(
         result.structured_content["resolved_destination"]["path"],
-        authorized_path(&destination.join("source.txt"))
+        canonical_destination_path(&destination.join("source.txt"))
     );
     fixture.shutdown().await;
 }
@@ -783,7 +763,7 @@ async fn transfer_files_round_trips_a_large_file() {
     );
     assert_eq!(
         result.structured_content["resolved_destination"]["path"],
-        authorized_path(&destination)
+        canonical_destination_path(&destination)
     );
     fixture.shutdown().await;
 }
@@ -1157,7 +1137,7 @@ async fn transfer_files_preserves_posix_backslash_components_and_root_names() {
     assert_eq!(std::fs::read(copied.join("a/b")).unwrap(), b"nested");
     assert_eq!(
         result.structured_content["committed_paths"],
-        serde_json::json!([authorized_path(&copied)])
+        serde_json::json!([canonical_destination_path(&copied)])
     );
     fixture.shutdown().await;
 }

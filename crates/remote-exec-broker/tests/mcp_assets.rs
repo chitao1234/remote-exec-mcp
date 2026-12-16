@@ -107,7 +107,20 @@ async fn malformed_patch_footer_is_rejected_by_stub_daemon() {
 #[tokio::test]
 async fn list_targets_returns_cached_daemon_info_and_null_for_unavailable_targets() {
     let fixture = support::spawners::spawn_broker_with_reverse_ordered_targets().await;
-    let result = list_targets_after_connection(&fixture, DEFAULT_TEST_TARGET).await;
+    let result = support::forward_io::wait_for_value(
+        std::time::Duration::from_secs(10),
+        "both targets publish their cached connection status",
+        || fixture.call_tool("list_targets", serde_json::json!({})),
+        |result| {
+            let targets = result.structured_content["targets"].as_array().unwrap();
+            targets.iter().any(|target| {
+                target["name"] == DEFAULT_TEST_TARGET && target["health_status"] == "healthy"
+            }) && targets.iter().any(|target| {
+                target["name"] == "builder-b" && target["health_status"] == "unhealthy"
+            })
+        },
+    )
+    .await;
 
     assert!(result.text_output().contains("- builder-a: healthy"));
     assert!(result.text_output().contains("- builder-b: unavailable"));

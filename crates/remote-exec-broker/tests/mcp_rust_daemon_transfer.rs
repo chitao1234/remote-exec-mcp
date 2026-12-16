@@ -3,28 +3,10 @@
 #[path = "multi_target/support.rs"]
 mod support;
 
+use remote_exec_test_support::test_helpers::{
+    canonical_destination_path, canonical_parent_path as path_text,
+};
 use support::spawn_mux_cluster;
-
-fn path_text(path: &std::path::Path) -> String {
-    let mut missing = Vec::new();
-    let mut probe = path.parent().unwrap_or(path);
-    if let Some(name) = path.file_name() {
-        missing.push(name.to_os_string());
-    }
-    while !probe.exists() {
-        if let Some(name) = probe.file_name() {
-            missing.push(name.to_os_string());
-        }
-        probe = probe
-            .parent()
-            .expect("temporary path has an existing parent");
-    }
-    let mut resolved = std::fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
-    for name in missing.iter().rev() {
-        resolved.push(name);
-    }
-    resolved.display().to_string()
-}
 
 #[tokio::test]
 async fn transfer_files_streams_from_local_to_remote_daemon() {
@@ -134,7 +116,7 @@ async fn transfer_files_streams_directory_between_rust_daemons() {
     assert_eq!(result.structured_content["source_type"], "directory");
     assert_eq!(
         result.structured_content["resolved_destination"]["path"],
-        path_text(&destination)
+        canonical_destination_path(&destination)
     );
     cluster.shutdown().await;
 }
@@ -146,15 +128,18 @@ async fn transfer_files_rejects_non_utf8_remote_names_and_keeps_the_target_usabl
     use std::os::unix::ffi::OsStringExt;
     use support::shared::transfer::exact_transfer;
 
+    let filesystem_probe = tempfile::tempdir().unwrap();
+    if !remote_exec_test_support::test_helpers::non_utf8_paths_supported(filesystem_probe.path())
+        .unwrap()
+    {
+        return;
+    }
     let cluster = spawn_mux_cluster().await;
     let source = cluster.daemon_a.workdir.join("source");
     let destination = cluster.daemon_b.workdir.join("destination");
     std::fs::create_dir(&source).unwrap();
     let native_name = OsString::from_vec(b"bad-\xff.txt".to_vec());
-    if std::fs::write(source.join(&native_name), b"must retain its name").is_err() {
-        cluster.shutdown().await;
-        return;
-    }
+    std::fs::write(source.join(&native_name), b"must retain its name").unwrap();
 
     let result = cluster
         .broker
@@ -414,7 +399,10 @@ async fn transfer_files_fail_reports_partial_committed_roots() {
     assert_eq!(outcome["value"]["destination_state"], "partial");
     let committed = outcome["value"]["committed_roots"].as_array().unwrap();
     assert_eq!(committed.len(), 1);
-    assert_eq!(committed[0], path_text(&destination.join("first.txt")));
+    assert_eq!(
+        committed[0],
+        canonical_destination_path(&destination.join("first.txt"))
+    );
     assert_eq!(
         std::fs::read_to_string(destination.join("first.txt")).unwrap(),
         "first\n"

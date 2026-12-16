@@ -79,6 +79,9 @@ impl TunnelDropProxy {
                             Ok(value) => value,
                             Err(_) => break,
                         };
+                        if remote_exec_util::prevent_socket_inheritance(&stream).is_err() {
+                            break;
+                        }
                         let daemon_addr = daemon_addr_task.clone();
                         let active_connections = active_connections_task.clone();
                         let connection_handle = tokio::spawn(async move {

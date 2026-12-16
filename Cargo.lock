@@ -1938,6 +1938,7 @@ dependencies = [
  "os_pipe",
  "portable-pty",
  "remote-exec-proto",
+ "remote-exec-test-support",
  "remote-exec-util",
  "serde",
  "serde_json",
@@ -2011,6 +2012,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "image",
+ "libc",
  "rcgen",
  "remote-exec-mux",
  "remote-exec-pki",

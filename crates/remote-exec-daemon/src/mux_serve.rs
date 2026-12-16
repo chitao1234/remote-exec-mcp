@@ -86,6 +86,10 @@ where
                     Ok(accepted) => accepted,
                     Err(error) => break Err(error.into()),
                 };
+                if let Err(error) = remote_exec_util::prevent_socket_inheritance(&stream) {
+                    tracing::warn!(%peer_addr, %error, "accepted connection socket is inheritable; rejecting transport");
+                    continue;
+                }
                 let Ok(permit) = limit.clone().try_acquire_owned() else {
                     tracing::warn!(%peer_addr, "connection limit reached; rejecting transport");
                     continue;

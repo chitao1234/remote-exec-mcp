@@ -336,6 +336,9 @@ impl InvalidTlsBroker {
                 tokio::select! {
                     connection = listener.accept() => {
                         let Ok((stream, _)) = connection else { break };
+                        if remote_exec_util::prevent_socket_inheritance(&stream).is_err() {
+                            break;
+                        }
                         accepted.fetch_add(1, Ordering::SeqCst);
                         let acceptor = acceptor.clone();
                         let registered = registered.clone();

@@ -29,7 +29,6 @@ use remote_exec_proto::wire_contract::{
 };
 use remote_exec_util::reconnect_log::ReconnectLog;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc};
 use yamux::Config;
 
@@ -990,7 +989,7 @@ impl DaemonLink {
         }
         let first = decode_exec_event(kind, body, minor)?;
         let (mut reader, mut writer) = stream.into_split();
-        let (events, event_rx) = mpsc::channel(64);
+        let (events, event_rx) = mpsc::channel(EXEC_EVENT_QUEUE_CAPACITY);
         let (progress, mut updates) = tokio::sync::watch::channel(0u64);
         let task = tokio::spawn(async move {
             use crate::exec_stream::ExecEvent;
@@ -1343,6 +1342,8 @@ async fn read_exec_opened(
     message_codec::decode::<msg::ExecOpened>(&body, minor)
         .map_err(|error| DaemonClientError::Decode(error.into()))
 }
+const EXEC_EVENT_QUEUE_CAPACITY: usize = 64;
+
 fn decode_exec_event(
     kind: MessageKind,
     body: Vec<u8>,
@@ -1479,7 +1480,7 @@ async fn connect_transport(
     };
     let connect = tokio::time::timeout(
         config.timeouts.connect_timeout(),
-        TcpStream::connect(&socket_address),
+        remote_exec_util::connect_tcp(socket_address.as_str()),
     )
     .await
     .map_err(|_| {
@@ -2913,13 +2914,15 @@ mod error_delivery_tests {
     async fn saved_progress_flush_failure_preserves_pending_exec_results() {
         use remote_exec_mux::{Framed, FramedWrite};
         use remote_exec_proto::wire_contract::{
-            ExecReadFailure, ProcessExit, ReplayInfo, SourceOutcome, SourceTerminal,
+            ExecOutputChunk, ExecReadFailure, ProcessExit, ReplayInfo, SourceOutcome,
+            SourceTerminal,
         };
 
         let (link, _handle, _inbound, _gate) = super::health_tests::peer_link().await;
+        let output_bytes = (EXEC_EVENT_QUEUE_CAPACITY - 1) as u64;
         for read_failure in [false, true] {
             let terminal = SourceTerminal {
-                final_offset: 6,
+                final_offset: output_bytes,
                 outcome: SourceOutcome::Exited(ProcessExit::Code(7)),
                 wall_time_ms: 42,
             };
@@ -2937,11 +2940,22 @@ mod error_delivery_tests {
                 &mut input,
                 &ReplayInfo {
                     earliest_offset: 0,
-                    total_bytes: 6,
+                    total_bytes: output_bytes,
                 },
             )
             .await
             .unwrap();
+            for from_offset in 0..output_bytes {
+                write_message::<msg::ExecOutputChunk>(
+                    &mut input,
+                    &ExecOutputChunk {
+                        from_offset,
+                        text: "x".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
             if read_failure {
                 write_message::<msg::ExecReadFailure>(&mut input, &failure)
                     .await
@@ -2968,15 +2982,22 @@ mod error_delivery_tests {
             )
             .await
             .unwrap();
-            events.saved(6);
+            events.saved(output_bytes);
 
             tokio::time::timeout(Duration::from_secs(3), async {
-                // Keep Replay in the one-slot event queue until the next
-                // complete frame is pending and the progress flush has failed.
+                // Fill the event queue so the source result stays pending
+                // until the progress flush has failed.
                 input_consumed.notified().await;
                 fail.send(()).unwrap();
                 flush_failed.notified().await;
                 assert!(matches!(events.recv().await, Some(ExecEvent::Replay(_))));
+                for offset in 0..output_bytes {
+                    let Some(ExecEvent::Output { from_offset, text }) = events.recv().await else {
+                        panic!("expected output at offset {offset}");
+                    };
+                    assert_eq!(from_offset, offset);
+                    assert_eq!(&text[..], b"x");
+                }
                 match events.recv().await {
                     Some(ExecEvent::Terminal(received)) if !read_failure => {
                         assert_eq!(

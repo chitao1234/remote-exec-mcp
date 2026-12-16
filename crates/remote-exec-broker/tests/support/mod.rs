@@ -125,6 +125,9 @@ pub async fn spawn_tcp_echo() -> std::net::SocketAddr {
                 Ok(value) => value,
                 Err(_) => return,
             };
+            if remote_exec_util::prevent_socket_inheritance(&stream).is_err() {
+                continue;
+            }
             tokio::spawn(async move {
                 let mut buf = [0u8; 64 * 1024];
                 loop {

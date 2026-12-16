@@ -268,9 +268,18 @@ async fn delete_file(
     let resolved_path = verify::resolve_patch_path(&authority, auth_cache, cwd, &path)?;
     let path = resolved_path.path();
     let summary_path = verify::display_relative(cwd, path);
-    authority.remove(&resolved_path).await.map_err(|error| {
-        PatchError::failed(format!("unable to delete `{summary_path}`: {error}")).with_io(error)
-    })?;
+    if let Err(error) = authority.remove(&resolved_path).await {
+        // Windows can report access denied when the unlink target is a directory.
+        let message = if tokio::fs::symlink_metadata(path)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            format!("`{summary_path}` is not a file")
+        } else {
+            format!("unable to delete `{summary_path}`: {error}")
+        };
+        return Err(PatchError::failed(message).with_io(error));
+    }
     Ok(format!("D {summary_path}"))
 }
 

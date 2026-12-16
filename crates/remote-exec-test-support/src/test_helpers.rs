@@ -23,6 +23,66 @@ pub fn toml_string(value: &str) -> String {
     toml::Value::String(value.to_string()).to_string()
 }
 
+/// Canonicalize the nearest existing parent while preserving the leaf spelling.
+pub fn canonical_parent_path(value: &std::path::Path) -> String {
+    let mut missing = Vec::new();
+    let mut probe = value.parent().unwrap_or(value);
+    if let Some(name) = value.file_name() {
+        missing.push(name.to_os_string());
+    }
+    while !probe.exists() {
+        if let Some(name) = probe.file_name() {
+            missing.push(name.to_os_string());
+        }
+        probe = probe
+            .parent()
+            .expect("temporary path has an existing parent");
+    }
+    let mut resolved = std::fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
+    for name in missing.iter().rev() {
+        resolved.push(name);
+    }
+    resolved.display().to_string()
+}
+
+/// Expected wire spelling of an existing transfer destination.
+pub fn canonical_destination_path(path: &std::path::Path) -> String {
+    let path = path.canonicalize().unwrap().display().to_string();
+    #[cfg(windows)]
+    {
+        if path.starts_with(r"\\?\") {
+            return path;
+        }
+        if let Some(share) = path.strip_prefix(r"\\") {
+            return format!(r"\\?\UNC\{share}");
+        }
+        format!(r"\\?\{path}")
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+#[cfg(unix)]
+pub fn non_utf8_paths_supported(directory: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let path = directory.join(std::ffi::OsString::from_vec(
+        b"non-utf8-probe-\xff".to_vec(),
+    ));
+    match std::fs::write(&path, []) {
+        Ok(()) => {
+            std::fs::remove_file(path)?;
+            Ok(true)
+        }
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EILSEQ | libc::EINVAL)) => {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub fn utf16le_bom_bytes(text: &str) -> Vec<u8> {
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend(text.encode_utf16().flat_map(|unit| unit.to_le_bytes()));

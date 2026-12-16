@@ -560,6 +560,20 @@ pub(super) async fn transcript(
     use remote_exec_proto::wire_contract::*;
     let open: TranscriptOpen =
         message_codec::decode::<msg::TranscriptOpen>(body, stream.protocol_minor())?;
+    if *state.transcript_rejected.borrow() == Some(MessageKind::TranscriptOpen) {
+        state
+            .transcript_open_calls
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        remote_exec_mux::write_error(
+            stream,
+            &DomainError::new(
+                RpcErrorCode::FileWriteFailed,
+                "transcript archive open failed",
+            ),
+        )
+        .await?;
+        return Ok(());
+    }
     let store = state
         .transcripts
         .get_or_try_init(|| {

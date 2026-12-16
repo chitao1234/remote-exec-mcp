@@ -68,6 +68,8 @@ inline test_fs::path exec_hold_path() {
 // Test programs using delay_command dispatch this before their normal suite.
 // System ping implementations do not all wait between loopback requests.
 inline bool run_delay_fixture(int argc, char** argv) {
+    if (argc == 4 && std::string(argv[1]) == "/C")
+        return run_delay_fixture(3, argv + 1);
     if (argc != 3)
         return false;
     std::string command;

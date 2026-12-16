@@ -9,6 +9,67 @@ pub mod toml_config;
 
 pub use process_error_mode::init_process_error_mode;
 
+/// Prevent accepted Windows sockets from being inherited by child processes.
+#[cfg(windows)]
+pub fn prevent_socket_inheritance(
+    socket: &impl std::os::windows::io::AsRawSocket,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+    let socket = socket.as_raw_socket() as HANDLE;
+    if unsafe { SetHandleInformation(socket, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// POSIX sockets are close-on-exec when created by Tokio.
+#[cfg(not(windows))]
+pub fn prevent_socket_inheritance<T>(_socket: &T) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Open an outbound TCP socket without letting Windows subprocesses inherit it.
+pub async fn connect_tcp(
+    address: impl tokio::net::ToSocketAddrs,
+) -> std::io::Result<tokio::net::TcpStream> {
+    #[cfg(not(windows))]
+    return tokio::net::TcpStream::connect(address).await;
+
+    #[cfg(windows)]
+    {
+        use tokio::net::TcpSocket;
+
+        // TcpSocket uses socket2's WSA_FLAG_NO_HANDLE_INHERIT. Mio's direct
+        // TcpStream::connect creates an inheritable socket on Windows.
+        let mut last_error = None;
+        for address in tokio::net::lookup_host(address).await? {
+            let socket = if address.is_ipv4() {
+                TcpSocket::new_v4()
+            } else {
+                TcpSocket::new_v6()
+            };
+            let result = match socket {
+                Ok(socket) => socket.connect(address).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(stream) => {
+                    prevent_socket_inheritance(&stream)?;
+                    return Ok(stream);
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "could not resolve to any addresses",
+            )
+        }))
+    }
+}
+
 /// Preserve the payload at an existing task's unwind boundary.
 pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
     if let Some(message) = payload.downcast_ref::<String>() {

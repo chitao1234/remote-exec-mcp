@@ -305,10 +305,16 @@ bool terminate_and_wait(HANDLE process) {
         throw std::runtime_error(last_error_message("WaitForSingleObject(process)"));
     if (!TerminateProcess(process, 1U)) {
         const DWORD error = GetLastError();
-        // The process may have exited after our initial state check. Error 5
-        // for an already terminated process is a normal Win32 race.
-        if (WaitForSingleObject(process, 0U) == WAIT_OBJECT_0)
-            return true;
+        // A process can begin exiting between the initial wait and the
+        // termination request. ERROR_ACCESS_DENIED then means termination is
+        // already underway, and its owned handle remains safe to wait on.
+        if (error == ERROR_ACCESS_DENIED) {
+            const DWORD state = WaitForSingleObject(process, 100U);
+            if (state == WAIT_OBJECT_0)
+                return true;
+            if (state == WAIT_FAILED)
+                throw std::runtime_error(last_error_message("WaitForSingleObject(process)"));
+        }
         throw std::runtime_error(error_message_from_code("TerminateProcess", error));
     }
     if (WaitForSingleObject(process, INFINITE) != WAIT_OBJECT_0)

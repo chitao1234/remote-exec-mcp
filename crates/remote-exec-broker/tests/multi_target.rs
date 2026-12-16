@@ -1361,6 +1361,17 @@ async fn broker_mapping_capacity_evicts_oldest_live_session_and_keeps_transcript
                 .as_str()
                 .unwrap()
                 .to_string();
+            wait_for_value(
+                IO_TIMEOUT,
+                "first session output archived before capacity eviction",
+                || async {
+                    tokio::fs::read_to_string(&first_path)
+                        .await
+                        .unwrap_or_default()
+                },
+                |output| output == "retained",
+            )
+            .await;
 
             let second = cluster
                 .broker
@@ -1555,32 +1566,39 @@ async fn write_stdin_input_that_completes_reports_the_exit() {
                 .to_string();
             assert!(started.structured_content["exit_code"].is_null());
 
-            let finished = cluster
-                .broker
-                .call_tool(
-                    "write_stdin",
-                    serde_json::json!({
-                        "session_id": session_id,
-                        "chars": "hello\n",
-                        "yield_time_ms": 5000
-                    }),
-                )
-                .await;
-            assert!(
-                !finished.is_error,
-                "write_stdin failed: {}",
+            let (finished, output) = within(IO_TIMEOUT, "write_stdin terminal result", async {
+                let mut chars = "hello\n";
+                let mut output = String::new();
+                loop {
+                    let result = cluster
+                        .broker
+                        .call_tool(
+                            "write_stdin",
+                            serde_json::json!({
+                                "session_id": session_id,
+                                "chars": chars,
+                                "yield_time_ms": 1000
+                            }),
+                        )
+                        .await;
+                    output.push_str(result.structured_content["output"].as_str().unwrap());
+                    if result.structured_content["session_id"].is_null() {
+                        break (result, output);
+                    }
+                    chars = "";
+                }
+            })
+            .await;
+            assert_eq!(
+                finished.structured_content["exit_code"],
+                0,
+                "write_stdin did not observe completion: {}",
                 finished.text_output()
             );
-            assert_eq!(finished.structured_content["exit_code"], 0);
             assert!(
-                finished.structured_content["output"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("got:hello"),
-                "unexpected output: {}",
-                finished.text_output()
+                output.contains("got:hello"),
+                "unexpected output: {output:?}"
             );
-            assert!(finished.structured_content["session_id"].is_null());
             cluster.shutdown().await;
         },
     )

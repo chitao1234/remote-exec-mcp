@@ -45,4 +45,5 @@ winptyrs = { path = "../../winptyrs/crates/winptyrs", optional = true }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [dev-dependencies]
+remote-exec-test-support = { path = "../remote-exec-test-support" }
 tempfile = { workspace = true }

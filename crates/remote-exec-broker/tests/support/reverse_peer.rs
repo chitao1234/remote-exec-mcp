@@ -31,6 +31,9 @@ impl RejectingReversePeer {
                 tokio::select! {
                     connection = listener.accept() => {
                         let Ok((stream, _)) = connection else { break };
+                        if remote_exec_util::prevent_socket_inheritance(&stream).is_err() {
+                            break;
+                        }
                         counter.fetch_add(1, Ordering::SeqCst);
                         connections.spawn(async move {
                             let _ = tokio::time::timeout(

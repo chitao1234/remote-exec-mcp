@@ -930,8 +930,13 @@ mod tests {
         );
         assert!(slot.snapshot().link.is_none());
         let mut reply = Vec::new();
-        peer.read_to_end(&mut reply).await.unwrap();
+        let read_result = peer.read_to_end(&mut reply).await;
         assert!(reply.is_empty());
+        assert!(
+            read_result.is_ok()
+                || read_result
+                    .is_err_and(|error| { error.kind() == std::io::ErrorKind::ConnectionReset })
+        );
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@
 #include "mux/error_reply.h"
 #include "platform/path_encoding.h"
 #include "platform/scoped_file.h"
+#include "policy/filesystem_sandbox.h"
 #include "policy/path_compare.h"
 #include "transfer/transfer_warnings.h"
 
@@ -326,15 +327,16 @@ void test_large_transfer_error_keeps_committed_roots_and_releases_the_writer() {
         return;
     }
     TransferHarness fixture;
+    const auto destination = fixture.root / "destination";
     remote_exec::wire::ImportOpen open;
     open.transfer_id = "large-error";
-    open.destination = (fixture.root / "destination").string();
+    open.destination = destination.string();
     open.mode = remote_exec::wire::TransferMode::IntoDirectory;
     open.overwrite = remote_exec::wire::TransferOverwrite::Merge;
     open.create_parent = true;
     for (const char* name : {"first", "second"}) {
         remote_exec::wire::Root root;
-        root.name = name;
+        root.name = test_fs::name_string(name);
         root.kind = remote_exec::wire::RootKind::File;
         open.roots.push_back(root);
     }
@@ -410,11 +412,11 @@ void test_large_transfer_error_keeps_committed_roots_and_releases_the_writer() {
     TEST_ASSERT_EQ((snapshot->bytes), (4U));
     TEST_ASSERT_EQ((snapshot->destination_state), (remote_exec::wire::DestinationState::Partial));
     TEST_ASSERT_EQ((snapshot->committed_roots.size()), (1U));
-    TEST_ASSERT(host_path_equal(
-        snapshot->committed_roots[0],
-        path_utils::join_path(plan.resolved_destination, "first")
-    ));
-    TEST_ASSERT_EQ((test_fs::read_file_bytes(fixture.root / "destination" / "first")), ("data"));
+    const auto first_path = destination / "first";
+    TEST_ASSERT(
+        host_path_equal(snapshot->committed_roots[0], canonicalize_for_sandbox(first_path.string()))
+    );
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(first_path)), ("data"));
     TEST_ASSERT_EQ((released->load()), (1U));
     transfer_stream::set_lifecycle_observer_for_testing({});
     TEST_ASSERT_EQ((fixture.resets.load()), (0U));
@@ -895,7 +897,10 @@ void test_transfer_converts_native_names_and_targets_at_wire_boundaries() {
     const auto roots = decode_tlv<remote_exec::wire::Roots>(roots_reply.body);
     remote_exec::wire::ImportOpen importing;
     importing.transfer_id = "native-codec-import";
-    importing.destination = fixture.root.string() + "/\xE7\x9B\xAE\xE6\xA0\x87";
+    const std::string destination_name = "\xE7\x9B\xAE\xE6\xA0\x87";
+    const std::string resolved_destination =
+        path_utils::join_path(canonicalize_for_sandbox(fixture.root.string()), destination_name);
+    importing.destination = path_utils::join_path(fixture.root.string(), destination_name);
     importing.mode = remote_exec::wire::TransferMode::Exact;
     importing.overwrite = remote_exec::wire::TransferOverwrite::Merge;
     importing.create_parent = true;
@@ -909,7 +914,7 @@ void test_transfer_converts_native_names_and_targets_at_wire_boundaries() {
     const auto accept_reply = fixture.reply_at(5U, __FILE__, __LINE__);
     TEST_ASSERT_EQ((accept_reply.kind), (MessageKind::TransferAccept));
     const auto accept = decode_tlv<remote_exec::wire::TransferAccept>(accept_reply.body);
-    TEST_ASSERT_EQ((accept.resolved_destination), (importing.destination));
+    TEST_ASSERT_EQ((accept.resolved_destination), (resolved_destination));
     fixture.feed(3U, MessageKind::TransferAccept, accept);
     bool found_file = false, found_link = false;
     for (;;) {
@@ -938,14 +943,19 @@ void test_transfer_converts_native_names_and_targets_at_wire_boundaries() {
     TEST_ASSERT_EQ((complete_reply.kind), (MessageKind::TransferComplete));
     const auto complete = decode_tlv<remote_exec::wire::TransferComplete>(complete_reply.body);
     TEST_ASSERT_EQ((complete.committed_roots.size()), (1U));
-    TEST_ASSERT_EQ((complete.committed_roots[0]), (importing.destination));
+    TEST_ASSERT_EQ((complete.committed_roots[0]), (resolved_destination));
     const std::string native_destination = fixture.root.string() + "/\xC4\xBF\xB1\xEA";
     TEST_ASSERT_EQ(
         (test_fs::read_file_bytes(test_fs::path::physical(native_destination + "/" + native_name))),
         ("contents")
     );
     std::string target;
-    TEST_ASSERT(path_utils::read_symlink_target(native_destination + "/link", target));
+    TEST_ASSERT(
+        path_utils::read_symlink_target(
+            path_utils::join_path(native_destination, test_fs::name_string("link")),
+            target
+        )
+    );
     TEST_ASSERT_EQ((target), (native_name));
 
     // An unrepresentable link target must fail before replacing an existing

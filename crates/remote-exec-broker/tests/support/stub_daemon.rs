@@ -312,6 +312,7 @@ pub(super) async fn spawn_named_plain_mux_daemon_on_listener(
     spawn_stub_task(&task_state, "mux-server", async move {
         loop {
             let (stream, _) = listener.accept().await?;
+            remote_exec_util::prevent_socket_inheritance(&stream)?;
             let connection_state = server_state.clone();
             tokio::spawn(async move {
                 if let Err(error) = serve_mux_connection(stream, connection_state).await {

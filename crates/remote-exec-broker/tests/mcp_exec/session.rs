@@ -1,4 +1,5 @@
 use super::*;
+use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
 
 #[tokio::test]
@@ -723,28 +724,28 @@ async fn mcp_cancelled_initial_replay_wait_starts_known_session_cleanup_promptly
 #[tokio::test]
 async fn unusable_sink_does_not_evict_a_live_mapping_at_broker_capacity() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon_and_extra_config(
-        "max_exec_sessions = 1\n",
+        "local = \"builder-a\"\nmax_exec_sessions = 1\n",
     )
     .await;
     let first = fixture
         .call_tool(
             "exec_command",
-            serde_json::json!({"target":DEFAULT_TEST_TARGET,"cmd":"first","yield_time_ms":100}),
+            serde_json::json!({"target":"local","cmd":"first","yield_time_ms":100}),
         )
         .await;
     let id = first.structured_content["session_id"].as_str().unwrap();
-    let transcripts = fixture._tempdir.path().join("transcripts");
-    let saved = fixture._tempdir.path().join("saved-transcripts");
-    tokio::fs::rename(&transcripts, &saved).await.unwrap();
-    tokio::fs::write(&transcripts, b"not a directory")
-        .await
-        .unwrap();
-    let failed = fixture.raw_call_tool("exec_command", serde_json::json!({"target":DEFAULT_TEST_TARGET,"cmd":"never admitted","yield_time_ms":1})).await;
-    assert!(failed.is_error);
+    fixture.reject_transcript(Some(MessageKind::TranscriptOpen));
+    let failed = fixture
+        .raw_call_tool(
+            "exec_command",
+            serde_json::json!({"target":"local","cmd":"never admitted","yield_time_ms":1}),
+        )
+        .await;
+    assert!(failed.is_error, "{}", failed.text_output());
+    assert_eq!(fixture.transcript_open_count(), 2);
     assert_eq!(fixture.exec_start_calls().await, 1);
     assert!(fixture.exec_session_active());
-    tokio::fs::remove_file(&transcripts).await.unwrap();
-    tokio::fs::rename(saved, transcripts).await.unwrap();
+    fixture.reject_transcript(None);
     let original = fixture
         .call_tool(
             "write_stdin",

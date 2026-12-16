@@ -249,7 +249,7 @@ pub async fn connect_io(
     addr: SocketAddr,
     tls: Option<&TlsClientConfig>,
 ) -> anyhow::Result<BoxedIo> {
-    let stream = tokio::net::TcpStream::connect(addr).await?;
+    let stream = remote_exec_util::connect_tcp(addr).await?;
     stream.set_nodelay(true)?;
     match tls {
         None => Ok(Box::new(stream)),

@@ -280,8 +280,20 @@ inline void test_exec_native_lifecycle_over_mux() {
         // process/output owners, and its response proves capacity is reusable.
         trace_exec_native_phase(trace_started, "abandon_start_begin");
         start = test_commands::delay_request(30000UL);
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
+        start.cmd = "--test-delay-ready 30000";
+#endif
         const auto running = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
         trace_exec_native_phase(trace_started, "abandon_start_opened");
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
+        const auto ready_output = exec.find_output(running.daemon_session_id);
+        const auto ready_deadline = platform::monotonic_ms() + 1000U;
+        while (ready_output && ready_output->total_bytes() == 0U
+               && platform::monotonic_ms() < ready_deadline)
+            platform::sleep_ms(1U);
+        TEST_ASSERT(ready_output);
+        TEST_ASSERT_EQ((ready_output->read(0U, 32U).bytes), ("READY\n"));
+#endif
         std::uint32_t release_stream;
         TEST_ASSERT(client.open_stream(&release_stream));
         remote_exec::wire::ExecRelease release;

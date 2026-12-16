@@ -61,6 +61,9 @@ async fn spawn_unavailable_plain_mux_target() -> std::net::SocketAddr {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            if remote_exec_util::prevent_socket_inheritance(&stream).is_err() {
+                continue;
+            }
             drop(stream);
         }
     });

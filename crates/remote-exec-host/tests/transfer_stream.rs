@@ -9,6 +9,9 @@ use remote_exec_proto::wire_contract::{
     DestinationState, EntryKind, EntryStart, ImportOpen, Root, RootKind, TransferComplete,
     TransferMode, TransferOutcome,
 };
+use remote_exec_test_support::test_helpers::{
+    canonical_destination_path, canonical_parent_path as path_text,
+};
 
 fn partial(error: &TransferFailure) -> &TransferComplete {
     let TransferOutcome::Snapshot(partial) = &error.destination else {
@@ -34,41 +37,6 @@ fn context() -> TransferContext {
         sandbox: None,
         limits: TransferLimits::default(),
         supports_compression: true,
-    }
-}
-
-fn path_text(path: &std::path::Path) -> String {
-    let mut missing = Vec::new();
-    let mut probe = path.parent().unwrap_or(path);
-    if let Some(name) = path.file_name() {
-        missing.push(name.to_os_string());
-    }
-    while !probe.exists() {
-        if let Some(name) = probe.file_name() {
-            missing.push(name.to_os_string());
-        }
-        probe = probe
-            .parent()
-            .expect("temporary path has an existing parent");
-    }
-    let mut resolved = std::fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
-    for name in missing.iter().rev() {
-        resolved.push(name);
-    }
-    resolved.display().to_string()
-}
-
-#[cfg(unix)]
-fn supports_native_non_utf8_names(root: &std::path::Path) -> bool {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt;
-    let probe = root.join(OsString::from_vec(b"non-utf8-probe-\xff".to_vec()));
-    match std::fs::write(&probe, []) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(probe);
-            true
-        }
-        Err(_) => false,
     }
 }
 
@@ -604,7 +572,7 @@ async fn first_collision_keeps_typed_cause_without_counting_an_unwritten_file() 
             .details
             .get("path")
             .and_then(|value| value.as_str()),
-        Some(path_text(&destination).as_str())
+        Some(canonical_destination_path(&destination).as_str())
     );
     for alias in [
         "partial",
@@ -853,7 +821,10 @@ async fn plain_archive_budget_counts_across_roots_and_preserves_earlier_commits(
             assert_eq!(summary.bytes, 4);
             assert_eq!(
                 summary.committed_roots,
-                [path_text(&first), path_text(&second)]
+                [
+                    canonical_destination_path(&first),
+                    canonical_destination_path(&second)
+                ]
             );
             assert_eq!(std::fs::read(second).unwrap(), b"cd");
         } else {
@@ -871,7 +842,10 @@ async fn plain_archive_budget_counts_across_roots_and_preserves_earlier_commits(
             assert_eq!(partial(&error).bytes, 2);
             assert_eq!(partial(&error).files, 1);
             assert_eq!(partial(&error).destination_state, DestinationState::Partial);
-            assert_eq!(partial(&error).committed_roots, [path_text(&first)]);
+            assert_eq!(
+                partial(&error).committed_roots,
+                [canonical_destination_path(&first)]
+            );
             assert_eq!(writer.completed().await.unwrap_err(), error);
             assert_eq!(std::fs::read(second).unwrap(), b"");
         }
@@ -1195,7 +1169,10 @@ async fn create_parent_false_keeps_placement_and_result_semantics() {
             destination
         };
         assert_eq!(std::fs::read(root.join("nested/child")).unwrap(), b"done");
-        assert_eq!(complete.committed_roots, vec![path_text(&root)]);
+        assert_eq!(
+            complete.committed_roots,
+            [canonical_destination_path(&root)]
+        );
     }
 }
 
@@ -1333,7 +1310,10 @@ async fn directory_permissions_are_finalized_before_a_root_is_committed() {
     let summary = writer.finish().await.unwrap();
     assert_eq!(summary.directories, 1);
     assert_eq!(summary.files, 1);
-    assert_eq!(summary.committed_roots, vec![path_text(&destination)]);
+    assert_eq!(
+        summary.committed_roots,
+        [canonical_destination_path(&destination)]
+    );
     let mode = std::fs::metadata(&destination)
         .unwrap()
         .permissions()
@@ -1392,7 +1372,10 @@ async fn directory_finalize_failure_retains_earlier_commits_and_completed_file_b
     assert_eq!(partial(&error).entries, 2);
     assert_eq!(partial(&error).bytes, 8);
     assert_eq!(partial(&error).destination_state, DestinationState::Partial);
-    assert_eq!(partial(&error).committed_roots, vec![path_text(&first)]);
+    assert_eq!(
+        partial(&error).committed_roots,
+        vec![canonical_destination_path(&first)]
+    );
     assert_eq!(writer.completed().await.unwrap_err(), error);
     assert_eq!(std::fs::read(first).unwrap(), b"done");
     assert_eq!(std::fs::read(second.join("child")).unwrap(), b"kept");
@@ -2046,7 +2029,7 @@ async fn export_rejects_non_utf8_names_and_link_targets_without_replacing_them()
     use std::os::unix::fs::symlink;
 
     let probe = tempfile::tempdir().unwrap();
-    if !supports_native_non_utf8_names(probe.path()) {
+    if !remote_exec_test_support::test_helpers::non_utf8_paths_supported(probe.path()).unwrap() {
         return;
     }
 
@@ -2112,7 +2095,7 @@ async fn canonical_non_utf8_root_locations_fail_before_import_changes_anything()
     use std::os::unix::fs::symlink;
 
     let temp = tempfile::tempdir().unwrap();
-    if !supports_native_non_utf8_names(temp.path()) {
+    if !remote_exec_test_support::test_helpers::non_utf8_paths_supported(temp.path()).unwrap() {
         return;
     }
     let native = temp.path().join(OsString::from_vec(b"dir-\xff".to_vec()));
@@ -2157,7 +2140,7 @@ async fn replace_removes_native_names_that_only_match_lossy_written_names() {
     use std::os::unix::ffi::OsStringExt;
 
     let temp = tempfile::tempdir().unwrap();
-    if !supports_native_non_utf8_names(temp.path()) {
+    if !remote_exec_test_support::test_helpers::non_utf8_paths_supported(temp.path()).unwrap() {
         return;
     }
     let destination = temp.path().join("tree");
