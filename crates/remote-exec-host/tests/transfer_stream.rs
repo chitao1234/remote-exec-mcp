@@ -75,7 +75,7 @@ fn supports_native_non_utf8_names(root: &std::path::Path) -> bool {
 fn request(destination: &std::path::Path, roots: usize) -> ImportOpen {
     ImportOpen {
         transfer_id: "host-transfer".into(),
-        destination: path_text(&destination),
+        destination: path_text(destination),
         mode: if roots == 1 {
             TransferMode::Exact
         } else {
@@ -1106,7 +1106,7 @@ async fn transfer_sandbox_denies_destination_roots_and_source_entries() {
     let prepare = |path: &std::path::Path| {
         prepare_export(
             &context,
-            vec![path_text(&path)],
+            vec![path_text(path)],
             TransferSymlinkMode::Preserve,
             Vec::new(),
         )
