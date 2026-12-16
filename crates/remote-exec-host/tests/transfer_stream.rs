@@ -2131,7 +2131,11 @@ async fn canonical_non_utf8_root_locations_fail_before_import_changes_anything()
         panic!("a lossy source root location was accepted")
     };
     assert_eq!(error.code(), RpcErrorCode::TransferSourceUnsupported);
-    let Err(error) = prepare_import(&context(), request(&alias.join("new-file"), 1)).await else {
+    // Preserve the alias spelling here. path_text canonicalizes an existing
+    // parent, which would erase the symlink traversal this case exercises.
+    let mut open = request(&alias.join("new-file"), 1);
+    open.destination = alias.join("new-file").display().to_string();
+    let Err(error) = prepare_import(&context(), open).await else {
         panic!("a lossy destination root location was accepted")
     };
     assert_eq!(
