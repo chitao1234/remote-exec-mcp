@@ -705,6 +705,26 @@ void test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap() {
 
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
+    {
+        TransferHarness probe;
+        const auto path = test_fs::path::physical(
+            (probe.root / (std::string("non-utf8-probe-") + char(0xff))).string()
+        );
+        errno = 0;
+        FILE* file = std::fopen(path.c_str(), "wb");
+        if (file == nullptr && (errno == EILSEQ || errno == EINVAL)) {
+            std::fprintf(
+                stderr,
+                "[ SKIPPED ] transfer non-UTF-8 path checks "
+                "(filesystem rejects non-UTF-8 filenames)\n"
+            );
+            return;
+        }
+        if (file != nullptr) {
+            std::fclose(file);
+            std::remove(path.c_str());
+        }
+    }
     for (const bool symlink_target : {false, true}) {
         TransferHarness fixture;
         const auto source = fixture.root / "source";

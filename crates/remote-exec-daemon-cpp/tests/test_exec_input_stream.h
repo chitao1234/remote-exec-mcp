@@ -3,6 +3,8 @@
 
 #include "test_mux_peer.h"
 
+#include <cctype>
+
 inline void test_finite_exec_input_over_mux() {
     using namespace test_mux_peer;
     const auto root = test_fs::unique_test_root("cpp-finite-exec-input");
@@ -251,7 +253,12 @@ inline void test_finite_exec_input_over_mux() {
         }
         const auto raw_result = collect_exec(client, peer.get(), raw.daemon_session_id);
         TEST_ASSERT_EQ((raw_result.exit_code), (0));
-        TEST_ASSERT_NE((raw_result.output.find("5e 43 43 74 72 6c 2b 43 03")), (std::string::npos));
+        std::string raw_hex;
+        for (const unsigned char byte : raw_result.output) {
+            if (!std::isspace(byte))
+                raw_hex.push_back(static_cast<char>(byte));
+        }
+        TEST_ASSERT_NE((raw_hex.find("5e434374726c2b4303")), (std::string::npos));
 
         for (const bool explicit_stop : {false, true}) {
             start.cmd =

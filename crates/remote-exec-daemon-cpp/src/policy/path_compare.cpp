@@ -1,8 +1,14 @@
 #include "policy/path_compare.h"
 #include "platform/platform_macro.h"
 
+#include <cstdlib>
 #include <string>
 #include <vector>
+
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
+#include <limits.h>
+#include <unistd.h>
+#endif
 
 #include "platform/path_utils.h"
 
@@ -59,9 +65,24 @@ bool prefixes_equal(const ParsedPath& left, const ParsedPath& right) {
     return component_equal(left.prefix, right.prefix);
 }
 
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
+std::string existing_path_alias(const std::string& path) {
+    char resolved[PATH_MAX];
+    if (::realpath(path.c_str(), resolved) != nullptr)
+        return std::string(resolved);
+    return path;
+}
+#endif
+
 } // namespace
 
 bool host_path_equal(const std::string& left, const std::string& right) {
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
+    const std::string left_alias = existing_path_alias(left);
+    const std::string right_alias = existing_path_alias(right);
+    if (left_alias != left || right_alias != right)
+        return host_path_equal(left_alias, right_alias);
+#endif
     const ParsedPath left_path = parse_host_path(left);
     const ParsedPath right_path = parse_host_path(right);
     if (!prefixes_equal(left_path, right_path)) {

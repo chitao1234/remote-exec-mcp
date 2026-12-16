@@ -2398,25 +2398,27 @@ void test_transfer_writer_terminal_ownership() {
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     // A delayed buffered-write error is a failed entry, with its accepted
     // bytes retained in the one terminal snapshot.
-    auto full_plan = plan_for("/dev/full");
-    full_plan.overwrite = TransferOverwrite::Merge;
-    transfer_stream::ImportWriter full(full_plan);
-    full.begin_root(0U, "root");
-    entry.rel_path.clear();
-    full.begin_entry(entry);
-    full.data(string_bytes("abc"));
-    bool close_failed = false;
-    try {
-        full.end_entry();
-    } catch (const TransferFailure& failure) {
-        close_failed = failure.code == remote_exec::contract::RpcErrorCode::FileWriteFailed;
-        TEST_ASSERT_EQ((failure.native_code), (ENOSPC));
-        TEST_ASSERT_EQ((extension_string(failure.details, "phase")), ("destination_flush"));
+    if (test_fs::exists(test_fs::path("/dev/full"))) {
+        auto full_plan = plan_for("/dev/full");
+        full_plan.overwrite = TransferOverwrite::Merge;
+        transfer_stream::ImportWriter full(full_plan);
+        full.begin_root(0U, "root");
+        entry.rel_path.clear();
+        full.begin_entry(entry);
+        full.data(string_bytes("abc"));
+        bool close_failed = false;
+        try {
+            full.end_entry();
+        } catch (const TransferFailure& failure) {
+            close_failed = failure.code == remote_exec::contract::RpcErrorCode::FileWriteFailed;
+            TEST_ASSERT_EQ((failure.native_code), (ENOSPC));
+            TEST_ASSERT_EQ((extension_string(failure.details, "phase")), ("destination_flush"));
+        }
+        TEST_ASSERT(close_failed);
+        const auto failed = full.abort();
+        TEST_ASSERT(failed.files == 0U && failed.bytes == 3U);
+        TEST_ASSERT(failed.committed_roots.empty());
     }
-    TEST_ASSERT(close_failed);
-    const auto failed = full.abort();
-    TEST_ASSERT(failed.files == 0U && failed.bytes == 3U);
-    TEST_ASSERT(failed.committed_roots.empty());
 #endif
     test_fs::remove_all(root);
 }
