@@ -1640,6 +1640,123 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
+    async fn broker_transport_loss_releases_the_forward_listener_after_retention() {
+        use crate::mux::{MuxRegistry, serve_stream};
+        use remote_exec_mux::{activate, read_welcome, start_client, write_hello};
+        use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR};
+        use remote_exec_proto::identity::PeerAuthentication;
+        use remote_exec_proto::wire_contract::Hello;
+        use remote_exec_test_support::{test_helpers::within, wire::read_reply};
+
+        within(
+            Duration::from_secs(10),
+            "forward cleanup after transport loss",
+            async {
+                let dir = tempfile::tempdir().unwrap();
+                let config: crate::config::DaemonConfig =
+                    serde_json::from_value(serde_json::json!({
+                        "target": "forward-retention-test",
+                        "default_workdir": dir.path(),
+                        "exec_replay": { "dir": dir.path().join("replay") },
+                    }))
+                    .unwrap();
+                let state =
+                    Arc::new(remote_exec_host::build_runtime_state((&config).into()).unwrap());
+                let registry = Arc::new(MuxRegistry::new(
+                    OwnershipLimits {
+                        max_forward_streams_per_broker: 1,
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                    Default::default(),
+                    Duration::from_secs(1),
+                ));
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let server = tokio::spawn(serve_stream(
+                    Box::new(server_io),
+                    state.clone(),
+                    registry.clone(),
+                    state.shutdown_token(),
+                    None,
+                    Duration::from_secs(5),
+                    PeerAuthentication::Plaintext,
+                    None,
+                    || {},
+                ));
+                let (client, _inbound, _) = start_client(Box::new(client_io), Default::default());
+                let mut control = client.open_stream().await.unwrap();
+                write_hello(
+                    &mut control,
+                    &Hello {
+                        min_minor: MIN_PROTOCOL_MINOR,
+                        max_minor: MAX_PROTOCOL_MINOR,
+                        broker_id: uuid::Uuid::new_v4().to_string(),
+                    },
+                )
+                .await
+                .unwrap();
+                let welcome = read_welcome(&mut control).await.unwrap();
+                client.bind_protocol_minor(welcome.protocol_minor).unwrap();
+                activate(&mut control, &welcome.connection_id)
+                    .await
+                    .unwrap();
+                control.shutdown().await.unwrap();
+                drop(control);
+
+                let mut request = client.open_stream().await.unwrap();
+                write_message::<msg::ForwardRegister>(
+                    &mut request,
+                    &registration("crashed-broker", ForwardRole::Listen),
+                )
+                .await
+                .unwrap();
+                let ack = read_reply::<msg::ForwardRegisterAck>(&mut request)
+                    .await
+                    .unwrap();
+                assert!(ack.error.is_none(), "register failed: {:?}", ack.error);
+                let forwards = registry.forwards();
+                let entry = forwards
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .next()
+                    .unwrap()
+                    .clone();
+                let listener = tcp_listener(&entry);
+                assert_eq!(
+                    listener
+                        .upgrade()
+                        .unwrap()
+                        .local_addr()
+                        .unwrap()
+                        .to_string(),
+                    ack.listen_endpoint.expect("registered forward endpoint"),
+                );
+
+                // Dropping the broker side ends the connection without sending ForwardRemove.
+                drop(request);
+                drop(client);
+                server.await.unwrap().unwrap();
+                entry.closed.cancelled().await;
+
+                assert!(
+                    listener.upgrade().is_none(),
+                    "cleanup must drop the listener"
+                );
+                assert!(
+                    entry.reservation.lock().unwrap().is_none(),
+                    "cleanup must return quota"
+                );
+                state.cancel_shutdown();
+                state.join_background_tasks().await;
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn detached_expiry_wakes_an_idle_registry_at_its_deadline() {
         let mut manager = manager(1);
         Arc::get_mut(&mut manager).unwrap().registry =

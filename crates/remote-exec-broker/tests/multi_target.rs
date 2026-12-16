@@ -8,8 +8,6 @@ use support::forward_io::{
     wait_udp_echo,
 };
 
-use remote_exec_broker::{Connection, RemoteExecClient};
-use remote_exec_proto::public::{ForwardPortProtocol, ForwardPortSpec, ForwardPortsInput};
 use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -260,77 +258,6 @@ async fn forward_ports_release_remote_listeners_when_broker_stops() {
             support::wait_for_daemon_listener_rebind(&listen_endpoint, Duration::from_secs(10))
                 .await;
             cluster.shutdown().await;
-        },
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn forward_ports_release_remote_listeners_after_broker_crash() {
-    within(
-        Duration::from_secs(90),
-        "forward_ports_release_remote_listeners_after_broker_crash",
-        async {
-            let mut daemon_a =
-                support::DaemonFixture::spawn_with_disconnect_ttl(DEFAULT_TEST_TARGET, 1).await;
-            let mut daemon_b = support::DaemonFixture::spawn("builder-b").await;
-            let mut broker = support::HttpBrokerFixture::spawn(&daemon_a, &daemon_b).await;
-            let mut client = RemoteExecClient::connect(Connection::StreamableHttp {
-                url: broker.url.clone(),
-            })
-            .await
-            .unwrap();
-
-            let open = client
-                .call_tool(
-                    "forward_ports",
-                    &ForwardPortsInput::Open {
-                        listen_side: DEFAULT_TEST_TARGET.to_string(),
-                        connect_side: "local".to_string(),
-                        forwards: vec![ForwardPortSpec {
-                            listen_endpoint: "127.0.0.1:0".to_string(),
-                            connect_endpoint: "127.0.0.1:9".to_string(),
-                            protocol: ForwardPortProtocol::Tcp,
-                        }],
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(!open.is_error, "open failed: {}", open.text_output());
-            let listen_endpoint = open.structured_content["forwards"][0]["listen_endpoint"]
-                .as_str()
-                .expect("listen endpoint")
-                .to_string();
-            assert_ne!(listen_endpoint, "127.0.0.1:0");
-
-            broker.kill().await;
-
-            // Holding this bind proves the crashed owner's listener was released
-            // without leaving a free-port race before the replacement broker opens.
-            let released_listener = wait_listener_released(&listen_endpoint).await;
-
-            let mut reopened_broker = support::BrokerFixture::spawn(&daemon_a, &daemon_b).await;
-            let reopened = reopened_broker
-                .open_tcp_forward(DEFAULT_TEST_TARGET, "local", "127.0.0.1:0", "127.0.0.1:9")
-                .await;
-            let reopened_forward_id = reopened.forward_id();
-            assert_ne!(reopened.listen_endpoint(), listen_endpoint);
-
-            let closed = reopened_broker
-                .call_tool(
-                    "forward_ports",
-                    serde_json::json!({
-                        "action": "close",
-                        "forward_ids": [reopened_forward_id]
-                    }),
-                )
-                .await;
-            assert_eq!(closed.structured_content["forwards"][0]["phase"], "closed");
-            client.close().await.unwrap();
-            reopened_broker.stop().await;
-            daemon_a.stop().await;
-            daemon_b.stop().await;
-            drop(released_listener);
         },
     )
     .await;

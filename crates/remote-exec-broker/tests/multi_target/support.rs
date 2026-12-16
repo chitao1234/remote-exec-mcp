@@ -314,63 +314,6 @@ async fn serve_broker_child_stdio(
     DummyClientHandler.serve(transport).await.unwrap()
 }
 
-pub struct HttpBrokerFixture {
-    _tempdir: TempDir,
-    pub url: String,
-    child: tokio::process::Child,
-}
-
-impl HttpBrokerFixture {
-    pub async fn spawn(daemon_a: &DaemonFixture, daemon_b: &DaemonFixture) -> Self {
-        let tempdir = tempfile::tempdir().unwrap();
-        let config_path = tempdir.path().join("broker-http.toml");
-        std::fs::write(
-            &config_path,
-            format!(
-                "state_dir = {}\n{}\n{}\n[exec_output]\ndir = {}\n[mcp]\ntransport = \"streamable_http\"\nlisten = {}\npath = \"/mcp\"\n",
-                test_helpers::toml_string(&tempdir.path().join("state").display().to_string()),
-                daemon_a.target_config_fragment(),
-                daemon_b.target_config_fragment(),
-                test_helpers::toml_string(&tempdir.path().join("transcripts").display().to_string()),
-                test_helpers::toml_string("127.0.0.1:0"),
-            ),
-        )
-        .unwrap();
-
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_remote-exec-broker"));
-        command.arg(&config_path);
-        apply_quiet_test_logging(&mut command);
-        shared::streamable_http_child::configure_streamable_http_broker_child(&mut command);
-        remote_exec_test_support::process::configure_process_group(&mut command);
-        command.kill_on_drop(true);
-        let mut child = command.spawn().unwrap();
-        let broker_addr = shared::streamable_http_child::wait_for_streamable_http_bound_addr(
-            &mut child,
-            "multi-target broker",
-        )
-        .await;
-        let url = format!("http://{broker_addr}/mcp");
-        wait_until_ready_mcp_http(&url).await;
-
-        Self {
-            _tempdir: tempdir,
-            url,
-            child,
-        }
-    }
-
-    pub async fn kill(&mut self) {
-        let _ = self.child.start_kill();
-        let _ = self.child.wait().await;
-    }
-}
-
-impl Drop for HttpBrokerFixture {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-    }
-}
-
 pub use shared::fixture::{DummyClientHandler, ToolResult};
 
 pub struct DaemonFixture {
@@ -381,7 +324,6 @@ pub struct DaemonFixture {
     pub workdir: PathBuf,
     mux: bool,
     replay_window_bytes: Option<u64>,
-    disconnect_ttl_seconds: Option<u64>,
     session_limits: Option<(usize, usize)>,
     proxy: TunnelDropProxy,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
@@ -399,27 +341,22 @@ impl DaemonFixture {
 
     #[allow(dead_code, reason = "Used by Unix-only outage replay test")]
     pub async fn spawn_mux_with_replay_window(target: &str, window_bytes: u64) -> Self {
-        Self::spawn_with_options(target, true, Some(window_bytes), None, None).await
+        Self::spawn_with_options(target, true, Some(window_bytes), None).await
     }
 
     async fn spawn_with_mux(target: &str, mux: bool) -> Self {
-        Self::spawn_with_options(target, mux, None, None, None).await
-    }
-
-    pub async fn spawn_with_disconnect_ttl(target: &str, ttl_seconds: u64) -> Self {
-        Self::spawn_with_options(target, true, None, Some(ttl_seconds), None).await
+        Self::spawn_with_options(target, mux, None, None).await
     }
 
     #[cfg(unix)]
     pub async fn spawn_with_session_limits(target: &str, global: usize, owner: usize) -> Self {
-        Self::spawn_with_options(target, true, None, None, Some((global, owner))).await
+        Self::spawn_with_options(target, true, None, Some((global, owner))).await
     }
 
     async fn spawn_with_options(
         target: &str,
         mux: bool,
         replay_window_bytes: Option<u64>,
-        disconnect_ttl_seconds: Option<u64>,
         session_limits: Option<(usize, usize)>,
     ) -> Self {
         let tempdir = tempfile::tempdir().unwrap();
@@ -445,7 +382,6 @@ impl DaemonFixture {
             workdir,
             mux,
             replay_window_bytes,
-            disconnect_ttl_seconds,
             session_limits,
             proxy,
             shutdown: None,
@@ -585,7 +521,7 @@ impl DaemonFixture {
             port_forward_limits: remote_exec_daemon::config::HostPortForwardLimits::default(),
             request_timeout_ms: remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS,
             liveness: Default::default(),
-            broker_disconnect_ttl_seconds: self.disconnect_ttl_seconds.unwrap_or(3600),
+            broker_disconnect_ttl_seconds: 3600,
             experimental_apply_patch_target_encoding_autodetect: false,
             process_environment: remote_exec_daemon::config::ProcessEnvironment::capture_current(),
             tls: None,
@@ -648,16 +584,6 @@ pub async fn write_png(path: &Path, width: u32, height: u32) {
 }
 
 pub use shared::{spawn_tcp_echo, spawn_udp_echo};
-
-async fn wait_until_ready_mcp_http(url: &str) {
-    shared::wait_until_ready_mcp_http(
-        url,
-        MULTI_TARGET_READY_TIMEOUT,
-        MULTI_TARGET_READY_POLL,
-        "streamable HTTP broker",
-    )
-    .await;
-}
 
 fn bind_reusable_daemon_test_listener(
     addr: std::net::SocketAddr,
