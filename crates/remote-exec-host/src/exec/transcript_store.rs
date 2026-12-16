@@ -2850,25 +2850,28 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut limits = config(root.path());
         limits.per_session_bytes = 8;
-        limits.max_entries = 1;
+        limits.max_entries = 2;
         limits.total_bytes = 8;
+        limits.ttl = std::time::Duration::from_millis(1);
         let store = open(limits).await.unwrap();
         let failed = failed_archive(&store, "failed", b"unsaved!").await;
         std::fs::remove_file(&failed.path).unwrap();
         std::fs::create_dir(&failed.path).unwrap();
-        store.create_session("healthy").await.unwrap();
-        // Make quota pressure select the failed inactive archive without
-        // relying on the TTL scan or wall-clock ordering.
+        // Make TTL selection deterministic. This test is about retrying a
+        // physical deletion, not about quota candidate ordering.
         let failed_archive = store.find("failed").await.unwrap();
-        let touched = super::now_ms();
         failed_archive
             .touched
-            .store(touched, std::sync::atomic::Ordering::Relaxed);
-        failed_archive.operation.lock().await.last_touched_ms = touched;
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        failed_archive.operation.lock().await.last_touched_ms = 0;
         // Drive both maintenance attempts explicitly. An append also runs
         // opportunistic maintenance, which would make this test depend on
         // when the quota scan happens to run under the test executor.
         assert!(store.maintain().await.unwrap().is_empty());
+        assert!(
+            failed.path.is_dir(),
+            "failed deletion must retain the payload directory"
+        );
         assert!(
             store.offsets("failed").await.is_ok(),
             "failed physical deletion cannot release quota"
@@ -2883,15 +2886,24 @@ mod tests {
         );
         std::fs::remove_dir(&failed.path).unwrap();
         let rotations = store.maintain().await.unwrap();
-        assert_eq!(
-            rotations,
-            vec![super::TranscriptRotation {
+        assert!(
+            !failed.path.exists(),
+            "second maintenance must retry physical deletion"
+        );
+        assert!(
+            store.offsets("failed").await.is_err(),
+            "removed archive must leave the catalog"
+        );
+        assert!(
+            rotations.contains(&super::TranscriptRotation {
                 broker_id: BROKER_A.to_string(),
                 session_id: "failed".into(),
                 freed_bytes: 0,
-                removed: true
-            }]
+                removed: true,
+            }),
+            "successful cleanup must be reported, rotations: {rotations:?}"
         );
+        store.create_session("healthy").await.unwrap();
         store.append("healthy", 0, b"new-data").await.unwrap();
         store.seal("healthy", &completed_seal(8)).await.unwrap();
     }
