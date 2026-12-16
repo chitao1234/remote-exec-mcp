@@ -101,7 +101,7 @@ impl SessionProcess {
             Ok(()) => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 if let Err(error) = killpg(self.native.pid, Signal::SIGKILL) {
-                    if error != nix::errno::Errno::ESRCH {
+                    if !matches!(error, nix::errno::Errno::ESRCH | nix::errno::Errno::EPERM) {
                         return Err(anyhow::Error::new(error).context(format!(
                             "killpg(SIGKILL) for exec pid {}",
                             self.native.pid.as_raw()
@@ -145,7 +145,7 @@ impl Drop for LaunchGuard {
     fn drop(&mut self) {
         if let Some(pid) = self.pid.take() {
             if let Err(error) = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL) {
-                if error != nix::errno::Errno::ESRCH {
+                if !matches!(error, nix::errno::Errno::ESRCH | nix::errno::Errno::EPERM) {
                     tracing::warn!(%error, pid = pid.as_raw(), "failed launch killpg(SIGKILL) failed");
                 }
             }

@@ -5,6 +5,27 @@ mod support;
 
 use support::spawn_mux_cluster;
 
+fn path_text(path: &std::path::Path) -> String {
+    let mut missing = Vec::new();
+    let mut probe = path.parent().unwrap_or(path);
+    if let Some(name) = path.file_name() {
+        missing.push(name.to_os_string());
+    }
+    while !probe.exists() {
+        if let Some(name) = probe.file_name() {
+            missing.push(name.to_os_string());
+        }
+        probe = probe
+            .parent()
+            .expect("temporary path has an existing parent");
+    }
+    let mut resolved = std::fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
+    for name in missing.iter().rev() {
+        resolved.push(name);
+    }
+    resolved.display().to_string()
+}
+
 #[tokio::test]
 async fn transfer_files_streams_from_local_to_remote_daemon() {
     let cluster = spawn_mux_cluster().await;
@@ -19,11 +40,11 @@ async fn transfer_files_streams_from_local_to_remote_daemon() {
             serde_json::json!({
                 "source": {
                     "target": "local",
-                    "path": source.display().to_string()
+                    "path": path_text(&source)
                 },
                 "destination": {
                     "target": cluster.daemon_b.target,
-                    "path": destination.display().to_string()
+                    "path": path_text(&destination)
                 },
                 "destination_mode": "exact",
                 "create_parent": true
@@ -53,11 +74,11 @@ async fn transfer_files_streams_from_remote_daemon_to_local() {
             serde_json::json!({
                 "source": {
                     "target": cluster.daemon_a.target,
-                    "path": source.display().to_string()
+                    "path": path_text(&source)
                 },
                 "destination": {
                     "target": "local",
-                    "path": destination.display().to_string()
+                    "path": path_text(&destination)
                 },
                 "destination_mode": "exact",
                 "create_parent": true
@@ -89,11 +110,11 @@ async fn transfer_files_streams_directory_between_rust_daemons() {
             serde_json::json!({
                 "source": {
                     "target": cluster.daemon_a.target,
-                    "path": source.display().to_string()
+                    "path": path_text(&source)
                 },
                 "destination": {
                     "target": cluster.daemon_b.target,
-                    "path": destination.display().to_string()
+                    "path": path_text(&destination)
                 },
                 "create_parent": false
             }),
@@ -113,7 +134,7 @@ async fn transfer_files_streams_directory_between_rust_daemons() {
     assert_eq!(result.structured_content["source_type"], "directory");
     assert_eq!(
         result.structured_content["resolved_destination"]["path"],
-        destination.display().to_string()
+        path_text(&destination)
     );
     cluster.shutdown().await;
 }
@@ -130,7 +151,10 @@ async fn transfer_files_rejects_non_utf8_remote_names_and_keeps_the_target_usabl
     let destination = cluster.daemon_b.workdir.join("destination");
     std::fs::create_dir(&source).unwrap();
     let native_name = OsString::from_vec(b"bad-\xff.txt".to_vec());
-    std::fs::write(source.join(&native_name), b"must retain its name").unwrap();
+    if std::fs::write(source.join(&native_name), b"must retain its name").is_err() {
+        cluster.shutdown().await;
+        return;
+    }
 
     let result = cluster
         .broker
@@ -281,16 +305,16 @@ async fn transfer_files_places_multiple_remote_sources_into_destination_director
                 "sources": [
                     {
                         "target": cluster.daemon_a.target,
-                        "path": first.display().to_string()
+                        "path": path_text(&first)
                     },
                     {
                         "target": cluster.daemon_a.target,
-                        "path": second.display().to_string()
+                        "path": path_text(&second)
                     }
                 ],
                 "destination": {
                     "target": cluster.daemon_b.target,
-                    "path": destination.display().to_string()
+                    "path": path_text(&destination)
                 },
                 "overwrite": "fail",
                 "create_parent": false
@@ -328,16 +352,16 @@ async fn transfer_files_rejects_mixed_source_targets() {
                 "sources": [
                     {
                         "target": cluster.daemon_a.target,
-                        "path": first.display().to_string()
+                        "path": path_text(&first)
                     },
                     {
                         "target": cluster.daemon_b.target,
-                        "path": second.display().to_string()
+                        "path": path_text(&second)
                     }
                 ],
                 "destination": {
                     "target": cluster.daemon_b.target,
-                    "path": destination.display().to_string()
+                    "path": path_text(&destination)
                 },
                 "create_parent": true
             }),
@@ -367,16 +391,16 @@ async fn transfer_files_fail_reports_partial_committed_roots() {
                 "sources": [
                     {
                         "target": cluster.daemon_a.target,
-                        "path": first.display().to_string()
+                        "path": path_text(&first)
                     },
                     {
                         "target": cluster.daemon_a.target,
-                        "path": second.display().to_string()
+                        "path": path_text(&second)
                     }
                 ],
                 "destination": {
                     "target": cluster.daemon_b.target,
-                    "path": destination.display().to_string()
+                    "path": path_text(&destination)
                 },
                 "overwrite": "fail",
                 "create_parent": false
@@ -390,10 +414,7 @@ async fn transfer_files_fail_reports_partial_committed_roots() {
     assert_eq!(outcome["value"]["destination_state"], "partial");
     let committed = outcome["value"]["committed_roots"].as_array().unwrap();
     assert_eq!(committed.len(), 1);
-    assert_eq!(
-        committed[0],
-        destination.join("first.txt").display().to_string()
-    );
+    assert_eq!(committed[0], path_text(&destination.join("first.txt")));
     assert_eq!(
         std::fs::read_to_string(destination.join("first.txt")).unwrap(),
         "first\n"
@@ -423,11 +444,11 @@ async fn transfer_files_replace_removes_unwritten_remote_entries() {
             serde_json::json!({
                 "source": {
                     "target": cluster.daemon_a.target,
-                    "path": source.display().to_string()
+                    "path": path_text(&source)
                 },
                 "destination": {
                     "target": cluster.daemon_b.target,
-                    "path": destination.display().to_string()
+                    "path": path_text(&destination)
                 },
                 "destination_mode": "exact",
                 "overwrite": "replace",

@@ -14,7 +14,24 @@ fn local_dir(fixture: &support::fixture::BrokerFixture) -> std::path::PathBuf {
 }
 
 fn authorized_path(value: &std::path::Path) -> String {
-    value.display().to_string()
+    let mut missing = Vec::new();
+    let mut probe = value.parent().unwrap_or(value);
+    if let Some(name) = value.file_name() {
+        missing.push(name.to_os_string());
+    }
+    while !probe.exists() {
+        if let Some(name) = probe.file_name() {
+            missing.push(name.to_os_string());
+        }
+        probe = probe
+            .parent()
+            .expect("temporary path has an existing parent");
+    }
+    let mut resolved = std::fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
+    for name in missing.iter().rev() {
+        resolved.push(name);
+    }
+    resolved.display().to_string()
 }
 
 fn transfer_payload(
@@ -269,6 +286,15 @@ async fn transfer_files_requires_an_opt_in_to_create_missing_parents() {
 async fn transfer_files_replace_distinguishes_native_names_from_replacement_characters() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
+
+    let probe = tempfile::tempdir().unwrap();
+    let probe_path = probe
+        .path()
+        .join(OsString::from_vec(b"non-utf8-probe-\xff".to_vec()));
+    if std::fs::write(&probe_path, []).is_err() {
+        return;
+    }
+    let _ = std::fs::remove_file(probe_path);
 
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     let source = local_dir(&fixture).join("source");
@@ -1131,7 +1157,7 @@ async fn transfer_files_preserves_posix_backslash_components_and_root_names() {
     assert_eq!(std::fs::read(copied.join("a/b")).unwrap(), b"nested");
     assert_eq!(
         result.structured_content["committed_paths"],
-        serde_json::json!([copied.display().to_string()])
+        serde_json::json!([authorized_path(&copied)])
     );
     fixture.shutdown().await;
 }

@@ -2515,8 +2515,11 @@ mod lifecycle_tests {
         receiver: &MuxHandle,
         before: u64,
     ) {
-        for _ in 0..5 {
-            sender.send_to(&vec![7; 60_000], destination).await.unwrap();
+        for _ in 0..40 {
+            sender
+                .send_to(&vec![7; 8 * 1024], destination)
+                .await
+                .unwrap();
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let ready = remote_exec_test_support::test_helpers::poll_until_ready(

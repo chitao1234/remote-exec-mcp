@@ -37,10 +37,45 @@ fn context() -> TransferContext {
     }
 }
 
+fn path_text(path: &std::path::Path) -> String {
+    let mut missing = Vec::new();
+    let mut probe = path.parent().unwrap_or(path);
+    if let Some(name) = path.file_name() {
+        missing.push(name.to_os_string());
+    }
+    while !probe.exists() {
+        if let Some(name) = probe.file_name() {
+            missing.push(name.to_os_string());
+        }
+        probe = probe
+            .parent()
+            .expect("temporary path has an existing parent");
+    }
+    let mut resolved = std::fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
+    for name in missing.iter().rev() {
+        resolved.push(name);
+    }
+    resolved.display().to_string()
+}
+
+#[cfg(unix)]
+fn supports_native_non_utf8_names(root: &std::path::Path) -> bool {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let probe = root.join(OsString::from_vec(b"non-utf8-probe-\xff".to_vec()));
+    match std::fs::write(&probe, []) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 fn request(destination: &std::path::Path, roots: usize) -> ImportOpen {
     ImportOpen {
         transfer_id: "host-transfer".into(),
-        destination: destination.display().to_string(),
+        destination: path_text(&destination),
         mode: if roots == 1 {
             TransferMode::Exact
         } else {
@@ -134,7 +169,7 @@ async fn invalid_import_plans_leave_the_destination_untouched() {
                 open.compression = TransferCompression::Zstd;
             }
             "exact" => open.mode = TransferMode::Exact,
-            "non-directory" => open.destination = existing.display().to_string(),
+            "non-directory" => open.destination = path_text(&existing),
             "invalid name" => open.roots[0].name = "../escape".into(),
             "duplicate name" => open.roots[1].name = open.roots[0].name.clone(),
             "missing location" => open.source_endpoint_id = "host-tests/instance".into(),
@@ -332,7 +367,7 @@ async fn import_rejects_wrong_root_and_escaping_entries_before_writing() {
         );
         assert_eq!(writer.completed().await.unwrap_err(), error);
     }
-    for path in ["../sentinel".to_string(), sentinel.display().to_string()] {
+    for path in ["../sentinel".to_string(), path_text(&sentinel)] {
         let (accept, writer) = prepare_import(&context(), request(&destination, 1))
             .await
             .unwrap();
@@ -528,7 +563,7 @@ async fn destination_metadata_io_failure_is_not_treated_as_absence() {
             .details
             .get("path")
             .and_then(|value| value.as_str()),
-        Some(destination.to_string_lossy().as_ref())
+        Some(path_text(&destination).as_str())
     );
     assert_eq!(
         error
@@ -569,7 +604,7 @@ async fn first_collision_keeps_typed_cause_without_counting_an_unwritten_file() 
             .details
             .get("path")
             .and_then(|value| value.as_str()),
-        Some(destination.to_string_lossy().as_ref())
+        Some(path_text(&destination).as_str())
     );
     for alias in [
         "partial",
@@ -818,7 +853,7 @@ async fn plain_archive_budget_counts_across_roots_and_preserves_earlier_commits(
             assert_eq!(summary.bytes, 4);
             assert_eq!(
                 summary.committed_roots,
-                [first.display().to_string(), second.display().to_string()]
+                [path_text(&first), path_text(&second)]
             );
             assert_eq!(std::fs::read(second).unwrap(), b"cd");
         } else {
@@ -836,10 +871,7 @@ async fn plain_archive_budget_counts_across_roots_and_preserves_earlier_commits(
             assert_eq!(partial(&error).bytes, 2);
             assert_eq!(partial(&error).files, 1);
             assert_eq!(partial(&error).destination_state, DestinationState::Partial);
-            assert_eq!(
-                partial(&error).committed_roots,
-                [first.display().to_string()]
-            );
+            assert_eq!(partial(&error).committed_roots, [path_text(&first)]);
             assert_eq!(writer.completed().await.unwrap_err(), error);
             assert_eq!(std::fs::read(second).unwrap(), b"");
         }
@@ -1054,8 +1086,8 @@ async fn transfer_sandbox_denies_destination_roots_and_source_entries() {
     let denied = parent.join("denied");
     std::fs::write(&denied, b"sentinel").unwrap();
     let mut sandbox = FilesystemSandbox::default();
-    sandbox.read.deny.push(denied.display().to_string());
-    sandbox.write.deny.push(denied.display().to_string());
+    sandbox.read.deny.push(path_text(&denied));
+    sandbox.write.deny.push(path_text(&denied));
     let mut context = context();
     context.sandbox = Some(compile_filesystem_sandbox(&sandbox).unwrap());
 
@@ -1074,7 +1106,7 @@ async fn transfer_sandbox_denies_destination_roots_and_source_entries() {
     let prepare = |path: &std::path::Path| {
         prepare_export(
             &context,
-            vec![path.display().to_string()],
+            vec![path_text(&path)],
             TransferSymlinkMode::Preserve,
             Vec::new(),
         )
@@ -1163,7 +1195,7 @@ async fn create_parent_false_keeps_placement_and_result_semantics() {
             destination
         };
         assert_eq!(std::fs::read(root.join("nested/child")).unwrap(), b"done");
-        assert_eq!(complete.committed_roots, vec![root.display().to_string()]);
+        assert_eq!(complete.committed_roots, vec![path_text(&root)]);
     }
 }
 
@@ -1231,7 +1263,7 @@ async fn foreign_endpoint_root_locations_are_not_interpreted_on_the_destination(
     let destination = temp.path().join("destination");
     let mut open = request(&destination, 1);
     // On the foreign machine the source happens to have exactly this spelling.
-    open.roots[0].source_path = Some(destination.display().to_string());
+    open.roots[0].source_path = Some(path_text(&destination));
     let (accept, writer) = prepare_import(&context(), open).await.unwrap();
     writer
         .begin_root(0, accept.root_plan[0].clone())
@@ -1254,7 +1286,7 @@ async fn same_instance_root_hardlink_is_rejected_before_truncation() {
     std::fs::hard_link(&source, &destination).unwrap();
     let mut open = request(&destination, 1);
     open.source_endpoint_id = "host-tests/instance".into();
-    open.roots[0].source_path = Some(source.display().to_string());
+    open.roots[0].source_path = Some(path_text(&source));
     let error = match prepare_import(&context(), open).await {
         Err(error) => error,
         Ok(_) => panic!("a same-instance root hardlink must not be accepted"),
@@ -1301,10 +1333,7 @@ async fn directory_permissions_are_finalized_before_a_root_is_committed() {
     let summary = writer.finish().await.unwrap();
     assert_eq!(summary.directories, 1);
     assert_eq!(summary.files, 1);
-    assert_eq!(
-        summary.committed_roots,
-        vec![destination.display().to_string()]
-    );
+    assert_eq!(summary.committed_roots, vec![path_text(&destination)]);
     let mode = std::fs::metadata(&destination)
         .unwrap()
         .permissions()
@@ -1363,10 +1392,7 @@ async fn directory_finalize_failure_retains_earlier_commits_and_completed_file_b
     assert_eq!(partial(&error).entries, 2);
     assert_eq!(partial(&error).bytes, 8);
     assert_eq!(partial(&error).destination_state, DestinationState::Partial);
-    assert_eq!(
-        partial(&error).committed_roots,
-        vec![first.display().to_string()]
-    );
+    assert_eq!(partial(&error).committed_roots, vec![path_text(&first)]);
     assert_eq!(writer.completed().await.unwrap_err(), error);
     assert_eq!(std::fs::read(first).unwrap(), b"done");
     assert_eq!(std::fs::read(second.join("child")).unwrap(), b"kept");
@@ -1516,7 +1542,7 @@ async fn export_checks_root_count_and_each_byte_budget() {
         .map(|name| {
             let path = temp.path().join(name);
             std::fs::write(&path, b"ab").unwrap();
-            path.display().to_string()
+            path_text(&path)
         })
         .collect();
     for (roots, entry, archive, expected_bytes, exceeded) in [
@@ -1603,13 +1629,7 @@ async fn export_follow_rejects_a_fifo_link_root_and_warns_for_a_fifo_link_child(
     std::os::unix::fs::symlink(&fifo, &link).unwrap();
 
     for mode in [TransferSymlinkMode::Follow, TransferSymlinkMode::Skip] {
-        let Err(error) = prepare_export(
-            &context(),
-            vec![fifo.display().to_string()],
-            mode,
-            Vec::new(),
-        )
-        .await
+        let Err(error) = prepare_export(&context(), vec![path_text(&fifo)], mode, Vec::new()).await
         else {
             panic!("a FIFO cannot be a source root");
         };
@@ -1618,7 +1638,7 @@ async fn export_follow_rejects_a_fifo_link_root_and_warns_for_a_fifo_link_child(
 
     let Err(error) = prepare_export(
         &context(),
-        vec![link.display().to_string()],
+        vec![path_text(&link)],
         TransferSymlinkMode::Follow,
         Vec::new(),
     )
@@ -1632,7 +1652,7 @@ async fn export_follow_rejects_a_fifo_link_root_and_warns_for_a_fifo_link_child(
     nix::unistd::mkfifo(&child_fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
     let prepared = prepare_export(
         &context(),
-        vec![tree.display().to_string()],
+        vec![path_text(&tree)],
         TransferSymlinkMode::Follow,
         Vec::new(),
     )
@@ -1683,7 +1703,7 @@ async fn owned_export_keeps_tiny_files_and_tail_allocations_small() {
         std::fs::write(&source, vec![b'x'; size]).unwrap();
         let prepared = prepare_export(
             &context(),
-            vec![source.display().to_string()],
+            vec![path_text(&source)],
             TransferSymlinkMode::Preserve,
             Vec::new(),
         )
@@ -1711,7 +1731,7 @@ async fn closing_an_export_with_backpressure_waits_for_its_producer_and_file_han
     std::fs::write(&source, vec![b'x'; 2 * 1024 * 1024]).unwrap();
     let prepared = prepare_export(
         &context(),
-        vec![source.display().to_string()],
+        vec![path_text(&source)],
         TransferSymlinkMode::Preserve,
         Vec::new(),
     )
@@ -1743,7 +1763,7 @@ async fn source_size_changes_during_streaming_are_copied_and_reported_as_warning
         source_file.set_len(declared).unwrap();
         let prepared = prepare_export(
             &context(),
-            vec![source.display().to_string()],
+            vec![path_text(&source)],
             TransferSymlinkMode::Preserve,
             Vec::new(),
         )
@@ -1825,7 +1845,7 @@ async fn disappearing_export_source_reports_failure_without_a_success_terminal()
     std::fs::write(&source, b"prepared but not yet streamed").unwrap();
     let prepared = prepare_export(
         &context(),
-        vec![source.display().to_string()],
+        vec![path_text(&source)],
         TransferSymlinkMode::Preserve,
         Vec::new(),
     )
@@ -1862,7 +1882,7 @@ async fn export_read_failure_after_prepare_is_a_typed_source_error() {
     std::fs::write(&source, b"prepared but unreadable").unwrap();
     let prepared = prepare_export(
         &context(),
-        vec![source.display().to_string()],
+        vec![path_text(&source)],
         TransferSymlinkMode::Preserve,
         Vec::new(),
     )
@@ -2025,6 +2045,11 @@ async fn export_rejects_non_utf8_names_and_link_targets_without_replacing_them()
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::symlink;
 
+    let probe = tempfile::tempdir().unwrap();
+    if !supports_native_non_utf8_names(probe.path()) {
+        return;
+    }
+
     for link_target in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let tree = temp.path().join("tree");
@@ -2087,6 +2112,9 @@ async fn canonical_non_utf8_root_locations_fail_before_import_changes_anything()
     use std::os::unix::fs::symlink;
 
     let temp = tempfile::tempdir().unwrap();
+    if !supports_native_non_utf8_names(temp.path()) {
+        return;
+    }
     let native = temp.path().join(OsString::from_vec(b"dir-\xff".to_vec()));
     std::fs::create_dir(&native).unwrap();
     std::fs::write(native.join("file"), b"keep").unwrap();
@@ -2125,6 +2153,9 @@ async fn replace_removes_native_names_that_only_match_lossy_written_names() {
     use std::os::unix::ffi::OsStringExt;
 
     let temp = tempfile::tempdir().unwrap();
+    if !supports_native_non_utf8_names(temp.path()) {
+        return;
+    }
     let destination = temp.path().join("tree");
     std::fs::create_dir(&destination).unwrap();
     let stale = destination.join(OsString::from_vec(b"\xff.txt".to_vec()));
