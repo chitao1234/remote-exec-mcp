@@ -2848,7 +2848,9 @@ mod tests {
     #[tokio::test]
     async fn failed_archive_deletion_retries_after_the_payload_obstruction_is_removed() {
         let root = tempfile::tempdir().unwrap();
-        let store = open(config(root.path())).await.unwrap();
+        let mut limits = config(root.path());
+        limits.max_entries = 1;
+        let store = open(limits).await.unwrap();
         let failed = failed_archive(&store, "failed", b"unsaved!").await;
         std::fs::remove_file(&failed.path).unwrap();
         std::fs::create_dir(&failed.path).unwrap();
@@ -2875,14 +2877,27 @@ mod tests {
             "a failed physical removal must retain the catalog entry"
         );
         std::fs::remove_dir(&failed.path).unwrap();
-        let entry = archive.operation.clone().lock_owned().await;
-        let entry = store.remove_owned(archive.clone(), entry).await.unwrap();
-        assert!(entry.removed);
-        drop(entry);
+        {
+            let mut entry = archive.operation.lock().await;
+            // Failed output remains eligible for cleanup after the removal
+            // retry state has been published.
+            entry.output = Some(super::TranscriptOutput::Failed(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated transcript write failure".into(),
+            ));
+            archive.publish(&entry);
+        }
+        store.create_session("healthy").await.unwrap();
+        let rotations = store
+            .append("healthy", 0, b"healthy")
+            .await
+            .unwrap()
+            .rotations;
         assert!(
-            store
-                .remove_from_catalog(&store.key("failed"), &archive)
-                .await
+            rotations
+                .iter()
+                .any(|rotation| { rotation.session_id == "failed" && rotation.removed }),
+            "maintenance retries removal of a failed archive"
         );
         assert!(store.find("failed").await.is_err());
         assert!(!failed.path.exists());
