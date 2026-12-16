@@ -8,6 +8,7 @@
 #include "../src/exec/win32_pipe_io.h"
 #include "core/blocking_pool.h"
 #include "exec/process_session.h"
+#include "platform/deadline.h"
 #include "platform/win32_pipe_reader.h"
 #include "platform/win32_scoped.h"
 #include "test_commands.h"
