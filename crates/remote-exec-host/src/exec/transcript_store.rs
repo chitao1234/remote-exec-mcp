@@ -2857,13 +2857,14 @@ mod tests {
         std::fs::remove_file(&failed.path).unwrap();
         std::fs::create_dir(&failed.path).unwrap();
         store.create_session("healthy").await.unwrap();
-        // Make the failed archive an unambiguous maintenance candidate. The
-        // test is about retrying physical deletion, not wall-clock ordering.
+        // Make quota pressure select the failed inactive archive without
+        // relying on the TTL scan or wall-clock ordering.
         let failed_archive = store.find("failed").await.unwrap();
+        let touched = super::now_ms();
         failed_archive
             .touched
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        failed_archive.operation.lock().await.last_touched_ms = 0;
+            .store(touched, std::sync::atomic::Ordering::Relaxed);
+        failed_archive.operation.lock().await.last_touched_ms = touched;
         // Drive both maintenance attempts explicitly. An append also runs
         // opportunistic maintenance, which would make this test depend on
         // when the quota scan happens to run under the test executor.
