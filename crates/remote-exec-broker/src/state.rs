@@ -312,7 +312,11 @@ impl BrokerState {
         let mut protected = self.port_forwards.live_dynamic_daemons();
         self.sessions.protect_dynamic_targets(&mut protected);
         // Match the daemon's disconnected-owner retention for idle routes.
-        let cutoff = tokio::time::Instant::now() - Duration::from_secs(3600);
+        let Some(cutoff) = tokio::time::Instant::now().checked_sub(Duration::from_secs(3600))
+        else {
+            // A fresh monotonic clock may not have an hour of representable history yet.
+            return;
+        };
         self.routes.expire_dynamic(&protected, cutoff);
     }
 
