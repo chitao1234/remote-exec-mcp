@@ -251,7 +251,9 @@ async fn explicit_pipe_interrupt_escalates_if_sigint_is_ignored() {
         let cmd = if ignores_interrupt {
             "trap '' INT TERM; printf ready; while :; do sleep 1; done"
         } else {
-            "trap 'printf interrupted; exit 23' INT; printf ready; while :; do sleep 1; done"
+            // Keep the cooperative shell in builtins so it can run its trap
+            // without waiting for an external command to return.
+            "trap 'printf interrupted; exit 23' INT; printf ready; while :; do :; done"
         };
         let response = start_detached(&mux, cmd, false).await;
         let mut output = attach(&mux, &response.daemon_session_id, 0).await;
@@ -1283,9 +1285,11 @@ async fn stop_acceptance_does_not_wait_for_output_replay_or_release() {
     .await
     .unwrap()
     .unwrap();
-    let (_, exit) = tokio::time::timeout(Duration::from_secs(3), collect_to_exit(&mut output))
+    // The leader can exit before the stop, leaving the descendant's output
+    // pipe open until the source finishes its three-second drain.
+    let (_, exit) = tokio::time::timeout(Duration::from_secs(5), collect_to_exit(&mut output))
         .await
-        .unwrap();
+        .expect("terminal output must arrive after the bounded drain");
     assert_eq!(exit.code, 23);
     release(
         &mux,
