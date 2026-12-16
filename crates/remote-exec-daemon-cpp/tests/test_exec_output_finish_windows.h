@@ -52,15 +52,10 @@ public:
     }
     void wait_for_exit(int* code, int* signal) override { (void)has_exited(code, signal); }
     unsigned long post_exit_drain_ms() const override { return 10U; }
+    bool has_output_agent() const override { return output_->scenario != Scenario::InheritedPipe; }
     void finish_output() override {
         if (output_->scenario == Scenario::FlushFailure)
             throw std::runtime_error("injected final console scrape failure");
-        if (output_->scenario == Scenario::InheritedPipe) {
-            std::lock_guard<std::mutex> lock(output_->mutex);
-            output_->phase = Output::Phase::Cancelled;
-            output_->changed.notify_all();
-            return;
-        }
         if (output_->scenario == Scenario::AgentWaitFailure) {
             // Use the same native wait/release policy as WinPTY. This is an
             // actual WAIT_FAILED, after a successful final scrape, not a fake
@@ -186,7 +181,7 @@ inline void run() {
                     if (scenario == Scenario::AgentWaitFailure)
                         TEST_ASSERT(output->cleanup_wait_returned.load());
                 } else {
-                    TEST_ASSERT_EQ((output->cancelled.load()), (0U));
+                    TEST_ASSERT_EQ((output->cancelled.load()), (1U));
                 }
             }
             // Explicit retirement uses the normal wire owner and physical

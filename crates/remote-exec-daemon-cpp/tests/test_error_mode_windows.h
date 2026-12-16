@@ -77,7 +77,7 @@ inline int worker() {
             if (!exited) {
                 exited = process->has_exited(&code, &signal);
                 if (exited)
-                    process->finish_output();
+                    process->cancel_output();
             }
             if (!eof || !exited)
                 platform::sleep_ms(1U);

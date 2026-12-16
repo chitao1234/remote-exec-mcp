@@ -868,27 +868,26 @@ static void reader_main(void *argument)
     EXCEPTIONREGISTRATIONRECORD crash_record;
 #endif
     rex_proc *proc = (rex_proc *)argument;
-    rex_bool finish_selected = REX_FALSE;
-    rex_bool finish_snapshot = REX_FALSE;
-    rex_size finish_remaining = 0U;
 
 #if defined(REX_PLATFORM_OS2)
     rex_crash_install(&crash_record);
 #endif
     if (!await_exec(proc))
         goto done;
-    for (;;) {
-        rex_block *block = NULL;
+    while (!proc_stopping(proc)) {
+        rex_block *block;
         ULONG got = 0U;
         APIRET rc;
 
-        while (block == NULL && !proc_stopping(proc)) {
-            block = rex_block_acquire(proc->blocks);
-            if (block == NULL)
-                DosSleep(1U);
-        }
-        if (block == NULL)
+        if (proc_output_finish(proc)) {
+            finish_reader_output(proc);
             break;
+        }
+        block = rex_block_acquire(proc->blocks);
+        if (block == NULL) {
+            DosSleep(1U);
+            continue;
+        }
         {
             ULONG actual = 0U;
             ULONG pipe_state = 0U;
@@ -896,13 +895,6 @@ static void reader_main(void *argument)
             rex_size limit;
             rex_result writable;
 
-            if (!finish_selected && proc_output_finish(proc))
-                finish_selected = REX_TRUE;
-            if (finish_selected && finish_snapshot && finish_remaining == 0U) {
-                rex_block_release(proc->blocks, block);
-                finish_reader_output(proc);
-                break;
-            }
             memset(&avail, 0, sizeof(avail));
             rc = DosPeekNPipe(
                 proc->output_read,
@@ -929,8 +921,7 @@ static void reader_main(void *argument)
             }
             if (avail.cbpipe == 0U) {
                 rex_block_release(proc->blocks, block);
-                if (finish_selected || pipe_state == NP_STATE_DISCONNECTED
-                    || pipe_state == NP_STATE_CLOSING) {
+                if (pipe_state == NP_STATE_DISCONNECTED || pipe_state == NP_STATE_CLOSING) {
                     finish_reader_output(proc);
                     break;
                 }
@@ -939,17 +930,9 @@ static void reader_main(void *argument)
                 DosSleep(1U);
                 continue;
             }
-            if (finish_selected && !finish_snapshot) {
-                finish_remaining = (rex_size)avail.cbpipe;
-                finish_snapshot = REX_TRUE;
-            }
             limit = block->cap;
-            if (finish_selected) {
-                if (limit > finish_remaining)
-                    limit = finish_remaining;
-            } else if (limit > (rex_size)avail.cbpipe) {
+            if (limit > (rex_size)avail.cbpipe)
                 limit = (rex_size)avail.cbpipe;
-            }
             writable = rex_source_writable(proc->source, limit, &limit, 100U);
             if (writable != REX_OK) {
                 rex_block_release(proc->blocks, block);
@@ -961,11 +944,13 @@ static void reader_main(void *argument)
                     rex_source_finish(proc->source, writable, REX_SOURCE_ERROR_READ, 0UL);
                 break;
             }
+            if (proc_output_finish(proc)) {
+                rex_block_release(proc->blocks, block);
+                continue;
+            }
             rc = DosRead(proc->output_read, block->data, (ULONG)limit, &got);
         }
         if (rc == NO_ERROR && got != 0U) {
-            if (finish_selected && finish_remaining >= (rex_size)got)
-                finish_remaining -= (rex_size)got;
             if (proc->encoding == NULL
                 || (proc->output_carry.len == 0U
                     && (rex_encoding_is_identity(proc->encoding)

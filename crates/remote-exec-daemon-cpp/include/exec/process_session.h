@@ -69,11 +69,11 @@ public:
     }
     // Normal root-exit drain ends capture, without terminating descendants.
     virtual unsigned long post_exit_drain_ms() const { return 3000UL; }
-    // Stop accepting future output after normal grace, then let read_output
-    // deliver the selected finite tail through EOF. The physical reader owns
-    // pending I/O settlement and tail consumption; other threads only wake it.
-    // Producer-backed consoles may instead flush and close their own writer.
-    virtual void finish_output() = 0;
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
+    // A console agent can flush its screen and close its output writer.
+    virtual bool has_output_agent() const { return false; }
+    virtual void finish_output() {}
+#endif
     // Only called after physical readers and control work have ended.
     virtual void close_io() { cancel_output(); }
     // Send a soft interrupt where supported. False requests normal termination.

@@ -2,9 +2,8 @@ use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::Arc;
 
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
@@ -18,30 +17,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
-    PeekNamedPipe,
 };
 use windows_sys::Win32::System::Threading::CreateEventW;
 
 use super::native_wait::NativeWait;
-use super::{ReadControl, ReadInterest};
-
-#[derive(Clone)]
-pub(crate) struct ReaderWake {
-    control: Arc<ReadControl>,
-    changed: Arc<Notify>,
-}
-
-impl ReaderWake {
-    pub(crate) fn finish(&self) {
-        self.control.finish();
-        self.changed.notify_one();
-    }
-
-    pub(crate) fn cancel(&self) {
-        self.control.abandon();
-        self.changed.notify_one();
-    }
-}
+pub(crate) type ReaderWake = CancellationToken;
 
 /// The host owns an overlapped endpoint; the child receives a synchronous end.
 /// Setup completes before either endpoint becomes visible to an I/O task.
@@ -214,30 +194,6 @@ impl<'a> PipeIo<'a> {
         self.collect(interrupted)
     }
 
-    // Finish settles an ordinary read before selecting its finite tail. A
-    // finite read must never wait for future bytes: an overstated native byte
-    // count can still yield pending I/O, which we immediately cancel/collect.
-    async fn finish_output(&mut self, wake: &ReaderWake, draining: bool) -> io::Result<usize> {
-        let interrupted = loop {
-            let changed = wake.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let interest = wake.control.interest();
-            if draining || interest != ReadInterest::Capture {
-                break Some(io::ErrorKind::Interrupted);
-            }
-            tokio::select! {
-                _ = &mut changed => {},
-                _ = &mut self.event => break None,
-            }
-        };
-        if interrupted.is_some() {
-            unsafe { CancelIoEx(self.pipe.as_raw_handle(), &*self.overlap) };
-            (&mut self.event).await;
-        }
-        self.collect(interrupted)
-    }
-
     fn collect(&mut self, interrupted: Option<io::ErrorKind>) -> io::Result<usize> {
         let mut count = 0;
         let complete = unsafe {
@@ -280,119 +236,42 @@ impl Drop for PipeIo<'_> {
 pub(crate) struct OutputReader {
     pipe: File,
     wake: ReaderWake,
-    // One-time upper cap selected after the original native read settles. Old
-    // Windows can overstate this count, so each finite read also checks current
-    // availability. Those checks never replenish the cap for later writers.
-    remaining: Option<usize>,
 }
 
 impl OutputReader {
     pub(crate) fn from_pipe(pipe: File) -> io::Result<(Self, ReaderWake)> {
-        let wake = ReaderWake {
-            control: Arc::new(ReadControl::new()),
-            changed: Arc::new(Notify::new()),
-        };
+        let wake = ReaderWake::new();
         Ok((
             Self {
                 pipe,
                 wake: wake.clone(),
-                remaining: None,
             },
             wake,
         ))
-    }
-
-    pub(crate) fn is_cancelled(&self) -> bool {
-        self.wake.control.interest() == ReadInterest::Abandon
     }
 
     pub(crate) fn clone_pipe(&self) -> io::Result<File> {
         self.pipe.try_clone()
     }
 
-    fn available_bytes(&self) -> io::Result<usize> {
-        let mut count = 0;
-        if unsafe {
-            PeekNamedPipe(
-                self.pipe.as_raw_handle(),
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                &mut count,
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            let error = io::Error::last_os_error();
-            if closed_pipe(&error) {
-                return Ok(0);
-            }
-            return Err(crate::error::io_context(
-                error,
-                "PeekNamedPipe while selecting final exec output",
-            ));
-        }
-        Ok(count as usize)
-    }
-
     pub(crate) async fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
+        if buffer.is_empty() || self.wake.is_cancelled() {
             return Ok(0);
         }
-        loop {
-            match self.wake.control.interest() {
-                ReadInterest::Abandon => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "output capture abandoned",
-                    ));
-                }
-                ReadInterest::Finish if self.remaining.is_none() => {
-                    self.remaining = Some(self.available_bytes()?);
-                }
-                _ => {}
+        let mut operation = PipeIo::new(&self.pipe, IoBuffer::Read(buffer))?;
+        let result = match operation.start() {
+            Ok(Some(count)) => Ok(count),
+            Ok(None) => operation.finish(&self.wake, None).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Err(error) if closed_pipe(&error) => Ok(0),
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted && self.wake.is_cancelled() =>
+            {
+                Ok(0)
             }
-            let limit = match self.remaining {
-                Some(0) => return Ok(0),
-                Some(remaining) => remaining.min(buffer.len()).min(self.available_bytes()?),
-                None => buffer.len(),
-            };
-            if limit == 0 {
-                self.remaining = Some(0);
-                return Ok(0);
-            }
-            let mut operation = PipeIo::new(&self.pipe, IoBuffer::Read(&mut buffer[..limit]))?;
-            let result = match operation.start() {
-                Ok(Some(count)) => Ok(count),
-                Ok(None) => {
-                    operation
-                        .finish_output(&self.wake, self.remaining.is_some())
-                        .await
-                }
-                Err(error) => Err(error),
-            };
-            // Release the native borrow before a normal-finish wake selects
-            // the next batch. A read which won that wake retains its bytes.
-            drop(operation);
-            match result {
-                Ok(count) => {
-                    if let Some(remaining) = &mut self.remaining {
-                        *remaining = remaining.saturating_sub(count);
-                    }
-                    return Ok(count);
-                }
-                Err(error) if closed_pipe(&error) => return Ok(0),
-                Err(error)
-                    if error.kind() == io::ErrorKind::Interrupted
-                        && self.wake.control.interest() == ReadInterest::Finish =>
-                {
-                    if self.remaining.is_some() {
-                        self.remaining = Some(0);
-                        return Ok(0);
-                    }
-                }
-                Err(error) => return Err(error),
-            }
+            result => result,
         }
     }
 }
@@ -490,140 +369,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finish_before_first_read_preserves_the_buffered_tail_without_writer_eof() {
-        let (mut reader, mut writer, wake) = output_pipe().unwrap();
-        let expected = b"written before root exit";
-        writer.write_all(expected).unwrap();
-        wake.finish();
-        assert!(!reader.is_cancelled());
-        let mut buffer = [0; 7];
-        let mut output = Vec::new();
-        loop {
-            let count = tokio::time::timeout(Duration::from_secs(2), reader.read(&mut buffer))
-                .await
-                .unwrap()
-                .unwrap();
-            if count == 0 {
-                break;
-            }
-            output.extend_from_slice(&buffer[..count]);
-        }
-        assert_eq!(output, expected);
-        // The writer deliberately remains open. Finish must not wait for EOF.
-        writer.write_all(b"after cutoff").unwrap();
-        assert_eq!(reader.read(&mut buffer).await.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn finish_after_writer_close_preserves_the_buffered_tail() {
-        let (mut reader, mut writer, wake) = output_pipe().unwrap();
-        writer.write_all(b"last bytes").unwrap();
-        drop(writer);
-        wake.finish();
-        let mut buffer = [0; 16];
-        let count = reader.read(&mut buffer).await.unwrap();
-        assert_eq!(&buffer[..count], b"last bytes");
-        assert_eq!(reader.read(&mut buffer).await.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn finish_drains_multiple_batches_without_expanding_its_tail_for_later_writes() {
-        let (mut reader, mut writer, wake) = output_pipe().unwrap();
-        let expected = (0..28 * 1024).map(|index| index as u8).collect::<Vec<_>>();
-        writer.write_all(&expected).unwrap();
-        wake.finish();
-        let mut buffer = [0; 127];
-        let count = reader.read(&mut buffer).await.unwrap();
-        let mut output = buffer[..count].to_vec();
-        writer
-            .write_all(b"this belongs to a later descendant write")
-            .unwrap();
-        // Delaying this consumer models replay backpressure between batches.
-        tokio::task::yield_now().await;
-        loop {
-            let count = tokio::time::timeout(Duration::from_secs(2), reader.read(&mut buffer))
-                .await
-                .unwrap()
-                .unwrap();
-            if count == 0 {
-                break;
-            }
-            output.extend_from_slice(&buffer[..count]);
-        }
-        assert_eq!(output, expected);
-        assert_eq!(
-            reader.available_bytes().unwrap(),
-            b"this belongs to a later descendant write".len()
-        );
-    }
-
-    #[tokio::test]
-    async fn an_overstated_tail_cap_stops_when_the_held_open_pipe_becomes_empty() {
-        let (mut reader, mut writer, wake) = output_pipe().unwrap();
-        let expected = vec![b'x'; 12 * 1024];
-        writer.write_all(&expected).unwrap();
-        wake.finish();
-        let mut buffer = [0; 127];
-        let count = reader.read(&mut buffer).await.unwrap();
-        let mut output = buffer[..count].to_vec();
-        // NT31 may keep counting the consumed prefix of a pending writer's
-        // original WriteFile record. Model that after the actual first query.
-        *reader.remaining.as_mut().unwrap() += 16 * 1024;
-        loop {
-            let count = tokio::time::timeout(Duration::from_secs(2), reader.read(&mut buffer))
-                .await
-                .unwrap()
-                .unwrap();
-            if count == 0 {
-                break;
-            }
-            output.extend_from_slice(&buffer[..count]);
-        }
-        assert_eq!(output, expected);
-        assert_eq!(reader.remaining, Some(0));
-        writer
-            .write_all(b"later data cannot restart the finished tail")
-            .unwrap();
-        assert_eq!(reader.read(&mut buffer).await.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn a_pending_finite_read_is_cancelled_without_waiting_for_future_output() {
-        let (reader, _writer, wake) = output_pipe().unwrap();
-        wake.finish();
-        let mut buffer = [0; 16];
-        let mut operation = PipeIo::new(&reader.pipe, IoBuffer::Read(&mut buffer)).unwrap();
-        assert_eq!(operation.start().unwrap(), None);
-        // Simulate a read returning pending despite an earlier nonzero native
-        // availability query. Keeping the writer open cannot delay this drain.
-        let error =
-            tokio::time::timeout(Duration::from_secs(2), operation.finish_output(&wake, true))
-                .await
-                .unwrap()
-                .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-        assert!(!operation.pending);
-    }
-
-    #[tokio::test]
-    async fn a_completed_finite_read_keeps_its_bytes_when_cancelled_immediately() {
-        let (reader, mut writer, wake) = output_pipe().unwrap();
-        wake.finish();
-        let mut buffer = [0; 16];
-        let mut operation = PipeIo::new(&reader.pipe, IoBuffer::Read(&mut buffer)).unwrap();
-        assert_eq!(operation.start().unwrap(), None);
-        writer.write_all(b"completed tail").unwrap();
-        let count =
-            tokio::time::timeout(Duration::from_secs(2), operation.finish_output(&wake, true))
-                .await
-                .unwrap()
-                .unwrap();
-        drop(operation);
-        assert_eq!(&buffer[..count], b"completed tail");
-    }
-
-    #[tokio::test]
-    async fn finish_wakes_and_settles_a_pending_read_without_writer_eof() {
+    async fn stop_wakes_and_settles_a_pending_read_without_writer_eof() {
         use std::future::Future;
         use std::task::Poll;
 
@@ -635,7 +381,7 @@ mod tests {
             Poll::Ready(())
         })
         .await;
-        wake.finish();
+        wake.cancel();
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), reading)
                 .await
@@ -643,11 +389,10 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert!(!reader.is_cancelled());
     }
 
     #[tokio::test]
-    async fn a_completed_read_keeps_its_bytes_when_finish_wins_the_wake_selection() {
+    async fn a_completed_read_keeps_its_bytes_when_stop_wins_the_wake_selection() {
         use std::future::Future;
         use std::task::Poll;
 
@@ -659,72 +404,16 @@ mod tests {
             Poll::Ready(())
         })
         .await;
-        // Synchronous WriteFile commits to the pending read before Finish is
+        // Synchronous WriteFile commits to the pending read before Stop is
         // observed. Cancelling that operation must preserve its completion.
         writer.write_all(b"completed").unwrap();
-        wake.finish();
+        wake.cancel();
         let count = tokio::time::timeout(Duration::from_secs(2), reading)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(&buffer[..count], b"completed");
         assert_eq!(reader.read(&mut buffer).await.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn abandonment_overrides_a_partially_drained_finite_tail() {
-        let (mut reader, mut writer, wake) = output_pipe().unwrap();
-        writer
-            .write_all(b"the remaining bytes may be abandoned")
-            .unwrap();
-        wake.finish();
-        assert_eq!(reader.read(&mut [0; 4]).await.unwrap(), 4);
-        wake.cancel();
-        // A redundant normal finish cannot restore abandoned capture rights.
-        wake.finish();
-        assert!(reader.is_cancelled());
-        assert_eq!(
-            reader.read(&mut [0; 4]).await.unwrap_err().kind(),
-            io::ErrorKind::Interrupted
-        );
-    }
-
-    #[tokio::test]
-    async fn a_failed_finish_query_retains_its_native_error_context() {
-        let (mut reader, wake) = OutputReader::from_pipe(File::open("NUL").unwrap()).unwrap();
-        wake.finish();
-        let error = reader.read(&mut [0; 4]).await.unwrap_err();
-        assert!(error.to_string().contains("PeekNamedPipe"), "{error}");
-        assert!(std::error::Error::source(&error).is_some());
-    }
-
-    #[tokio::test]
-    async fn cancellation_joins_a_blocked_read_without_writer_eof() {
-        let (mut reader, mut writer, cancel) = output_pipe().unwrap();
-        writer.write_all(b"ready").unwrap();
-        let mut bytes = [0; 5];
-        assert_eq!(reader.read(&mut bytes).await.unwrap(), 5);
-        assert_eq!(&bytes, b"ready");
-        let worker = tokio::spawn(async move { reader.read(&mut bytes).await });
-        cancel.cancel();
-        let error = tokio::time::timeout(Duration::from_secs(2), worker)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-        drop(writer);
-    }
-
-    #[tokio::test]
-    async fn cancellation_before_io_is_persistent() {
-        let (mut reader, writer, cancel) = output_pipe().unwrap();
-        cancel.cancel();
-        assert_eq!(
-            reader.read(&mut [0]).await.unwrap_err().kind(),
-            io::ErrorKind::Interrupted
-        );
-        drop(writer);
     }
 
     #[tokio::test]

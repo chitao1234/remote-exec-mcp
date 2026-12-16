@@ -214,10 +214,6 @@ private:
         const ProcessExitResult& result
     );
     void finish_output(const std::shared_ptr<ExecSession>& session);
-    void finish_native_output(
-        const std::shared_ptr<ExecSession>& session,
-        const std::shared_ptr<ExecCleanupWork>& work
-    );
     void stop_output_reader(const std::shared_ptr<ExecSession>& session);
     void join_output_reader(const std::shared_ptr<ExecSession>& session);
     void record_capture_failure(

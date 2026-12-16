@@ -1302,7 +1302,7 @@ void ExecService::capture_output(const std::shared_ptr<ExecSession>& session) {
                 stop_session(session, false);
             }
             update_output_interest(session);
-            if (session->output_finish && !session->output_finished)
+            if (session->output_fd < 0 && !session->output_finished)
                 drain_session(session);
             else
                 maybe_complete(session);
@@ -1392,13 +1392,6 @@ void ExecService::process_exited(
     }
     pump_controls(session);
     drain_session(session);
-}
-void ExecService::finish_output(const std::shared_ptr<ExecSession>& session) {
-    if (session->output_finish || session->output_finished || session->output->discarded())
-        return;
-    const auto work = std::make_shared<ExecCleanupWork>();
-    session->output_finish = work;
-    finish_native_output(session, work);
 }
 void ExecService::maybe_complete(const std::shared_ptr<ExecSession>& session) {
     if (!session->process_exit || session->capture || session->finalizing

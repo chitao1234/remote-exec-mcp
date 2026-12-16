@@ -15,7 +15,6 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
-#include <sys/ioctl.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -463,8 +462,6 @@ static int await_exec(rex_proc *proc);
 static void *reader_main(void *argument)
 {
     rex_proc *proc = (rex_proc *)argument;
-    rex_bool finish_selected = REX_FALSE;
-    rex_size finish_remaining = 0U;
 
     block_stop_signals();
     if (!await_exec(proc)) {
@@ -475,51 +472,26 @@ static void *reader_main(void *argument)
         }
         return NULL;
     }
-    for (;;) {
-        rex_block *block = NULL;
+    while (!proc_is_stopping(proc)) {
+        rex_block *block;
         ssize_t count = 0;
         struct pollfd pfd;
         int ready;
         rex_size limit = 0U;
         rex_result writable;
 
-        while (block == NULL && !proc_is_stopping(proc)) {
-            block = rex_block_acquire(proc->blocks);
-            if (block == NULL)
-                poll(NULL, 0, 1);
-        }
-        if (block == NULL)
+        if (proc_output_finish(proc)) {
+            if (write_decoded_output(proc, NULL, 0U, REX_TRUE))
+                rex_source_finish(proc->source, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
             break;
+        }
+        block = rex_block_acquire(proc->blocks);
+        if (block == NULL) {
+            poll(NULL, 0, 1);
+            continue;
+        }
         if (proc_is_stopping(proc)) {
             rex_block_release(proc->blocks, block);
-            break;
-        }
-        if (!finish_selected && proc_output_finish(proc)) {
-            int available = 0;
-
-            if (ioctl(proc->output_fd, FIONREAD, &available) != 0) {
-                int saved = errno;
-
-                rex_block_release(proc->blocks, block);
-                rex_source_finish(
-                    proc->source,
-                    REX_ERR_IO,
-                    REX_SOURCE_ERROR_READ,
-                    (unsigned long)saved
-                );
-                break;
-            }
-            if (available > 0)
-                finish_remaining = (rex_size)available;
-            finish_selected = REX_TRUE;
-        }
-        if (finish_selected && finish_remaining == 0U) {
-            if (!write_decoded_output(proc, NULL, 0U, REX_TRUE)) {
-                rex_block_release(proc->blocks, block);
-                break;
-            }
-            rex_block_release(proc->blocks, block);
-            rex_source_finish(proc->source, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
             break;
         }
         /* Check before polling so source closure also stops an idle pipe.
@@ -533,20 +505,12 @@ static void *reader_main(void *argument)
                 rex_source_finish(proc->source, writable, REX_SOURCE_ERROR_READ, 0UL);
             break;
         }
-        if (finish_selected && limit > finish_remaining)
-            limit = finish_remaining;
         pfd.fd = proc->output_fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
         do {
             ready = poll(&pfd, 1, 100);
         } while (ready < 0 && errno == EINTR);
-        if (ready == 0) {
-            rex_block_release(proc->blocks, block);
-            if (finish_selected)
-                finish_remaining = 0U;
-            continue;
-        }
         if (ready < 0) {
             int saved = errno;
 
@@ -559,12 +523,14 @@ static void *reader_main(void *argument)
             );
             break;
         }
+        if (ready == 0 || proc_output_finish(proc)) {
+            rex_block_release(proc->blocks, block);
+            continue;
+        }
         do {
             count = read(proc->output_fd, block->data, limit);
         } while (count < 0 && errno == EINTR);
         if (count > 0) {
-            if (finish_selected && finish_remaining >= (rex_size)count)
-                finish_remaining -= (rex_size)count;
             if (proc_is_stopping(proc)
                 || !write_decoded_output(proc, block->data, (rex_size)count, REX_FALSE)) {
                 rex_block_release(proc->blocks, block);

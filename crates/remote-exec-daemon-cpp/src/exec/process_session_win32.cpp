@@ -540,8 +540,6 @@ public:
         throw ProcessPtyResizeUnsupportedError("PTY resize requires a tty session");
     }
 
-    void finish_output() override { output_reader_.request_finish(); }
-
     std::string read_output(bool block, bool* eof, std::string* carry) override {
         *eof = false;
         if (!needs_pipe_eof_fallback_) {
@@ -562,7 +560,7 @@ public:
             carry
         );
 #ifdef REMOTE_EXEC_CPP_TESTING
-        if (simulate_missing_pipe_eof_ && !output_reader_.finishing())
+        if (simulate_missing_pipe_eof_)
             *eof = false;
 #endif
         if (block && output.empty() && !*eof)
@@ -890,6 +888,7 @@ public:
           output_filter_(WINPTY_OUTPUT_DEBOUNCE_MS, WINPTY_OUTPUT_MAX_HOLD_MS) {}
 
     ~WinptyProcessSession() override { close_io(); }
+    bool has_output_agent() const override { return true; }
     void finish_output() override {
         {
             std::lock_guard<std::mutex> lock(stop_mutex_);

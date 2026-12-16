@@ -5747,9 +5747,9 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
 
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include "test_exec_abandon.h"
+#include "test_exec_output_drain.h"
 #endif
 #include "test_exec_capacity.h"
-#include "test_exec_finite_tail.h"
 #include "test_exec_input_stream.h"
 #include "test_exec_start_ownership.h"
 #ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
@@ -5859,10 +5859,12 @@ int main(int argc, char** argv) {
         TEST_RUN(test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap());
         return 0;
     }
-    if (argc == 2 && std::string(argv[1]) == "--exec-finite-tail") {
-        TEST_RUN(test_exec_finite_tail::run());
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
+    if (argc == 2 && std::string(argv[1]) == "--exec-output-drain") {
+        TEST_RUN(test_exec_output_drain::run());
         return 0;
     }
+#endif
     if (argc == 2 && std::string(argv[1]) == "--exec-input") {
         TEST_RUN(test_finite_exec_input_over_mux());
         return 0;
@@ -6024,7 +6026,9 @@ int main(int argc, char** argv) {
 #endif
     TEST_RUN(test_exec_native_lifecycle_over_mux());
     TEST_RUN(test_finite_exec_input_over_mux());
-    TEST_RUN(test_exec_finite_tail::run());
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
+    TEST_RUN(test_exec_output_drain::run());
+#endif
     TEST_RUN(request_workdir_tests::run());
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     TEST_RUN(test_exec_rpc_over_mux());

@@ -257,15 +257,11 @@ fn spawn_pipe(
 
 pub(super) fn capture_source(worker: CaptureWorker, wake: native::ReaderWake) -> CaptureSource {
     #[cfg(any(unix, windows))]
-    let source = CaptureSource::new(worker, move |interest| match interest {
-        super::reader::ReadInterest::Capture => {}
-        super::reader::ReadInterest::Finish => wake.finish(),
-        super::reader::ReadInterest::Abandon => wake.cancel(),
-    });
+    let source = CaptureSource::new(worker, move || wake.cancel());
     #[cfg(not(any(unix, windows)))]
     let source = {
         let _ = wake;
-        CaptureSource::new(worker, |_| {})
+        CaptureSource::new(worker, || {})
     };
     source
 }

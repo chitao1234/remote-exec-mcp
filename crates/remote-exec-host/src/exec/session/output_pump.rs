@@ -27,7 +27,6 @@ use crate::exec::canonical::TextSanitizer;
 use crate::exec::replay_log::{ReplayLog, ReplayRead};
 
 use super::pty_filter::TerminalOutputState;
-use super::reader::ReadInterest;
 
 mod writer;
 pub(crate) use writer::SessionWriter;
@@ -119,7 +118,7 @@ struct Inner {
     cleanup: AtomicU8,
     cancel: CancellationToken,
     control_cancel: CancellationToken,
-    reader_control: Option<Box<dyn Fn(ReadInterest) + Send + Sync>>,
+    reader_control: Option<Box<dyn Fn() + Send + Sync>>,
     process: Option<Arc<super::process::SessionProcess>>,
     writer: SessionWriter,
     stop: watch::Sender<StopState>,
@@ -140,14 +139,11 @@ enum CleanupStage {
 // Installed before any pump task can join workers or publish a source result.
 pub(super) struct CaptureSource {
     worker: CaptureWorker,
-    control: Box<dyn Fn(ReadInterest) + Send + Sync>,
+    control: Box<dyn Fn() + Send + Sync>,
 }
 
 impl CaptureSource {
-    pub(super) fn new(
-        worker: CaptureWorker,
-        control: impl Fn(ReadInterest) + Send + Sync + 'static,
-    ) -> Self {
+    pub(super) fn new(worker: CaptureWorker, control: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
             worker,
             control: Box::new(control),
@@ -374,9 +370,9 @@ impl SessionOutput {
         }
     }
 
-    fn request_reader(&self, interest: ReadInterest) {
+    fn stop_reader(&self) {
         if let Some(control) = &self.inner.reader_control {
-            control(interest);
+            control();
         }
     }
 
@@ -406,7 +402,7 @@ impl SessionOutput {
             .cleanup
             .fetch_max(CleanupStage::Discarding as u8, Ordering::SeqCst);
         self.inner.cancel.cancel();
-        self.request_reader(ReadInterest::Abandon);
+        self.stop_reader();
         self.inner.state.send_modify(|_| {});
     }
 
@@ -437,7 +433,7 @@ impl SessionOutput {
                 format!("exec output pump ended without a result: {error}"),
             )
             .await;
-            self.request_reader(ReadInterest::Abandon);
+            self.stop_reader();
         }
         if let Err(error) = self.join_workers().await {
             self.capture_work_failed(
@@ -553,7 +549,7 @@ impl SessionOutput {
         if let Err(stop_error) = self.stop_process().await {
             tracing::error!(error = %format!("{stop_error:#}"), "failed to stop process after capture failure");
         }
-        self.request_reader(ReadInterest::Abandon);
+        self.stop_reader();
         let process_exit = self.exit_status().and_then(process_exit);
         let terminal = SourceTerminal {
             final_offset: self.state().total_bytes,
@@ -798,86 +794,34 @@ async fn run_pump(
     has_process: bool,
 ) {
     let mut exit_rx = output.subscribe_exit();
-    let mut ready_chunks = Vec::new();
-    let mut drain_deadline = None;
-    let mut finishing_reader = false;
-    let mut finish_failure = None;
-    loop {
-        if has_process
-            && exit_rx.borrow().is_some()
-            && drain_deadline.is_none()
-            && !finishing_reader
-        {
-            drain_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+    let drain_deadline = async {
+        if exit_rx.wait_for(Option::is_some).await.is_ok() {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        } else {
+            std::future::pending::<()>().await;
         }
-        let drain = async {
-            match drain_deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending().await,
-            }
-        };
-        let flush_delay = terminal
-            .as_ref()
-            .and_then(TerminalOutputState::next_flush_delay);
-        let flush = async {
-            match flush_delay {
-                Some(delay) => tokio::time::sleep(delay).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
+    };
+    let (captured, finish_failure) = {
+        let capture = capture_chunks(
+            &output,
+            &mut receiver,
+            &writer,
+            &mut terminal,
+            &mut sanitizer,
+        );
+        tokio::pin!(capture);
         tokio::select! {
             biased;
-            _ = output.inner.cancel.cancelled() => return,
-            _ = drain => {
-                drain_deadline = None;
-                finishing_reader = true;
-                output.request_stop();
-                let finish = match &output.inner.process {
-                    Some(process) => process.finish_output().await,
-                    None => Ok(false),
-                };
-                match finish {
-                    Ok(true) => {}, // winpty's final scrape ends in its real EOF.
-                    Ok(false) => output.request_reader(ReadInterest::Finish),
-                    Err(error) => {
-                        finish_failure = Some(DomainError::internal(
-                            RpcErrorCode::Internal,
-                            format!("failed to finish native output: {error:#}"),
-                        )
-                        .with_operation("exec_capture")
-                        .with_extension(
-                            "phase",
-                            ExtensionValue::string(
-                                ExecFailurePhase::OutputFinish.wire_value(),
-                            ),
-                        ));
-                        output.request_reader(ReadInterest::Abandon);
-                    }
-                }
-            }
-            changed = exit_rx.changed() => {
-                if changed.is_err() { break; }
-            }
-            chunk = receiver.recv() => match chunk {
-                Some(Err(error)) => { output.fail_capture(*error).await; return; },
-                Some(Ok(chunk)) => {
-                    // Drain only data already available. Interactive output never
-                    // waits for a timer or for the batch to fill. One last reader
-                    // chunk can cross the target; the queue itself stays bounded.
-                    let (chunk, failure) = ready_capture_batch(chunk, &mut receiver, &mut ready_chunks);
-                    let text = filter_chunk(&mut terminal, &mut sanitizer, &writer, &output, chunk).await;
-                    if !output.capture_text(text).await { return; }
-                    if let Some(error) = failure { output.fail_capture(*error).await; return; }
-                }
-                None => break,
-            },
-            _ = flush => {
-                if let Some(terminal) = terminal.as_mut() {
-                    let text = terminal.flush_due();
-                    if !output.capture_text(text).await { return; }
-                }
+            captured = &mut capture => (captured, None),
+            _ = drain_deadline, if has_process => {
+                // Replay can be busy when the deadline fires. Stop native I/O
+                // independently, then let the capture pump commit accepted data.
+                tokio::join!(capture, finish_reader(&output))
             }
         }
+    };
+    if !captured {
+        return;
     }
 
     if let Some(terminal) = terminal.as_mut() {
@@ -914,7 +858,7 @@ async fn run_pump(
         return;
     }
     output.request_stop();
-    output.request_reader(ReadInterest::Abandon);
+    output.stop_reader();
     if let Err(error) = output.join_workers().await {
         output
             .capture_work_failed(
@@ -947,6 +891,75 @@ async fn run_pump(
                 .await
         }
     }
+}
+
+async fn finish_reader(output: &SessionOutput) -> Option<DomainError> {
+    output.request_stop();
+    let result = match &output.inner.process {
+        Some(process) => process.finish_output().await,
+        None => Ok(false),
+    };
+    if matches!(result, Ok(true)) {
+        // Winpty's final scrape closes its writer after flushing.
+        return None;
+    }
+    output.stop_reader();
+    result.err().map(|error| {
+        DomainError::internal(
+            RpcErrorCode::Internal,
+            format!("failed to finish native output: {error:#}"),
+        )
+        .with_operation("exec_capture")
+        .with_extension(
+            "phase",
+            ExtensionValue::string(ExecFailurePhase::OutputFinish.wire_value()),
+        )
+    })
+}
+
+async fn capture_chunks(
+    output: &SessionOutput,
+    receiver: &mut Receiver<CaptureResult>,
+    writer: &SessionWriter,
+    terminal: &mut Option<TerminalOutputState>,
+    sanitizer: &mut Option<TextSanitizer>,
+) -> bool {
+    let mut ready_chunks = Vec::new();
+    loop {
+        let flush_delay = terminal
+            .as_ref()
+            .and_then(TerminalOutputState::next_flush_delay);
+        let flush = async {
+            match flush_delay {
+                Some(delay) => tokio::time::sleep(delay).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = output.inner.cancel.cancelled() => return false,
+            chunk = receiver.recv() => match chunk {
+                Some(Err(error)) => { output.fail_capture(*error).await; return false; },
+                Some(Ok(chunk)) => {
+                    // Drain only data already available. Interactive output never
+                    // waits for a timer or for the batch to fill. One last reader
+                    // chunk can cross the target; the queue itself stays bounded.
+                    let (chunk, failure) = ready_capture_batch(chunk, receiver, &mut ready_chunks);
+                    let text = filter_chunk(terminal, sanitizer, writer, output, chunk).await;
+                    if !output.capture_text(text).await { return false; }
+                    if let Some(error) = failure { output.fail_capture(*error).await; return false; }
+                }
+                None => break,
+            },
+            _ = flush => {
+                if let Some(terminal) = terminal.as_mut() {
+                    let text = terminal.flush_due();
+                    if !output.capture_text(text).await { return false; }
+                }
+            }
+        }
+    }
+    true
 }
 
 fn ready_capture_batch(
@@ -1080,8 +1093,8 @@ mod tests {
             let _ = gate.await;
         });
         let (called, mut requests) = tokio::sync::mpsc::unbounded_channel();
-        let source = super::CaptureSource::new(worker, move |interest| {
-            let _ = called.send(interest);
+        let source = super::CaptureSource::new(worker, move || {
+            let _ = called.send(());
         });
         drop(sender);
         let output = start_output_pump(
@@ -1094,13 +1107,10 @@ mod tests {
             Some(source),
         );
         output.report_exit(super::SessionExit::Exited(17));
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), requests.recv())
-                .await
-                .unwrap()
-                .unwrap(),
-            super::ReadInterest::Abandon,
-        );
+        tokio::time::timeout(Duration::from_secs(2), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!output.state().finished());
         release.send(()).unwrap();
         output.join_capture().await;
@@ -1111,21 +1121,10 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn post_exit_finish_preserves_a_gated_reader_tail_through_replay_backpressure() {
-        use std::io::{Read, Write};
-        use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
+    async fn drain_deadline_stops_native_reads_while_replay_is_busy() {
         use super::super::child::SessionChild;
-        use super::super::reader::{OutputReader, ReadInterest};
 
         let root = tempfile::tempdir().unwrap();
-        let (pipe, mut writer) = os_pipe::pipe().unwrap();
-        let fd = unsafe { OwnedFd::from_raw_fd(pipe.into_raw_fd()) };
-        let (mut reader, wake) = OutputReader::from_fd(fd).unwrap();
-        let tail = "already-written-tail:".repeat(150);
-        writer.write_all(tail.as_bytes()).unwrap();
         let child = std::process::Command::new("/bin/sh")
             .args(["-c", "exit 17"])
             .spawn()
@@ -1134,76 +1133,50 @@ mod tests {
             super::super::process::SessionProcess::new(SessionChild::Pipe(Box::new(child)))
                 .unwrap();
         let (sender, receiver) = channel(1);
-        let (finished, mut finish_requests) = tokio::sync::mpsc::unbounded_channel();
-        let (release, gate) = std::sync::mpsc::channel();
-        let sent = Arc::new(AtomicUsize::new(0));
-        let progress = sent.clone();
-        let worker = super::spawn_capture_worker("gated-output-reader", move || {
-            if gate.recv().is_err() {
-                return;
-            }
-            let mut buffer = [0; 127];
-            loop {
-                let count = reader.read(&mut buffer).unwrap();
-                if count == 0 {
-                    return;
-                }
-                let text = std::str::from_utf8(&buffer[..count]).unwrap().to_owned();
-                if sender.blocking_send(Ok(text)).is_err() {
-                    return;
-                }
-                progress.fetch_add(1, Ordering::Release);
-            }
-        })
-        .unwrap();
-        let source = super::CaptureSource::new(worker, move |interest| match interest {
-            ReadInterest::Capture => {}
-            ReadInterest::Finish => {
-                wake.finish();
-                let _ = finished.send(());
-            }
-            ReadInterest::Abandon => wake.cancel(),
+        sender.send(Ok("accepted output".into())).await.unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let reader_stop = stop.clone();
+        let worker = super::spawn_capture_task(async move {
+            stop.cancelled().await;
+            drop(sender);
         });
-        let output = start_output_pump(
+        let (stopped, mut stops) = tokio::sync::mpsc::unbounded_channel();
+        let source = super::CaptureSource::new(worker, move || {
+            reader_stop.cancel();
+            let _ = stopped.send(());
+        });
+        let output = super::SessionOutput::open(
+            replay(root.path(), 1024),
+            Some(process),
+            SessionWriter::Closed,
+            Some(source),
+        );
+        let storage = output.inner.replay.lock().await;
+        let pump = tokio::spawn(super::run_pump(
             receiver,
             SessionWriter::Closed,
             None,
             None,
-            replay(root.path(), 8192),
-            Some(process),
-            Some(source),
-        );
-        // This is the actual production grace. No native read is allowed to
-        // run before it expires, and the inherited writer remains open.
-        tokio::time::timeout(Duration::from_secs(5), finish_requests.recv())
+            output.clone(),
+            true,
+        ));
+        tokio::time::timeout(Duration::from_secs(8), stops.recv())
+            .await
+            .expect("the native reader must stop even while replay is locked")
+            .unwrap();
+        assert!(!output.state().finished());
+        drop(storage);
+        tokio::time::timeout(Duration::from_secs(3), pump)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(output.exit_status(), Some(super::SessionExit::Exited(17)));
-        assert!(!output.state().finished());
-        let storage = output.inner.replay.lock().await;
-        release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while sent.load(Ordering::Acquire) < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(
-            !output.state().finished(),
-            "backpressured tail cannot publish terminal"
-        );
-        drop(storage);
-        assert!(output.wait_finished(Duration::from_secs(3)).await);
-        output.join_capture().await;
         let state = output.state();
-        assert_eq!(state.total_bytes, tail.len() as u64);
-        assert_eq!(state.terminal.unwrap().final_offset, tail.len() as u64);
-        assert!(output.capture_error().is_none());
-        assert_eq!(output.read(0, 8192).await.unwrap().text, tail);
-        drop(writer);
-        output.cleanup().await.unwrap();
+        assert_eq!(state.exit_code(), Some(17));
+        assert_eq!(
+            state.terminal.unwrap().final_offset,
+            "accepted output".len() as u64
+        );
+        assert_eq!(output.read(0, 1024).await.unwrap().text, "accepted output");
     }
 
     #[tokio::test]

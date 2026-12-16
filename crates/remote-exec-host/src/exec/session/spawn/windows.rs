@@ -93,12 +93,6 @@ where
                 let (chunk, eof) = match reader.read(&mut buffer).await {
                     Ok(0) => (decoder.finish(), true),
                     Ok(count) => (decoder.push(&buffer[..count]), false),
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::Interrupted
-                            && reader.is_cancelled() =>
-                    {
-                        (decoder.finish(), true)
-                    }
                     Err(error) => return Err(error),
                 };
                 if let Some(chunk) = chunk {

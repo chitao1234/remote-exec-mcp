@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <exception>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -81,13 +80,8 @@ public:
         operation_.hEvent = ready_.get();
     }
     void cancel() {
-        interest_.store(Interest::Abandon);
+        stopped_.store(true);
         SetEvent(cancelled_.get());
-    }
-    void request_finish() {
-        auto expected = Interest::Capture;
-        if (interest_.compare_exchange_strong(expected, Interest::Finish))
-            SetEvent(cancelled_.get());
     }
     void finish(HANDLE pipe) {
         cancel();
@@ -103,8 +97,7 @@ public:
             );
         }
     }
-    bool cancelled() const { return interest_.load() == Interest::Abandon; }
-    bool finishing() const { return interest_.load() == Interest::Finish; }
+    bool cancelled() const { return stopped_.load(); }
     HANDLE cancellation_event() const { return cancelled_.get(); }
 #ifdef REMOTE_EXEC_CPP_TESTING
     HANDLE completion_event_for_test() const { return ready_.get(); }
@@ -119,52 +112,11 @@ public:
         for (;;) {
             if (cancelled())
                 return finish_cancel(pipe);
-            if (failure_)
-                std::rethrow_exception(failure_);
-            if (interest_.load() == Interest::Finish && !tail_selected_) {
-                // This thread owns the original I/O and buffer. Settle it before
-                // taking the one finite snapshot; completion bytes aren't in it.
-                if (!ResetEvent(cancelled_.get()))
-                    throw std::runtime_error(last_error_message("ResetEvent(exec output finish)"));
-                if (cancelled())
-                    return finish_cancel(pipe);
-                auto completed = finish_cancel(pipe);
-                try {
-                    select_tail(pipe);
-                } catch (...) {
-                    if (completed.empty())
-                        throw;
-                    // The completed read already removed these bytes from the
-                    // pipe. Deliver them before reporting the snapshot failure.
-                    failure_ = std::current_exception();
-                    return completed;
-                }
-                if (!completed.empty()) {
-                    *eof = tail_remaining_ == 0U;
-                    return completed;
-                }
-            }
-            if (tail_selected_ && tail_remaining_ == 0U) {
-                *eof = true;
-                return {};
-            }
             if (!pending_) {
-                DWORD limit = sizeof(buffer_);
-                if (tail_selected_) {
-                    // Older NPFS can report the original queued write size
-                    // after a partial read. The selected count caps work; it
-                    // does not authorize waiting for bytes which are gone.
-                    tail_remaining_ = std::min(tail_remaining_, available_bytes(pipe));
-                    if (!tail_remaining_) {
-                        *eof = true;
-                        return {};
-                    }
-                    limit = std::min<DWORD>(limit, tail_remaining_);
-                }
                 if (!ResetEvent(ready_.get()))
                     throw std::runtime_error(last_error_message("ResetEvent(exec output ready)"));
                 DWORD received = 0U;
-                if (ReadFile(pipe, buffer_, limit, &received, &operation_))
+                if (ReadFile(pipe, buffer_, sizeof(buffer_), &received, &operation_))
                     return collected(received, eof);
                 const DWORD error = GetLastError();
                 if (closed_pipe(error)) {
@@ -176,20 +128,6 @@ public:
                         error_message_from_code("ReadFile(exec output)", error)
                     );
                 pending_ = true;
-                if (tail_selected_) {
-                    // A final read may race native availability. Settle it
-                    // without waiting for a future writer, preserving a read
-                    // which has already completed.
-                    const auto completed = finish_cancel(pipe);
-                    if (completed.empty()) {
-                        tail_remaining_ = 0U;
-                        *eof = true;
-                        return {};
-                    }
-                    tail_remaining_ -= static_cast<DWORD>(completed.size());
-                    *eof = tail_remaining_ == 0U;
-                    return completed;
-                }
             }
             HANDLE events[] = {cancelled_.get(), ready_.get()};
             const DWORD ready = WaitForMultipleObjects(2U, events, FALSE, timeout);
@@ -228,23 +166,15 @@ public:
         }
     }
 
-    // Win9x has synchronous anonymous pipes. Peek bounds each read without
-    // allocating the whole available tail or waiting for future descendant data.
+    // Win9x has synchronous anonymous pipes. Peek bounds each individual read
+    // to the bytes it can consume without blocking.
     std::string read_available(HANDLE pipe, bool* eof) {
         *eof = false;
         if (cancelled())
             return {};
-        if (interest_.load() == Interest::Finish && !tail_selected_)
-            select_tail(pipe);
-        DWORD available = available_bytes(pipe, eof);
-        if (tail_selected_) {
-            tail_remaining_ = std::min(tail_remaining_, available);
-            available = tail_remaining_;
-        }
-        if (!available) {
-            *eof = *eof || tail_selected_;
+        const DWORD available = available_bytes(pipe, eof);
+        if (!available)
             return {};
-        }
         DWORD received = 0U;
         if (!ReadFile(
                 pipe,
@@ -264,8 +194,6 @@ public:
     }
 
 private:
-    enum class Interest { Capture, Finish, Abandon };
-
     static DWORD available_bytes(HANDLE pipe, bool* eof = nullptr) {
         DWORD available = 0U;
         if (!PeekNamedPipe(pipe, nullptr, 0U, nullptr, &available, nullptr)) {
@@ -279,14 +207,8 @@ private:
         }
         return available;
     }
-    void select_tail(HANDLE pipe) {
-        tail_remaining_ = available_bytes(pipe);
-        tail_selected_ = true;
-    }
     std::string collected(DWORD received, bool* eof) {
-        if (tail_selected_)
-            tail_remaining_ -= received;
-        *eof = received == 0U || (tail_selected_ && tail_remaining_ == 0U);
+        *eof = received == 0U;
         return std::string(buffer_, received);
     }
 
@@ -334,12 +256,7 @@ private:
     OVERLAPPED operation_{};
     char buffer_[16384];
     bool pending_ = false;
-    std::atomic<Interest> interest_{Interest::Capture};
-    // Reader-owned raw-byte cutoff. Neither later writes nor finish requests
-    // increase it; abandonment remains independently observable during drain.
-    bool tail_selected_ = false;
-    DWORD tail_remaining_ = 0U;
-    std::exception_ptr failure_;
+    std::atomic<bool> stopped_{false};
 };
 
 } // namespace remote_exec_win32

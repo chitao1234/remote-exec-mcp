@@ -89,10 +89,15 @@ void ExecService::drain_native_output(const std::shared_ptr<ExecSession>& sessio
     (void)session;
 }
 
-void ExecService::finish_native_output(
-    const std::shared_ptr<ExecSession>& session,
-    const std::shared_ptr<ExecCleanupWork>& work
-) {
+void ExecService::finish_output(const std::shared_ptr<ExecSession>& session) {
+    if (session->output_finish || session->output_finished || session->output->discarded())
+        return;
+    if (!session->process->has_output_agent()) {
+        session->process->cancel_output();
+        return;
+    }
+    const auto work = std::make_shared<ExecCleanupWork>();
+    session->output_finish = work;
     // The backend's agent/control RPC can block. The existing reader continues
     // accepting its final output while this owned finish work runs.
     work->worker = std::thread([this, session, work]() {

@@ -1,9 +1,8 @@
 #include "exec_session_internal.h"
 
 #include <algorithm>
+#include <exception>
 
-#include "core/exception_message.h"
-#include "core/logging.h"
 #include "rpc/exec_request_utils.h"
 
 void ExecService::attach_output(const std::shared_ptr<ExecSession>& session) {
@@ -11,7 +10,7 @@ void ExecService::attach_output(const std::shared_ptr<ExecSession>& session) {
 }
 
 void ExecService::update_output_interest(const std::shared_ptr<ExecSession>& session) {
-    if (session->output_fd < 0 || session->output->discarded() || session->output_finish)
+    if (session->output_fd < 0 || session->output->discarded())
         return;
     int events = (session->output_finished || session->capture) ? 0 : IO_READ;
     if (!session->controls.empty() && !session->close && !session->process_exit
@@ -42,7 +41,7 @@ void ExecService::drain_native_output(const std::shared_ptr<ExecSession>& sessio
     if (!session->output_finished && !session->capture) {
         const auto batch = std::make_shared<ExecCaptureBatch>();
         try {
-            if (session->capture_failure)
+            if (session->output_fd < 0 || session->capture_failure)
                 batch->eof = true;
             else
                 batch->bytes =
@@ -56,33 +55,17 @@ void ExecService::drain_native_output(const std::shared_ptr<ExecSession>& sessio
         if (!batch->bytes.empty() || batch->eof) {
             session->capture = batch;
             capture_output(session);
-        } else if (session->output_finish) {
-            // A consumed raw batch can filter to no text. Continue the finite
-            // tail on the owner loop without depending on a new fd event.
-            session->loop->post([this, session]() { drain_session(session); });
         }
     }
     update_output_interest(session);
 }
 
-void ExecService::finish_native_output(
-    const std::shared_ptr<ExecSession>& session,
-    const std::shared_ptr<ExecCleanupWork>& work
-) {
-    work->phase = ExecCleanupWork::Phase::Complete;
-    // The same owner snapshots raw availability once, including when an older
-    // capture batch is still waiting for replay. Commits schedule further
-    // bounded reads until the backend reports the selected tail is complete.
+void ExecService::finish_output(const std::shared_ptr<ExecSession>& session) {
+    if (session->output_finished || session->output->discarded())
+        return;
     detach_output(session);
-    try {
-        session->process->finish_output();
-    } catch (...) {
-        record_capture_failure(
-            session,
-            remote_exec::contract::ExecFailurePhase::OutputFinish,
-            exception_message(std::current_exception())
-        );
-    }
+    session->process->close_io();
+    session->output_fd = -1;
     drain_session(session);
 }
 
