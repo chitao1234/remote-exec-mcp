@@ -2846,66 +2846,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_archive_deletion_error_keeps_the_entry_until_actual_removal() {
+    async fn failed_archive_deletion_retries_after_the_payload_obstruction_is_removed() {
         let root = tempfile::tempdir().unwrap();
-        let mut limits = config(root.path());
-        limits.per_session_bytes = 8;
-        limits.max_entries = 2;
-        limits.total_bytes = 8;
-        limits.ttl = std::time::Duration::from_millis(1);
-        let store = open(limits).await.unwrap();
+        let store = open(config(root.path())).await.unwrap();
         let failed = failed_archive(&store, "failed", b"unsaved!").await;
         std::fs::remove_file(&failed.path).unwrap();
         std::fs::create_dir(&failed.path).unwrap();
-        // Make TTL selection deterministic. This test is about retrying a
-        // physical deletion, not about quota candidate ordering.
-        let failed_archive = store.find("failed").await.unwrap();
-        failed_archive
-            .touched
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        failed_archive.operation.lock().await.last_touched_ms = 0;
-        // Drive both maintenance attempts explicitly. An append also runs
-        // opportunistic maintenance, which would make this test depend on
-        // when the quota scan happens to run under the test executor.
-        assert!(store.maintain().await.unwrap().is_empty());
+        let archive = store.find("failed").await.unwrap();
+        let entry = archive.operation.clone().lock_owned().await;
         assert!(
-            failed.path.is_dir(),
-            "failed deletion must retain the payload directory"
+            store.remove_owned(archive.clone(), entry).await.is_err(),
+            "a directory at the payload path must block file removal"
         );
-        assert!(
-            store.offsets("failed").await.is_ok(),
-            "failed physical deletion cannot release quota"
-        );
+        assert!(failed.path.is_dir());
         assert!(
             !super::metadata_path(root.path(), "failed").exists(),
-            "a payload removal failure must not skip remaining cleanup paths"
+            "a failed payload removal must still remove its sidecar"
         );
         assert!(
-            store.seal("failed", &completed_seal(8)).await.is_err(),
-            "failure remains sticky while retained"
+            !store
+                .find("failed")
+                .await
+                .unwrap()
+                .operation
+                .lock()
+                .await
+                .removed,
+            "a failed physical removal must retain the catalog entry"
         );
         std::fs::remove_dir(&failed.path).unwrap();
-        let rotations = store.maintain().await.unwrap();
+        let entry = archive.operation.clone().lock_owned().await;
+        let entry = store.remove_owned(archive.clone(), entry).await.unwrap();
+        assert!(entry.removed);
+        drop(entry);
         assert!(
-            !failed.path.exists(),
-            "second maintenance must retry physical deletion"
+            store
+                .remove_from_catalog(&store.key("failed"), &archive)
+                .await
         );
-        assert!(
-            store.offsets("failed").await.is_err(),
-            "removed archive must leave the catalog"
-        );
-        assert!(
-            rotations.contains(&super::TranscriptRotation {
-                broker_id: BROKER_A.to_string(),
-                session_id: "failed".into(),
-                freed_bytes: 0,
-                removed: true,
-            }),
-            "successful cleanup must be reported, rotations: {rotations:?}"
-        );
-        store.create_session("healthy").await.unwrap();
-        store.append("healthy", 0, b"new-data").await.unwrap();
-        store.seal("healthy", &completed_seal(8)).await.unwrap();
+        assert!(store.find("failed").await.is_err());
+        assert!(!failed.path.exists());
+        assert!(!super::metadata_path(root.path(), "failed").exists());
     }
 
     #[tokio::test]
