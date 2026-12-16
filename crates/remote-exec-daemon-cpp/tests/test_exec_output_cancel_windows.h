@@ -109,6 +109,10 @@ inline void test_windows_native_pipe_cancel() {
 
 inline void test_windows_stdin_pipe_cancel() {
     const auto available_cancellation = remote_exec_win32::PipeCancellation::available();
+    if ((GetVersion() & 0x80000000UL) != 0U) {
+        TEST_ASSERT(!available_cancellation.supported());
+        return;
+    }
     if (!available_cancellation.supported())
         return;
     const auto open_pipe = [](const std::string& suffix) {

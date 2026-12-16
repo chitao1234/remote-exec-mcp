@@ -35,6 +35,10 @@ struct PipeCancellation {
 
     static PipeCancellation available() {
         PipeCancellation result;
+        // Win9x uses the synchronous anonymous-pipe fallback. Treat any
+        // cancellation exports there as unavailable to the NT pipe backend.
+        if ((GetVersion() & 0x80000000UL) != 0U)
+            return result;
         const HMODULE kernel = GetModuleHandleA("kernel32.dll");
         if (kernel)
             result.cancel_io = proc_address_as<CancelIoFn>(GetProcAddress(kernel, "CancelIo"));
