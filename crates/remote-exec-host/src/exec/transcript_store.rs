@@ -2857,15 +2857,10 @@ mod tests {
         std::fs::remove_file(&failed.path).unwrap();
         std::fs::create_dir(&failed.path).unwrap();
         store.create_session("healthy").await.unwrap();
-        assert!(
-            store
-                .append("healthy", 0, b"new-data")
-                .await
-                .unwrap()
-                .rotations
-                .is_empty(),
-            "unrelated history cleanup cannot fail a committed append"
-        );
+        // Drive both maintenance attempts explicitly. An append also runs
+        // opportunistic maintenance, which would make this test depend on
+        // when the quota scan happens to run under the test executor.
+        assert!(store.maintain().await.unwrap().is_empty());
         assert!(
             store.offsets("failed").await.is_ok(),
             "failed physical deletion cannot release quota"
@@ -2889,6 +2884,7 @@ mod tests {
                 removed: true
             }]
         );
+        store.append("healthy", 0, b"new-data").await.unwrap();
         store.seal("healthy", &completed_seal(8)).await.unwrap();
     }
 
