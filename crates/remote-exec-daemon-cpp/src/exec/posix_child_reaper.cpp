@@ -170,11 +170,12 @@ private:
             if (child->result)
                 return -1;
             auto* stop = child->stop.get();
+            int signal_error = 0;
+            const char* signal_operation = nullptr;
             if (stop && stop->phase == StopWork::Phase::Requested) {
-                if (signal_owned_group(child->pid, SIGTERM) != 0 && errno != ESRCH) {
-                    stop->failure = errno_error::operation_failed("killpg(SIGTERM)", errno);
-                    stop->phase = StopWork::Phase::Failed;
-                    child->changed.notify_all();
+                if (signal_owned_group(child->pid, SIGTERM) != 0) {
+                    signal_error = errno;
+                    signal_operation = "killpg(SIGTERM)";
                 } else {
                     stop->deadline = platform::monotonic_ms() + TERMINATE_GRACE_MS;
                     stop->phase = StopWork::Phase::Grace;
@@ -186,10 +187,9 @@ private:
                     return static_cast<int>(stop->deadline - now);
                 // The root has not been reaped during this accepted stop. Its
                 // PID/PGID cannot be reused before the last group signal.
-                if (signal_owned_group(child->pid, SIGKILL) != 0 && errno != ESRCH) {
-                    stop->failure = errno_error::operation_failed("killpg(SIGKILL)", errno);
-                    stop->phase = StopWork::Phase::Failed;
-                    child->changed.notify_all();
+                if (signal_owned_group(child->pid, SIGKILL) != 0) {
+                    signal_error = errno;
+                    signal_operation = "killpg(SIGKILL)";
                 } else
                     stop->phase = StopWork::Phase::WaitingExit;
             }
@@ -217,6 +217,12 @@ private:
                     delivery->observers.swap(child->observers);
                     child->delivery = delivery;
                 }
+                child->changed.notify_all();
+            } else if (signal_operation) {
+                // Darwin can reject a signal to a group whose leader is
+                // already a zombie. Give the actual wait result priority.
+                stop->failure = errno_error::operation_failed(signal_operation, signal_error);
+                stop->phase = StopWork::Phase::Failed;
                 child->changed.notify_all();
             }
         }

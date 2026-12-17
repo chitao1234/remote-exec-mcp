@@ -1250,15 +1250,11 @@ void ExecService::cleanup_process(const std::shared_ptr<ExecSession>& session) {
                 REMOTE_EXEC_CPP_LOG(
                     LOG_WARN,
                     "exec_cleanup",
-                    "session=" + session->id + " process may still be running: " + reason
+                    "session=" + session->id + " process cleanup failed: " + reason
                 );
-                if (!session->process_exit) {
-                    join_exit_waiter(session);
-                    ProcessExitResult unknown;
-                    unknown.failure = reason;
-                    process_exited(session, unknown);
-                }
             }
+            // Stop work owns signalling. The exit observer still owns the
+            // exit result, even when signalling failed and the child lives on.
             drain_session(session);
         });
     });
@@ -1394,23 +1390,31 @@ void ExecService::process_exited(
     drain_session(session);
 }
 void ExecService::maybe_complete(const std::shared_ptr<ExecSession>& session) {
-    if (!session->process_exit || session->capture || session->finalizing
-        || !session->controls.empty() || session->reader
-        || (session->cleanup && session->cleanup->phase != ExecCleanupWork::Phase::Complete)
+    const bool stopping =
+        session->cleanup && session->cleanup->phase != ExecCleanupWork::Phase::Complete;
+    const bool stop_failed = session->cleanup && !stopping && session->cleanup->failure;
+    const bool terminal = session->output->terminal_published();
+    if (stop_failed && session->retiring.load() && !terminal && !session->output->discarded()) {
+        // Capacity eviction may try to preserve output while the process stops.
+        // If signalling fails, discard capture so the slot can be released.
+        begin_retirement(session).policy = ExecRetirementWork::Policy::Abandon;
+        abandon_output(session);
+    }
+    if (session->capture || session->finalizing || !session->controls.empty() || session->reader
+        || stopping
         || (session->output_finish
             && session->output_finish->phase != ExecCleanupWork::Phase::Complete))
         return;
 
-    const bool terminal = session->output->terminal_published();
     if (session->retirement
         && (terminal || session->retirement->policy == ExecRetirementWork::Policy::Abandon)) {
-        // Abandon waits for physical cleanup, including the reader, without
-        // expecting EOF from a descendant that still holds the output pipe.
-        if (terminal || session->cleanup)
+        // Join the reader and stop attempt. The POSIX reaper retains waitpid
+        // ownership if the process survives abandonment.
+        if (terminal || (session->cleanup && (session->process_exit || stop_failed)))
             retire_session(session);
         return;
     }
-    if (terminal || !session->output_finished)
+    if (terminal || !session->process_exit || !session->output_finished)
         return;
 
     session->drain_timer.cancel();
@@ -1646,12 +1650,6 @@ void ExecService::retire_session(const std::shared_ptr<ExecSession>& session) {
                     "session=" + session->id + ": " + reason
                 );
                 result = catalog_error(remote_exec::contract::RpcErrorCode::Internal, reason);
-            } else if (session->cleanup && session->cleanup->failure) {
-                result = catalog_error(
-                    remote_exec::contract::RpcErrorCode::Internal,
-                    "exec process may still be running: "
-                        + exception_message(session->cleanup->failure)
-                );
             }
             if (result.has_error) {
                 result.error.operation.has = true;
