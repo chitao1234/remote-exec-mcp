@@ -547,13 +547,10 @@ impl SessionStore {
     pub(crate) async fn complete_retirement(&self, victim: RetirementWork) {
         let id = victim.receipt.session_id();
         let output = &victim.source.output;
-        let stop_failure = output.stop_process().await.err();
-        if let Some(error) = &stop_failure {
+        if let Err(error) = output.stop_process().await {
             tracing::warn!(session_id = id, error = %format_args!("{error:#}"), "exec process may still be running");
-        }
-        if stop_failure.is_some() || matches!(victim.mode, RetirementMode::Abandon) {
             output.cancel_capture();
-        } else {
+        } else if matches!(victim.mode, RetirementMode::PreserveOutput) {
             let mut changes = output.subscribe();
             while !output.state().finished() {
                 tokio::select! {
@@ -575,24 +572,14 @@ impl SessionStore {
         if let Some(error) = &deletion_failure {
             tracing::warn!(session_id = id, %error, "exec replay cleanup failed");
         }
-        let failure = deletion_failure
-            .map(|error| {
-                remote_exec_proto::system_error::with_io(
-                    HostRpcError::internal(RpcErrorCode::Internal, error.to_string())
-                        .with_operation("exec_cleanup"),
-                    None,
-                    &error,
-                )
-            })
-            .or_else(|| {
-                stop_failure.map(|error| {
-                    HostRpcError::internal(
-                        RpcErrorCode::Internal,
-                        format!("exec process may still be running: {error:#}"),
-                    )
-                    .with_operation("exec_cleanup")
-                })
-            });
+        let failure = deletion_failure.map(|error| {
+            remote_exec_proto::system_error::with_io(
+                HostRpcError::internal(RpcErrorCode::Internal, error.to_string())
+                    .with_operation("exec_cleanup"),
+                None,
+                &error,
+            )
+        });
 
         let mut table = self.table();
         if table

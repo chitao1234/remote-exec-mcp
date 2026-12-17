@@ -370,6 +370,15 @@ impl SessionOutput {
         }
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn fail_stop_for_testing(&self) {
+        let previous = self
+            .inner
+            .stop
+            .send_replace(StopState::Finished(Err("injected signal failure".into())));
+        assert!(matches!(previous, StopState::Idle));
+    }
+
     fn stop_reader(&self) {
         if let Some(control) = &self.inner.reader_control {
             control();

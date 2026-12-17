@@ -89,7 +89,13 @@ impl SessionProcess {
                     panic_message(panic.as_ref())
                 ))),
             };
-            process.exit.send_replace(Some(result.clone()));
+            process.exit.send_if_modified(|exit| {
+                if exit.is_some() {
+                    return false;
+                }
+                *exit = Some(result.clone());
+                true
+            });
             output.send_replace(Some(result));
         })
     }
@@ -168,6 +174,56 @@ mod tests {
     use crate::exec::session::output_pump::SessionExit;
     use std::process::Command;
     use std::time::Duration;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn stopping_an_exited_group_preserves_the_wait_status() {
+        use nix::libc;
+        use std::os::unix::process::CommandExt;
+
+        let root = Command::new("/bin/sh")
+            .args(["-c", "exit 17"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = root.id();
+        let process = SessionProcess::new(SessionChild::Pipe(Box::new(root))).unwrap();
+        tokio::task::spawn_blocking(move || {
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+            // Leave the root waitable so stop must signal before the observer reaps it.
+            loop {
+                let result = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pid,
+                        info.as_mut_ptr(),
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                if result == 0 {
+                    break;
+                }
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EINTR)
+                );
+            }
+        })
+        .await
+        .unwrap();
+
+        process.stop().await.unwrap();
+        let (exit, mut observed) = watch::channel(None);
+        let mut waiter = process.observe(exit);
+        tokio::time::timeout(Duration::from_secs(2), waiter.join())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            observed.borrow_and_update().as_ref(),
+            Some(&Ok(SessionExit::Exited(17)))
+        );
+    }
 
     #[tokio::test]
     async fn fast_root_exit_is_recorded_once_without_reaping_unrelated_children() {

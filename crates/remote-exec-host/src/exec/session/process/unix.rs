@@ -40,7 +40,6 @@ impl SessionProcess {
     }
 
     pub(super) async fn wait_native(&self) -> ExitResult {
-        use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
         let mut changes = self
             .native
             .changes
@@ -48,38 +47,51 @@ impl SessionProcess {
             .unwrap_or_else(|p| p.into_inner())
             .take()
             .expect("one native exit observer");
+        let mut exit = self.subscribe();
         loop {
             {
                 let _gate = self.gate.lock().await;
-                let result = match waitpid(self.native.pid, Some(WaitPidFlag::WNOHANG)) {
-                    Ok(WaitStatus::Exited(_, code)) => Some(Ok(SessionExit::Exited(code))),
-                    Ok(WaitStatus::Signaled(_, signal, _)) => {
-                        Some(Ok(SessionExit::Signaled(signal as i32)))
-                    }
-                    Ok(WaitStatus::StillAlive) => None,
-                    Err(nix::errno::Errno::EINTR) => continue,
-                    Err(error) => {
-                        let io_error = std::io::Error::from_raw_os_error(error as i32);
-                        Some(Err(super::wait_io_error(
-                            format!("waitpid for exec pid {} failed", self.native.pid.as_raw()),
-                            io_error,
-                        )))
-                    }
-                    Ok(_) => None,
-                };
-                if let Some(result) = result {
-                    // Publication and removal of signal rights share the gate.
-                    self.exit.send_replace(Some(result.clone()));
+                if let Some(result) = self.result().or_else(|| self.poll_native_exit()) {
                     return result;
                 }
             }
-            if changes.recv().await.is_none() {
-                return Err(wait_error(format!(
-                    "SIGCHLD stream ended while waiting for exec pid {}",
-                    self.native.pid.as_raw()
-                )));
+            tokio::select! {
+                _ = exit.changed() => {}
+                signal = changes.recv() => {
+                    if signal.is_none() {
+                        return Err(wait_error(format!(
+                            "SIGCHLD stream ended while waiting for exec pid {}",
+                            self.native.pid.as_raw()
+                        )));
+                    }
+                }
             }
         }
+    }
+
+    // The caller holds the gate and has checked for an existing exit result.
+    fn poll_native_exit(&self) -> Option<ExitResult> {
+        use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+        let result = loop {
+            match waitpid(self.native.pid, Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::Exited(_, code)) => break Ok(SessionExit::Exited(code)),
+                Ok(WaitStatus::Signaled(_, signal, _)) => {
+                    break Ok(SessionExit::Signaled(signal as i32));
+                }
+                Ok(_) => return None,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(error) => {
+                    let io_error = std::io::Error::from_raw_os_error(error as i32);
+                    break Err(super::wait_io_error(
+                        format!("waitpid for exec pid {} failed", self.native.pid.as_raw()),
+                        io_error,
+                    ));
+                }
+            }
+        };
+        // Publish while we still hold the gate that protects signal rights.
+        self.exit.send_replace(Some(result.clone()));
+        Some(result)
     }
 
     // The caller holds the same gate as waitpid, retaining signal rights.
@@ -96,28 +108,31 @@ impl SessionProcess {
     }
 
     pub(super) async fn stop_native(&self) -> anyhow::Result<()> {
-        use nix::sys::signal::{Signal, killpg};
-        match killpg(self.native.pid, Signal::SIGTERM) {
+        use nix::sys::signal::{Signal, kill, killpg};
+        let signal_group = |signal| match killpg(self.native.pid, signal) {
+            // The gate keeps the root PID owned even when its group is gone.
+            Err(nix::errno::Errno::ESRCH) => kill(self.native.pid, signal),
+            result => result,
+        };
+        let (signal, error) = match signal_group(Signal::SIGTERM) {
             Ok(()) => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                if let Err(error) = killpg(self.native.pid, Signal::SIGKILL) {
-                    if !matches!(error, nix::errno::Errno::ESRCH | nix::errno::Errno::EPERM) {
-                        return Err(anyhow::Error::new(error).context(format!(
-                            "killpg(SIGKILL) for exec pid {}",
-                            self.native.pid.as_raw()
-                        )));
-                    }
+                match signal_group(Signal::SIGKILL) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => (Signal::SIGKILL, error),
                 }
             }
-            Err(nix::errno::Errno::ESRCH) => {}
-            Err(error) => {
-                return Err(anyhow::Error::new(error).context(format!(
-                    "killpg(SIGTERM) for exec pid {}",
-                    self.native.pid.as_raw()
-                )));
-            }
+            Err(error) => (Signal::SIGTERM, error),
+        };
+        // Darwin can return EPERM for a group whose leader is already a
+        // zombie. Reconcile signal failures with the real wait status.
+        if matches!(self.poll_native_exit(), Some(Ok(_))) {
+            return Ok(());
         }
-        Ok(())
+        Err(anyhow::Error::new(error).context(format!(
+            "sending {signal} to exec process group for pid {}",
+            self.native.pid.as_raw()
+        )))
     }
 }
 

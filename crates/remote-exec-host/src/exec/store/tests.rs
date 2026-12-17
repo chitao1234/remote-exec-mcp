@@ -99,6 +99,64 @@ async fn replay_cleanup_failure_is_shared_and_releases_the_real_source_slot() {
     std::fs::remove_file(&saved).unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_failure_still_releases_the_source_and_its_slot() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+
+    for capacity_eviction in [false, true] {
+        let store = SessionStore::new(1);
+        let session = spawn_pipe_session("printf '%s\\n' \"$$\"; exec sleep 10");
+        let output = session.output_handle();
+        let replay = output.replay_path().unwrap().to_path_buf();
+        store.insert_for_test("stop-fault".into(), session).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut changes = output.subscribe();
+            while changes.borrow_and_update().total_bytes == 0 {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let text = output.read(0, 64).await.unwrap().text;
+        let pid = text.trim().parse::<i32>().unwrap();
+        assert!(pid > 1);
+        output.fail_stop_for_testing();
+
+        let (receipt, work) = if capacity_eviction {
+            store.claim_capacity_retirement("test").await.unwrap()
+        } else {
+            store
+                .claim_release("stop-fault", None, None)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            store.complete_retirement(work.unwrap()),
+        )
+        .await
+        .expect("retirement must release capture even if the process survives");
+
+        receipt.wait().await.unwrap();
+        assert!(output.state().terminal.is_none());
+        assert!(store.output("stop-fault").await.is_none());
+        assert!(!replay.exists());
+        assert!(store.reserve_slot("test").await.is_ok());
+
+        kill(Pid::from_raw(pid), Signal::SIGTERM).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while output.exit_status().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the exit observer must still reap the process");
+    }
+}
+
 #[tokio::test]
 async fn creation_interest_excludes_a_provisional_source_from_capacity() {
     let store = SessionStore::new(1);
