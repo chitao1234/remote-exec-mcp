@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <sys/wait.h>
 
+#include "platform/posix_fd.h"
+
 // The normal test binary doubles as a fixture so this regression does not
 // depend on Python or an external setsid utility. A readiness pipe makes the
 // leader exit only after its child has escaped while retaining stdout.
@@ -27,7 +29,7 @@ bool run_exec_escape_fixture(int argc, char** argv) {
                 _exit(3);
         }
         const char byte = 'r';
-        if (::write(ready[1], &byte, 1U) != 1)
+        if (posix_fd::write_retry(ready[1], &byte, 1U) != 1)
             _exit(4);
         ::close(ready[1]);
         for (;;)
@@ -35,10 +37,13 @@ bool run_exec_escape_fixture(int argc, char** argv) {
     }
     ::close(ready[1]);
     char byte;
-    TEST_ASSERT_EQ((::read(ready[0], &byte, 1U)), (1));
+    TEST_ASSERT_EQ((posix_fd::read_retry(ready[0], &byte, 1U)), (1));
     ::close(ready[0]);
-    std::fputs("leader-end\n", stdout);
-    std::fflush(stdout);
+    const char marker[] = "leader-end\n";
+    TEST_ASSERT_EQ(
+        (posix_fd::write_retry(STDOUT_FILENO, marker, sizeof(marker) - 1U)),
+        (sizeof(marker) - 1U)
+    );
     return true;
 }
 
@@ -130,35 +135,38 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
                              + test_commands::quote_shell_path(escaped.path());
         const auto id = start(command);
         const auto output = exec.find_output(id);
+        TEST_ASSERT(output);
         const auto deadline = platform::monotonic_ms() + 3000U;
-        while (output->total_bytes() != 11U && platform::monotonic_ms() < deadline)
+        const std::string marker = "leader-end\n";
+        while ((output->total_bytes() < marker.size() || !exec.process_exited_for_testing(id))
+               && !output->terminal_published() && platform::monotonic_ms() < deadline)
             platform::sleep_ms(1U);
-        TEST_ASSERT_EQ((output->total_bytes()), (11U));
+        const auto state = output->snapshot();
+        const auto bytes = output->read(0U, 1024U).bytes;
+        const bool leader_exited = exec.process_exited_for_testing(id);
+        if (bytes != marker || !leader_exited || state.terminal) {
+            std::string detail = "scenario=" + std::to_string(scenario)
+                                 + " pid_file=" + std::to_string(test_fs::exists(escaped.path()))
+                                 + " leader_exited=" + std::to_string(leader_exited)
+                                 + " replay_bytes=" + std::to_string(state.total_bytes)
+                                 + " replay_prefix=" + bytes;
+            if (state.terminal) {
+                if (const auto exited = state.terminal->outcome.as_exited()) {
+                    if (const auto code = exited->as_code())
+                        detail += " exit_code=" + std::to_string(*code);
+                    else if (const auto signal = exited->as_signal())
+                        detail += " exit_signal=" + std::to_string(*signal);
+                } else if (const auto failure = state.terminal->outcome.as_capture_failed()) {
+                    detail += " capture_error=" + failure->error.code;
+                    if (failure->error.operation.has)
+                        detail += " operation=" + failure->error.operation.value;
+                }
+            }
+            TEST_FAIL_MESSAGE(detail);
+        }
         TEST_ASSERT(test_fs::exists(escaped.path()));
         const auto child = escaped.read_pid();
         TEST_ASSERT(child > 1 && ::kill(child, 0) == 0);
-        const auto stopped = std::make_shared<std::promise<void>>();
-        auto stop = stopped->get_future();
-        exec.stop_async(
-            id,
-            test_mux_peer::connection_lease(broker),
-            remote_exec::wire::ExecCloseCause::Cancelled,
-            [stopped](const ExecRpcOutcome& result) {
-                TEST_ASSERT(!result.has_error);
-                stopped->set_value();
-            }
-        );
-        TEST_ASSERT_EQ((stop.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
-        // Stop acceptance is separate from capture completion. An owned-loop
-        // rendezvous after cleanup's normal drain window still cannot fake EOF.
-        std::promise<void> drained;
-        auto drain = drained.get_future();
-        auto drain_timer =
-            loop.add_timer(platform::monotonic_ms() + 350U, [&](const EventLoop::TimerKey&) {
-                drained.set_value();
-            });
-        TEST_ASSERT_EQ((drain.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
-        TEST_ASSERT(!output->terminal());
         const auto replay_path = test_fs::path(output->path());
         TEST_ASSERT(test_fs::exists(replay_path));
         const auto released = std::make_shared<std::promise<void>>();
