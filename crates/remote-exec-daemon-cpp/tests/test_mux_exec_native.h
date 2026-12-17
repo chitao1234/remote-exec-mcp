@@ -14,6 +14,7 @@
 #include "test_mux_peer.h"
 
 #ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
+#include "platform/scoped_file.h"
 #include "test_exec_background_windows.h"
 #endif
 
@@ -219,20 +220,24 @@ inline void test_exec_native_lifecycle_over_mux() {
                 );
                 const auto pid_file = root / name;
                 const auto ready_deadline = platform::monotonic_ms() + 2000U;
-                while (!test_fs::exists(pid_file) && platform::monotonic_ms() < ready_deadline)
+                // A rename can make the file visible before its handle stops blocking fopen.
+                ScopedFile pids(test_fs::open_file(pid_file, "rb"));
+                while (!pids.valid() && platform::monotonic_ms() < ready_deadline) {
                     platform::sleep_ms(1U);
-                if (!test_fs::exists(pid_file)) {
+                    pids.reset(test_fs::open_file(pid_file, "rb"));
+                }
+                if (!pids.valid()) {
                     const auto failed =
                         collect_exec(client, peer.get(), background.daemon_session_id);
                     TEST_FAIL_MESSAGE(
                         "background variant " + std::to_string(variant)
-                        + " did not publish its PID file; exit=" + std::to_string(failed.exit_code)
-                        + "; output=" + failed.output
+                        + " did not publish a readable PID file; exit="
+                        + std::to_string(failed.exit_code) + "; output=" + failed.output
                     );
                 }
-                DWORD root_pid = 0U, child_pid = 0U;
-                std::istringstream pids(test_fs::read_file_bytes(pid_file));
-                TEST_ASSERT(pids >> root_pid >> child_pid);
+                unsigned long root_pid = 0U, child_pid = 0U;
+                TEST_ASSERT_EQ((std::fscanf(pids.get(), "%lu %lu", &root_pid, &child_pid)), (2));
+                pids.reset();
                 TEST_ASSERT(root_pid != 0U && child_pid != 0U);
                 trace_exec_native_phase(
                     trace_started,
