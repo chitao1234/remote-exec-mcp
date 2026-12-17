@@ -1,4 +1,68 @@
 #include "../support/runtime_fixture.h"
+#include "../../src/runtime/reverse_startup_internal.h"
+
+static void test_reverse_ack_preserves_mux_input(void)
+{
+    runtime_fixture fixture;
+    reverse_startup startup;
+    startup_step step;
+    rex_wire_ReverseRegistrationAck ack;
+    rex_yamux_header ping = {REX_YAMUX_VERSION, REX_YAMUX_PING, REX_YAMUX_FLAG_SYN, 0U, 42U};
+    rex_u8 header[REX_PROTOCOL_PREFACE_BYTES + 4U] = REX_PROTOCOL_MAGIC;
+    rex_u8 frame[REX_YAMUX_HEADER_LEN];
+    rex_buf reply;
+    rex_size split = sizeof(header) + 1U;
+    rex_bool got_input;
+    rex_bool peer_closed;
+    rex_yamux_event event;
+
+    fixture_open(&fixture);
+    reverse_link_teardown(&fixture.link);
+    reverse_startup_init(&startup);
+    do {
+        CHECK(
+            reverse_startup_step(&startup, &fixture.daemon, &fixture.link, &step, NULL) == REX_OK
+        );
+    } while (step.action == STARTUP_STEP_PROGRESS);
+    CHECK(step.action == STARTUP_STEP_WAIT_READABLE);
+
+    header[8] = (rex_u8)(REX_PROTOCOL_MAJOR & 0xFFU);
+    header[9] = (rex_u8)(REX_PROTOCOL_MAJOR >> 8U);
+    ack.accepted = REX_TRUE;
+    ack.message = str_of("accepted");
+    rex_buf_init(&reply);
+    CHECK(rex_buf_append(&reply, header, sizeof(header), NULL) == REX_OK);
+    CHECK(rex_wire_ReverseRegistrationAck_write(&reply, &ack, 0U, NULL) == REX_OK);
+    rex_write_be32(reply.data + REX_PROTOCOL_PREFACE_BYTES, (rex_u32)(reply.len - sizeof(header)));
+    rex_yamux_encode_header(frame, &ping);
+    CHECK(rex_buf_append(&reply, frame, sizeof(frame), NULL) == REX_OK);
+
+    runtime_test_net_feed(startup.net, reply.data, split);
+    do {
+        CHECK(
+            reverse_startup_step(&startup, &fixture.daemon, &fixture.link, &step, NULL) == REX_OK
+        );
+    } while (step.action == STARTUP_STEP_PROGRESS);
+    CHECK(step.action == STARTUP_STEP_WAIT_READABLE);
+
+    /* The end of the ACK and the first yamux frame are readable together. */
+    runtime_test_net_feed(startup.net, reply.data + split, reply.len - split);
+    do {
+        CHECK(
+            reverse_startup_step(&startup, &fixture.daemon, &fixture.link, &step, NULL) == REX_OK
+        );
+    } while (step.action == STARTUP_STEP_PROGRESS);
+    CHECK(step.action == STARTUP_STEP_READY);
+    CHECK(reverse_transport_poll(&fixture.link, 0U, &got_input, &peer_closed, NULL) == REX_OK);
+    CHECK(got_input && !peer_closed);
+    CHECK(rex_yamux_next_event(fixture.link.mux, &event));
+    CHECK(event.type == REX_YAMUX_EV_PING && event.ping_value == ping.length);
+    rex_yamux_event_release(&event);
+
+    rex_buf_free(&reply);
+    reverse_startup_free(&startup);
+    fixture_close(&fixture);
+}
 
 static void test_reply_expiry(void)
 {
@@ -251,6 +315,7 @@ static void test_transport_releases_reply_capacity(void)
 }
 
 static const test_case cases[] = {
+    {"transport.reverse_ack_preserves_mux_input", test_reverse_ack_preserves_mux_input},
     {"transport.reply_expiry", test_reply_expiry},
     {"transport.credit_waits_for_network", test_credit_waits_for_network},
     {"transport.transport_partial_progress", test_transport_partial_progress},

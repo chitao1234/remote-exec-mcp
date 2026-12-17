@@ -18,6 +18,7 @@
 #define STARTUP_CONNECTING 1U
 #define STARTUP_SENDING 2U
 #define STARTUP_WAITING 3U
+#define REVERSE_ACK_HEADER_BYTES (REX_PROTOCOL_PREFACE_BYTES + 4U)
 
 static rex_u32 remaining_ms(rex_time deadline)
 {
@@ -131,47 +132,24 @@ static rex_result build_registration(daemon_state *daemon, rex_buf *out, rex_err
     return result;
 }
 
-/* 0 = more bytes, 1 = accepted, -1 = rejected. */
-static int parse_ack(reverse_startup *startup, link_state *link, rex_error *err)
+static rex_result decode_ack(rex_view body, link_state *link, rex_error *err)
 {
-    rex_u32 length;
     rex_wire_ReverseRegistrationAck ack;
     rex_result result;
 
-    if (startup->ack.len < 10U)
-        return 0;
-    if (memcmp(startup->ack.data, REX_PROTOCOL_MAGIC, 8U) != 0) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid reverse ack preface");
-        return -1;
-    }
-    if (startup->ack.len < 14U)
-        return 0;
-    length = rex_read_be32(startup->ack.data + 10U);
-    if ((rex_u64)length > REX_LIMIT_MAX_REVERSE_REGISTRATION_BYTES) {
-        rex_error_set(err, REX_ERR_INVALID, "reverse ack exceeds the size limit");
-        return -1;
-    }
-    if (startup->ack.len < (rex_size)14U + length)
-        return 0;
     rex_arena_reset(&link->arena);
     memset(&ack, 0, sizeof(ack));
-    result = rex_wire_ReverseRegistrationAck_decode(
-        view_of(startup->ack.data + 14U, (rex_size)length),
-        &ack,
-        &link->arena,
-        0U,
-        err
-    );
+    result = rex_wire_ReverseRegistrationAck_decode(body, &ack, &link->arena, 0U, err);
     rex_arena_reset(&link->arena);
     if (result != REX_OK) {
         rex_error_set(err, REX_ERR_INVALID, "invalid reverse ack payload");
-        return -1;
+        return REX_ERR_INVALID;
     }
     if (!ack.accepted) {
         rex_error_set(err, REX_ERR_INVALID, "reverse registration was rejected");
-        return -1;
+        return REX_ERR_INVALID;
     }
-    return 1;
+    return REX_OK;
 }
 
 static rex_result start_attempt(
@@ -277,50 +255,63 @@ static rex_result wait_ack(
     rex_error *err
 )
 {
-    rex_u8 scratch[512];
-    rex_size got = 0U;
+    rex_buf *ack = &startup->ack;
+    rex_size wanted = REVERSE_ACK_HEADER_BYTES;
     rex_result result;
-    int status;
 
-    result = rex_net_recv(startup->net, scratch, sizeof(scratch), &got, 0U, err);
-    if (result == REX_ERR_TIMEOUT) {
-        rex_u32 wait = remaining_ms(startup->deadline);
+    if (ack->len >= REVERSE_ACK_HEADER_BYTES) {
+        rex_u32 length = rex_read_be32(ack->data + REX_PROTOCOL_PREFACE_BYTES);
 
-        if (wait == 0U) {
-            startup_fail(startup, REX_ERR_TIMEOUT, "reverse registration timed out");
+        if (memcmp(ack->data, REX_PROTOCOL_MAGIC, 8U) != 0) {
+            startup_fail(startup, REX_ERR_INVALID, "invalid reverse ack preface");
             step->action = STARTUP_STEP_FAILED;
-        } else {
-            step->action = STARTUP_STEP_WAIT_READABLE;
-            step->wait_ms = wait < REVERSE_WAIT_ACTIVE ? wait : REVERSE_WAIT_ACTIVE;
+            return REX_OK;
         }
-        return REX_OK;
+        if ((rex_u64)length > REX_LIMIT_MAX_REVERSE_REGISTRATION_BYTES) {
+            startup_fail(startup, REX_ERR_INVALID, "reverse ack exceeds the size limit");
+            step->action = STARTUP_STEP_FAILED;
+            return REX_OK;
+        }
+        wanted += (rex_size)length;
     }
-    if (result != REX_OK) {
-        startup_fail(startup, result, err != NULL ? err->message : NULL);
-        step->action = STARTUP_STEP_FAILED;
-        return REX_OK;
-    }
-    if (got == 0U) {
-        startup_fail(startup, REX_ERR_CLOSED, "reverse connection closed during registration");
-        step->action = STARTUP_STEP_FAILED;
-        return REX_OK;
-    }
-    result = rex_buf_append(&startup->ack, scratch, got, err);
-    if (result != REX_OK) {
-        startup_fail(startup, result, err != NULL ? err->message : NULL);
-        step->action = STARTUP_STEP_FAILED;
-        return REX_OK;
-    }
-    status = parse_ack(startup, link, err);
-    if (status < 0) {
-        startup_fail(startup, REX_ERR_INVALID, err != NULL ? err->message : NULL);
-        step->action = STARTUP_STEP_FAILED;
-        return REX_OK;
-    }
-    if (status == 0) {
+    if (ack->len < wanted) {
+        rex_size got = 0U;
+
+        result = rex_buf_reserve(ack, wanted, err);
+        if (result != REX_OK)
+            goto failed;
+        /* The broker can send yamux frames immediately after the ACK. */
+        result = rex_net_recv(startup->net, ack->data + ack->len, wanted - ack->len, &got, 0U, err);
+        if (result == REX_ERR_TIMEOUT) {
+            rex_u32 wait = remaining_ms(startup->deadline);
+
+            if (wait == 0U) {
+                startup_fail(startup, REX_ERR_TIMEOUT, "reverse registration timed out");
+                step->action = STARTUP_STEP_FAILED;
+            } else {
+                step->action = STARTUP_STEP_WAIT_READABLE;
+                step->wait_ms = wait < REVERSE_WAIT_ACTIVE ? wait : REVERSE_WAIT_ACTIVE;
+            }
+            return REX_OK;
+        }
+        if (result != REX_OK)
+            goto failed;
+        if (got == 0U) {
+            startup_fail(startup, REX_ERR_CLOSED, "reverse connection closed during registration");
+            step->action = STARTUP_STEP_FAILED;
+            return REX_OK;
+        }
+        ack->len += got;
         step->action = STARTUP_STEP_PROGRESS;
         return REX_OK;
     }
+    result = decode_ack(
+        view_of(ack->data + REVERSE_ACK_HEADER_BYTES, wanted - REVERSE_ACK_HEADER_BYTES),
+        link,
+        err
+    );
+    if (result != REX_OK)
+        goto failed;
     link->mux = rex_yamux_create(REX_YAMUX_MODE_SERVER, NULL, err);
     if (link->mux == NULL) {
         startup_fail(startup, REX_ERR_NOMEM, "yamux allocation failed");
@@ -338,6 +329,11 @@ static rex_result wait_ack(
     startup->last_result = REX_OK;
     log_registered(daemon);
     step->action = STARTUP_STEP_READY;
+    return REX_OK;
+
+failed:
+    startup_fail(startup, result, err != NULL ? err->message : NULL);
+    step->action = STARTUP_STEP_FAILED;
     return REX_OK;
 }
 
