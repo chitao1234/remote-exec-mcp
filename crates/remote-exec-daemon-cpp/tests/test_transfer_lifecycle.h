@@ -707,11 +707,12 @@ void test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap() {
 
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
+    const auto native_name = std::string("raw-") + char(0xff);
     {
         TransferHarness probe;
-        const auto path = test_fs::path::physical(
-            (probe.root / (std::string("non-utf8-probe-") + char(0xff))).string()
-        );
+        // The capability probe and transfer fixture must use the same raw
+        // bytes. A logical path join maps this name to ASCII under DOS 8.3.
+        const auto path = test_fs::physical_child(probe.root, native_name);
         errno = 0;
         FILE* file = std::fopen(path.c_str(), "wb");
         if (file == nullptr && (errno == EILSEQ || errno == EINVAL)) {
@@ -722,23 +723,19 @@ void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
             );
             return;
         }
-        if (file != nullptr) {
-            std::fclose(file);
-            std::remove(path.c_str());
-        }
+        TEST_ASSERT_NE((file), (nullptr));
+        TEST_ASSERT_EQ((std::fclose(file)), (0));
+        TEST_ASSERT_EQ((std::remove(path.c_str())), (0));
     }
     for (const bool symlink_target : {false, true}) {
         TransferHarness fixture;
         const auto source = fixture.root / "source";
-        const auto native_name = std::string("raw-") + char(0xff);
+        const auto native_file = test_fs::physical_child(source, native_name);
         if (symlink_target) {
             test_fs::create_symlink(test_fs::path::physical(native_name), source);
         } else {
             test_fs::create_directories(source);
-            test_fs::write_file_bytes(
-                test_fs::path::physical(source.string() + "/" + native_name),
-                "native contents"
-            );
+            test_fs::write_file_bytes(native_file, "native contents");
         }
         const auto released = std::make_shared<std::atomic<unsigned>>(0U);
         transfer_stream::set_lifecycle_observer_for_testing([released](bool importing) {
@@ -756,7 +753,7 @@ void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
         TEST_ASSERT_EQ((fixture.reply_at(3U, __FILE__, __LINE__).kind), (MessageKind::Roots));
         remote_exec::wire::TransferAccept accept;
         accept.compression = remote_exec::wire::TransferCompression::None;
-        accept.root_plan.push_back("source");
+        accept.root_plan.push_back(source.filename().string());
         fixture.feed(3U, MessageKind::TransferAccept, accept);
         for (;;) {
             const auto reply = fixture.reply_at(3U, __FILE__, __LINE__);
@@ -780,15 +777,14 @@ void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
         fixture.import(5U);
         TEST_ASSERT_EQ((fixture.resets.load()), (0U));
         if (!symlink_target)
-            TEST_ASSERT_EQ((::unlink((source.string() + "/" + native_name).c_str())), (0));
+            TEST_ASSERT_EQ((::unlink(native_file.c_str())), (0));
     }
 
     // A valid wire spelling can resolve through an ASCII symlink to native
     // bytes. A denied canonical path must still produce one usable response.
     TransferHarness fixture(8U, false, true);
     test_fs::create_directories(fixture.root / "private");
-    const auto native_directory =
-        test_fs::path::physical((fixture.root / "private").string() + "/raw-" + char(0xff));
+    const auto native_directory = test_fs::physical_child(fixture.root / "private", native_name);
     TEST_ASSERT_EQ((::mkdir(native_directory.c_str(), 0700)), (0));
     test_fs::create_symlink(native_directory, fixture.root / "alias");
     remote_exec::wire::ExportOpen open;
@@ -809,8 +805,7 @@ void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
     TEST_ASSERT_EQ((::rmdir(native_directory.c_str())), (0));
 
     TransferHarness canonical;
-    const auto native_root =
-        test_fs::path::physical(canonical.root.string() + "/raw-" + char(0xff));
+    const auto native_root = test_fs::physical_child(canonical.root, native_name);
     TEST_ASSERT_EQ((::mkdir(native_root.c_str(), 0700)), (0));
     test_fs::create_symlink(native_root, canonical.root / "alias");
     open.sources.assign(1U, (canonical.root / "alias").string());
@@ -831,7 +826,7 @@ void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
     destination.overwrite = remote_exec::wire::TransferOverwrite::Merge;
     destination.create_parent = true;
     remote_exec::wire::Root root;
-    root.name = "source";
+    root.name = test_fs::name_string("source");
     root.kind = remote_exec::wire::RootKind::File;
     destination.roots.push_back(root);
     on_loop(canonical.loop, [&]() {
@@ -847,7 +842,9 @@ void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
         (rejected.transfer_result.value.outcome.as_snapshot()->destination_state),
         (remote_exec::wire::DestinationState::Unchanged)
     );
-    TEST_ASSERT(!test_fs::exists(test_fs::path::physical(native_root.string() + "/new")));
+    TEST_ASSERT(
+        !test_fs::exists(test_fs::physical_child(native_root, test_fs::name_string("new")))
+    );
     canonical.import(7U);
     TEST_ASSERT_EQ((canonical.resets.load()), (0U));
     TEST_ASSERT_EQ((::rmdir(native_root.c_str())), (0));
